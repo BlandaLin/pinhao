@@ -14,6 +14,7 @@ import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { apply } from './dsh-tools-plugin/index.mjs';
+import fs from 'node:fs/promises';
 
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 const cleanup = (t, root) => t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }));
@@ -68,11 +69,11 @@ function memoryRunner(t, f, step = async () => ({})) {
   };
   f.options.dsh.harnessFactory = async launch => {
     Object.assign(process.env, launch.env);
-    const session = { run: async prompt => {
+    const session = { run: async (prompt, { onNotification } = {}) => {
       if (++turns > 45) throw Object.assign(new Error('Synthetic test guard'), { code: 'W02_TEST_GUARD' });
       let interval = {};
       await handlers.get('agent/pre-step')({ agent: { id: launch.env.PINHAO_DSH_SESSION_ID } }, async () => {
-        calls++; interval = await step({ calls, invoke, present, prompt });
+        calls++; interval = await step({ calls, invoke, present, prompt, notify: onNotification });
       });
       return { events: [], ...interval };
     } };
@@ -84,6 +85,230 @@ function memoryRunner(t, f, step = async () => ({})) {
   };
   return { calls: () => calls, turns: () => turns, views };
 }
+
+async function cleanupFixture(t, faults = [], { cancel = false, poison = false, permanent = false, accepted = false } = {}) {
+  const f = await runnerFixture(t), counts = {}, stop = new AbortController(), terminalWrites = [];
+  let notify, armed = false, poisoned = false, eventWrites = 0, storageFailures = 0;
+  if (accepted) {
+    await legacyCancelledCheckpoint(f, { accepted: true });
+    const state = await readAdaptationState(f.options.statePath); state.candidateId = 'retained-candidate';
+    await writeFile(f.options.statePath, JSON.stringify(state));
+    f.options.verifyCoverage = async () => ({ needsAdaptation: true });
+  }
+  const fault = stage => Object.assign(new Error(`Synthetic ${stage} ${f.options.connection.apiKey}`), { code: `${stage.toUpperCase().replaceAll('-', '_')}_FAILED` });
+  const attempt = async stage => { counts[stage] = (counts[stage] ?? 0) + 1; if (faults.includes(stage)) throw fault(stage); };
+  memoryRunner(t, f, async step => {
+    notify = step.notify;
+    if (faults.includes('events')) notify({ method: 'session.event', params: { sessionId: 'synthetic', event: { type: 'step/start', seq: 1 } } });
+    if (poison) {
+      await assert.rejects(step.invoke('run_workspace', { program: 'fake', args: [] }));
+    }
+    if (cancel) stop.abort(Object.assign(new Error('Synthetic user cancellation'), { code: 'USER_CANCELLED' }));
+    return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'MODEL_PRIMARY', message: 'Synthetic primary failure' } } } }] };
+  });
+  const server = http.createServer;
+  http.createServer = fn => { const s = server(fn); s.close = () => {
+    counts['server-close'] = (counts['server-close'] ?? 0) + 1;
+    if (faults.includes('server-close')) throw fault('server-close');
+  }; return s; };
+  const rename = fs.rename, append = fs.appendFile, unlink = fs.unlink;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (poison && armed && (permanent || !poisoned) && from === `${f.options.statePath}.pending`) {
+      poisoned = true; storageFailures++; throw fault('storage');
+    }
+    if (from === `${f.options.statePath}.pending`) {
+      const snapshot = JSON.parse(await readFile(from, 'utf8'));
+      if (snapshot.status !== 'running') terminalWrites.push({ status: snapshot.status, releases: counts['lock-release'] ?? 0,
+        lock: await fs.readFile(path.join(f.options.workspaceDir, 'dsh-runtime/runner.lock'), 'utf8').catch(() => null) });
+    }
+    return rename(from, to);
+  });
+  t.mock.method(fs, 'appendFile', async (file, ...args) => {
+    if (String(file).endsWith(path.join('dsh-runtime', 'events.jsonl'))) {
+      eventWrites++; if (faults.includes('events')) throw fault('events');
+    }
+    return append(file, ...args);
+  });
+  t.mock.method(fs, 'unlink', async file => {
+    if (String(file).endsWith('runner.lock')) await attempt('lock-release');
+    return unlink(file);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const factory = f.options.dsh.harnessFactory, relay = f.options.dsh.relayFactory;
+  f.options.dsh.harnessFactory = async launch => { const h = await factory(launch); h.close = () => attempt('harness-close'); return h; };
+  f.options.dsh.relayFactory = async options => { const r = await relay(options); r.close = () => attempt('relay-close'); return r; };
+  f.options.lab.settleWorkspaceRuns = () => attempt('settle');
+  const finished = [];
+  f.options.onProgress = async progress => {
+    if (poison && progress.tool === 'run_workspace' && progress.phase === 'running') armed = true;
+    if (progress.phase === 'finished') finished.push(progress);
+  };
+  async function run(options = {}) {
+    let result, error;
+    try { result = await runDshAdaptation({ ...f.options, signal: stop.signal, ...options }); }
+    catch (caught) { error = caught; }
+    return { result, error, state: await readAdaptationState(f.options.statePath) };
+  }
+  return { f, counts, finished, run, terminalWrites, notify: () => notify, eventWrites: () => eventWrites,
+    storageFailures: () => storageFailures, lock: () => path.join(f.options.workspaceDir, 'dsh-runtime/runner.lock'), unlink };
+}
+
+for (const stage of ['harness-close', 'server-close', 'settle', 'events', 'relay-close']) {
+  test(`W12b: ${stage} failure cannot skip remaining cleanup or the final snapshot`, async t => {
+    const c = await cleanupFixture(t, [stage]), { error, state } = await c.run();
+    assert.equal(state.status, 'needs-review');
+    assert.equal(state.stopReason, stage === 'events' ? 'EVENTS_FAILED' : 'MODEL_PRIMARY');
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.cause.code, state.stopReason);
+    assert.ok(state.cleanupErrors.some(item => item.stage === stage));
+    assert.ok(state.cleanupErrors.every(item => !item.message.includes(c.f.options.connection.apiKey)));
+    for (const name of ['harness-close', 'server-close', 'settle', 'relay-close', 'lock-release']) assert.equal(c.counts[name], 1, name);
+    await assert.rejects(fs.access(c.lock()), { code: 'ENOENT' });
+    assert.equal(c.finished.at(-1).status, 'needs-review');
+  });
+}
+
+test('W12b: combined cleanup failures retain the primary error and every failed stage', async t => {
+  const stages = ['harness-close', 'settle', 'relay-close'];
+  const c = await cleanupFixture(t, stages), { error, state } = await c.run();
+  assert.equal(state.stopReason, 'MODEL_PRIMARY'); assert.equal(error.cause.code, 'MODEL_PRIMARY');
+  assert.equal(error.errors[0].code, 'MODEL_PRIMARY');
+  assert.deepEqual(state.cleanupErrors.map(item => item.stage), stages);
+  for (const stage of stages) assert.ok(error.errors.some(item => item.stage === stage));
+});
+
+test('W12b: simultaneous server, harness and event failures are all settled', async t => {
+  const stages = ['server-close', 'harness-close', 'settle', 'events', 'relay-close'];
+  const c = await cleanupFixture(t, stages), { error, state } = await c.run();
+  assert.equal(state.status, 'needs-review'); assert.equal(error.cause.code, 'EVENTS_FAILED');
+  assert.deepEqual(new Set(state.cleanupErrors.map(item => item.stage)), new Set(stages));
+  for (const stage of stages.filter(item => item !== 'events')) assert.equal(c.counts[stage], 1);
+});
+
+for (const closingFails of [false, true]) {
+  test(`W12b: a primary hostFailure keeps its semantics when cleanup fails ${closingFails}`, async t => {
+    const c = await cleanupFixture(t, closingFails ? ['harness-close'] : []), progress = c.f.options.onProgress;
+    const primary = Object.assign(new Error('Synthetic host failure'), { code: 'HOST_PRIMARY', hostFailure: true });
+    c.f.options.onProgress = async event => { if (event.phase === 'runtime-ready') throw primary; return progress(event); };
+    const { error, state } = await c.run();
+    assert.equal(state.stopReason, 'HOST_PRIMARY'); assert.equal(state.error.code, 'HOST_PRIMARY');
+    assert.equal(error.hostFailure, true); assert.equal(error.code, 'HOST_PRIMARY');
+    assert.equal(closingFails ? error.cause : error, primary);
+  });
+}
+
+test('W12b: user cancellation survives a cleanup failure without hiding that failure', async t => {
+  const c = await cleanupFixture(t, ['harness-close'], { cancel: true }), { error, state } = await c.run();
+  assert.equal(state.status, 'cancelled'); assert.equal(state.stopReason, 'cancelled');
+  assert.equal(state.error, undefined); assert.equal(error.cause.code, 'USER_CANCELLED');
+  assert.ok(state.cleanupErrors.some(item => item.stage === 'harness-close'));
+});
+
+test('W12b: successful business work with failed cleanup is not reported as verified', async t => {
+  const c = await cleanupFixture(t, ['settle']), { error, state } = await c.run({ coverage: { needsAdaptation: false } });
+  assert.ok(error instanceof AggregateError); assert.equal(state.status, 'needs-review');
+  assert.equal(state.stopReason, 'DSH_RUNTIME_CLEANUP_FAILED'); assert.equal(state.continuation.action, 'pause');
+});
+
+test('W12b: accepted nonempty work and its candidate survive failed cleanup', async t => {
+  const c = await cleanupFixture(t, ['harness-close'], { accepted: true }), { state } = await c.run();
+  assert.equal(state.status, 'needs-review'); assert.equal(state.candidateId, 'retained-candidate');
+  assert.equal(state.acceptedBatches[0].unitCount, 1); assert.equal(state.acceptedReceiptRefs.length, 1);
+});
+
+test('W12b: a poisoned ordinary writer cannot prevent one independent final snapshot', async t => {
+  const c = await cleanupFixture(t, [], { poison: true }), { error, state } = await c.run();
+  assert.equal(state.status, 'needs-review'); assert.equal(state.stopReason, 'STORAGE_FAILED');
+  assert.equal(error.cause.code, 'STORAGE_FAILED');
+  assert.ok(state.cleanupErrors.some(item => item.stage === 'bridge-flush'));
+  assert.ok(state.cleanupErrors.some(item => item.stage === 'bridge-close'));
+  assert.ok(Object.keys(state.pendingOperations).length, 'do not clear unknown operations merely to exit');
+  assert.equal(c.storageFailures(), 1);
+});
+
+test('W12b: permanent final storage failure is explicit and does not prevent lock release', async t => {
+  const c = await cleanupFixture(t, [], { poison: true, permanent: true }), { error } = await c.run();
+  assert.ok(error instanceof AggregateError);
+  assert.ok(error.errors.some(item => item.stage === 'terminal-snapshot' && item.code === 'STORAGE_FAILED'));
+  assert.equal(c.finished.length, 0);
+  assert.equal(c.storageFailures(), 2, 'one ordinary failure and one independent terminal attempt');
+  await assert.rejects(fs.access(c.lock()), { code: 'ENOENT' });
+});
+
+test('W12b: lock-release failure updates the final snapshot and clears active-job registration', async t => {
+  const faults = ['lock-release'], c = await cleanupFixture(t, faults);
+  const { error, state } = await c.run({ coverage: { needsAdaptation: false } });
+  assert.ok(error instanceof AggregateError); assert.equal(state.status, 'needs-review');
+  assert.ok(state.cleanupErrors.some(item => item.stage === 'lock-release'));
+  assert.equal(c.counts['lock-release'], 1);
+  assert.equal(error.cleanupDiagnosticsPersisted, true);
+  assert.deepEqual(c.terminalWrites.map(item => item.releases), [0, 1]);
+  assert.ok(c.terminalWrites[0].lock); assert.equal(c.terminalWrites[1].lock, c.terminalWrites[0].lock);
+  await c.unlink(c.lock()); faults.length = 0;
+  const resumed = await c.run({ coverage: { needsAdaptation: false } });
+  assert.equal(resumed.error, undefined); assert.equal(resumed.result.status, 'verified');
+});
+
+test('W12b: the normal terminal snapshot is written before releasing its lock', async t => {
+  const c = await cleanupFixture(t); await c.run();
+  assert.equal(c.terminalWrites.length, 1); assert.equal(c.terminalWrites[0].releases, 0);
+  assert.ok(c.terminalWrites[0].lock); assert.equal(c.counts['lock-release'], 1);
+});
+
+for (const ownership of ['released', 'taken', 'unreadable']) for (const cancel of [false, true]) {
+  test(`W12b: late release failure cannot overwrite ${ownership} ownership, cancelled ${cancel}`, async t => {
+    const c = await cleanupFixture(t, [], { cancel }), unlink = fs.unlink, read = fs.readFile;
+    let released = false;
+    const next = { format: 'pinhao-adaptation-task-1', id: 'next-execution', status: 'running' };
+    t.mock.method(fs, 'unlink', async file => {
+      if (file !== c.lock()) return unlink(file);
+      await unlink(file); released = true;
+      if (ownership !== 'released') await writeFile(file, JSON.stringify({ pid: process.pid + 1, at: 'next-owner' }), { flag: 'wx' });
+      await writeFile(c.f.options.statePath, JSON.stringify(next));
+      throw Object.assign(new Error('Release completed before a late error'), { code: 'RELEASE_REPORTED_FAILURE' });
+    });
+    t.mock.method(fs, 'readFile', async (file, ...args) => {
+      if (released && ownership === 'unreadable' && file === c.lock()) throw Object.assign(new Error('Ownership is unreadable'), { code: 'OWNERSHIP_UNREADABLE' });
+      return read(file, ...args);
+    });
+    syncBuiltinESMExports();
+    const { error, state } = await c.run();
+    assert.ok(error instanceof AggregateError); assert.equal(error.cleanupDiagnosticsPersisted, false);
+    assert.equal(error.cause.code, cancel ? 'USER_CANCELLED' : 'MODEL_PRIMARY');
+    assert.equal(c.terminalWrites.length, 1); assert.equal(c.terminalWrites[0].releases, 0);
+    assert.equal(c.terminalWrites[0].status, cancel ? 'cancelled' : 'needs-review');
+    assert.deepEqual(state, next); assert.equal(c.counts['lock-release'], 1);
+    if (ownership === 'unreadable') assert.ok(error.errors.some(item => item.stage === 'lock-ownership'));
+  });
+}
+
+test('W12b: late runtime notifications cannot write after the final snapshot', async t => {
+  const c = await cleanupFixture(t), { state } = await c.run();
+  const frozen = await readFile(c.f.options.statePath);
+  c.notify()({ method: 'session.event', params: { sessionId: 'synthetic', event: { type: 'step/start', seq: 99 } } });
+  await Promise.resolve();
+  assert.equal(c.eventWrites(), 0);
+  assert.deepEqual(await readFile(c.f.options.statePath), frozen);
+  assert.equal(state.stopReason, 'MODEL_PRIMARY');
+});
+
+test('W12b: one job cleanup failure does not stop its active sibling', async t => {
+  const c = await cleanupFixture(t, ['harness-close']); let entered, release, siblingCloses = 0;
+  const started = new Promise(resolve => { entered = resolve; }), waiting = new Promise(resolve => { release = resolve; });
+  const workspaceDir = path.join(c.f.options.workspaceDir, 'sibling'), statePath = path.join(workspaceDir, 'state.json');
+  const settled = []; c.f.options.lab.settleWorkspaceRuns = async input => { settled.push(input.workDir); };
+  const sibling = runDshAdaptation({ ...c.f.options, project: { ...c.f.options.project, id: 'sibling' }, workspaceDir, statePath,
+    dsh: { ...c.f.options.dsh, harnessFactory: async () => ({ start: async () => {}, close: async () => { siblingCloses++; },
+      session: () => ({ run: async () => { entered(); await waiting; return { events: [{ type: 'turn/end', data: {
+        reason: { kind: 'error', error: { code: 'SIBLING_END', message: 'Synthetic sibling ends' } } } }] }; } }) }) } });
+  try {
+    await started; const { error } = await c.run(); assert.ok(error instanceof AggregateError);
+    assert.equal(siblingCloses, 0); assert.deepEqual(settled, [c.f.options.workspaceDir]);
+    assert.equal((await readAdaptationState(statePath)).status, 'running');
+  } finally { release(); await sibling; }
+  assert.equal((await sibling).stopReason, 'SIBLING_END'); assert.equal(siblingCloses, 1);
+});
 
 test('W02: default desktop parameters stop unchanged work without a budget owner', async t => {
   const f = await runnerFixture(t), runtime = memoryRunner(t, f);
