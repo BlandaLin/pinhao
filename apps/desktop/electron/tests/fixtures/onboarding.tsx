@@ -50,10 +50,32 @@ let detailReads = 0;
 let selectedWorkspaceDir: string | null = null;
 let reconnectCalls: string[] = [];
 let reconnectFailure = "";
+let importProjects: ProjectDetail[] | undefined;
+let importInputs: { gameDir: string }[] = [];
+let droppedFiles = 0;
+let textSaves = 0;
 window.pinhao = {
   snapshot: () => { snapshotReads++; return workspace; },
-  getProject: async () => { detailReads++; return currentProject!; },
-  listText: async () => ({ units: [], total: 0 }),
+  getProject: async ({ projectId }) => { detailReads++; return importProjects
+    ? structuredClone(importProjects.find(item => item.id === projectId)!) : currentProject!; },
+  listText: async ({ projectId }) => importProjects ? { total: 1, units: [{
+    id: "shared-unit", source: "Neutral source", translation: `${projectId}-saved`, notes: `${projectId}-notes`,
+    revision: 0, tokens: [], kind: "message", status: "translated", context: {},
+  }] } : { units: [], total: 0 },
+  saveText: async () => { textSaves++; throw new Error("This navigation fixture must not save text"); },
+  resolveDroppedGame: async file => {
+    assert(importProjects && file.name === "Neutral.exe", "Unexpected dropped fixture file");
+    droppedFiles++;
+    return { gameDir: "fixture/import-B" };
+  },
+  beginProject: async input => {
+    assert(importProjects, "Imports must use the in-memory project fixture");
+    importInputs.push(input);
+    const created = importProject("B");
+    importProjects.push(created);
+    workspace = Promise.resolve({ projects: importProjects, settings, engines: [], fonts: [] });
+    return structuredClone(created);
+  },
   startProject: async () => { starts++; return currentProject!; },
   continueAvailableText: async () => {
     availableStarts++;
@@ -127,6 +149,7 @@ function project(status: ProjectDetail["status"]): ProjectDetail & { progress: P
 async function mount(options: {
   deferred?: boolean;
   project?: ProjectDetail;
+  importFlow?: boolean;
 } = {}) {
   if (root) flushSync(() => root!.unmount());
   currentProject = options.project;
@@ -141,8 +164,11 @@ async function mount(options: {
   reconnectFailure = "";
   snapshotReads = 0;
   detailReads = 0;
+  importProjects = options.importFlow ? [currentProject!] : undefined;
+  importInputs = [];
+  droppedFiles = textSaves = 0;
   const snapshot: Snapshot = {
-    projects: currentProject ? [currentProject] : [],
+    projects: importProjects ?? (currentProject ? [currentProject] : []),
     settings,
     engines: [],
     fonts: [],
@@ -176,8 +202,130 @@ function accessibleName(element: Element) {
       .map((id) => document.getElementById(id)?.textContent || "").join(" ");
 }
 
+function importProject(id: string): ProjectDetail {
+  return { ...project("paused"), id: `fixture-${id}`, name: `Fixture ${id}`,
+    gameDir: `fixture/game-${id}`, workspaceDir: `fixture/workspace-${id}`,
+    total: 1, done: 1, translated: 1, proofread: 0, textVersion: 1 };
+}
+function importEditor(label = "当前译文") {
+  return document.querySelector<HTMLTextAreaElement>(`[aria-label="${label}"]`);
+}
+function openImportLibrary() {
+  const navigation = document.querySelector<HTMLButtonElement>('nav button[aria-label="游戏项目"]');
+  assert(navigation, "Missing project-library navigation");
+  navigation.click();
+}
+async function editField(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value);
+  element.dispatchEvent(new Event("input", { bubbles: true }));
+  await wait();
+}
+async function mountImport(dirty = true) {
+  localStorage.setItem(welcomeKey, "seen");
+  await mount({ project: importProject("A"), importFlow: true });
+  button("文字工作台").click();
+  await until(() => importEditor()?.value === "fixture-A-saved");
+  if (dirty) {
+    await editField(importEditor()!, "A local translation");
+    await editField(importEditor("译者备注")!, "A local notes");
+  }
+}
+function assertImportDraft(dirty = true) {
+  assert(document.querySelector(".project-switch strong")?.textContent === "Fixture A", "A identity changed before consent");
+  assert(importEditor()?.value === (dirty ? "A local translation" : "fixture-A-saved"), "A translation was discarded");
+  assert(importEditor("译者备注")?.value === (dirty ? "A local notes" : "fixture-A-notes"), "A notes were discarded");
+  assert(textSaves === 0, "Navigation must not implicitly save a draft");
+}
+async function dropImport() {
+  const data = new DataTransfer();
+  data.items.add(new File(["synthetic"], "Neutral.exe"));
+  document.querySelector(".app")!.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: data }));
+  await until(() => guide()?.querySelector("h2")?.textContent === "导入游戏");
+}
+async function submitDirtyImport() {
+  await dropImport();
+  button("导入并提取文字").click();
+  await until(() => guide()?.querySelector("h2")?.textContent === "处理译文修改");
+  assert(importInputs.length === 1 && droppedFiles === 1, "Import must create B exactly once");
+}
+async function assertImportedB() {
+  await until(() => document.querySelector(".overview-hero") && document.querySelector(".project-switch strong")?.textContent === "Fixture B");
+  assert(!guide() && importInputs.length === 1, "Clean or accepted import must finish without another confirmation or creation");
+  assert(importInputs[0].gameDir === "fixture/import-B", "Import used the wrong directory");
+  button("文字工作台").click();
+  await until(() => importEditor()?.value === "fixture-B-saved");
+  assert(importEditor("译者备注")?.value === "fixture-B-notes", "B must load its own notes, not A's draft");
+}
+
 export async function runOnboardingChecks() {
   const cases = [
+    ["cancelling a dropped import retains the current project translation and notes", async () => {
+      await mountImport(); await dropImport();
+      button("取消").click(); await until(() => !guide());
+      assertImportDraft();
+      assert(importInputs.length === 0, "Cancelled import must not create B");
+    }],
+    ["continuing editing after import retains A and leaves the created B available", async () => {
+      await mountImport(); await submitDirtyImport();
+      button("继续编辑").click(); await until(() => !guide()); await wait(100);
+      assertImportDraft();
+      assert(importProjects?.some(item => item.id === "fixture-B"), "Declining navigation must not delete the created B");
+    }],
+    ["closing the import navigation confirmation retains A translation and notes", async () => {
+      await mountImport(); await submitDirtyImport();
+      guide()!.querySelector<HTMLButtonElement>('[aria-label="关闭对话框"]')!.click();
+      await until(() => !guide()); await wait(100);
+      assertImportDraft();
+    }],
+    ["discarding A's draft resumes the complete imported-project navigation intent", async () => {
+      await mountImport(); await submitDirtyImport();
+      assertImportDraft();
+      button("放弃修改并离开").click();
+      await assertImportedB();
+    }],
+    ["a clean dropped import activates B without a draft confirmation", async () => {
+      await mountImport(false); await dropImport();
+      button("导入并提取文字").click();
+      await assertImportedB();
+    }],
+    ["typed and directory-selected clean imports use the same activation path", async () => {
+      for (const mode of ["typed", "directory"]) {
+        await mountImport(false); openImportLibrary();
+        await until(() => document.querySelector(".project-grid")); button("导入游戏").click();
+        await until(guide);
+        if (mode === "directory") {
+          selectedWorkspaceDir = "fixture/import-B";
+          guide()!.querySelector<HTMLButtonElement>('[aria-label="选择游戏目录"]')!.click();
+          await wait();
+        } else {
+          const field = [...guide()!.querySelectorAll("label")].find(item => item.querySelector("span")?.textContent === "游戏目录")!.querySelector("input")!;
+          await editField(field, "fixture/import-B");
+        }
+        button("导入并提取文字").click(); await assertImportedB();
+        assert(droppedFiles === 0, "Manual imports must not use dropped-file resolution");
+      }
+    }],
+    ["ordinary navigation cancellation still retains the workbench draft", async () => {
+      await mountImport(); openImportLibrary(); await until(guide);
+      button("继续编辑").click(); await until(() => !guide());
+      assertImportDraft();
+    }],
+    ["ordinary project selection and reconnect-picker cancellation retain their identities", async () => {
+      await mountImport(false);
+      importProjects!.push(importProject("B"));
+      workspace = Promise.resolve({ projects: importProjects!, settings, engines: [], fonts: [] });
+      openImportLibrary(); await until(() => document.querySelectorAll(".project-card").length === 2);
+      button("打开已有工程").click(); await wait(50);
+      await until(() => !button("打开已有工程").disabled);
+      assert(reconnectCalls.length === 0 && importInputs.length === 0, "Cancelled reconnect must not reconnect or import");
+      assert(document.querySelector(".project-switch strong")?.textContent === "Fixture A", "Cancelled reconnect changed A");
+      const card = [...document.querySelectorAll<HTMLButtonElement>(".project-card")].find(item => item.querySelector("h2")?.textContent === "Fixture B")!;
+      card.click();
+      await until(() => document.querySelector(".overview-hero") && document.querySelector(".project-switch strong")?.textContent === "Fixture B");
+      button("文字工作台").click(); await until(() => importEditor()?.value === "fixture-B-saved");
+      assert(importEditor("译者备注")?.value === "fixture-B-notes" && !guide(), "Ordinary selection must load B without stale confirmation");
+    }],
     ["existing project opening selects the project without starting paid work", async () => {
       localStorage.setItem(welcomeKey, "seen");
       await mount();

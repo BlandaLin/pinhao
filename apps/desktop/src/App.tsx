@@ -67,6 +67,7 @@ import { primaryProjectAction, requestProjectWork, technicalNeeds } from "./tech
 
 type Page =
   "overview" | "library" | "workbench" | "release" | "assist" | "settings";
+type Navigation = { page: Page; projectId?: string };
 const pages = [
   { id: "overview", label: tr("制作总览"), icon: LayoutDashboard },
   { id: "library", label: tr("游戏项目"), icon: LibraryBig },
@@ -210,7 +211,7 @@ export default function App() {
   const [omissionProject, setOmissionProject] = useState<ProjectDetail | null>(null);
   const [omissionDrafts, setOmissionDrafts] = useState<Record<string, { files: string; reason: string }>>({});
   const [removeWorkspace, setRemoveWorkspace] = useState(false);
-  const [pendingPage, setPendingPage] = useState<Page | null>(null);
+  const [pendingNavigation, setPendingNavigation] = useState<Navigation | null>(null);
   const currentId = useRef(projectId);
   currentId.current = projectId;
   const refreshQueue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
@@ -226,14 +227,23 @@ export default function App() {
     setGuideOpen(false);
   }
 
-  function setPage(next: Page) {
-    if (next === page) return true;
+  function applyNavigation(next: Navigation) {
+    editorDirty.current = false;
+    if (next.projectId !== undefined) {
+      currentId.current = next.projectId;
+      setProjectId(next.projectId);
+    }
+    setCurrentPage(next.page);
+  }
+
+  function setPage(next: Page, nextProjectId?: string) {
+    if (next === page && (nextProjectId === undefined || nextProjectId === currentId.current)) return true;
+    const navigation = { page: next, projectId: nextProjectId };
     if (page === "workbench" && editorDirty.current) {
-      setPendingPage(next);
+      setPendingNavigation(navigation);
       return false;
     }
-    editorDirty.current = false;
-    setCurrentPage(next);
+    applyNavigation(navigation);
     return true;
   }
 
@@ -316,10 +326,7 @@ export default function App() {
   }
 
   function selectProject(id: string) {
-    if (setPage("overview")) {
-      currentId.current = id;
-      setProjectId(id);
-    }
+    setPage("overview", id);
   }
   async function reconnectProject() {
     const result = await action("reconnect", async () => {
@@ -1017,10 +1024,7 @@ export default function App() {
               api.beginProject(input),
             );
             if (created) {
-              currentId.current = created.id;
-              setProjectId(created.id);
-              setProject(created);
-              setPage("overview");
+              selectProject(created.id);
               setCreating(false);
               setImportDir("");
             }
@@ -1069,19 +1073,18 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {pendingPage && (
-        <Modal title={tr("处理译文修改")} onClose={() => setPendingPage(null)}>
+      {pendingNavigation && (
+        <Modal title={tr("处理译文修改")} onClose={() => setPendingNavigation(null)}>
           <p className="dialog-intro">
             {tr("当前译文有修改。请选择继续编辑，或放弃本次修改后离开。")}
           </p>
           <div className="dialog-actions">
-            <Button onClick={() => setPendingPage(null)}>{tr("继续编辑")}</Button>
+            <Button onClick={() => setPendingNavigation(null)}>{tr("继续编辑")}</Button>
             <Button
               variant="danger"
               onClick={() => {
-                editorDirty.current = false;
-                setCurrentPage(pendingPage);
-                setPendingPage(null);
+                applyNavigation(pendingNavigation);
+                setPendingNavigation(null);
               }}
             >
               {tr("放弃修改并离开")}
