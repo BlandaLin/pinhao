@@ -64,7 +64,10 @@ test('rejected coverage proposals never enter accepted task state', () => tempor
     lab: { ...lab, saveCoverageDecisions: async input => saved.push(input) },
     verifyCoverage: async ({ coverageDecisions }) => ({ ...coverage, coverageDecisions: accept ? coverageDecisions : [kept] }) });
   try {
-    await session.tools.read_resource.execute({ file: cluster.file });
+    const read = await session.tools.read_resource.execute({ file: cluster.file }), bytes = await readFile(path.join(gameDir, cluster.file));
+    Object.assign(cluster, { sourceIndex: read.sourceIndex, sourceCount: read.sourceCount, sourceHash: createHash('sha256').update(bytes).digest('hex'),
+      readTarget: { version: 1, byteStart: 0, byteEnd: bytes.length } });
+    assert.equal(read.returnedBytes, bytes.length);
     const input = { decisions: [{ id: cluster.id, evidenceHash: cluster.evidenceHash, disposition: 'non-display',
       reason: 'Source is an internal author note.' }] };
     assert.match((await session.tools.record_coverage_decisions.execute(input)).error.message, /证据已有变化/);
