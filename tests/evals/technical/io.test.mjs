@@ -4,12 +4,67 @@ import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { collectArtifacts, freezeEnvironment } from './io.mjs';
+import { collectArtifacts, freezeEnvironment, runtimeFrozen, readConfig } from './io.mjs';
 import { createAdaptationSource } from '../../../packages/core/adaptive-worker.mjs';
 import { createDisplayVerifier } from '../../../packages/technical/adaptation/display-review.mjs';
 import { createDisplaySourceResolver } from '../../../packages/technical/adaptation/source-origins.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
+test('selected small runtime freezes actual transitive files and Node, never manifest claims alone', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-runtime-freeze-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const directory of ['packages/technical', 'apps/desktop/electron', 'adapters/python', 'kits/workbench-tutorial/toolkit', 'dependencies', 'runtime'])
+    await mkdir(path.join(root, directory), { recursive: true });
+  for (const file of ['package.json', 'package-lock.json']) await writeFile(path.join(root, file), '{}');
+  await writeFile(path.join(root, 'python.exe'), 'synthetic python');
+  const runtime = path.join(root, 'runtime'), files = ['entry.js', 'sdk.js', 'provider.js', 'transitive.js', 'node.exe', 'node.json'];
+  const commit = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
+  for (const file of files) await writeFile(path.join(runtime, file), `synthetic ${file}`);
+  const node = JSON.stringify({ schema: 'pinhao-managed-node-1', sha256: digest('synthetic node.exe'), platform: process.platform, arch: process.arch });
+  await writeFile(path.join(runtime, 'node.json'), node);
+  const provenance = { schema: 'pinhao-dsh-runtime-1', commit, nodeProvenance: 'node.json', files: files.map(file => ({ path: file, sha256: digest(file === 'node.json' ? node : `synthetic ${file}`) })) };
+  await writeFile(path.join(runtime, 'pinhao-runtime-provenance.json'), JSON.stringify(provenance));
+  // This module observes assembly only; it cannot launch a process or a model.
+  const inspection = { mode: 'compiled', sdkEntry: path.join(runtime, 'sdk.js'), runtimeEntry: path.join(runtime, 'entry.js'), modelProviderEntry: path.join(runtime, 'provider.js'), nodeExecutable: path.join(runtime, 'node.exe'), nodeDigest: digest('synthetic node.exe') };
+  const runner = path.join(root, 'packages/technical/dsh-runner.mjs');
+  await writeFile(runner, `export const DSH_BACKEND_VERSION=${JSON.stringify(commit)}, DSH_PROFILE='sdk-minimal';
+    export const inspectDshRuntime=async()=>(${JSON.stringify(inspection)});`);
+  for (const file of ['dsh-profile.patch.yml', 'dsh-tools-plugin/index.mjs', 'dsh-runtime-entry.mjs']) {
+    await mkdir(path.dirname(path.join(root, 'packages/technical', file)), { recursive: true });
+    await writeFile(path.join(root, 'packages/technical', file), '// synthetic profile identity');
+  }
+  const config = { sourceRoot: root, dependencyDir: path.join(root, 'dependencies'), pythonPath: path.join(root, 'python.exe'), dshRuntimeRoot: runtime };
+  const before = await freezeEnvironment(config);
+  assert.equal(runtimeFrozen(before), true);
+  assert.equal(runtimeFrozen({ 'dsh/status': 'complete', 'dsh/commit': commit, 'dsh/profile': 'sdk-minimal',
+    'dsh/node': digest('node'), 'dsh/nodePath': 'node/node.exe', 'dsh/files/node/node.exe': digest('node') }), false);
+  for (const key of ['dsh/sdkEntry', 'dsh/runtimeEntry', 'dsh/modelProviderEntry', 'dsh/nodeProvenance', 'dsh/provenance',
+    'dsh/inventoryDigest', 'source/packages/technical/dsh-profile.patch.yml', 'source/packages/technical/dsh-tools-plugin/index.mjs']) {
+    const missing = { ...before }; delete missing[key]; assert.equal(runtimeFrozen(missing), false, key);
+  }
+  for (const file of files) {
+    await writeFile(path.join(runtime, file), 'changed bytes');
+    assert.equal(runtimeFrozen(await freezeEnvironment(config)), false, file);
+    await writeFile(path.join(runtime, file), file === 'node.json' ? node : `synthetic ${file}`);
+  }
+  await rm(path.join(runtime, 'transitive.js'));
+  assert.equal(runtimeFrozen(await freezeEnvironment(config)), false);
+  await writeFile(path.join(runtime, 'transitive.js'), 'updated dependency');
+  provenance.files.find(row => row.path === 'transitive.js').sha256 = digest('updated dependency');
+  await writeFile(path.join(runtime, 'pinhao-runtime-provenance.json'), JSON.stringify(provenance));
+  const changed = await freezeEnvironment(config);
+  assert.equal(runtimeFrozen(changed), true); assert.notDeepEqual(changed, before);
+  assert.equal(runtimeFrozen(await freezeEnvironment({ ...config, dshRuntimeRoot: undefined })), false);
+  const configFile = path.join(root, 'config.json'), valid = { ...config, gameDir: path.join(root, 'game'),
+    outputRoot: path.join(path.dirname(root), 'unused-output'), baseUrl: 'http://127.0.0.1:1/v1', model: 'fixture', reasoning: 'auto',
+    caseId: 'case', pairId: 'pair', concurrency: 1, mode: 'adaptation', limits: { maxHttp: 1, maxMinutes: 1 } };
+  await writeFile(configFile, JSON.stringify(valid));
+  assert.equal((await readConfig(configFile)).dshRuntimeRoot, runtime);
+  await writeFile(configFile, JSON.stringify({ ...valid, dshRuntimeRoot: 'relative' }));
+  await assert.rejects(readConfig(configFile), /absolute/);
+  await writeFile(configFile, JSON.stringify({ ...valid, outputRoot: runtime }));
+  await assert.rejects(readConfig(configFile), /runtime|source trees/);
+});
 test('evaluation source freeze includes runtime profile YAML bytes, not only JavaScript', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-profile-freeze-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));

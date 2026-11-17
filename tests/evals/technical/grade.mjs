@@ -1,5 +1,6 @@
 import { EVALUATION_SCHEMA, REQUIRED_GATES, artifactRecord, canonical, digest, locationKey, summarizeAttempts } from './events.mjs';
 import { gradeFixtureRuntime, gradeDeliveryPipeline } from './runtime-grader.mjs';
+import { runtimeFrozen } from './io.mjs';
 
 const same = (left, right) => canonical(left) === canonical(right);
 const nonempty = value => value && typeof value === 'object' && Object.keys(value).length > 0;
@@ -30,6 +31,7 @@ export function gradeTechnicalRun(evidence, { expectations } = {}) {
     && route.injectedComponents?.length === 0 && route.preseededRecipes === false && route.focused === false;
   if (evidence?.schema !== EVALUATION_SCHEMA) reasons.push('unsupported-evidence-schema');
   if (!sourceFrozen) reasons.push('source-or-dependencies-not-frozen');
+  if (!runtimeFrozen(evidence?.freeze?.sourceBefore) || !runtimeFrozen(evidence?.freeze?.sourceAfter)) reasons.push('dsh-runtime-not-frozen');
   if (!originalUnchanged) reasons.push('original-integrity-not-proven');
   if (!normalRoute) reasons.push('normal-product-route-not-proven');
   if (invalidArtifacts.length) reasons.push('artifact-integrity-failed');
