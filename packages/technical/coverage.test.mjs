@@ -99,6 +99,70 @@ test('fresh decisions settle folded skipped files and decrement only their share
   } finally { await session.flush(); await session.close(); }
 });
 
+test('user omission remains unverified work with native text and closes only through full-source proof', async t => {
+  const { root, known } = await fixture(t), gameDir = path.join(root, 'game');
+  await mkdir(gameDir); await writeFile(path.join(gameDir, 'known.json'), '{"text":"Known scene."}');
+  const omission = { files: ['known.json'], reason: 'A user reports a missing scene here.' };
+  const scan = (decisions = []) => scanCoverage({ rootDir: gameDir, units: [known], omission, decisions, scanCache: false });
+  assert.equal((await scanCoverage({ rootDir: gameDir, units: [known], scanCache: false })).needsAdaptation, false);
+  const coverage = await scan(), resource = coverage.resources[0];
+  assert.equal(resource.kind, 'extracted'); assert.equal(resource.userInvestigation.reason, omission.reason);
+  assert.equal(coverage.dynamicCandidates.length, 0); assert.equal(coverage.needsAdaptation, true);
+  assert.deepEqual(planAdaptationJobs(coverage, { partition: true })[0].files, omission.files);
+  assert.equal(scopeAdaptationCoverage(coverage, omission.files).needsAdaptation, true);
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
+  const session = adaptationTools({ project: { id: 'omission-proof', engine: 'Fixture' }, gameDir, lab, coverage,
+    workspaceDir: path.join(root, 'task'), state: { events: [], failures: {}, observations: [], attempts: 0, status: 'running' },
+    verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
+  try {
+    const decide = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: resource.id, evidenceHash: resource.evidenceHash,
+      disposition: 'bound-reference', reason: 'Read full source; current accepted pointer covers the only display field.' }] });
+    assert.ok((await decide()).error);
+    await session.tools.read_resource.execute({ file: 'known.json' });
+    assert.equal((await scan()).needsAdaptation, true, 'reading alone never settles user work');
+    const accepted = await decide(); assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+    assert.equal((await scan(accepted.decisions)).needsAdaptation, false);
+    const reopened = await scanCoverage({ rootDir: gameDir, units: [known], omission, omissionRequestId: 'new-explicit-request', decisions: accepted.decisions, scanCache: false });
+    assert.equal(reopened.needsAdaptation, true, 'a prior investigation cannot silently close a new user report');
+    await rm(path.join(gameDir, 'known.json'));
+    const missing = await scan(accepted.decisions);
+    assert.equal(missing.needsAdaptation, true, 'a disappearing reported file is not an investigation result');
+    assert.ok(missing.issues.some(issue => issue.reason === 'user-resource-unchecked'));
+  } finally { await session.flush(); await session.close(); }
+});
+
+test('selected large native targets require seal, current file hash, matching source and real target', async t => {
+  const { root, known } = await fixture(t), gameDir = path.join(root, 'game'), work = path.join(root, 'work'), file = 'known.json';
+  await mkdir(gameDir); await mkdir(path.join(work, 'technical'), { recursive: true });
+  const raw = JSON.stringify({ text: known.source, padding: ' '.repeat(4 * 1024 * 1024) }); await writeFile(path.join(gameDir, file), raw);
+  const manifestPath = path.join(work, 'manifest.json'), native = { ...known, locator: undefined };
+  const seal = async ({ targets = [['text']], source = known.source, resourceHash = hash(raw), invalidSeal = false } = {}) => {
+    const manifest = JSON.stringify({ schema: 'rpgmaker-ai-work-v1', files: { [file]: { sha256: resourceHash } }, units: { [native.id]: { file, source, controls: {}, targets } } });
+    await writeFile(manifestPath, manifest); await writeFile(path.join(work, 'technical/manifest.sha256'), invalidSeal ? '0'.repeat(64) : hash(manifest));
+  };
+  const input = { rootDir: gameDir, units: [native], inventory: { nativeManifestPath: manifestPath }, scanCache: false };
+  const omission = { files: [file], reason: 'Reported missing native text.' }, scan = decisions => scanCoverage({ ...input, omission, decisions });
+  await seal();
+  assert.equal((await resolveNativeLocations({ inventory: input.inventory, units: [native], roots: [gameDir] })).length, 0, 'ordinary native lookup retains its 4 MiB boundary');
+  const coverage = await scan(), resource = coverage.resources[0]; assert.equal(resource.bindingCount, 1);
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
+  const session = adaptationTools({ project: { id: 'large-native', engine: 'MZ' }, gameDir, lab, coverage,
+    workspaceDir: path.join(root, 'task'), state: { events: [], failures: {}, observations: [], attempts: 0, status: 'running' },
+    verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
+  try {
+    const decide = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: resource.id, evidenceHash: resource.evidenceHash, disposition: 'bound-reference', reason: 'The complete native resource has its only display value covered.' }] });
+    await session.tools.read_resource.execute({ file, length: 8 }); assert.ok((await decide()).error);
+    for (let offset = 0;;) { const page = await session.tools.read_resource.execute({ file, offset, length: 262144 }); if (page.nextOffset === null) break; offset = page.nextOffset; }
+    const accepted = await decide(); assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+    assert.equal((await scan(accepted.decisions)).needsAdaptation, false);
+    for (const fault of [{ invalidSeal: true }, { targets: [['padding']] }, { source: 'Wrong source.' }, { resourceHash: '0'.repeat(64) }]) {
+      await seal(fault); const rejected = await scan(accepted.decisions), row = rejected.resources[0];
+      assert.equal(row.bindingCount, 0); assert.equal(row.boundReferenceAllowed, false); assert.equal(row.nonDisplayAllowed, false);
+      assert.equal(rejected.needsAdaptation, true);
+    }
+  } finally { await session.flush(); await session.close(); }
+});
+
 test('resource routes never settle mixed native failures, unknown prose or image review work', async t => {
   const { root, known } = await fixture(t);
   await writeFile(path.join(root, 'title.png'), Buffer.from([137, 80, 78, 71, 0]));

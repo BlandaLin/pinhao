@@ -117,3 +117,29 @@ test('actual overview components show candidate and non-first-job blocker identi
   assert.match(outcomes, /候选.*检查后加入工作台/);
   assert.doesNotMatch(outcomes, /待确认文字.*条/);
 });
+
+test('actual omission form validates, cancels without submission and forwards its exact desktop payload', async () => {
+  const previous = globalThis.window; globalThis.window = { pinhao: {} }; let view;
+  try {
+    const output = await build({ entryPoints: [fileURLToPath(new URL('../../src/App.tsx', import.meta.url))], bundle: true, write: false,
+      format: 'cjs', platform: 'node', jsx: 'automatic', external: ['react', 'react/jsx-runtime', 'react-dom', 'lucide-react'] });
+    const loaded = { exports: {} };
+    new Function('require', 'module', 'exports', output.outputFiles[0].text)(createRequire(import.meta.url), loaded, loaded.exports); view = loaded.exports;
+  } finally { globalThis.window = previous; }
+  assert.equal(view.omissionInput('', 'Missing'), null);
+  assert.equal(view.omissionInput(Array(9).fill('scene.json').join('\n'), 'Missing'), null);
+  assert.equal(view.omissionInput('scene.json', 'x'.repeat(1001)), null);
+  const calls = [], api = await preloadApi(async (...args) => { calls.push(args); return { ok: true, result: 'accepted' }; });
+  let closed = 0;
+  const props = { files: ' scene.json\nscene.json ', reason: ' Missing scene. ', busy: false, error: '', onChange() {},
+    onClose: () => { closed++; }, onSubmit: omission => api.retryAdaptation({ projectId: 'interface-project', omission }) };
+  const modal = view.OmissionIntake(props), form = modal.props.children;
+  const html = renderToStaticMarkup(createElement(view.OmissionIntake, props));
+  assert.match(html, /资源相对文件/); assert.match(html, /只调查指定资源/);
+  form.props.children.at(-1).props.children[0].props.onClick();
+  assert.equal(closed, 1); assert.equal(calls.length, 0);
+  view.OmissionIntake({ ...props, files: '' }).props.children.props.onSubmit({ preventDefault() {} });
+  assert.equal(calls.length, 0);
+  await form.props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(calls, [['pinhao:command', 'retryAdaptation', { projectId: 'interface-project', omission: { files: ['scene.json'], reason: 'Missing scene.' } }]]);
+});

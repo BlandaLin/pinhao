@@ -39,7 +39,7 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
       || unknown.some(item => !validFile(fileOf(item)))
       || coverage?.nativeReviewIssues?.some(item => !validFile(fileOf(item)))) return [{ id: 'coordinator', files: null }];
   const files = new Set();
-  for (const item of coverage?.resources ?? []) if (item.kind === 'display-text-candidate' && validFile(fileOf(item))) files.add(fileOf(item));
+  for (const item of coverage?.resources ?? []) if ((item.kind === 'display-text-candidate' || item.userInvestigation?.status === 'pending') && validFile(fileOf(item))) files.add(fileOf(item));
   for (const item of coverage?.dynamicCandidates ?? []) if (validFile(fileOf(item))) files.add(fileOf(item));
   for (const file of adapterRequiredFiles(coverage)) files.add(file);
   for (const item of unknown) files.add(fileOf(item));
@@ -79,6 +79,7 @@ export function scopeAdaptationCoverage(coverage, files) {
   if (unreviewedClusters) triggers.push('unknown-text-clusters');
   if (nativeReviewIssues.length) triggers.push('native-schema-review');
   if (unresolvedExpressions) triggers.push('unresolved-display-expressions');
+  if (resources.some(item => item.userInvestigation?.status === 'pending')) triggers.push('user-reported-omission');
   const issues = (coverage?.issues ?? []).filter(item => item.reason === 'issue-limit'
     ? item.unscoped !== 0 || resources.some(resource => resource.scanIssue)
     : !item.file || owned.has(fileOf(item)) || item.reason === 'directory-unreadable' && files.some(file => file.startsWith(`${item.file}/`)))

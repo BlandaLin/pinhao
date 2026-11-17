@@ -1,6 +1,6 @@
 export type Role = 'technical' | 'translation' | 'proofreading';
 export type ProjectStatus = 'preparing' | 'ready' | 'running' | 'paused' | 'completed' | 'failed';
-export type RunMode = 'all' | 'translation' | 'proofreading' | 'repair' | 'review-issues';
+export type RunMode = 'all' | 'translation' | 'proofreading' | 'repair' | 'review-issues' | 'adaptation';
 export interface ModelConnection { baseUrl: string; model: string; apiKey?: string; hasKey?: boolean; reasoning?: 'auto' | 'enabled' | 'disabled'; contextWindow?: number; maxOutputTokens?: number; }
 export interface TechnicalBlockedNeed {
   requirementRef: string; kind: string; missingEvidence?: Record<string, unknown>;
@@ -201,7 +201,7 @@ export interface DesktopApi {
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;
   startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
   continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
-  retryAdaptation(input: { projectId: string }): Promise<ProjectDetail>;
+  retryAdaptation(input: { projectId: string; omission?: { files: string[]; reason: string } }): Promise<ProjectDetail>;
   setWorkspaceExecution(input: { projectId: string; granted: boolean }): Promise<ProjectDetail>;
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;
   cancelProject(input: { projectId: string }): Promise<ProjectDetail>;

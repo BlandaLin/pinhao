@@ -106,6 +106,30 @@ function canCheckOmissions(project: ProjectDetail | null) {
   return Boolean(project?.engine === "Unity" && project.canContinueAvailableText &&
     project.extractedTotal !== undefined && !project.adaptationAvailable);
 }
+
+export function omissionInput(files: string, reason: string) {
+  const rows = files.split(/\r?\n/).map(file => file.trim()).filter(Boolean);
+  return rows.length && rows.length <= 8 && reason.trim() && reason.length <= 1000
+    ? { files: [...new Set(rows)], reason: reason.trim() } : null;
+}
+
+export function OmissionIntake({ files, reason, busy, error, onChange, onSubmit, onClose }: {
+  files: string; reason: string; busy: boolean; error: string;
+  onChange: (draft: { files: string; reason: string }) => void;
+  onSubmit: (input: { files: string[]; reason: string }) => void; onClose: () => void;
+}) {
+  const input = omissionInput(files, reason);
+  return <Modal title={tr("按线索补漏")} busy={busy} error={error} onClose={onClose}>
+    <form onSubmit={event => { event.preventDefault(); if (input && !busy) onSubmit(input); }}>
+      <p className="dialog-intro">{tr("只调查指定资源，不翻译或生成成品。线索尚未验证，技术调查使用当前技术模型和预算。")}</p>
+      <label>{tr("资源相对文件，每行一个，最多8个")}<textarea value={files} disabled={busy} onChange={event => onChange({ files: event.target.value, reason })} required /></label>
+      <label>{tr("遗漏说明，最多1000字")}<textarea value={reason} disabled={busy} maxLength={1000} onChange={event => onChange({ files, reason: event.target.value })} required /></label>
+      <p className="muted">{tr("请填写项目资源内的文件，不使用存档或私人配置。取消会保留本项目的线索草稿。")}</p>
+      <div className="button-row"><Button type="button" disabled={busy} onClick={onClose}>{tr("取消")}</Button>
+        <Button type="submit" variant="primary" busy={busy} disabled={!input || busy}>{tr("提交技术调查")}</Button></div>
+    </form>
+  </Modal>;
+}
 function engineFor(engines: EngineCapability[], name: string | undefined) {
   const normalize = (value: string) =>
     value.toLowerCase().replace(/rpg maker|[\s_\/-]/g, "");
@@ -183,6 +207,8 @@ export default function App() {
   const dragDepth = useRef(0);
   const [deleting, setDeleting] = useState<ProjectDetail | null>(null);
   const [executionProject, setExecutionProject] = useState<ProjectDetail | null>(null);
+  const [omissionProject, setOmissionProject] = useState<ProjectDetail | null>(null);
+  const [omissionDrafts, setOmissionDrafts] = useState<Record<string, { files: string; reason: string }>>({});
   const [removeWorkspace, setRemoveWorkspace] = useState(false);
   const [pendingPage, setPendingPage] = useState<Page | null>(null);
   const currentId = useRef(projectId);
@@ -728,6 +754,9 @@ export default function App() {
                         <RefreshCw size={17} />{canCheckOmissions(project) ? tr("检查遗漏文字") : tr("提取剩余文字")}
                       </Button>
                     )}
+                    {!active && project.canContinueAvailableText && !project.adaptationAvailable && (
+                      <Button disabled={Boolean(busy)} onClick={() => { setError(""); setOmissionProject(project); }}>{tr("按线索补漏")}</Button>
+                    )}
                     {project.status === "completed" && project.builds.length > 0 && (
                       <Button variant="primary" onClick={() => setPage("release")}>
                         <Gamepad2 size={17} />{project.builds.at(-1)?.launchPath ? tr("查看成品与试玩") : tr("查看输出文件")}
@@ -998,6 +1027,12 @@ export default function App() {
           }}
         />
       )}
+      {omissionProject && <OmissionIntake {...(omissionDrafts[omissionProject.id] ?? { files: "", reason: "" })}
+        busy={busy === "omission-intake"} error={error} onClose={() => setOmissionProject(null)}
+        onChange={draft => setOmissionDrafts(previous => ({ ...previous, [omissionProject.id]: draft }))}
+        onSubmit={input => void action("omission-intake", () => api.retryAdaptation({ projectId: omissionProject.id, omission: input })).then(result => {
+          if (result) { setOmissionDrafts(previous => ({ ...previous, [omissionProject.id]: { files: "", reason: "" } })); setOmissionProject(null); }
+        })} />}
       {deleting && (
         <Modal title={tr("删除项目")} error={error} busy={busy === "delete"} onClose={() => setDeleting(null)}>
           <p className="dialog-intro">
