@@ -582,8 +582,12 @@ function rejectionText(raw) {
 /** True only when the endpoint refused the output fuse itself, so the field can be dropped and retried. */
 export function rejectsCeiling(raw) {
   const text = rejectionText(raw);
-  return /\bmax_(?:completion_)?tokens\b/i.test(text)
-    && /\b(?:too\s+large|exceeds?|maximum|max\s+size|context\s+length|out\s+of\s+range|unsupported|not\s+supported|not\s+allowed|unknown|unrecognized|unexpected|invalid|not\s+permitted)\b/i.test(text);
+  // An explicit field rejection remains valid when the error also reports the supplied value.
+  if (/\b(?:unknown|unsupported|unrecognized|unexpected)\s+(?:request\s+)?(?:parameter|argument|field)(?:\s+supplied)?\s*:?\s*['"`]?max_(?:completion_)?tokens\b/i.test(text)) return true;
+  // Weak field-first wording cannot override value/range evidence in later clauses.
+  if (/\b(?:too\s+(?:large|small)|exceeds?|maximum|minimum|max\s+size|context\s+(?:length|window)|out\s+of\s+range|(?:positive|non[- ]negative)\s+integer|must\s+be|(?:invalid|unsupported)\s+value)\b/i.test(text)) return false;
+  // Require the field rejection clause to end, not continue into a value restriction.
+  return text.split(/\r?\n/).some(line => /\bmax_(?:completion_)?tokens\b['"`]?\s+(?:is\s+)?(?:unknown|unsupported|not\s+supported|not\s+allowed|not\s+permitted)(?:\s+for\s+(?:this|the)\s+(?:model|endpoint|api))?(?=\s*(?:[.;,!]|$))/i.test(line));
 }
 
 /** One terminal parser shared by live receipt and caller-bound crash replay. */
