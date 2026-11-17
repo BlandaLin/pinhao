@@ -131,7 +131,8 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
       workspaceDir, evidenceFingerprint, referenceOnly: true, accepted: [] };
     if (record) {
       if (record.payload?.projectId !== args.project?.id || record.payload?.adaptationRequestId !== (args.requestContext?.adaptationRequestId ?? 'local')
-          || record.payload?.originOwnerId !== (job.ownerId ?? job.id)) throw new Error('共享成果回执不属于当前来源作业');
+          || record.payload?.originOwnerId !== (job.ownerId ?? job.id)
+          || record.payload?.assignmentRevision !== (job.assignmentRevision ?? 0)) throw new Error('共享成果回执不属于当前来源作业');
       const extraction = await readAcceptedBatch({ directory: path.dirname(record.receiptFile), record });
       if (!entry.accepted.some(item => item.acceptedBatchId === record.id)) entry.accepted.push({ acceptedBatchId: record.id,
         recipeId: record.payload.recipeId, candidateId: record.payload.candidateId, validationId: record.payload.validationId,
@@ -203,7 +204,8 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
           getSharedEvidence: () => structuredClone([...sharedEvidence.values()].filter(item => item.jobId !== job.id)),
           onAcceptedBatch: async record => { await publishEvidence(job, record); return onAcceptedBatch?.(job, record); },
           inheritStates: args.inheritStatesByJob?.[job.id] ?? [],
-          ...(args.requestContext ? { requestContext: { ...args.requestContext, jobId: job.id } } : {}),
+          requestContext: { ...args.requestContext, jobId: job.id,
+            originOwnerId: job.ownerId ?? job.id, assignmentRevision: job.assignmentRevision ?? 0 },
           onLessons: lessons => shareLessons(lessons, job.id), assignment: job.files ? job : undefined,
           coverage: jobCoverage,
           workspaceDir: jobDirectory(job),

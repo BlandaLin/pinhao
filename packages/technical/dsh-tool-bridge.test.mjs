@@ -8,6 +8,37 @@ import { createDshToolBridge } from './dsh-tool-bridge.mjs';
 import { adaptationTools, finishAdaptationBusinessResult } from './adaptation.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 
+test('W04: business recovery uses host owner and revision, not dispatch or coordinator', () => fixture(async options => {
+  const requestContext = { adaptationRequestId: 'local', jobId: 'dispatch', originOwnerId: 'owner', assignmentRevision: 7 };
+  const bridge = await createDshToolBridge({ ...options, requestContext, binding: { ...options.binding, jobId: 'dispatch' } });
+  const extraction = { workspaceDir: options.workspaceDir, units: [] };
+  const payload = { projectId: 'p', adaptationRequestId: 'local', originOwnerId: 'owner', assignmentRevision: 7 };
+  try {
+    for (const patch of [{ projectId: 'other' }, { adaptationRequestId: 'other' }, { originOwnerId: 'other' },
+      { originOwnerId: 'dispatch' }, { originOwnerId: 'coordinator' }, { assignmentRevision: 8 }]) {
+      await assert.rejects(bridge.session.recoverAcceptedBatch({ id: 'recovered', payload: { ...payload, ...patch } }, extraction), /不属于/);
+    }
+    assert.equal((await bridge.session.recoverAcceptedBatch({ id: 'recovered', payload }, extraction)).accepted, true);
+  } finally { await bridge.close(); }
+}));
+
+for (const mode of ['host', 'assignment', 'coordinator']) {
+  test(`W04: submitted receipt preserves acceptance identity (${mode})`, () => fixture(async options => {
+    let saved;
+    const assignment = mode === 'assignment' ? { id: 'resource', ownerId: 'resource-owner', assignmentRevision: 4, files: ['story.json'] } : undefined;
+    const requestContext = mode === 'host' ? { jobId: 'dispatch', originOwnerId: 'owner', assignmentRevision: 7 } : undefined;
+    const extraction = { workspaceDir: options.workspaceDir, units: [], binding: { recipeId: 'recipe' } };
+    const session = adaptationTools({ ...options, assignment, requestContext, onAcceptedBatch: async record => { saved = record; },
+      lab: { inspectAdapter: async () => ({ manifest: { scope: { files: ['story.json'] } } }),
+        submitRecipe: async () => ({ recipeId: 'recipe' }), extractRecipe: async () => extraction } });
+    try {
+      await session.tools.submit_recipe.execute({ candidateId: 'candidate', validationId: 'proof', metadata: {} });
+      assert.equal(saved.payload.originOwnerId, mode === 'host' ? 'owner' : mode === 'assignment' ? 'resource-owner' : 'coordinator');
+      assert.equal(saved.payload.assignmentRevision, mode === 'host' ? 7 : mode === 'assignment' ? 4 : 0);
+    } finally { await session.close(); }
+  }));
+}
+
 async function fixture(fn) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pinhao-dsh-bridge-'));
   const gameDir = path.join(directory, 'game'), workspaceDir = path.join(directory, 'work');
