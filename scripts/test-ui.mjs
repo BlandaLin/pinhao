@@ -7,6 +7,12 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const parent = path.join(root, "local/ui-regression");
+const availableSuites = [
+  { fixture: "workbench-races", run: "runEditorChecks" },
+  { fixture: "onboarding", run: "runOnboardingChecks" },
+  { fixture: "theme", run: "runThemeChecks" },
+  { fixture: "settings-feedback", run: "runSettingsFeedbackChecks" },
+];
 async function main() {
   const { app, BrowserWindow } = electron;
   const directory = process.env.PINHAO_UI_TEST_DIR;
@@ -15,12 +21,6 @@ async function main() {
   let window;
   let code = 1;
   try {
-    const availableSuites = [
-      { fixture: "workbench-races", run: "runEditorChecks" },
-      { fixture: "onboarding", run: "runOnboardingChecks" },
-      { fixture: "theme", run: "runThemeChecks" },
-      { fixture: "settings-feedback", run: "runSettingsFeedbackChecks" },
-    ];
     const selectedSuite = process.env.PINHAO_UI_TEST_SUITE;
     const suites = selectedSuite ? availableSuites.filter(suite => suite.fixture === selectedSuite) : availableSuites;
     if (!suites.length) throw new Error(`Unknown UI test suite: ${selectedSuite}`);
@@ -57,7 +57,7 @@ async function main() {
       await window.loadFile(path.join(directory, `${fixture}.html`));
       results.push(...await window.webContents.executeJavaScript(`window.${run}()`));
     }
-    code = results.every((result) => result.passed) ? 0 : 1;
+    code = results.length > 0 && results.every((result) => result.passed === true) ? 0 : 1;
     console.log(JSON.stringify({ uiRegression: results }));
   } catch (error) {
     console.error(error);
@@ -78,24 +78,40 @@ if (process.versions.electron) {
   });
 
 async function run() {
+  const selected = process.env.PINHAO_UI_TEST_SUITE;
+  const suites = selected ? availableSuites.filter(suite => suite.fixture === selected) : availableSuites;
+  if (!suites.length) throw new Error(`Unknown UI test suite: ${selected}`);
+  const deadline = Date.now() + 120_000, results = [];
+  for (const { fixture } of suites) {
+    try { results.push(...await runSuite(fixture, deadline)); }
+    catch (error) { results.push({ suite: fixture, name: `${fixture} launcher`, passed: false, error: String(error) }); }
+  }
+  console.log(JSON.stringify({ uiRegression: results }));
+  process.exitCode = results.every(result => result.passed === true) ? 0 : 1;
+}
+
+async function runSuite(fixture, deadline) {
   await mkdir(parent, { recursive: true });
   const directory = await mkdtemp(path.join(parent, "editor-"));
   try {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("UI regression exceeded its total deadline");
     const result = spawnSync(electron, [fileURLToPath(import.meta.url)], {
       encoding: "utf8",
       windowsHide: true,
-      timeout: 30_000,
-      env: { ...process.env, PINHAO_UI_TEST_DIR: directory },
+      timeout: Math.min(30_000, remaining),
+      env: { ...process.env, PINHAO_UI_TEST_DIR: directory, PINHAO_UI_TEST_SUITE: fixture },
     });
-    process.stdout.write(result.stdout || "");
+    const lines = (result.stdout || "").split(/\r?\n/);
+    const records = lines.filter(value => value.startsWith('{"uiRegression":'));
+    process.stdout.write(lines.filter(value => !value.startsWith('{"uiRegression":')).join("\n"));
     process.stderr.write(result.stderr || "");
-    const line = result.stdout
-      ?.split(/\r?\n/)
-      .find((value) => value.startsWith('{"uiRegression":'));
-    const passed =
-      line && JSON.parse(line).uiRegression.every((item) => item.passed);
-    if (result.error) console.error(result.error.message);
-    process.exitCode = result.status === 0 && passed ? 0 : 1;
+    if (result.error) throw result.error;
+    if (result.status !== 0 || records.length !== 1) throw new Error(`UI suite ${fixture} failed or returned no unique result`);
+    const results = JSON.parse(records[0]).uiRegression;
+    if (!Array.isArray(results) || !results.length || !results.every(item => item && typeof item.name === "string" && item.name.length > 0 && item.passed === true))
+      throw new Error(`UI suite ${fixture} returned invalid or failing results`);
+    return results.map(item => ({ ...item, suite: fixture }));
   } finally {
     // Profile handles are released only after the Electron child has exited.
     if (
