@@ -41,10 +41,10 @@ test('coverage replays the full host-origin display closure through the normal s
   assert.equal(await verifier.decisionsFresh(review, { projectId, gameDir: f.gameDir }), true);
   assert.deepEqual(new Set(review.dependencies.map(row => row.kind)), new Set(['read', 'list', 'origin-list', 'missing']));
   const decision = { version: COVERAGE_DECISION_VERSION, kind: 'display-candidate', id, file, sourceIndex: candidate.sourceIndex,
-    sourceHash: candidate.sourceHash, evidenceHash: candidate.evidenceHash, sourceContextHash: coverage.sourceContextHash,
+    sourceHash: candidate.sourceHash, readTarget: candidate.readTarget, evidenceHash: candidate.evidenceHash, sourceContextHash: coverage.sourceContextHash,
     disposition: 'non-display', reason: 'Independent full closure retained.', reads: [coverageReadReceipt({ file }, await readSourceSlice(f.gameDir, file))],
     independentReview: { protocol: 'pinhao-display-disposition-1', reviewProtocol: review.protocol, evidenceHash: candidate.evidenceHash,
-      id, status: 'non-display', reason: review.decisions[0].reason, dependencies: review.dependencies } };
+      id, status: 'non-display', reason: review.decisions[0].reason, dependencies: review.dependencies, readProof: review.readProofs[0] } };
   const fresh = (value = decision, host = projectId) => coverageDecisionFresh(value, { roots: [f.gameDir], projectId: host, sourceContextHash: coverage.sourceContextHash });
   assert.equal(hasCoverageDecisionProof(decision), true); assert.equal(await fresh(), true);
   assert.equal((await scan([decision])).dynamicCandidates.some(row => row.file === file), false, 'the real scanner passes its host project identity');
@@ -93,9 +93,12 @@ test('independent read dependencies dispatch explicit raw-byte hash without sile
   const read = coverageReadReceipt({ file }, await readSourceSlice(f.gameDir, file));
   const make = hashAlgorithm => ({ version: COVERAGE_DECISION_VERSION, kind: 'display-candidate', id: 'display-exact', file,
     sourceIndex: 0, sourceHash: createHash('sha256').update(bytes).digest('hex'), evidenceHash: 'a'.repeat(64), sourceContextHash: 'b'.repeat(64),
+    readTarget: { version: 1, byteStart: 0, byteEnd: bytes.length },
     disposition: 'non-display', reason: 'Neutral exact source review.', reads: [read], independentReview: {
       protocol: 'pinhao-display-disposition-1', reviewProtocol: 'pinhao-display-review-7', evidenceHash: 'a'.repeat(64), id: 'display-exact',
-      status: 'non-display', reason: 'Actual source independently read.', dependencies: [{ kind: 'read', file, sourceIndex: 0,
+      status: 'non-display', reason: 'Actual source independently read.', readProof: { file, sourceIndex: 0,
+        sourceHash: createHash('sha256').update(bytes).digest('hex'), readTarget: { version: 1, byteStart: 0, byteEnd: bytes.length }, reads: [{ offset: 0, length: bytes.length }] },
+      dependencies: [{ kind: 'read', file, sourceIndex: 0,
         ...(hashAlgorithm ? { hashAlgorithm } : {}), hash: hashAlgorithm ? createHash('sha256').update(bytes).digest('hex') : coverageDigest(bytes.toString('base64')) }] } });
   for (const algorithm of [undefined, 'sha256-bytes-1']) {
     const decision = make(algorithm);
@@ -209,6 +212,214 @@ async function resourceFixture(t) {
     statePath: path.join(f.root, id, 'state.json'), verifyCoverage: ({ coverageDecisions }) => f.scan(coverageDecisions), generate, ...extra });
   return { ...f, file, run };
 }
+
+test('exact target reads reject unrelated bytes, equal text elsewhere and gaps but reuse complete historical reads', async t => {
+  for (const kind of ['json', 'quoted', 'bytes']) {
+    const f = await fixture(t), file = kind === 'json' ? 'ui.json' : kind === 'bytes' ? 'captions.txt' : 'js/hidden.js', source = 'A "quoted" caption. \u754c\u{1f642}\nNext line.';
+    const token = kind === 'bytes' ? source : JSON.stringify(source), text = '\uFEFF' + (kind === 'json'
+      ? JSON.stringify({ pad: '\u754c\u{1f642}', lines: [source, source] })
+      : kind === 'bytes' ? `Header \u754c\u{1f642}\n${token}\nOther\n${token}\n`
+      : `const pad = "\u754c\u{1f642}"; const first = ${token}; const second = ${token};\n`);
+    const at = text.lastIndexOf(token), byteStart = Buffer.byteLength(text.slice(0, at)), byteEnd = byteStart + Buffer.byteLength(token);
+    await writeFile(path.join(f.gameDir, file), text);
+    const alternate = path.join(f.root, 'alternate'); await mkdir(path.dirname(path.join(alternate, file)), { recursive: true });
+    await writeFile(path.join(alternate, file), text);
+    const target = { render: 'quoted', start: [...text.slice(1, at)].length, end: [...text.slice(1, at + token.length)].length };
+    const inventory = kind === 'json' ? {} : { dynamicCandidates: [{ file, source,
+      ...(kind === 'bytes' ? { locator: { file, byteStart, byteEnd } } : { target }), sourceIndex: 1 }] };
+    const scan = decisions => scanCoverage({ rootDir: f.gameDir, sourceRoots: [alternate], inventory, units: f.units, decisions, scanCache: false });
+    const coverage = await scan(), candidate = coverage.dynamicCandidates.find(row => row.file === file
+      && row.sourceIndex === 1 && (kind === 'json' ? row.locator?.pointer === '/lines/1'
+        : kind === 'bytes' ? row.locator?.byteStart === byteStart : row.target?.start === target.start));
+    assert.ok(candidate);
+    let reviews = 0;
+    const verifier = createDisplayVerifier({ connectionFor: () => ({ model: 'neutral-range-review' }), readRootsFor: () => [alternate], generate: async ({ tools, prompt }) => {
+      reviews++;
+      const read = await tools.read_resource.execute({ file, sourceIndex: 1 });
+      await tools.finish_review.execute({ decisions: JSON.parse(prompt).units.map(row => ({ ref: row.ref, status: 'non-display',
+        reason: 'Neutral fake reviewer; this test checks only the author read-proof boundary.',
+        evidenceIds: [read.receiptId], consumerEvidenceIds: [read.receiptId] })) });
+    } });
+    const lab = await createAdapterLab({ dataDir: path.join(f.root, `range-lab-${kind}`), displayVerifier: verifier });
+    const session = adaptationTools({ project: { id: `range-${kind}`, engine: 'Unknown' }, inventory, gameDir: f.gameDir, readRoots: [alternate],
+      lab, workspaceDir: path.join(f.root, `range-task-${kind}`), state: { events: [], failures: [] }, coverage,
+      verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
+    try {
+      const id = displayCandidateIdentity(candidate), input = { decisions: [{ id, evidenceHash: candidate.evidenceHash,
+        disposition: 'non-display', reason: 'Neutral read-proof contract fixture.' }] };
+      const read = (offset, length) => session.tools.read_resource.execute({ file, sourceIndex: 1, offset, length, encoding: 'base64' });
+      await session.tools.read_resource.execute({ file, sourceIndex: 0 });
+      assert.match((await session.tools.record_coverage_decisions.execute(input)).error?.message ?? '', /sourceIndex/);
+      await read(0, 1);
+      assert.match((await session.tools.record_coverage_decisions.execute(input)).error?.message ?? '', /完整.*范围/);
+      const otherStart = Buffer.byteLength(text.slice(0, text.indexOf(token)));
+      await read(otherStart, Buffer.byteLength(token));
+      assert.match((await session.tools.record_coverage_decisions.execute(input)).error?.message ?? '', /完整.*范围/);
+      await read(byteStart, 2); await read(byteStart, 2);
+      await read(byteStart + 3, byteEnd - byteStart - 3);
+      assert.match((await session.tools.record_coverage_decisions.execute(input)).error?.message ?? '', /完整.*范围/);
+      assert.equal(reviews, 0, 'insufficient author reads never dispatch independent review');
+      await read(byteStart + 2, 1);
+      const accepted = await session.tools.record_coverage_decisions.execute(input);
+      assert.equal(accepted.accepted, true, JSON.stringify(accepted)); assert.equal(reviews, 1);
+      assert.deepEqual(candidate.readTarget, { version: 1, byteStart, byteEnd });
+      const decision = (await lab.listCoverageDecisions()).find(row => row.id === id);
+      const receipt = async (offset, length) => {
+        const args = { file, sourceIndex: 1, offset, length, encoding: 'base64' };
+        return coverageReadReceipt(args, await readSourceSlice(f.gameDir, file, { ...args, sourceRoots: [alternate] }));
+      };
+      const remaining = report => report.dynamicCandidates.some(row => displayCandidateIdentity(row) === id);
+      for (const reads of [decision.reads.filter(row => row.file === file && row.sourceIndex === 0),
+        [await receipt(0, 1)], [await receipt(otherStart, Buffer.byteLength(token))],
+        [await receipt(byteStart, 2), await receipt(byteStart, 2), await receipt(byteStart + 3, byteEnd - byteStart - 3)]]) {
+        const invalid = { ...decision, reads };
+        assert.equal(hasCoverageDecisionProof(invalid), false);
+        assert.equal(await coverageDecisionFresh(invalid, { roots: [f.gameDir, alternate], sourceContextHash: coverage.sourceContextHash }), false);
+        assert.equal(remaining(await scan([invalid])), true, `${kind}: replay rejects incomplete target reads`);
+      }
+      const legacy = { ...decision, reads: [await receipt(0, Buffer.byteLength(text))] };
+      delete legacy.readTarget;
+      assert.equal(hasCoverageDecisionProof(legacy), false, 'a public check cannot guess an unsealed target');
+      assert.equal(hasCoverageDecisionProof(legacy, candidate), true, `${kind}: host target verifies historical proof shape`);
+      assert.equal(await coverageDecisionFresh({ ...legacy }, { roots: [f.gameDir, alternate], sourceContextHash: coverage.sourceContextHash, target: candidate }), true, `${kind}: host target verifies historical freshness`);
+      assert.equal(remaining(await scan([legacy])), false, `${kind}: historical complete read needs no new model call or proof marker`);
+      assert.equal(await coverageDecisionFresh(legacy, { roots: [f.gameDir, alternate], sourceContextHash: coverage.sourceContextHash }), true);
+      const reopened = await createAdapterLab({ dataDir: path.join(f.root, `range-lab-${kind}`) });
+      const saved = await reopened.listCoverageDecisions();
+      assert.deepEqual(saved.find(row => row.id === id).readTarget, candidate.readTarget);
+      assert.equal(saved.find(row => row.id === id).independentReview.readProof.sourceHash, candidate.sourceHash);
+      assert.equal(JSON.stringify(saved).includes(f.root), false); assert.equal(JSON.stringify(saved).includes(source), false);
+      assert.equal(remaining(await scan(saved)), false, 'portable existing receipts retain coverage');
+      assert.equal(reviews, 1);
+    } finally { await session.flush(); await session.close(); }
+  }
+});
+
+test('an exact candidate with multiple possible origins is not assigned to the first root', async t => {
+  const f = await fixture(t), alternate = path.join(f.root, 'alternate'), file = 'js/hidden.js';
+  await mkdir(path.join(alternate, 'js'), { recursive: true });
+  const text = 'const hidden = "A neutral caption.";\n', start = text.indexOf('"');
+  await writeFile(path.join(f.gameDir, file), text); await writeFile(path.join(alternate, file), text);
+  const inventory = { dynamicCandidates: [{ file, source: 'A neutral caption.', target: { render: 'quoted', start, end: text.lastIndexOf('"') + 1 } }] };
+  const scan = decisions => scanCoverage({ rootDir: f.gameDir, sourceRoots: [alternate], inventory, units: f.units, decisions, scanCache: false });
+  const coverage = await scan(), candidate = coverage.dynamicCandidates.find(row => row.file === file);
+  assert.ok(candidate); assert.equal(candidate.sourceIndex, undefined); assert.equal(candidate.readTarget, undefined);
+});
+
+test('explicit byte targets in small and large resources verify exact source with local reads', async t => {
+  for (const size of [32, 4 * 1024 * 1024 + 18]) {
+    const f = await fixture(t), file = 'captions.bin', source = 'Precise target.', body = Buffer.from(source);
+    const byteStart = size - body.length - 1, byteEnd = byteStart + body.length, bytes = Buffer.alloc(size, 32);
+    bytes.set(body, byteStart); await writeFile(path.join(f.gameDir, file), bytes);
+    for (const mode of ['valid', 'wrong-range', 'wrong-source', 'wrong-length', 'out-of-bounds']) {
+      const locator = { file, byteStart: byteStart - (mode === 'wrong-range' ? 1 : 0),
+        byteEnd: mode === 'out-of-bounds' ? size + 1 : byteEnd - (mode === 'wrong-range' ? 1 : 0) + (mode === 'wrong-length' ? 1 : 0) };
+      const inventory = { dynamicCandidates: [{ file, source: mode === 'wrong-source' ? 'Incorrect text.' : source, locator, sourceIndex: 0 }] };
+      const coverage = await scanCoverage({ rootDir: f.gameDir, inventory, units: f.units, scanCache: false });
+      const candidate = coverage.dynamicCandidates.find(row => row.file === file); assert.ok(candidate);
+      let reviews = 0;
+      const verifier = createDisplayVerifier({ connectionFor: () => ({ model: 'neutral-large-target' }), generate: async () => {
+        reviews++; throw new Error('Author read proof reached the independent-review boundary.');
+      } });
+      const lab = await createAdapterLab({ dataDir: path.join(f.root, `lab-${mode}`), displayVerifier: verifier });
+      const session = adaptationTools({ project: { id: `explicit-${size}-${mode}`, engine: 'Unknown' }, inventory, gameDir: f.gameDir, lab, coverage,
+        workspaceDir: path.join(f.root, `task-${mode}`), state: { events: [], failures: {} } });
+      try {
+        const submit = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: displayCandidateIdentity(candidate), evidenceHash: candidate.evidenceHash,
+          disposition: 'non-display', reason: 'Neutral precise byte-range proof fixture.' }] });
+        await session.tools.read_resource.execute({ file, offset: 0, length: body.length });
+        assert.match((await submit()).error?.message ?? '', /完整.*范围/); assert.equal(reviews, 0);
+        await session.tools.read_resource.execute({ file, offset: byteStart, length: body.length });
+        const result = await submit();
+        assert.equal(reviews, mode === 'valid' ? 1 : 0, `${size}/${mode}: only a proven exact target dispatches independent review`);
+        if (mode === 'valid') {
+          assert.deepEqual(candidate.readTarget, { version: 1, byteStart, byteEnd });
+          assert.equal(result.error?.code, 'DISPLAY_REVIEW_UNAVAILABLE');
+        } else assert.equal(candidate.readTarget, undefined);
+      } finally { await session.flush(); await session.close(); }
+    }
+  }
+});
+
+test('duplicate JSON keys bind the last semantic field, including repeated ancestor keys', async t => {
+  for (const text of ['{"text":"Same","text":"Same"}', '{"text":"First","text":"Last"}',
+    '{"panel":{"text":"Same"},"panel":{"text":"Same"}}', '{"panel":{"text":"First"},"panel":{"text":"Last"}}']) {
+    const f = await fixture(t), file = 'duplicate.json', value = JSON.parse(text), source = value.text ?? value.panel.text;
+    await writeFile(path.join(f.gameDir, file), text);
+    const scan = decisions => scanCoverage({ rootDir: f.gameDir, units: f.units, decisions, scanCache: false });
+    const coverage = await scan(), candidate = coverage.dynamicCandidates.find(row => row.file === file);
+    const token = JSON.stringify(source), at = text.lastIndexOf(token), first = text.indexOf(':"') + 1;
+    const verifier = createDisplayVerifier({ connectionFor: () => ({ model: 'neutral-duplicates' }), generate: async ({ tools }) => {
+      const read = await tools.read_resource.execute({ file });
+      await tools.finish_review.execute({ decisions: [{ ref: '1', status: 'non-display', reason: 'Neutral duplicate-key read fixture.',
+        evidenceIds: [read.receiptId], consumerEvidenceIds: [read.receiptId] }] });
+    } });
+    const lab = await createAdapterLab({ dataDir: path.join(f.root, 'duplicate-lab'), displayVerifier: verifier });
+    const session = adaptationTools({ project: { id: 'duplicates', engine: 'Unknown' }, inventory: {}, gameDir: f.gameDir, lab, coverage,
+      workspaceDir: path.join(f.root, 'task'), state: { events: [], failures: {} }, verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
+    try {
+      const submit = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: displayCandidateIdentity(candidate),
+        evidenceHash: candidate.evidenceHash, disposition: 'non-display', reason: 'Neutral last-key target fixture.' }] });
+      await session.tools.read_resource.execute({ file, offset: first, length: text.indexOf('"', first + 1) - first + 1 });
+      assert.match((await submit()).error?.message ?? '', /完整.*范围/);
+      await session.tools.read_resource.execute({ file, offset: at, length: token.length });
+      assert.equal((await submit()).accepted, true);
+      assert.deepEqual(candidate.readTarget, { version: 1, byteStart: at, byteEnd: at + token.length });
+    } finally { await session.flush(); await session.close(); }
+  }
+});
+
+test('public expression freshness requires host-sealed target metadata and preserves sufficient old reads', async t => {
+  const f = await fixture(t), file = 'js/expression.js'; await writeFile(path.join(f.gameDir, file), 'caption.text = scene.value;\n');
+  const scan = decisions => scanCoverage({ rootDir: f.gameDir, units: f.units, decisions, scanCache: false }), coverage = await scan();
+  const candidate = coverage.classifiedCandidates.find(row => row.file === file && row.kind === 'script_display_expression_candidate');
+  const old = { version: COVERAGE_DECISION_VERSION, kind: 'display-expression', id: candidate.id, file,
+    evidenceHash: candidate.evidenceHash, sourceContextHash: coverage.sourceContextHash, disposition: 'bound-reference',
+    reason: 'Neutral expression read-proof fixture.', unitIds: [f.units[0].id], reads: [coverageReadReceipt({ file }, await readSourceSlice(f.gameDir, file))] };
+  assert.equal(hasCoverageDecisionProof(old), false);
+  assert.equal(await coverageDecisionFresh(old, { roots: [f.gameDir], sourceContextHash: coverage.sourceContextHash }), false);
+  const checked = await scan([old]), sealed = checked.coverageDecisions.find(row => row.id === old.id); assert.ok(sealed);
+  assert.equal(await coverageDecisionFresh(sealed, { roots: [f.gameDir], sourceContextHash: checked.sourceContextHash }), true);
+  const narrow = { ...sealed, reads: [coverageReadReceipt({ file, length: 1 }, await readSourceSlice(f.gameDir, file, { length: 1 }))] };
+  assert.equal(hasCoverageDecisionProof(narrow), false);
+  assert.equal(await coverageDecisionFresh(narrow, { roots: [f.gameDir], sourceContextHash: checked.sourceContextHash }), false);
+});
+
+test('legacy recipe reopen admits records for host review without weakening full proof or new saves', async t => {
+  for (const kind of ['cluster', 'expression']) for (const mode of ['full', 'one-byte', 'wrong-origin']) {
+    const f = await fixture(t), file = kind === 'cluster' ? 'legacy.json' : 'js/legacy.js', alternate = path.join(f.root, 'alternate');
+    const text = kind === 'cluster' ? JSON.stringify({ rows: [{ fragment: 'A neutral legacy sentence.' }] }) : 'caption.text = scene.value;\n';
+    await writeFile(path.join(f.gameDir, file), text); await mkdir(path.dirname(path.join(alternate, file)), { recursive: true });
+    await writeFile(path.join(alternate, file), kind === 'cluster' ? text.replace('neutral', 'another') : text + '// other origin\n');
+    const scan = decisions => scanCoverage({ rootDir: f.gameDir, sourceRoots: [alternate], units: f.units, decisions, scanCache: false });
+    const coverage = await scan(), target = kind === 'cluster' ? coverage.unknownClusters.find(row => row.file === file && row.sourceIndex === 0)
+      : coverage.classifiedCandidates.find(row => row.file === file && row.sourceIndex === 0 && row.kind === 'script_display_expression_candidate');
+    const input = { file, sourceIndex: mode === 'wrong-origin' ? 1 : 0, length: mode === 'one-byte' ? 1 : 65536 };
+    const old = { version: COVERAGE_DECISION_VERSION, id: target.id, file, evidenceHash: target.evidenceHash, sourceContextHash: coverage.sourceContextHash,
+      disposition: kind === 'cluster' ? 'non-display' : 'bound-reference', reason: 'Neutral historical v8 record awaiting current host review.',
+      ...(kind === 'expression' ? { kind: 'display-expression', unitIds: [f.units[0].id] } : {}),
+      reads: [coverageReadReceipt(input, await readSourceSlice(f.gameDir, file, { ...input, sourceRoots: [alternate] }))] };
+    const dataDir = path.join(f.root, `legacy-${kind}-${mode}`), directory = path.join(dataDir, 'coverage-recipes'); await mkdir(directory, { recursive: true });
+    const saveOld = record => writeFile(path.join(directory, `coverage-${coverageDigest(record).slice(0, 40)}.json`), JSON.stringify(record));
+    await saveOld(old);
+    const reopened = await createAdapterLab({ dataDir }), listed = await reopened.listCoverageDecisions();
+    assert.equal(listed.length, 1, `${kind}/${mode}: a real old recipe remains available to the host`);
+    assert.equal(listed[0].readTarget, undefined); assert.equal(hasCoverageDecisionProof(listed[0]), false);
+    assert.equal(await coverageDecisionFresh(listed[0], { roots: [f.gameDir, alternate], sourceContextHash: coverage.sourceContextHash }), false);
+    await assert.rejects(reopened.saveCoverageDecisions({ decisions: listed }), /完整调查证据/);
+    await saveOld({ ...old, reads: [null] });
+    await writeFile(path.join(directory, `coverage-${'0'.repeat(40)}.json`), JSON.stringify({ ...old, reason: 'Mismatched filename hash.' }));
+    await writeFile(path.join(directory, `coverage-${'1'.repeat(40)}.json`), '{');
+    assert.equal((await (await createAdapterLab({ dataDir })).listCoverageDecisions()).length, 1, 'bad structure, JSON and filename hashes are not admitted');
+    const checked = await scan(listed), accepted = checked.coverageDecisions.find(row => row.id === old.id);
+    assert.equal(Boolean(accepted), mode === 'full', `${kind}/${mode}: only actual current target coverage resolves`);
+    if (accepted) {
+      assert.equal(await coverageDecisionFresh(accepted, { roots: [f.gameDir, alternate], sourceContextHash: checked.sourceContextHash }), true);
+      await reopened.saveCoverageDecisions({ decisions: [accepted] });
+      assert.equal((await (await createAdapterLab({ dataDir })).listCoverageDecisions()).some(row => hasCoverageDecisionProof(row)), true);
+    }
+  }
+});
 
 test('resource-only decisions require complete real reads, persist proof and reopen without new model work', async t => {
   const f = await resourceFixture(t);

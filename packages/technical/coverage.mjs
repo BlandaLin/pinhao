@@ -10,6 +10,7 @@ import { groupReviewDiagnostics, REVIEW_DIAGNOSTICS_VERSION } from './review-dia
 import { readNativeTargetManifest, readJsonProjection } from './native-targets.mjs';
 import { jsonFieldIdentity, JSON_FIELD_POLICY_VERSION } from './json-field-policy.mjs';
 import { SCRIPT_FIELD_POLICY_VERSION } from './script-field-policy.mjs';
+import { jsonStringSpans } from './embedded-text.mjs';
 import { RESOURCE_ROUTING_VERSION, resourceRoute, isDisplaySampleResource, isSourceContextResource, resourceRouteSummary } from './resource-routing.mjs';
 
 const displayEvidence = /(?:dialog(?:ue)?|caption|subtitle|message|description|speaker|drawText|setText|addText|tr\s*\(|\.text\s*=|["'](?:text|lines|paragraphs|content)["']\s*:)/i;
@@ -64,6 +65,7 @@ function scanDocuments(signal) {
       try { value = JSON.parse(entry.bytes.toString('utf8').replace(/^\uFEFF/, '')); } catch { value = undefined; }
       return { value, cost: value === undefined ? 0 : entry.bytes.length * 3 };
     }),
+    jsonSpans: target => shared(target, 'jsonSpans', entry => ({ value: jsonStringSpans(entry.bytes.toString('utf8')), cost: entry.bytes.length * 8 })),
     charOffsets: target => shared(target, 'charOffsets', entry => {
       const text = entry.bytes.toString('utf8').replace(/^\uFEFF/, ''), offsets = [0];
       let cursor = 0;
@@ -538,6 +540,39 @@ export function decodeQuotedLiteral(literal) {
   return { value, body, quoteBytes: quote.length };
 }
 
+async function candidateReadTarget(candidate, context, documents) {
+  const position = displayCandidatePosition(candidate), source = candidate.rawSource ?? candidate.source;
+  if (context.size > 4 * 1024 * 1024) {
+    if (position?.[0] !== 'utf8' || typeof source !== 'string') return;
+    const [, byteStart, byteEnd] = position, length = byteEnd - byteStart;
+    if (byteStart < 0 || length <= 0 || byteEnd > context.size || length !== Buffer.byteLength(source)) return;
+    const bytes = Buffer.alloc(length), handle = await open(context.target, 'r'); let offset = 0;
+    try {
+      while (offset < length) { const { bytesRead } = await handle.read(bytes, offset, length - offset, byteStart + offset); if (!bytesRead) return; offset += bytesRead; }
+      if (bytes.equals(Buffer.from(source))) return { version: 1, byteStart, byteEnd };
+    } finally { await handle.close(); }
+    return;
+  }
+  const bytes = await documents.bytes(context.target);
+  let span;
+  if (position?.[0] === 'json') {
+    const parts = position[1].slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'));
+    span = (await documents.jsonSpans(context.target))(parts);
+    if (!span) return;
+    try { if (JSON.parse(bytes.subarray(span.byteStart, span.byteEnd).toString('utf8')) !== source) return; } catch { return; }
+  } else if (position?.[0] === 'quoted') {
+    const { offsets, count, valid } = await documents.byteOffsets(context.target), [, start, end] = position;
+    if (!valid || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end > count) return;
+    span = { byteStart: offsets[start], byteEnd: offsets[end] };
+    if (decodeQuotedLiteral(bytes.subarray(span.byteStart, span.byteEnd).toString('utf8'))?.value !== source) return;
+  } else if (position?.[0] === 'utf8') {
+    span = { byteStart: position[1], byteEnd: position[2] };
+    if (span.byteStart < 0 || span.byteEnd <= span.byteStart || span.byteEnd > bytes.length
+        || bytes.subarray(span.byteStart, span.byteEnd).toString('utf8') !== source) return;
+  }
+  if (span) return { version: 1, ...span };
+}
+
 async function resolveByteCandidates(candidates, units, roots, signal, store) {
   const byFile = new Map(), resolved = new Map();
   for (const raw of units) {
@@ -762,6 +797,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             const sourceDocument = { target, root: seenRoots.size - 1, profile: json.profile, hash: context.hash, document };
             if (!metadata) for (const cluster of json.unknownClusters ?? []) {
               if (cluster.examples.every(example => contextualIdentity({ source: example.source, path: example.pointer.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~')) }, document, '.json'))) continue;
+              Object.assign(cluster, { sourceIndex: sourceDocument.root, sourceHash: sourceDocument.hash, bytes: info.size,
+                readTarget: { version: 1, byteStart: 0, byteEnd: info.size } });
+              if (cluster.sourceIndex) { cluster.legacyId = cluster.id; cluster.id = `cluster-${coverageDigest([cluster.id, cluster.sourceIndex]).slice(0, 24)}`; }
               unknownClusters.push(cluster);
               clusterDocuments.set(cluster, sourceDocument);
             }
@@ -877,7 +915,12 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const hashOf = async (target, info) => {
     const cached = index.hit(target, info);
     if (cached) return cached.h;
-    const hash = await documents.hash(target);
+    let hash;
+    if (info.size > 4 * 1024 * 1024) {
+      const handle = await open(target, 'r'), digest = createHash('sha256');
+      try { for await (const chunk of handle.createReadStream({ autoClose: false, signal })) digest.update(chunk); hash = digest.digest('hex'); }
+      finally { await handle.close(); }
+    } else hash = await documents.hash(target);
     index.want(target, info, { h: hash });
     return hash;
   };
@@ -894,10 +937,11 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const receiptCache = new Map();
   const reviewedDocuments = new Map();
   for (const cluster of unknownClusters) {
-    for (const decision of proposedDecisions.filter(item => item.id === cluster.id && item.evidenceHash === cluster.evidenceHash && ['display', 'non-display'].includes(item.disposition)).reverse()) {
-      if (!await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, signal, cache: receiptCache })) continue;
-      cluster.status = decision.disposition; cluster.decision = decision;
-      coverageDecisions.set(decision.id, decision);
+    cluster.sourceCount = seenRoots.size;
+    for (const decision of proposedDecisions.filter(item => (item.id === cluster.id || item.id === cluster.legacyId) && item.evidenceHash === cluster.evidenceHash && ['display', 'non-display'].includes(item.disposition)).reverse()) {
+      if (!await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, target: cluster, signal, cache: receiptCache })) continue;
+      cluster.status = decision.disposition; cluster.decision = { ...decision, id: cluster.id, sourceIndex: cluster.sourceIndex, sourceHash: cluster.sourceHash, bytes: cluster.bytes };
+      coverageDecisions.set(cluster.id, cluster.decision);
       if (decision.disposition === 'display') {
         const document = clusterDocuments.get(cluster), selected = reviewedDocuments.get(document) ?? [];
         selected.push({ ...cluster, reason: decision.reason }); reviewedDocuments.set(document, selected);
@@ -920,11 +964,13 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     if (expanded.truncated) { truncated = true; unchecked(file, document.root, 'json-limit'); }
   }
   for (const candidate of exactCandidates) {
-    const file = resourcePath(candidate.file ?? candidate.locator?.file ?? candidate.context?.file);
-    const context = contextFiles.find(item => item.file === file && (candidate.sourceIndex === undefined || item.sourceIndex === candidate.sourceIndex));
-    if (!context) continue;
+    const file = resourcePath(candidate.locator?.file ?? candidate.context?.adaptationLocator?.file ?? candidate.context?.file ?? candidate.file);
+    const contexts = contextFiles.filter(item => item.file === file && (candidate.sourceIndex === undefined || item.sourceIndex === candidate.sourceIndex));
+    if (contexts.length !== 1) { delete candidate.readTarget; continue; }
+    const context = contexts[0];
     const sourceIndex = context.sourceIndex, sourceHash = context.hash ?? await hashOf(context.target, context.info);
-    Object.assign(candidate, { sourceIndex, sourceHash, evidenceHash: coverageDigest([COVERAGE_DECISION_VERSION, sourceIndex, sourceHash, displayCandidatePosition(candidate), candidate.source]) });
+    Object.assign(candidate, { file, sourceIndex, sourceHash, sourceCount: seenRoots.size, readTarget: await candidateReadTarget(candidate, context, documents),
+      evidenceHash: coverageDigest([COVERAGE_DECISION_VERSION, sourceIndex, sourceHash, displayCandidatePosition(candidate), candidate.source]) });
   }
   const knownIds = new Set(evidenceUnits.map(unit => unit.legacyId ?? unit.id));
   const rejectedCandidates = new Set();
@@ -932,7 +978,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     const id = displayCandidateIdentity(candidate);
     for (const decision of proposedDecisions.filter(item => item.kind === 'display-candidate' && item.id === id && item.evidenceHash === candidate.evidenceHash).reverse()) {
       if (decision.sourceHash !== candidate.sourceHash || decision.sourceIndex !== candidate.sourceIndex
-          || !await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, signal, cache: receiptCache })) continue;
+          || !await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, target: candidate, signal, cache: receiptCache })) continue;
       rejectedCandidates.add(candidate); coverageDecisions.set(id, decision);
       classifiedCandidates.push({ ...candidate, id, status: 'ignored', classification: 'reviewed-non-display', decision });
       break;
@@ -951,11 +997,13 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     }
   }
   for (const candidate of expressionCandidates) {
+    const context = contextFiles.find(item => item.file === candidate.file && item.sourceIndex === candidate.sourceIndex); if (!context) continue;
+    Object.assign(candidate, { sourceHash: context.hash ?? await hashOf(context.target, context.info), sourceCount: seenRoots.size, readTarget: { version: 1, byteStart: candidate.byteStart, byteEnd: candidate.byteEnd } });
     for (const decision of proposedDecisions.filter(item => item.id === candidate.id && item.evidenceHash === candidate.evidenceHash).reverse()) {
       if (decision.kind !== 'display-expression' || !EXPRESSION_DISPOSITIONS.includes(decision.disposition)
           || !expressionReadProof(decision, candidate)
           || decision.disposition === 'bound-reference' && !decision.unitIds?.every(id => knownIds.has(id))
-          || !await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, signal, cache: receiptCache })) continue;
+          || !await coverageDecisionFresh(decision, { roots: [...seenRoots], projectId, sourceContextHash, target: candidate, signal, cache: receiptCache })) continue;
       candidate.status = 'resolved'; candidate.requiresAdapter = false;
       candidate.classification = decision.disposition === 'bound-reference' ? 'display-reference' : 'non-linguistic-display';
       candidate.decision = decision; coverageDecisions.set(decision.id, decision);

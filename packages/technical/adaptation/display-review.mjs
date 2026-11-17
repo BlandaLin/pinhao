@@ -9,8 +9,9 @@ import { checkedPath, inspectReadSources, readSourceSlice } from './paths.mjs';
 import { createEvidenceStore } from './evidence.mjs';
 import { createResourceDiscovery } from './resource-discovery.mjs';
 import { RESOURCE_ROUTES } from '../resource-routing.mjs';
-import { DISPLAY_REVIEW_PROOF_VERSION } from '../coverage-decisions.mjs';
-import { embeddedText, jsonStringTarget } from '../embedded-text.mjs';
+import { DISPLAY_REVIEW_PROOF_VERSION, coverageTargetReadProof, hasDisplayReadProof } from '../coverage-decisions.mjs';
+import { decodeQuotedLiteral } from '../coverage.mjs';
+import { embeddedText, jsonStringTarget, jsonStringSpans, jsonPointerParts } from '../embedded-text.mjs';
 import { createDisplayFactStore, normalizeDisplaySubject, displayReviewContext, displayFactHash, normalizeConsumerHints } from './display-facts.mjs';
 
 export const DISPLAY_REVIEW_PROTOCOL = DISPLAY_REVIEW_PROOF_VERSION;
@@ -132,7 +133,55 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
         sourceViewKey: unit.context?.sourceViewKey, containerRef: unit.context?.containerRef });
     } catch (error) { if (input.signal?.aborted) throw error; return null; }
   };
-  const fresh = async (record, input = {}) => {
+  const targetFor = async (unit, current) => {
+    const locator = unit.locator ?? unit.context?.adaptationLocator, file = locator?.file ?? unit.context?.file, sourceIndex = unit.sourceIndex ?? 0;
+    if (!file || !current.roots[sourceIndex]) return null;
+    try {
+      const snapshots = current.subjectSnapshots ??= new Map(), key = `${sourceIndex}:${file}`;
+      if (!snapshots.has(key)) snapshots.set(key, (async () => {
+        const bytes = await readFile(await checkedPath(current.roots[sourceIndex], file));
+        return { bytes, baselineHash: createHash('sha256').update(bytes).digest('hex') };
+      })());
+      const snapshot = await snapshots.get(key), bytes = snapshot.bytes; let span, actual;
+      if (typeof locator.pointer === 'string') {
+        const value = jsonStringTarget(snapshot.document ??= JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, '')), locator.pointer);
+        actual = locator.segment ? embeddedText(value.parent[value.key], locator.segment) : value.parent[value.key];
+        span = (snapshot.spans ??= jsonStringSpans(bytes.toString('utf8')))(jsonPointerParts(locator.pointer));
+      } else if (Number.isSafeInteger(locator.byteStart) && Number.isSafeInteger(locator.byteEnd)) {
+        span = { byteStart: locator.byteStart, byteEnd: locator.byteEnd }; actual = bytes.subarray(span.byteStart, span.byteEnd).toString('utf8');
+      } else if (['quoted', 'expression'].includes(locator.target?.render)) {
+        const { start, end, render } = locator.target, text = bytes.toString('utf8'), points = [...text.replace(/^\uFEFF/, '')], bom = text.startsWith('\uFEFF') ? 3 : 0;
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start || end > points.length) return null;
+        span = { byteStart: bom + Buffer.byteLength(points.slice(0, start).join('')), byteEnd: bom + Buffer.byteLength(points.slice(0, end).join('')) };
+        const raw = bytes.subarray(span.byteStart, span.byteEnd).toString('utf8'); actual = render === 'quoted' ? decodeQuotedLiteral(raw)?.value : raw.trim();
+      }
+      if (!span || span.byteStart < 0 || span.byteEnd > bytes.length || (unit.rawSourceHash ? displayFactHash(actual) !== unit.rawSourceHash : actual !== (unit.rawSource ?? unit.source))) return null;
+      return { id: unit.id, file, sourceIndex, sourceHash: snapshot.baselineHash, readTarget: { version: 1, ...span } };
+    } catch { return null; }
+  };
+  const histories = new WeakMap();
+  const historyFor = record => {
+    if (!histories.has(record)) histories.set(record, (async () => {
+      const found = new Map(); if (!record.context?.workspaceDir) return found;
+      const evidence = createEvidenceStore(path.join(record.context.workspaceDir, 'display-review')); let afterSeq = 0;
+      for (;;) {
+        const page = await evidence.readReceipts({ afterSeq, limit: 1000 });
+        for (const receipt of page.records.filter(item => item.phase === 'completed' && item.tool === 'read_resource')) {
+          const data = (await evidence.load(receipt.outputEvidenceId)).value, sourceIndex = data.sourceIndex ?? 0;
+          const dependency = record.dependencies.find(item => item.kind === 'read' && item.file === data.file && item.sourceIndex === sourceIndex);
+          if (!dependency || !receipt.resourceRefs?.some(ref => ref.path === data.file && ref.baselineHash === dependency.hash && ref.originId === dependency.originId)) continue;
+          const location = { file: data.file, sourceIndex, sourceHash: dependency.hash, offset: data.offset, length: data.returnedBytes, totalBytes: data.totalBytes };
+          found.set(receipt.receiptId, location);
+          const previous = found.get(receipt.outputEvidenceId);
+          found.set(receipt.outputEvidenceId, previous && (previous.file !== location.file || previous.sourceIndex !== sourceIndex) ? {} : location);
+        }
+        if (page.nextSeq === null) break; afterSeq = page.nextSeq;
+      }
+      return found;
+    })());
+    return histories.get(record);
+  };
+  const fresh = async (record, input = {}, fact) => {
     if (record?.protocol !== DISPLAY_REVIEW_PROTOCOL || !record.identity || !Array.isArray(record.dependencies)) return false;
     if ((record.status !== undefined || record.decisions !== undefined) && decisionProblem(record.decisions)) return false;
     try {
@@ -163,10 +212,42 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
           if (item.originHash && (!current.sourceResolver || await current.sourceResolver.listingHash(item.originInput) !== item.originHash)) return false;
         }
       }
+      const readProofs = [];
+      const decisions = (record.decisions ?? []).filter(item => item.status !== 'unresolved' && (!fact || item.id === fact.decision?.id));
+      if (fact && (typeof fact.decision?.id !== 'string' || decisions.length !== 1)) return false;
+      for (const decision of decisions) {
+        const prior = record.readProofs?.filter(item => item.id === decision.id);
+        let unit = fact ? undefined : input.units?.find(item => item.id === decision.id);
+        if (!unit && fact?.decision.id === decision.id) {
+          const subject = fact.subject, origins = record.dependencies.filter(item => item.kind === 'read' && item.file === subject.relativeFile && item.originId === subject.originId && item.hash === subject.baselineHash);
+          if (origins.length !== 1) return false;
+          unit = { id: decision.id, locator: { file: subject.relativeFile, ...subject.locator }, sourceIndex: origins[0].sourceIndex, rawSourceHash: subject.rawSourceHash };
+        }
+        const target = unit && await targetFor(unit, current); if (unit && !target) return false;
+        let locations;
+        if (prior?.length) {
+          if (!prior.every(proof => hasDisplayReadProof(proof))) return false;
+          locations = prior.flatMap(proof => proof.reads.map(read => ({ ...read, file: proof.file, sourceIndex: proof.sourceIndex, sourceHash: proof.sourceHash })));
+        } else {
+          const history = await historyFor(record); locations = decision.evidenceIds.map(id => history.get(id));
+          if (locations.some(item => !item?.file)) return false;
+        }
+        const targets = target ? [target] : prior?.length ? prior : [...new Map(locations.map(item => [hash([item.file, item.sourceIndex]),
+          { ...item, readTarget: { version: 1, byteStart: 0, byteEnd: item.totalBytes } }])).values()];
+        if (!targets.length) return false;
+        for (const selected of targets) {
+          if (!record.dependencies.some(item => item.kind === 'read' && item.file === selected.file && item.sourceIndex === selected.sourceIndex && item.hash === selected.sourceHash)) return false;
+          const proof = { id: decision.id, file: selected.file, sourceIndex: selected.sourceIndex, sourceHash: selected.sourceHash, readTarget: selected.readTarget,
+            reads: locations.filter(item => item.file === selected.file && item.sourceIndex === selected.sourceIndex && item.sourceHash === selected.sourceHash).map(({ offset, length }) => ({ offset, length })) };
+          if (!hasDisplayReadProof(proof)) return false; readProofs.push(proof);
+        }
+      }
+      // Normalize only proven historical ranges; a current host snapshot never adds a read.
+      record.readProofs = fact ? [...(record.readProofs ?? []).filter(proof => proof.id !== fact.decision.id), ...readProofs] : readProofs;
       if (record.displayFactRefs?.length) {
         const store = await factStore(input, current.project);
         if (!store) return false;
-        if (!await store.verifyFactsFresh(record.displayFactRefs, proof => fresh(proof.reviewRecord, input))) return false;
+        for (const id of record.displayFactRefs) if (!await store.verifyFactsFresh([id], proof => fresh(proof.reviewRecord, input, proof))) return false;
       }
       return true;
     } catch (error) { if (input.signal?.aborted) throw error; return false; }
@@ -229,9 +310,8 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
         const subject = await subjectFor(unit, input, current);
         if (subject) subjects.set(unit.id, subject);
       }
-      const facts = await store.lookupMany({ subjectKeys: [...subjects.values()].map(subject => subject.subjectKey), contextFingerprint, fresh: proof => fresh(proof.reviewRecord, input) });
       for (const [id, subject] of subjects) {
-        const found = facts.get(subject.subjectKey);
+        const found = (await store.lookupMany({ subjectKeys: [subject.subjectKey], contextFingerprint, fresh: proof => fresh(proof.reviewRecord, input, proof) })).get(subject.subjectKey);
         if (found.status === 'hit') reused.set(id, found.fact);
         else if (found.status === 'needsReconsideration') conflicts.set(id, found.proofIds);
       }
@@ -242,6 +322,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       completed.push({ protocol: DISPLAY_REVIEW_PROTOCOL, identity, context: reviewContext, modelIdentity,
         reused: true, displayFactRefs: proofs.map(proof => proof.id),
         decisions: cachedUnits.map(unit => ({ ...reused.get(unit.id).decision, id: unit.id, proofId: reused.get(unit.id).id, reused: true })),
+        readProofs: cachedUnits.flatMap(unit => reused.get(unit.id).reviewRecord.readProofs.filter(proof => proof.id === reused.get(unit.id).decision.id).map(proof => ({ ...proof, id: unit.id }))),
         dependencies: [...new Map(proofs.flatMap(proof => proof.dependencies).map(value => [displayFactHash(value), value])).values()],
         requests: [], producerRequestRefs: proofs.flatMap(proof => proof.requestIds ?? []),
         status: proofs.every(proof => proof.verdict === 'display-supported') ? 'passed' : 'failed' });
@@ -405,7 +486,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
               const row = rows.find(row => row.ref === item.ref);
               if (!row || found.has(item.ref)) throw new Error('裁决ref必须属于本批且不能重复');
               found.add(item.ref);
-              const source = item.evidenceIds.some(id => reads.get(id)?.nonempty && reads.get(id).file === row.file && reads.get(id).sourceIndex === row.sourceIndex);
+              const target = await targetFor(row, current), source = target && coverageTargetReadProof({ reads: item.evidenceIds.map(id => ({ kind: 'read', ...reads.get(id) })) }, target);
               const invalid = [...new Set([...item.evidenceIds.filter(id => !reads.has(id)), ...item.consumerEvidenceIds.filter(id => !reads.get(id)?.nonempty)])];
               if (invalid.length || item.status !== 'unresolved' && (!source || !item.consumerEvidenceIds.length)) await evidenceError(row, invalid);
             }
@@ -449,7 +530,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
         }
         signal?.throwIfAborted();
         const requests = [...(resumed?.requests ?? (savedFresh ? saved.requests : [])), ...await requestRecords()];
-        if (!decisions) return { protocol: DISPLAY_REVIEW_PROTOCOL, status: 'pending', identity, context: reviewContext, requests, decisions: [...completed.flatMap(batch => batch.decisions), ...resolved], dependencies: [...completed.flatMap(batch => batch.dependencies), ...dependencies], reason: '独立用途复核尚未覆盖全部单位', batches: completed };
+        if (!decisions) return { protocol: DISPLAY_REVIEW_PROTOCOL, status: 'pending', identity, context: reviewContext, requests, decisions: [...completed.flatMap(batch => batch.decisions), ...resolved], readProofs: [...completed.flatMap(batch => batch.readProofs ?? []), ...(savedFresh ? saved.readProofs : [])], dependencies: [...completed.flatMap(batch => batch.dependencies), ...dependencies], reason: '独立用途复核尚未覆盖全部单位', batches: completed };
         const merged = new Map([...resolved, ...decisions].map(item => [item.id, item]));
         decisions = originalRows.map(row => merged.get(row.id));
         const record = { protocol: DISPLAY_REVIEW_PROTOCOL, identity, context: reviewContext, modelIdentity, decisions, dependencies, requests,
@@ -494,6 +575,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
     return { protocol: DISPLAY_REVIEW_PROTOCOL, identity, context: reviewContext, modelIdentity,
       status: completed.every(batch => batch.status === 'passed') ? 'passed' : completed.some(batch => batch.status === 'failed') ? 'failed' : 'pending',
       decisions: completed.flatMap(batch => batch.decisions), dependencies: completed.flatMap(batch => batch.dependencies), requests: completed.flatMap(batch => batch.requests), batches: completed,
+      readProofs: completed.flatMap(batch => batch.readProofs ?? []),
       displayFactRefs: [...new Set([...completed.flatMap(batch => batch.displayFactRefs ?? []), ...newProofs])] };
   };
   verify.isFresh = (record, input) => record?.status === 'passed' ? fresh(record, input) : Promise.resolve(false);
@@ -501,8 +583,8 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
     && record.decisions?.every(item => item.status !== 'unresolved') ? fresh(record, input) : Promise.resolve(false);
   verify.withPublicationFence = async (record, input, commit) => {
     const current = await context({ ...record.context, ...input }), store = await factStore(input, current.project);
-    if (store) return store.withFence({ proofIds: record.displayFactRefs ?? [], fresh: proof => fresh(proof.reviewRecord, input),
-      check: () => record.status === 'passed' && fresh(record, input), commit });
+    if (store) return store.withReadFence({ check: () => record.status === 'passed' && fresh(record, input),
+      action: () => { const result = commit(); if (result?.then) throw new Error('Display publication commit must be synchronous'); return result; } });
     if (record.status !== 'passed' || !await fresh(record, input)) throw Object.assign(new Error('显示用途证明在接入前已经变化'), { code: 'DISPLAY_FACT_STALE' });
     const result = commit(); if (result?.then) throw new Error('Display publication commit must be synchronous'); return result;
   };
@@ -522,7 +604,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       const group=ordered[index],proofs=new Map(group.entries.flatMap(entry=>(entry.record.displayFactRefs??[]).map(id=>[id,entry])));
       return group.store.withReadFence({
         check:async()=>{
-          if(proofs.size&&!await group.store.verifyFactsFresh([...proofs.keys()],proof=>fresh(proof.reviewRecord,proofs.get(proof.id)?.input??group.entries[0].input)))return false;
+          for(const [id,entry] of proofs)if(!await group.store.verifyFactsFresh([id],proof=>fresh(proof.reviewRecord,entry.input,proof)))return false;
           for(const entry of group.entries)if(entry.record.status!=='passed'||!await fresh(entry.record,entry.input))return false;return true;
         },action:()=>enter(index+1)});
     };

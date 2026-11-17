@@ -30,7 +30,7 @@ export function jsonStringSpans(text) {
       let node = root;
       for (const part of parts) {
         if (node?.type === 'ArrayExpression') node = node.elements[Number(part)];
-        else if (node?.type === 'ObjectExpression') node = node.properties.find(property => String(property.key?.value ?? property.key?.name) === String(part))?.value;
+        else if (node?.type === 'ObjectExpression') node = node.properties.findLast(property => String(property.key?.value ?? property.key?.name) === String(part))?.value;
         else return;
       }
       if (node?.type === 'Literal' && typeof node.value === 'string') return {

@@ -27,6 +27,46 @@ async function decide({ tools, prompt }, status = 'display-supported') {
   await tools.finish_review.execute({ decisions });
 }
 
+test('independent verdicts require their own complete target reads and historical ranges survive cache reopen', async t => {
+  for (const status of ['display-supported', 'non-display']) {
+    const input = await fixture(t, 1), text = '\uFEFF' + JSON.stringify({ pad: '\u754c\u{1f642}', lines: ['Welcome 0', 'Welcome 0'] });
+    await writeFile(path.join(input.gameDir, 'lines.json'), text); input.units[0].locator.pointer = '/lines/1';
+    const token = '"Welcome 0"', start = Buffer.byteLength(text.slice(0, text.lastIndexOf(token))), end = start + token.length;
+    const other = path.join(input.root, 'other'); await mkdir(other); await writeFile(path.join(other, 'lines.json'), text);
+    let calls = 0, unrelated;
+    const verify = createDisplayVerifier({ connectionFor: () => connection, readRootsFor: () => [other], generate: async ({ tools }) => {
+      calls++;
+      const consumer = await tools.read_resource.execute({ file: 'main.gd', sourceIndex: 0 });
+      const finish = evidenceIds => tools.finish_review.execute({ decisions: [{ ref: '1', status, reason: 'Neutral independent read-proof fixture.',
+        evidenceIds, consumerEvidenceIds: [consumer.receiptId] }] });
+      unrelated = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 0, offset: 3, length: 1 });
+      await assert.rejects(finish([unrelated.receiptId]), { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED' });
+      const wrong = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 1 });
+      await assert.rejects(finish([wrong.receiptId]), { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED' });
+      const equal = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 0,
+        offset: Buffer.byteLength(text.slice(0, text.indexOf(token))), length: token.length });
+      await assert.rejects(finish([equal.receiptId]), { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED' });
+      const first = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 0, offset: start, length: 2 });
+      const last = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 0, offset: start + 3, length: end - start - 3 });
+      await assert.rejects(finish([first.receiptId, first.receiptId, last.receiptId]), { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED' });
+      const bridge = await tools.read_resource.execute({ file: 'lines.json', sourceIndex: 0, offset: start + 2, length: 1 });
+      assert.equal((await finish([first.receiptId, last.receiptId, bridge.receiptId])).accepted, true);
+    } });
+    const result = await verify(input); assert.equal(result.status, status === 'display-supported' ? 'passed' : 'failed');
+    assert.equal(result.readProofs[0].sourceHash.length, 64);
+    assert.deepEqual(result.readProofs[0].readTarget, { version: 1, byteStart: start, byteEnd: end });
+    const directory = path.join(input.workspaceDir, 'display-review'), batchFile = path.join(directory,
+      (await readdir(directory)).find(file => /^[a-f0-9]{64}\.json$/.test(file)));
+    const legacy = JSON.parse(await readFile(batchFile, 'utf8')); delete legacy.readProofs; delete legacy.reads;
+    await writeFile(batchFile, JSON.stringify(legacy));
+    assert.equal((await verify(input)).batches.every(batch => batch.reused), true);
+    assert.equal(calls, 1, 'real historical partial-file pages remain sufficient without another model request');
+    legacy.decisions[0].evidenceIds = [unrelated.receiptId]; await writeFile(batchFile, JSON.stringify(legacy));
+    const reopen = createDisplayVerifier({ connectionFor: () => connection, readRootsFor: () => [other], generate: async () => { calls++; } });
+    assert.equal((await reopen(input)).status, 'pending'); assert.equal(calls, 2);
+  }
+});
+
 test('completed request metadata is read once across cumulative flushes and concurrent checkpoints', async t => {
   const input = await fixture(t, 1), references = [], expected = [];
   for (let index = 0; index < 32; index++) {

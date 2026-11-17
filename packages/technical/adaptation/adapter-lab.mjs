@@ -11,7 +11,7 @@ import { validateTranslation } from '../../exchange/index.mjs';
 import { verifyTextStructure } from './literal-structure.mjs';
 import { parse } from 'acorn';
 import { isPrivateGamePath } from '../../core/private-paths.mjs';
-import { DISPLAY_DISPOSITION_PROTOCOL, hasCoverageDecisionProof } from '../coverage-decisions.mjs';
+import { DISPLAY_DISPOSITION_PROTOCOL, hasCoverageDecisionProof, isCoverageDecisionRecord } from '../coverage-decisions.mjs';
 import { createWorkspaceExecution } from './workspace-execution.mjs';
 import { assertJsonFieldWritable, JSON_FIELD_POLICY_VERSION } from '../json-field-policy.mjs';
 import { embeddedText, replaceEmbeddedText } from '../embedded-text.mjs';
@@ -232,7 +232,7 @@ function rawTranslations(units, input = {}) {
 function reusableCoverageDecision(decision) {
   const pick = (value, fields) => Object.fromEntries(fields.filter(field => value[field] !== undefined).map(field => [field, value[field]]));
   return {
-    ...pick(decision, ['version', 'id', 'evidenceHash', 'sourceContextHash', 'file', 'field', 'kind', 'sourceHash', 'sourceIndex', 'bytes', 'bindingHash', 'bindingCount', 'unitIds', 'disposition', 'reason', 'independentReview', 'decidedAt', 'decidedBy']),
+    ...pick(decision, ['version', 'id', 'evidenceHash', 'sourceContextHash', 'file', 'field', 'kind', 'sourceHash', 'sourceIndex', 'sourceCount', 'readTarget', 'bytes', 'bindingHash', 'bindingCount', 'unitIds', 'disposition', 'reason', 'independentReview', 'decidedAt', 'decidedBy']),
     reads: decision.reads.map(receipt => pick(receipt, ['kind', 'file', 'relativePath', 'offset', 'length', 'requestLength', 'limit', 'encoding', 'directory', 'hash', 'sourceCount', 'sourceIndex', 'sourceRootKey', 'sourceRootKeys', 'recursive', 'allowFile', 'route'])),
   };
 }
@@ -967,7 +967,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         const verdict = review.decisions.find(row => row.id === item.id);
         if (verdict?.status !== 'non-display') throw Object.assign(new Error(`候选 ${item.id} 未被独立确认为非显示，继续追踪正文来源，不可关闭`), { code: 'DISPLAY_DISPOSITION_REJECTED', evidence: { id: item.id, status: verdict?.status, reason: verdict?.reason } });
         return { protocol: DISPLAY_DISPOSITION_PROTOCOL, id: item.id, evidenceHash: item.evidenceHash,
-          status: verdict.status, reason: verdict.reason, reviewProtocol: review.protocol, dependencies: review.dependencies };
+          status: verdict.status, reason: verdict.reason, reviewProtocol: review.protocol, dependencies: review.dependencies,
+          readProof: review.readProofs?.find(proof => proof.id === item.id) };
       });
       return proofs;
     },
@@ -975,8 +976,10 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       const records = [];
       const directory = await ensureRoot(path.join(root, 'coverage-recipes'));
       for (const file of (await readdir(directory)).filter(file => /^coverage-[a-f0-9]{40}\.json$/.test(file)).sort()) {
-        const record = await readJson(path.join(directory, file));
-        if (hasCoverageDecisionProof(record) && `coverage-${hash(record).slice(0, 40)}.json` === file) records.push(record);
+        let record;
+        try { record = await readJson(path.join(directory, file)); }
+        catch (error) { if (error instanceof SyntaxError) continue; throw error; }
+        if (`coverage-${hash(record).slice(0, 40)}.json` === file && isCoverageDecisionRecord(record)) records.push(record);
       }
       return records.sort((a, b) => (Date.parse(a.decidedAt) || 0) - (Date.parse(b.decidedAt) || 0));
     },
