@@ -9,6 +9,11 @@ import { readAdaptationState } from './adaptation.mjs';
 import { runAdaptationPool } from './adaptation-pool.mjs';
 import { createDshToolBridge } from './dsh-tool-bridge.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { syncBuiltinESMExports } from 'node:module';
+import { setTimeout as delay } from 'node:timers/promises';
+import { apply } from './dsh-tools-plugin/index.mjs';
 
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 const cleanup = (t, root) => t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }));
@@ -29,6 +34,184 @@ async function runnerFixture(t) {
         resumeSession: async id => { sessions.push({ method: 'resume', id }); return session(id); } };
     }, relayFactory: async () => ({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'job-token', model: 'model-a', failure: () => null, close: async () => {} }) } };
   return { options, launches, sessions };
+}
+
+function memoryRunner(t, f, step = async () => ({})) {
+  const originalServer = http.createServer, originalFetch = globalThis.fetch, env = { ...process.env };
+  const routes = new Map(), handlers = new Map(), tools = new Map(), views = [];
+  let port = 12000, calls = 0, turns = 0, present;
+  http.createServer = fn => {
+    const s = new EventEmitter(), p = port++; routes.set(p, fn);
+    s.listen = (_p, _h, cb) => cb(); s.address = () => ({ port: p });
+    s.close = () => {}; s.closeIdleConnections = () => {}; return s;
+  };
+  syncBuiltinESMExports();
+  globalThis.fetch = async (url, init) => new Promise(resolve => {
+    const u = new URL(url), input = { url: u.pathname, method: init.method, headers: init.headers,
+      async *[Symbol.asyncIterator]() { if (init.body) yield Buffer.from(init.body); } };
+    const output = { headersSent: false, destroyed: false,
+      writeHead(status) { this.headersSent = true; this.status = status; }, flushHeaders() {}, once() {}, removeListener() {},
+      end(body) { const value = JSON.parse(body); if (value.decision) views.push(value.decision);
+        resolve(new Response(body, { status: this.status })); } };
+    routes.get(Number(u.port))(input, output);
+  });
+  t.after(() => {
+    http.createServer = originalServer; syncBuiltinESMExports(); globalThis.fetch = originalFetch;
+    for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
+    Object.assign(process.env, env);
+  });
+  const invoke = (name, args) => tools.get(name).execute(args, { callId: `call-${calls}`, rootCallId: null,
+    agent: { id: process.env.PINHAO_DSH_SESSION_ID, session: { seq: calls } } });
+  f.options.dsh.relayFactory = async options => {
+    present = options.onModelPresented;
+    return { baseUrl: 'http://unused', apiKey: 'fake', model: f.options.connection.model, failure: () => null, close: async () => {} };
+  };
+  f.options.dsh.harnessFactory = async launch => {
+    Object.assign(process.env, launch.env);
+    const session = { run: async prompt => {
+      if (++turns > 45) throw Object.assign(new Error('Synthetic test guard'), { code: 'W02_TEST_GUARD' });
+      let interval = {};
+      await handlers.get('agent/pre-step')({ agent: { id: launch.env.PINHAO_DSH_SESSION_ID } }, async () => {
+        calls++; interval = await step({ calls, invoke, present, prompt });
+      });
+      return { events: [], ...interval };
+    } };
+    return { start: async () => apply({ tools: { register: tool => tools.set(tool.name, tool) },
+      llm: { listProviders: () => [{ id: 'pinhao-relay' }], resolveCallConfig: async () => {} },
+      on: (name, handler) => { handlers.set(name, handler); return () => {}; }, effect() {},
+      systemPrompt: { section() {} }, compaction: { compactIfNeeded: async () => {} }, provide() {} }),
+    session: () => session, resumeSession: async () => session, close: async () => {} };
+  };
+  return { calls: () => calls, turns: () => turns, views };
+}
+
+test('W02: default desktop parameters stop unchanged work without a budget owner', async t => {
+  const f = await runnerFixture(t), runtime = memoryRunner(t, f);
+  assert.equal(f.options.requestContext.owner, undefined); assert.equal(f.options.controlLimits, undefined);
+  const result = await runDshAdaptation(f.options);
+  assert.equal(result.stopReason, 'STALLED'); assert.equal(result.continuation.action, 'pause');
+  assert.equal(result.status, 'needs-review'); assert.equal(result.state.continuationNeeded, false);
+  assert.equal(result.state.control.watch.recovery.startedAtStep, 12);
+  assert.equal(result.state.control.watch.lastReviewStep, 12);
+  assert.ok(runtime.calls() <= 20);
+  assert.equal((await readAdaptationState(f.options.statePath)).stopReason, 'STALLED');
+});
+
+test('W02: genuinely new source ranges continue beyond the default review window', async t => {
+  const f = await runnerFixture(t); await writeFile(path.join(f.options.gameDir, 'story.txt'), 'A'.repeat(100));
+  f.options.lab.readResource = async ({ file, offset = 0, length }) => {
+    const bytes = await readFile(path.join(f.options.gameDir, file)), page = bytes.subarray(offset, offset + length);
+    return { content: page.toString('utf8'), offset, returnedBytes: page.length, totalBytes: bytes.length, encoding: 'utf8', sourceIndex: 0 };
+  };
+  const runtime = memoryRunner(t, f, async ({ calls, invoke, present }) => {
+    const view = await invoke('read_resource', { root: 'source', file: 'story.txt', offset: calls - 1, length: 1 });
+    assert.equal(view.error, undefined, JSON.stringify(view));
+    await present({ modelRequestId: `visible-${calls}`, messages: [{ role: 'tool', content: JSON.stringify(view) }] });
+    if (calls === 40) return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'PROGRESS_COMPLETE', message: 'End synthetic progressing trace' } } } }] };
+    return {};
+  });
+  const result = await runDshAdaptation(f.options);
+  assert.equal(runtime.calls(), 40); assert.equal(result.stopReason, 'PROGRESS_COMPLETE');
+  assert.equal(result.state.control.materialSerial, 40);
+  assert.equal(runtime.views.some(view => view.action === 'pause'), false);
+});
+
+test('W02: stalled work retains a nonempty accepted batch, candidate and receipts', async t => {
+  const f = await runnerFixture(t), prior = await legacyCancelledCheckpoint(f, { accepted: true });
+  const state = await readAdaptationState(f.options.statePath); state.candidateId = 'retained-candidate';
+  await writeFile(f.options.statePath, JSON.stringify(state));
+  memoryRunner(t, f); let integrations = 0;
+  const result = await runDshAdaptation({ ...f.options, verifyCoverage: async () => ({ needsAdaptation: true }),
+    onAcceptedBatch: async () => { integrations++; } });
+  assert.equal(result.stopReason, 'STALLED'); assert.equal(integrations, 1); assert.equal(prior.effects(), 1);
+  assert.equal(result.candidateId, 'retained-candidate');
+  assert.equal(result.partialExtractions[0].units[0].source, 'A complete sentence.');
+  assert.equal(result.state.acceptedReceiptRefs.length, 1);
+  const saved = await readAdaptationState(f.options.statePath);
+  assert.equal(saved.acceptedReceiptRefs[0].id, result.state.acceptedReceiptRefs[0].id);
+});
+
+test('W02: wait drains the original in-flight operation before another model step', async t => {
+  const f = await runnerFixture(t); let entered, release, effects = 0, pending;
+  const started = new Promise(resolve => { entered = resolve; }), waiting = new Promise(resolve => { release = resolve; });
+  f.options.lab.runWorkspace = async () => { effects++; entered(); await waiting; return { runId: 'run-owned', status: 'completed' }; };
+  const runtime = memoryRunner(t, f, async ({ calls, invoke }) => {
+    if (calls === 1) { pending = invoke('run_workspace', { program: 'fake', args: [] }); pending.catch(() => {}); await started; return {}; }
+    return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'WAIT_COMPLETE', message: 'Synthetic completion' } } } }] };
+  });
+  const running = runDshAdaptation(f.options);
+  try {
+    await started; await delay(30); assert.equal(runtime.calls(), 1);
+  } finally { release(); await running; }
+  assert.equal((await running).stopReason, 'WAIT_COMPLETE');
+  assert.equal(runtime.calls(), 2); assert.equal(effects, 1); await pending;
+});
+
+test('W02: wait without any surviving in-flight work pauses rather than spinning', async t => {
+  const f = await runnerFixture(t); let effects = 0;
+  f.options.onProgress = async progress => {
+    if (progress.tool === 'run_workspace' && progress.phase === 'running') throw Object.assign(new Error('Interrupted before execution'), { code: 'PROGRESS_INTERRUPTED' });
+  };
+  f.options.lab.runWorkspace = async () => { effects++; return { status: 'completed' }; };
+  const runtime = memoryRunner(t, f, async ({ calls, invoke }) => {
+    if (calls === 1) await assert.rejects(invoke('run_workspace', { program: 'fake', args: [] }), /Interrupted before execution/);
+    return {};
+  });
+  const result = await runDshAdaptation(f.options);
+  assert.equal(result.stopReason, 'OPERATION_PENDING'); assert.equal(result.continuation.action, 'pause');
+  assert.equal(runtime.calls(), 1); assert.equal(effects, 0);
+  assert.ok(Object.keys(result.state.pendingOperations).length);
+});
+
+test('W02: cancellation during a wait never starts another runtime turn', async t => {
+  const f = await runnerFixture(t), stop = new AbortController(); let entered, release;
+  const started = new Promise(resolve => { entered = resolve; }), waiting = new Promise(resolve => { release = resolve; });
+  f.options.lab.runWorkspace = async () => { entered(); await waiting; return { runId: 'run-owned', status: 'completed' }; };
+  const runtime = memoryRunner(t, f, async ({ invoke }) => {
+    const pending = invoke('run_workspace', { program: 'fake', args: [] }); pending.catch(() => {});
+    await started; return {};
+  });
+  const running = runDshAdaptation({ ...f.options, signal: stop.signal });
+  try { await started; stop.abort(new Error('Cancel original wait')); }
+  finally { release(); await running; }
+  assert.equal((await running).status, 'cancelled');
+  assert.equal(runtime.calls(), 1); assert.equal(runtime.turns(), 1);
+});
+
+test('W02: a background process finishes before continuation and its original evidence reaches the prompt', async t => {
+  const f = await runnerFixture(t); let entered, release, effects = 0, finished = false, observedPrompt;
+  const started = new Promise(resolve => { entered = resolve; }), waiting = new Promise(resolve => { release = resolve; });
+  f.options.dsh.initialWaitMs = 0;
+  const view = () => ({ runId: 'run-original', status: finished ? 'completed' : 'running', cursor: 0, nextCursor: 0 });
+  f.options.lab.runWorkspace = async () => { effects++; return view(); };
+  f.options.lab.waitRun = async ({ waitMs }) => {
+    if (waitMs) { entered(); await waiting; finished = true; }
+    return view();
+  };
+  f.options.lab.readRun = async () => view();
+  const runtime = memoryRunner(t, f, async ({ calls, invoke, prompt }) => {
+    if (calls === 1) { await invoke('run_workspace', { program: 'fake', args: [] }); return {}; }
+    observedPrompt = prompt;
+    return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'BACKGROUND_COMPLETE', message: 'Synthetic completion' } } } }] };
+  });
+  const running = runDshAdaptation(f.options);
+  try { await started; await delay(30); assert.equal(runtime.calls(), 1); }
+  finally { release(); await running; }
+  assert.equal((await running).stopReason, 'BACKGROUND_COMPLETE');
+  assert.equal(effects, 1); assert.equal(runtime.calls(), 2);
+  assert.match(observedPrompt, /run-original/); assert.match(observedPrompt, /receipt-/);
+});
+
+for (const scenario of ['cancelled', 'truncated']) {
+  test(`W02: existing ${scenario} boundary remains authoritative`, async t => {
+    const f = await runnerFixture(t), stop = new AbortController();
+    memoryRunner(t, f, async () => {
+      if (scenario === 'cancelled') stop.abort(new Error('User cancelled synthetic job'));
+      return { events: [{ type: 'turn/end', data: { reason: { kind: 'max-tokens' } } }] };
+    });
+    const result = await runDshAdaptation({ ...f.options, signal: stop.signal });
+    assert.equal(result.stopReason, scenario === 'cancelled' ? 'cancelled' : 'DSH_OUTPUT_TRUNCATED');
+  });
 }
 
 async function legacyCancelledCheckpoint(f, { accepted = false } = {}) {

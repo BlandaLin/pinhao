@@ -59,10 +59,9 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
         await bridge.session.control.step();
         const decision = bridge.session.control.decision({ complete: bridge.session.done() });
         state.noProgressSteps = state.control.watch.stepsSinceMaterial;
-        if (['replan', 'pause'].includes(decision.action) && !bridge.session.done()) {
+        if (decision.action === 'replan' && !bridge.session.done()) {
           state.strategyDirective = `Host review: ${decision.reasonCode}. Inspect saved evidence and ready work items ${JSON.stringify(decision.itemIds)}; validate or submit an existing candidate, change the failed approach, or save a concrete evidenced blocker. Do not repeat the same investigation.`;
-          await bridge.session.control.review({ ...decision, action: 'replan',
-            recoveryAllowanceId: decision.recoveryAllowanceId ?? `dsh-review-${state.control.logicalSteps}` });
+          await bridge.session.control.review(decision);
         }
         value = { done: bridge.session.done(), strategy: state.strategyDirective ?? '',
           lessons: renderLessons(getLessons()), decision, workItems: bridge.session.control.workingSet() };

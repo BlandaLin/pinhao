@@ -452,8 +452,27 @@ export async function runDshAdaptation(options) {
       state.backend.pendingPrompt.settled = true;
       await persist(state);
     }
+    const controlBoundary = async () => {
+      if (bridge.session.control.decision({ complete: bridge.session.done() }).action === 'wait') await bridge.flush();
+      // Observe the original processes before judging an idle interval; never restart them.
+      if (server.hasPendingRuns()) {
+        let completed = await server.completedRuns({ wait: true });
+        while (server.hasPendingRuns() && !completed.length) {
+          signal.throwIfAborted(); completed = await server.completedRuns({ wait: true });
+        }
+      }
+      signal.throwIfAborted();
+      const decision = bridge.session.control.decision({ complete: bridge.session.done() });
+      // No live work survived the drain. A saved pending record cannot justify a model retry.
+      return decision.action === 'wait' ? { ...decision, action: 'pause' } : decision;
+    };
+    const pauseForControl = continuation => finish({ status: 'needs-review', stopReason: continuation.reasonCode,
+      reason: '宿主已暂停技术任务，现有成果和待核对操作已保存', continuation });
     while (!bridge.session.done()) {
       signal.throwIfAborted();
+      let decision = await controlBoundary();
+      if (bridge.session.done()) break;
+      if (decision.action === 'pause') return await pauseForControl(decision);
       const completed = await server.completedRuns();
       if (completed.length) prompt += `\n\nCompleted original processes (do not restart):\n${JSON.stringify(completed)}`;
       state.backend.pendingPrompt = { at: stamp(), digest: hash(prompt), settled: false };
@@ -468,6 +487,9 @@ export async function runDshAdaptation(options) {
       const turnError = interval.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error')?.data.reason.error;
       if (turnError) throw fault(turnError.code ?? 'DSH_MODEL_FAILED', turnError.message ?? 'Runtime model turn failed');
       if (bridge.session.done()) break;
+      decision = await controlBoundary();
+      if (bridge.session.done()) break;
+      if (decision.action === 'pause') return await pauseForControl(decision);
       const truncated = interval.events?.some(event => event.type === 'turn/end' && event.data?.reason?.kind === 'max-tokens');
       if (truncated) {
         const material = state.control?.materialSerial ?? 0;
