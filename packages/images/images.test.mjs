@@ -263,3 +263,56 @@ test('OCR and returned translations normalize Windows paragraph line endings', a
   const applied = await applyImageText({ outputDir, binding: result.binding, translations: [{ id: result.units[0].id, translation: '开始\r\n制作' }], fontPath });
   assert.equal(applied.changed, 1); assert.deepEqual(applied.issues, []);
 });
+
+test('OCR payload preserves aspect ratio and native region coordinates', async t => {
+  const cases = [[1600, 80, 1536, 77], [80, 1600, 77, 1536], [1920, 1080, 1536, 864],
+    [1536, 100, 1536, 100], [800, 600, 800, 600], [1600, 1600, 1536, 1536], [1601, 901, 1536, 864]];
+  for (const [width, height, expectedWidth, expectedHeight] of cases) await t.test(`${width}x${height}`, async child => {
+    const root = await mkdtemp(path.join(rootDir, 'scale-'));
+    child.after(async () => {
+      assert.equal(path.dirname(root), rootDir);
+      await rm(root, { recursive: true, force: true });
+    });
+    const relative = 'img/system/Menu.png', target = path.join(root, relative);
+    await mkdir(path.dirname(target), { recursive: true });
+    const native = { left: Math.floor(width / 4), top: Math.floor(height / 4), width: Math.floor(width / 2), height: Math.floor(height / 2) };
+    const marker = await sharp({ create: { width: native.width, height: native.height, channels: 3, background: '#ff0000' } }).png().toBuffer();
+    const original = await sharp({ create: { width, height, channels: 3, background: '#eeeeee' } })
+      .composite([{ input: marker, left: native.left, top: native.top }]).png().toBuffer();
+    await writeFile(target, original);
+    const sourceHash = createHash('sha256').update(original).digest('hex');
+    const box = { left: Math.round(native.left * expectedWidth / width), top: Math.round(native.top * expectedHeight / height),
+      width: Math.round(native.width * expectedWidth / width), height: Math.round(native.height * expectedHeight / height) };
+    const sent = [];
+    child.mock.method(globalThis, 'fetch', async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const image = body.messages.flatMap(message => Array.isArray(message.content) ? message.content : []).find(part => part.type === 'image_url');
+      assert.match(image.image_url.url, /^data:image\/png;base64,/);
+      sent.push(Buffer.from(image.image_url.url.split(',')[1], 'base64'));
+      return new Response(JSON.stringify({ id: 'neutral-scale', object: 'chat.completion', created: 0, model: 'neutral-scale',
+        choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: JSON.stringify({ regions: [{ source: 'neutral marker', box }] }) } }],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } }), { headers: { 'Content-Type': 'application/json' } });
+    });
+    const result = await prepareImages({ gameDir: root, inventory: [{ file: relative }], dedupe: false,
+      connection: { baseUrl: 'http://127.0.0.1:1/v1', model: 'neutral-scale', apiKey: 'neutral-test-key' } });
+    assert.deepEqual(result.issues, []);
+    assert.equal(sent.length, 1);
+    const { data, info } = await sharp(sent[0]).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+    assert.deepEqual([info.width, info.height], [expectedWidth, expectedHeight]);
+    let left = info.width, top = info.height, right = -1, bottom = -1;
+    for (let y = 0; y < info.height; y++) for (let x = 0; x < info.width; x++) {
+      const at = (y * info.width + x) * info.channels;
+      if (data[at] > 220 && data[at + 1] < 30 && data[at + 2] < 30) {
+        left = Math.min(left, x); top = Math.min(top, y); right = Math.max(right, x); bottom = Math.max(bottom, y);
+      }
+    }
+    assert(right >= left && bottom >= top);
+    for (const [actual, expected] of [[left, box.left], [top, box.top], [right - left + 1, box.width], [bottom - top + 1, box.height]]) assert(Math.abs(actual - expected) <= 2);
+    assert.equal(result.units.length, 1);
+    for (const key of ['left', 'top', 'width', 'height']) assert(Math.abs(result.units[0].context.region[key] - native[key]) <= 1, key);
+    assert.equal(result.units[0].context.imageSourceHash, sourceHash);
+    assert.equal(result.binding.files[0].sourceHash, sourceHash);
+    assert.deepEqual([result.binding.files[0].width, result.binding.files[0].height], [width, height]);
+    assert.deepEqual(await readFile(target), original);
+  });
+});
