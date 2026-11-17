@@ -1909,6 +1909,19 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     addIssue(projectId, 'coverage-deferred', `已验证文字继续制作；${describeRemainingCoverage(project.coverage)}。尚未处理的内容保留原文，可继续补漏。`, undefined, 'warning');
   }
 
+  const repairRecoveryTask = (project, records) => {
+    const request = project.adaptationRequest, windows = project.adaptationAccounting?.[request.id]?.windows ?? [];
+    const matches = store.tasks(project.id).filter(task => task.kind === 'adaptation' && task.role === 'technical' && !task.unitIds?.length && !task.input?.length
+      && task.fingerprint === sha256({ role: task.role, kind: task.kind, adaptation: request.id, prompt: task.promptVersion,
+        source: project.sourceFingerprint, targetLanguage: task.targetLanguage, endpoint: task.connection?.baseUrl,
+        model: task.connection?.model, dependencyHash: task.dependencyHash, units: [] })
+      && records.every(record => !record.payload.windowId || windows.includes(record.payload.windowId)
+        && (record.payload.windowId === task.admissionWindowId || record.payload.windowId.startsWith(`${task.id}:`)
+          && String(Number(record.payload.windowId.slice(task.id.length + 1))) === record.payload.windowId.slice(task.id.length + 1)
+          && Number(record.payload.windowId.slice(task.id.length + 1)) > 0
+          && Number(record.payload.windowId.slice(task.id.length + 1)) <= task.attempts)));
+    return matches.length === 1 ? matches[0] : undefined;
+  };
   async function executeAdaptation(initial, signal) {
     const projectId = initial.projectId;
     const task = { ...initial, status: 'running', attempts: initial.attempts + 1 };
@@ -1954,7 +1967,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     try {
       budgetOwner = budgetFor(project);
       budgetOwner.reconcile();
-      const connection = initial.reconciliationOnly ? undefined : await connectionFor('technical', task.connection);
+      let connection = initial.reconciliationOnly || repairRequired ? undefined : await connectionFor('technical', task.connection);
       const technicalDir = path.join(project.workspaceDir, 'technical', project.adaptationRequest.id);
       await recoverAdaptationBudget({ owner: budgetOwner, directory: technicalDir, signal });
       nativeWorkDir = path.join(technicalDir, 'adapter-workbench');
@@ -2166,7 +2179,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         }
       }
       const initialCoverage = await refreshCoverage();
-      const integrate = async (item, acceptedRecord, { bootstrapAdded = 0 } = {}) => {
+      const integrate = async (item, acceptedRecord, { bootstrapAdded = 0, inspectOnly = false } = {}) => {
         const current = requiredProject(projectId);
         if (!(current.prepared || current.nativePrepared)) throw Object.assign(new Error('已接受成果等待首次工作台准备'), { code: 'INTEGRATION_PENDING', hostFailure: true });
         const baseGeneration = publication().generation;
@@ -2206,6 +2219,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           const adapter = await getLab();
           return adapter.withAcceptedPublication ? adapter.withAcceptedPublication({ extraction: item, projectId, gameDir: sourceDir, signal, commit: commitPublication }) : commitPublication();
         };
+        if (inspectOnly) return { checkProof, assertPublication };
         if (!item.workspaceDir || !Array.isArray(item.units)) throw new Error('已验证配方需要独立工作台和文字定位');
         if (current.adaptationRequest?.kind === 'build-repair') {
           const sameIdentity = (raw, previous) => previous && raw.source === previous.source
@@ -2323,8 +2337,60 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         commit = operation.catch(() => {});
         return operation;
       };
-      for (const record of await discoverAcceptedBatches(acceptanceDirectory)) await enqueueAccepted(record);
+      const acceptedRecords = await discoverAcceptedBatches(acceptanceDirectory);
+      for (const record of acceptedRecords) await enqueueAccepted(record);
+      if (repairRequired && acceptedRecords.some(record => store.one('acceptance_receipts', record.id)?.status === 'integrated')) {
+        const pending = message => Object.assign(new Error(`返修发布需要核对：${message}`), { code: 'BUILD_REPAIR_RECONCILIATION_REQUIRED', hostFailure: true });
+        const current = requiredProject(projectId), request = current.adaptationRequest;
+        const recoveringTask = repairRecoveryTask(current, acceptedRecords);
+        const rows = acceptedRecords.map(record => store.one('acceptance_receipts', record.id));
+        if (!recoveringTask || request.jobs?.length !== 1 || request.jobs[0].kind !== 'build-repair' || request.jobs[0].files
+            || acceptance.pending().length || rows.some(row => !row)) throw pending('当前任务或未完成作业身份不明确');
+        const completed = rows.filter(row => row.status === 'integrated' && row.result?.generation === publication().generation
+          && row.result.registryChanged && row.result.addedUnits === 0);
+        if (completed.length !== 1) throw pending('缺少当前代次的唯一写入器替换回执');
+        const record = completed[0], item = await readAcceptedBatch({ directory: acceptanceDirectory, record });
+        const proof = await integrate(item, record, { inspectOnly: true });
+        const recoveryIdentity = () => sha256([requiredProject(projectId).adaptationRequest, publication(),
+          requiredProject(projectId).sourceFingerprint, store.unitVersion(projectId), store.one('tasks', recoveringTask.id)]);
+        const identity = recoveryIdentity();
+        let writerDir = current.workbenchDir;
+        if (writerDir !== item.workspaceDir) {
+          const composite = await readSupplementManifest(writerDir, current.publication?.compositeManifestRef);
+          const writer = composite.adapters.find(adapter => adapter.workspaceDir === item.workspaceDir
+            && item.units.every(unit => adapter.unitIds.includes(unit.legacyId ?? unit.id)));
+          if (!writer) throw pending('当前组合写入器与回执不一致');
+          writerDir = writer.workspaceDir;
+        }
+        const binding = await readAdapterRecord(path.join(writerDir, 'pinhao-adapter-binding.json'));
+        if (!item.binding?.candidateId || !item.binding?.recipeId
+            || ['candidateId', 'recipeId', 'validationId'].some(key => binding[key] !== item.binding[key])) throw pending('当前写入器绑定已变化');
+        const coverage = await refreshCoverage();
+        if (!coverageSettled(coverage) || coverage.completeness === 'review-required' || adapterAttemptPending(coverage)) throw pending('资源覆盖尚未完成');
+        await workerCall('roundtrip', { projectId, workspaceDir: current.workbenchDir, compositeManifestRef: current.publication?.compositeManifestRef }, signal);
+        await proof.checkProof();
+        if (sha256(binding) !== sha256(await readAdapterRecord(path.join(writerDir, 'pinhao-adapter-binding.json')))) throw pending('核对期间写入器绑定已变化');
+        if (writerDir !== current.workbenchDir) await readSupplementManifest(current.workbenchDir, current.publication?.compositeManifestRef);
+        const finish = () => store.transaction(projectId, () => {
+          proof.assertPublication();
+          if (identity !== recoveryIdentity()) throw pending('核对期间发布或任务身份已变化');
+          // This budget reducer runs inside the existing project transaction, not a nested SQLite transaction.
+          createAdaptationBudget({ readProject: requiredProject, patchProject: updateProject, transaction: (_id, action) => action() })
+            .forRequest(projectId, request.id).close('verified-and-integrated');
+          store.putTask(projectId, { ...recoveringTask, status: 'succeeded', finishedAt: now(), error: undefined });
+          updateProject(projectId, { prepared: true, adaptationRequest: undefined, adaptationDeferred: false, coverage,
+            adaptationProgress: { ...requiredProject(projectId).adaptationProgress, status: 'verified', retryable: false, blocked: false,
+              continuationNeeded: false, stopReason: '适配完成', reason: '返修发布已核对，继续文字制作' }, lastError: undefined,
+            stage: '返修发布已核对，等待继续', acceptance: acceptance.summary() });
+        });
+        const adapter = await getLab();
+        if (adapter.withAcceptedPublication) await adapter.withAcceptedPublication({ extraction: item, projectId, gameDir: sourceDir, signal, commit: finish });
+        else finish();
+        resolveIssues(projectId, ['adapter', 'adaptation', 'coverage']);
+        return;
+      }
       if (initial.reconciliationOnly) return;
+      connection ??= await connectionFor('technical', task.connection);
       project = requiredProject(projectId);
       const retryContext = adaptationRetryContext(project);
       const previousRequest = project.adaptationRequest;
@@ -3733,8 +3799,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       addIssue(project.id, 'acceptance-recovery', errorMessage(error), undefined, 'error');
       continue;
     }
-    if (!records.some(record => !['integrated', 'stale'].includes(store.one('acceptance_receipts', record.id)?.status))) continue;
-    const task = store.tasks(project.id).find(task => task.kind === 'adaptation');
+    const repairing = project.adaptationRequest.kind === 'build-repair';
+    if (!records.length || !repairing && !records.some(record => !['integrated', 'stale'].includes(store.one('acceptance_receipts', record.id)?.status))) continue;
+    const task = repairing ? repairRecoveryTask(requiredProject(project.id), records) : store.tasks(project.id).find(task => task.kind === 'adaptation');
+    if (repairing && !task) {
+      updateProject(project.id, { status: 'paused', stage: '返修任务身份需要核对', lastError: '返修回执无法唯一关联当前请求任务，记录与成果已保留' });
+      continue;
+    }
     if (task) await executeAdaptation({ ...task, reconciliationOnly: true }, new AbortController().signal);
   }
   return api;
