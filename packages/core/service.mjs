@@ -769,13 +769,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const project = requiredProject(projectId);
     const offset = project.imageOffset ?? 0;
     const connection = project.runConfig?.connections.technical ?? (settings.roles.technical.useShared ? settings.connection : settings.roles.technical.connection);
-    const fingerprint = sha256({ kind: 'image-ocr', source: project.imageSourceBase ?? project.sourceFingerprint, offset, model: connection.model, endpoint: connection.baseUrl });
+    const fingerprint = sha256({ kind: 'image-ocr', source: project.imageSourceBase ?? project.sourceFingerprint, round: project.imageRound?.id, offset, model: connection.model, endpoint: connection.baseUrl });
     const existing = store.taskByFingerprint(projectId, fingerprint);
     if (existing) {
       if (['paused', 'stale', 'queued'].includes(existing.status)) store.putTask(projectId, { ...existing, status: 'queued', connection: clone(connection), attempts: existing.status === 'stale' ? 0 : existing.attempts, error: undefined });
       return;
     }
-    store.putTask(projectId, { id: randomUUID(), projectId, role: 'technical', kind: 'image-ocr', status: 'queued', fingerprint, connection: clone(connection), offset, unitIds: [], input: [], attempts: 0, createdAt: now() });
+    store.putTask(projectId, { id: randomUUID(), projectId, role: 'technical', kind: 'image-ocr', imageRound: project.imageRound?.id, status: 'queued', fingerprint, connection: clone(connection), offset, unitIds: [], input: [], attempts: 0, createdAt: now() });
   }
   function projectStory(projectId, units = textSnapshot(projectId).units) {
     const project = requiredProject(projectId);
@@ -2711,17 +2711,34 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         return;
       }
       const connection = await connectionFor('technical', task.connection);
-      const result = await imageAdapter.prepareImages({ gameDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), inventory: project.inventory?.images ?? [], connection, fontPath: settings.fontPath, signal, offset: task.offset, limit: 1,
+      if (task.imageRound !== project.imageRound?.id) throw new Error('图片任务与当前识别轮次不一致');
+      const inventory = project.imageRound?.inventory ?? project.inventory?.images ?? [];
+      const result = await imageAdapter.prepareImages({ gameDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), inventory, connection, fontPath: settings.fontPath, signal, offset: task.offset, limit: 1,
         materialize: project.workbenchDir ? files => nativeTools.materializeSource({ gameDir: project.gameDir, workspaceDir: project.workbenchDir, files, signal }) : undefined,
         artifactDir: path.join(project.workspaceDir, 'requests', 'images'),
         onProgress: ({ completed, total }) => { if (!closed && !signal.aborted) updateProject(projectId, { stage: `识别图片文字 ${completed}/${total}` }); },
       });
       if (signal.aborted) throw new Error('图片识别已暂停');
       if (!Array.isArray(result.units) || result.binding?.format !== 'pinhao-images-1' || !Array.isArray(result.binding.files) || !Number.isInteger(result.nextOffset) || typeof result.done !== 'boolean' || (!result.done && result.nextOffset <= task.offset)) throw new Error('图片模块返回无效检查点');
+      const requestedFiles = new Set(inventory.map(item => (typeof item === 'string' ? item : item.file).replaceAll('\\', '/')));
+      const committedFiles = new Set((project.imageBinding?.files ?? []).map(file => file.relative));
+      const returnedFiles = new Set(), regions = new Map();
+      for (const file of result.binding.files) {
+        if (!requestedFiles.has(file.relative) || committedFiles.has(file.relative) || returnedFiles.has(file.relative) || !Array.isArray(file.regions)) throw new Error('图片结果包含未请求或已提交文件');
+        returnedFiles.add(file.relative);
+        for (const region of file.regions) {
+          if (regions.has(region.id)) throw new Error('图片定位 ID 重复');
+          regions.set(region.id, { file, region });
+        }
+      }
+      if (regions.size !== result.units.length) throw new Error('图片文字与定位数量不一致');
       const ids = new Set(store.units(projectId).map((unit) => unit.legacyId));
       const units = [];
       for (const raw of result.units) {
         if (typeof raw.id !== 'string' || !raw.id.startsWith('image:') || ids.has(raw.id) || typeof raw.source !== 'string') throw new Error('图片模块返回重复或无效 ID');
+        const bound = regions.get(raw.id);
+        if (!bound || raw.context?.file !== bound.file.relative || raw.context?.imageSourceHash !== bound.file.sourceHash
+          || raw.source !== bound.region.source || !isDeepStrictEqual(raw.context?.region, bound.region.box)) throw new Error('图片文字来源与区域定位不一致');
         const unit = { id: `u-${sha256(`${projectId}:${raw.id}`).slice(0, 24)}`, legacyId: raw.id, kind: 'image_text', source: raw.source, sourceHash: sha256(raw.source), translation: raw.source, notes: raw.notes ?? '', tokens: raw.tokens ?? [], context: { ...raw.context, controlFingerprint: sha256({}) }, revision: 0, status: 'pending' };
         try { validateTranslation(unit, unit.source); units.push(unit); ids.add(raw.id); }
         catch (error) { addIssue(projectId, 'image-text', errorMessage(error)); }
@@ -3196,6 +3213,15 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       const languageChanged = (project.runConfig?.targetLanguage ?? project.targetLanguage) !== settings.targetLanguage;
       if (languageChanged && ['proofreading', 'review-issues', 'repair'].includes(mode)) throw new Error('目标语言已改变，请先翻译当前项目');
       const resuming = continuing && mode === (project.runConfig?.mode ?? 'all') && !languageChanged;
+      let imageRound = project.imageRound;
+      const newImageRound = !resuming && ['all', 'translation'].includes(mode) && settings.processImages;
+      if (newImageRound) {
+        const committed = new Set((project.imageBinding?.files ?? []).map(file => file.relative));
+        const inventory = (project.inventory?.images ?? []).map(item => typeof item === 'string'
+          ? { file: item.replaceAll('\\', '/') } : { ...item, file: item.file.replaceAll('\\', '/') });
+        // Freeze only uncommitted files; a paused round keeps its original list and offset.
+        imageRound = { id: randomUUID(), inventory: inventory.filter(item => !committed.has(item.file)) };
+      }
       const glossary = resuming && project.nameGlossary ? project.nameGlossary : scanTerminology(store.units(projectId), project.nameGlossary, settings.targetLanguage);
       const allText = store.units(projectId);
       const questionIds = new Set(store.all('issues', projectId).filter(issue => !issue.resolvedAt && ['review-evidence', 'text-question'].includes(issue.category)).map(issue => issue.unitId));
@@ -3234,6 +3260,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         // `attempts` is a cumulative record of spent model retries and is never zeroed; only the
         // per-continuation window is renewed, so the history stays visible while paid work is bounded.
         for (const task of store.tasks(projectId, { statuses: ['skipped', 'failed', 'paused', 'queued', 'stale'] })) {
+          if (task.kind === 'image-ocr' && task.imageRound !== imageRound?.id) {
+            if (task.status === 'queued') store.putTask(projectId, { ...task, status: 'cancelled' });
+            continue;
+          }
           if (resuming && mode !== 'repair' && !languageChanged && task.status === 'skipped') {
             const connectionRole = task.role === 'proofreading' ? 'translation' : task.role;
             const selected = settings.roles[connectionRole]?.useShared ? settings.connection : settings.roles[connectionRole]?.connection;
@@ -3244,6 +3274,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           store.putTask(projectId, { ...task, status: ['glossary', 'glossary-repair'].includes(task.kind) ? 'cancelled' : 'paused', windowAttempts: 0, transportWindowAttempts: 0 });
         }
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
+          ...(newImageRound ? { imageRound, imageOffset: 0, imagesPrepared: false } : {}),
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
           nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages, connections: Object.fromEntries(roles.map((role) => [role, clone(settings.roles[role === 'proofreading' ? 'translation' : role].useShared ? settings.connection : settings.roles[role === 'proofreading' ? 'translation' : role].connection)])) } });
