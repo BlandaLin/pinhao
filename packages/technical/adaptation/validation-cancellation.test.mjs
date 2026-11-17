@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createAdapterLab } from './adapter-lab.mjs';
 import { createDshToolBridge } from '../dsh-tool-bridge.mjs';
+import { createEvidenceStore } from './evidence.mjs';
 
 const manifest = { schemaVersion: 1, id: 'validation-cancellation', version: '1.0.0', engine: 'Fixture',
   license: 'GPL-3.0-or-later', scope: { files: ['story.json'] } };
@@ -91,9 +92,39 @@ test('a cancelled real validation reconciles its terminal receipt without rerunn
   try {
     const recovered = await bridge.reconcile(operation.operationId);
     assert.equal(recovered.status, 'reconciled');
-    assert.equal(recovered.output.error.code, 'CANCELLED');
+    const evidence = createEvidenceStore(workspaceDir), { records } = await evidence.readReceipts({ limit: 100 });
+    const terminal = records.find(row => row.operationId === operation.operationId && row.phase !== 'started');
+    assert.equal(terminal.phase, 'completed');
+    assert.equal(terminal.tool, 'validate_adapter');
+    const output = (await evidence.load(terminal.outputEvidenceId)).value;
+    const validation = JSON.parse(await readFile(path.join(workspaceDir, 'technical-lab', 'validations', `${output.validationId}.json`), 'utf8'));
+    assert.equal(validation.candidateId, candidate.candidateId);
+    assert.equal(validation.validationId, saved.validationId);
+    assert.equal(validation.passed, false);
+    assert.equal(validation.checks.display, 'cancelled');
+    assert.equal(validation.error.code, 'ADAPTER_CANCELLED');
+    assert.equal(validation.error.category, 'cancelled');
+    assert.equal(validation.reviewFailure.kind, 'cancelled');
+    assert.equal(validation.reviewFailure.cause.name, 'AbortError');
+    assert.equal(validation.reviewFailure.cause.code, 20);
+    assert.ok(validation.finishedAt);
+    assert.deepEqual(output.error, validation.error);
+    assert.deepEqual(recovered.output.error, validation.error);
+    assert.deepEqual(recovered.output.reviewFailure, validation.reviewFailure);
+    assert.equal(recovered.output.validationId, validation.validationId);
+    assert.equal(recovered.output.receiptId, terminal.receiptId);
+    assert.equal(recovered.output.evidenceId, terminal.outputEvidenceId);
+    const replay = await bridge.execute(operation);
+    assert.deepEqual(replay.error, validation.error);
+    assert.equal(replay.receiptId, terminal.receiptId);
     assert.equal(reviews, 1, 'reconciliation reads existing terminal evidence rather than buying or replaying review');
     assert.equal(bridge.session.partialExtractions().length, 0);
     assert.equal(saved.acceptedReceiptRefs?.length ?? 0, 0);
+    assert.equal(bridge.session.result(), undefined);
+    assert.equal(bridge.session.done(), false);
+    await assert.rejects(lab.submitRecipe({ candidateId: candidate.candidateId, validationId: validation.validationId,
+      projectId: 'neutral', workDir: workspaceDir }), /配方晋升/);
+    assert.equal((await lab.listRecipes({})).length, 0);
+    assert.equal(await readFile(path.join(gameDir, 'story.json'), 'utf8'), '{"text":"A complete neutral caption."}');
   } finally { await bridge.close(); }
 });
