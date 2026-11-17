@@ -17,7 +17,7 @@ SLG、ADV 是游戏类型。软件按游戏实际使用的引擎选择编解码�
 | 其他专用 SLG 引擎 | 取得样例后评估原生编解码与运行器 | 数据模型、事件与专有容器 |
 
 这次将投入集中在 Unity 原生资源、已有 ADV 路线与 Ren'Py 辅助；新专用引擎根据样例和工作量继续安排。
-引擎输入、输出及实际验证范围见[实现进度](IMPLEMENTATION.md)和[原生路线](NATIVE_ENGINES.md)。
+引擎输入、输出及格式边界见[原生引擎](NATIVE_ENGINES.md)；运行效果须在该项目的目标设备上核对。
 
 参考：[Ren'Py 官方介绍](https://www.renpy.org/)、[Tyrano 官方示例](https://tyrano.jp/example)、
 [Naninovel 本地化](https://pre.naninovel.com/guide/localization)、

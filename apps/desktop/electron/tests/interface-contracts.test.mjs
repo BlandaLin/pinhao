@@ -1,12 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { commandErrorRecord, restoreCommandError } from '../../../../packages/contracts/command-errors.js';
+import { serviceMethods } from '../host.mjs';
 import { primaryProjectAction, requestProjectWork, technicalNeeds } from '../../src/technical-action.ts';
 
 const project = adaptation => ({ id: 'interface-project', status: 'paused', adaptationPending: true, adaptation });
@@ -20,9 +20,6 @@ test('the UI extraction action invokes retryAdaptation rather than ordinary prod
   assert.deepEqual(calls, [['retryAdaptation', { projectId: pending.id }]]);
   await requestProjectWork(api, { ...pending, adaptationPending: false });
   assert.equal(calls[1][0], 'startProject');
-  const source = await readFile(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(source, /requestProjectWork\(api, project\)/);
-  assert.match(source, /api\.continueAvailableText\(\{ projectId: project\.id \}\)/);
 });
 
 test('a host format blocker is not a prompt to switch models or to rerun paid investigation', () => {
@@ -55,16 +52,36 @@ test('controlled error envelopes preserve recovery facts without arbitrary error
   assert.doesNotMatch(commandErrorRecord(new Error('api_key=neutral-private-value')).message, /neutral-private-value/);
 });
 
-test('the actual preload API reconstructs structured command failures', async () => {
+async function preloadApi(invoke) {
   const exposed = new Map();
-  const error = { message: 'Too many requests', code: 'RATE_LIMITED', category: 'rate_limit', statusCode: 429, retryAfterMs: 5000 };
   const output = await build({ entryPoints: [fileURLToPath(new URL('../preload.mjs', import.meta.url))], bundle: true, write: false,
     format: 'cjs', platform: 'node', external: ['electron'] });
   const electron = { contextBridge: { exposeInMainWorld: (name, value) => exposed.set(name, value) },
-    ipcRenderer: { invoke: async () => ({ ok: false, error: commandErrorRecord(error) }), on() {}, removeListener() {} }, webUtils: { getPathForFile: () => 'neutral.exe' } };
+    ipcRenderer: { invoke, on() {}, removeListener() {} }, webUtils: { getPathForFile: () => 'neutral.exe' } };
   const loaded = { exports: {} };
   new Function('require', 'module', 'exports', output.outputFiles[0].text)(name => { assert.equal(name, 'electron'); return electron; }, loaded, loaded.exports);
-  await assert.rejects(exposed.get('pinhao').retryAdaptation({ projectId: 'interface-project' }), e =>
+  return exposed.get('pinhao');
+}
+
+test('project permission changes and completion reports reach their desktop service commands', async () => {
+  const calls = [];
+  const api = await preloadApi(async (...args) => { calls.push(args); return { ok: true, result: 'received' }; });
+  for (const [method, input] of [
+    ['setWorkspaceExecution', { projectId: 'interface-project', granted: true }],
+    ['setWorkspaceExecution', { projectId: 'interface-project', granted: false }],
+    ['completionReport', { projectId: 'interface-project' }],
+  ]) {
+    assert.ok(serviceMethods.has(method));
+    assert.equal(await api[method](input), 'received');
+    assert.deepEqual(calls.at(-1), ['pinhao:command', method, input]);
+  }
+  assert.equal(calls.length, 3);
+});
+
+test('the actual preload API reconstructs structured command failures', async () => {
+  const error = { message: 'Too many requests', code: 'RATE_LIMITED', category: 'rate_limit', statusCode: 429, retryAfterMs: 5000 };
+  const api = await preloadApi(async () => ({ ok: false, error: commandErrorRecord(error) }));
+  await assert.rejects(api.retryAdaptation({ projectId: 'interface-project' }), e =>
     e.code === 'RATE_LIMITED' && e.statusCode === 429 && e.category === 'rate_limit' && e.retryAfterMs === 5000);
 });
 
@@ -95,6 +112,8 @@ test('actual overview components show candidate and non-first-job blocker identi
   const html = renderToStaticMarkup(createElement(view.TechnicalBlockers, { project: p }));
   assert.match(html, /archive\.pck/); assert.match(html, /candidate-two/); assert.match(html, /validation-two/); assert.match(html, /requirement-two/);
   const outcomes = renderToStaticMarkup(createElement(view.AdaptationOutcome, { adaptation: { status: 'needs-review', addedUnits: 0, remainingCandidates: 4000 }, coverage: { truncated: true } }));
-  assert.match(outcomes, /待甄别候选 4,000 项/); assert.match(outcomes, /扫描尚未完整/); assert.match(outcomes, /不代表已加入文字工作台/);
+  assert.match(outcomes, /待甄别候选 4,000 项/); assert.match(outcomes, /扫描尚未完整/);
+  assert.match(outcomes, /本次新增文字 0 条/);
+  assert.match(outcomes, /候选.*检查后加入工作台/);
   assert.doesNotMatch(outcomes, /待确认文字.*条/);
 });

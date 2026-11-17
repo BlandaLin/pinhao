@@ -58,4 +58,4 @@ LCF/WOLF 的无改动往返还会核对完整文件字节，保留未知字段�
 - [Godot](https://github.com/godotengine/godot)：场景、自动加载与脚本属性接口。
 - [TyranoScript](https://github.com/ShikemokuMK/tyranoscript)：标准变量与系统持久数据接口。
 
-自动测试使用中性样例。原生运行验收及官方示例测试的实际范围记录在[实现与验证记录](IMPLEMENTATION.md)。
+自动测试使用中性样例。对具体游戏，分别检查字段意义、修改范围、保存或恢复以及实际游玩结果，不从引擎名称推断可用功能。

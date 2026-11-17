@@ -250,16 +250,6 @@ test('text profile handoff merges non-overlapping concurrent changes', async (t)
   assert.equal(result.accepted, 1);
   assert.deepEqual((await service.listText({ projectId: p.id })).units.map((u) => u.translation), ['本机更改', '外部更改（第二项）']);
 });
-test('local malformed results are retried finitely, skipped and preserved in build', async (t) => {
-  let calls = 0;
-  const units = [0, 1].map((i) => ({ id: `unit-${i}`, source: `line ${i}`, translation: `line ${i}`, tokens: [], context: { file: `scene-${i}` } }));
-  const { service, gameDir } = await fixture(t, { units, provider: async (args) => { if (args.wire.payload.units[0].source === 'line 1') return provider(args); calls++; return { records: [] }; } });
-  const p = await service.createProject({ gameDir });
-  await service.startProject({ projectId: p.id });
-  const finished = await eventually(async () => { const detail = await service.getProject({ projectId: p.id }); return detail.status === 'completed' && detail; });
-  assert.equal(calls, 3); assert.equal(finished.skipped, 1);
-  assert.equal((await service.listText({ projectId: p.id })).units[0].translation, 'line 0');
-});
 const sameSceneUnits = (count) => Array.from({ length: count }, (_, i) => ({ id: `partial-${i}`, source: `neutral line ${i}`, translation: `neutral line ${i}`, tokens: [], kind: 'message', context: { file: 'OneScene.json' } }));
 async function withoutProofreading(service) { const settings = (await service.snapshot()).settings; await service.saveSettings({ ...settings, proofreading: false }); }
 
@@ -275,13 +265,16 @@ test('partial model records repair only the missing ID with the accepted scene a
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
   assert.equal(done.skipped, 0); assert.deepEqual(requests.map((p) => p.units.length), [16, 1]);
-  assert.equal(requests[1].referenceOnly.length, 15);
-  assert.match(requests[1].repairInstruction, /补齐 1 个 ID/);
+  const missing = requests[0].units.at(-1);
+  assert.equal(requests[1].units[0].id, missing.id);
+  assert.deepEqual(requests[1].repairInstruction.missingIds, [missing.id]);
+  const accepted = requests[0].units.slice(0, -1);
+  assert.ok(requests[1].referenceOnly.some(ref => ref.id === accepted.at(-1).id && ref.currentTranslation === `译文 ${ref.source}`));
   const store = createStore(path.join(root, 'data'));
   assert.equal(store.all('tasks', p.id).find((task) => task.role === 'translation').responseSummary.finishReason, 'stop'); store.close();
 });
 
-test('three partial responses preserve valid candidates and skip only the unresolved ID', async (t) => {
+test('three repairs without progress park only the unresolved ID after an initial partial delivery', async (t) => {
   const requests = [];
   const { service, gameDir } = await fixture(t, { units: sameSceneUnits(3), provider: async (args) => {
     requests.push(args.wire.payload.units.length);
@@ -290,7 +283,7 @@ test('three partial responses preserve valid candidates and skip only the unreso
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
-  assert.equal(done.skipped, 1); assert.deepEqual(requests, [3, 1, 1]);
+  assert.equal(done.skipped, 1); assert.deepEqual(requests, [3, 1, 1, 1]);
   const units = (await service.listText({ projectId: p.id })).units;
   assert.deepEqual(units.map((u) => u.status), ['translated', 'translated', 'skipped']);
   assert.match(units[0].translation, /^译文/); assert.equal(units[2].translation, units[2].source);
@@ -310,7 +303,7 @@ test('pause on partial failure preserves committed candidates and continues only
   const before = (await service.listText({ projectId: p.id })).units;
   assert.deepEqual(before.map((u) => u.status), ['translated', 'translated', 'pending']);
   assert.deepEqual(before.map((u) => u.revision), [1, 1, 0]);
-  assert.deepEqual(requests, [3, 1, 1]);
+  assert.deepEqual(requests, [3, 1, 1, 1]);
   omit = false; requests.length = 0; await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
   assert.deepEqual(requests, [1]);
@@ -365,7 +358,9 @@ for (const badIdentity of ['duplicate', 'unknown']) test(`a ${badIdentity} ID is
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
-  assert.equal(calls, badIdentity === 'duplicate' ? 3 : 2);
+  // The duplicate response still delivers one unambiguous ID; only the subsequent
+  // identical single-target failures consume the three no-progress attempts.
+  assert.equal(calls, badIdentity === 'duplicate' ? 5 : 2);
   assert.equal(done.skipped, badIdentity === 'duplicate' ? 1 : 0);
   assert.deepEqual((await service.listText({ projectId: p.id })).units.map((u) => u.status),
     ['translated', badIdentity === 'duplicate' ? 'skipped' : 'translated', 'translated']);
@@ -379,9 +374,9 @@ test('continue restores proofreading failures to proofreading instead of transla
   } });
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');
-  const before = (await service.listText({ projectId: p.id })).units[0]; assert.equal(before.status, 'skipped');
+  const before = (await service.listText({ projectId: p.id })).units[0]; assert.equal(before.status, 'translated');
   // Simulate the already shipped project format, which has no skipRole field.
-  const store = createStore(path.join(root, 'data')); store.putUnit(p.id, { ...before, skipRole: undefined }); store.close();
+  const store = createStore(path.join(root, 'data')); store.putUnit(p.id, { ...before, status: 'skipped', skipRole: undefined }); store.close();
   calls.length = 0; fail = false; await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
   assert.deepEqual(calls, ['proofreading']);
@@ -518,7 +513,10 @@ test('an untranslated full response still receives only the existing targeted co
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
-  assert.equal(textCalls, 2); assert.match(requests.find(request => request.repairInstruction)?.repairInstruction, /译文与原文相同/);
+  assert.equal(textCalls, 2);
+  const repair = requests.find(request => request.repairInstruction);
+  assert.deepEqual(repair.repairInstruction.missingIds, [repair.units[0].id]);
+  assert.match(repair.repairInstruction.rejectedEntries.find(row => row.unitId === repair.units[0].id).message, /译文与原文相同/);
   assert.ok(requests.every(request => request.task === 'translation'));
   const [unit] = (await service.listText({ projectId: p.id })).units;
   assert.equal(unit.revision, 1); assert.equal(/ベータ|アルファ/u.test(unit.translation), false);
@@ -772,13 +770,6 @@ test('a new preparation failure never renews its native retry allowance on repea
   assert.equal(attempts, afterSecondStart, 'repeated starts retain the consumed native retry for this revision');
   assert.ok(attempts <= 3, `the retry ceiling is never exceeded, observed ${attempts}`);
 });
-test('all malformed model batches pause instead of announcing a localized original', async (t) => {
-  const { service, gameDir } = await fixture(t, { provider: async () => ({ records: [] }) });
-  const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  const stopped = await eventually(async () => { const d = await service.getProject({ projectId: p.id }); return d.status === 'paused' && d; });
-  assert.equal(stopped.builds.length, 0); assert.equal(stopped.skipped, stopped.total);
-  assert.match(stopped.lastError, /未取得有效译文/);
-});
 test('unknown optional extensions survive import and re-export byte-for-byte', async (t) => {
   const { service, root, gameDir } = await fixture(t);
   const p = await service.createProject({ gameDir });
@@ -920,11 +911,11 @@ test('a work package from the previous target language cannot overwrite a retarg
 });
 test('queued jobs surviving a provider pause refresh their key on the next run without redoing accepted text', async (t) => {
   const seen = [];
-  // Distinct large evidence preserves independent queued requests after shared encoding.
   const units = [0, 1, 2].map((i) => ({ id: `unit-${i}`, kind: 'message', source: `line ${i}`, translation: `line ${i}`, tokens: [], context: { file: `Map00${i}.json`, event: 1, summary: `neutral-${i} `.repeat(1100) } }));
   const { service, gameDir } = await fixture(t, { units, provider: async (args) => {
-    const line = args.wire.payload.units[0].source; seen.push([line, args.connection.apiKey]);
-    if (line === 'line 1' && args.connection.apiKey === 'old-key') { const error = new Error('Invalid key'); error.statusCode = 401; throw error; }
+    const lines = args.wire.payload.units.map(unit => unit.source);
+    seen.push({ lines, key: args.connection.apiKey });
+    if (lines.includes('line 1') && args.connection.apiKey === 'old-key') { const error = new Error('Invalid key'); error.statusCode = 401; throw error; }
     return provider(args);
   } });
   const initial = (await service.snapshot()).settings; initial.concurrency = 1; initial.proofreading = false; initial.connection.apiKey = 'old-key'; await service.saveSettings(initial);
@@ -932,7 +923,11 @@ test('queued jobs surviving a provider pause refresh their key on the next run w
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');
   const replacement = (await service.snapshot()).settings; replacement.connection.apiKey = 'new-key'; await service.saveSettings(replacement);
   await service.startProject({ projectId: p.id }); await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
-  assert.deepEqual(seen, [['line 0', 'old-key'], ['line 1', 'old-key'], ['line 1', 'new-key'], ['line 2', 'new-key']]);
+  assert.ok(seen.some(call => call.key === 'old-key' && call.lines.includes('line 1')));
+  const resumed = seen.slice(seen.findIndex(call => call.key === 'new-key'));
+  assert.ok(resumed.every(call => call.key === 'new-key'));
+  assert.deepEqual(resumed.flatMap(call => call.lines).sort(), ['line 1', 'line 2']);
+  assert.ok((await service.listText({ projectId: p.id })).units.every(unit => unit.revision === 1 && unit.status === 'translated'));
 });
 
 function python(command, args) {

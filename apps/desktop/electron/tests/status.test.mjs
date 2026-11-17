@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { serviceMethods } from '../host.mjs';
 
 const report = { summary: { total: 1, translated: 1, untranslated: 0, skipped: 0, completeness: 100, verdict: 'complete' },
   blockers: [], sections: [], glossaryUsage: { entries: 1, missing: [{ source: 'Innkeeper', translation: '旅店老板', category: 'person' }] },
@@ -29,7 +27,16 @@ test('translation coverage remains 100 percent without claiming the review round
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress }));
   assert.match(html, /已有译文/); assert.match(html, /100\.0%/); assert.match(html, /正在校对场景/);
   assert.match(html, /队列 25/); assert.doesNotMatch(html, /全部完成|本轮制作完成/);
-  assert.match(html, /只统计已提取文字/);
+  assert.match(html, /统计范围：已提取文字/);
+});
+
+test('a local translation failure remains retryable without claiming the original replaced its current text', () => {
+  const progress = view.readProgress({ progress: { total: 20, counted: 19, done: 5, remaining: 14,
+    percent: 26.3, confidence: 'none', phases: { skipped: 1 }, blockers: [], paused: false, finished: false,
+    phaseLabel: '正在翻译' } });
+  const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress }));
+  assert.match(html, /1 条待重试，保留当前文字/);
+  assert.doesNotMatch(html, /成品中保留原文|全部完成|本轮制作完成/);
 });
 
 test('technical acceptance, integration and lanes are visible without pretending the whole game is finished', () => {
@@ -38,7 +45,7 @@ test('technical acceptance, integration and lanes are visible without pretending
     lanes: { adaptation: { status: 'running' }, text: { status: 'queued' } } } }));
   assert.match(html, /已保存技术成果 3 批/); assert.match(html, /已接入工作台 1 批/); assert.match(html, /等待接入 2 批/);
   assert.match(html, /资源检查：进行中/); assert.match(html, /文字制作：排队中/);
-  assert.match(html, /不是新增文字数/); assert.match(html, /尚未接入的成果不会提前用于翻译/);
+  assert.match(html, /已接入文字可继续制作/); assert.match(html, /剩余文件检查中/);
   assert.doesNotMatch(html, /全部完成|游戏已完成/);
   const absent = renderToStaticMarkup(createElement(view.TechnicalPublicationStatus, { project: { status: 'ready', publication: { generation: 0 } } }));
   assert.doesNotMatch(absent, /0 批/);
@@ -68,7 +75,7 @@ test('review progress counts saved stage text rather than initial translations o
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress }));
   assert.match(html, /场景校对/); assert.match(html, /已审阅 6 \/ 20 条/);
   assert.match(html, /30\.0%/); assert.match(html, /aria-valuenow="30"/);
-  assert.match(html, /初翻已完成/); assert.match(html, /本阶段跳过 2 条/);
+  assert.match(html, /本阶段跳过 2 条/);
   assert.match(html, /队列 15/);
   assert.doesNotMatch(html, /100\.0%|3 \/ 20|本轮制作完成|初翻预计/);
 });
@@ -87,7 +94,7 @@ test('the workbench can open saved scene results without changing the review sta
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress, onViewSceneReview() {} }));
   assert.match(html, /查看场景审阅结果/);
   assert.match(html, /场景校对中/);
-  assert.match(html, /收尾检查完成后统一更新当前译文/);
+  assert.match(html, /收尾后更新译文/);
   assert.doesNotMatch(html, /修改建议|接受建议|拒绝建议/);
   const completed = renderToStaticMarkup(createElement(view.ProgressPanel, {
     progress: view.readProgress(reviewProject('committed', undefined)), onViewSceneReview() {},
@@ -138,51 +145,42 @@ test('name checks describe locally collected translation results, not an entry r
   })), '');
 });
 
-test('completed name checks stay a result count alongside the existing text actions', async () => {
+test('completed name checks show no outstanding disagreements', () => {
   const html = renderToStaticMarkup(createElement(view.NameCheckSummary, {
     project: { translated: 0, proofread: 12, glossaryProgress: { total: 4, completed: 4, conflicts: 0 } },
   }));
   assert.match(html, /译名检查：4 项，0 项待校对/);
-  const app = await readFile(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /<h2>分阶段制作<\/h2>[^]*?<NameCheckSummary project=\{project\} \/>[^]*?翻译待处理文字/);
-  assert.doesNotMatch(app, /人名与术语整理：|glossaryProgress!\.completed|整理共享专名与术语/);
 });
 
-test('resource coverage hides obsolete pending counts after verified text is accepted', async () => {
+test('resource coverage hides obsolete pending counts after verified text is accepted', () => {
   const coverage = { unitCount: 2100, summary: { extracted: 607, 'display-text-candidate': 44, nativeReviewObjects: 1115 } };
   const stale = renderToStaticMarkup(createElement(view.ResourceCoverageSummary, {
     coverage: { ...coverage, stale: true, addedUnitsSinceScan: 84 },
   }));
-  assert.match(stale, /已接入 84 条文字；剩余文件待重新核对/);
-  assert.match(stale, /可继续翻译和生成汉化版/);
+  assert.match(stale, /已接入 84 条文字/);
+  assert.match(stale, /剩余文件待复查/);
   assert.doesNotMatch(stale, /607|44|1115|1,115|待检查原生组件/);
   const fresh = renderToStaticMarkup(createElement(view.ResourceCoverageSummary, { coverage }));
   assert.match(fresh, /待检查文字的文件 44 个/);
   assert.match(fresh, /待检查原生组件 1,115 个/);
-  assert.doesNotMatch(fresh, /待重新核对/);
+  assert.doesNotMatch(fresh, /剩余文件待复查/);
   const noNewText = renderToStaticMarkup(createElement(view.ResourceCoverageSummary, { coverage: { ...coverage, stale: true, addedUnitsSinceScan: 0 } }));
   assert.match(noNewText, /已保存新的适配成果/);
   assert.doesNotMatch(noNewText, /已接入 0 条/);
   assert.equal(renderToStaticMarkup(createElement(view.ResourceCoverageSummary, {})), '');
-  const app = await readFile(new URL('../../src/App.tsx', import.meta.url), 'utf8');
-  assert.match(app, /<ResourceCoverageSummary coverage=\{project.coverage\} \/>/);
-  assert.match(app, /<CompletionCard[^\n]*needsAdaptation=\{project.coverage\?\.needsAdaptation \|\| project.coverage\?\.stale\}/);
 });
 
 test('completion data retains missing term objects and asks for runtime checks rather than promising publication', () => {
   const normalized = view.completionFrom({ completion: report });
   assert.equal(normalized.glossaryUsage.missing[0].translation, '旅店老板');
   const html = renderToStaticMarkup(createElement(view.CompletionCard, { projectId: 'project', completion: normalized, needsAdaptation: true }));
-  assert.match(html, /旅店老板/); assert.match(html, /部分游戏资源仍需检查/); assert.match(html, /核对对话、字体、分支与存档/);
+  assert.match(html, /旅店老板/); assert.match(html, /仍有游戏资源待检查/); assert.match(html, /检查对白、字体、分支和存档/);
   assert.match(html, /已提取文字翻译覆盖 100\.0%/);
-  assert.match(html, /不代表全游戏文字已找齐/);
+  assert.match(html, /统计范围：已提取文字/);
   assert.doesNotMatch(html, /成品完整度 100/);
   assert.doesNotMatch(html, /可以发布|可发布/);
 });
 
-test('completionReport is available through both desktop IPC allowlists and the typed caller', async () => {
-  assert.equal(serviceMethods.has('completionReport'), true);
-  const preload = await readFile(new URL('../preload.mjs', import.meta.url), 'utf8');
-  assert.match(preload.match(/const methods = \[([\s\S]*?)\];/)[1], /'completionReport'/);
+test('the completion report caller returns the project checklist', async () => {
   assert.equal((await view.requestCompletionReport({ projectId: 'project' })).text, '中性检查清单');
 });

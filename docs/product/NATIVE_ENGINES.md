@@ -7,6 +7,10 @@
 
 | 引擎 | 资源输入与输出 |
 | --- | --- |
+| RPG Maker MV / MZ | JSON 数据及已绑定的脚本显示文字；保留逻辑标识，写入独立游戏目录 |
+| RPG Maker XP / VX / VX Ace | Ruby Marshal 数据、RGSS 脚本与归档；保留脚本容器与未修改的逻辑资源 |
+| RPG Maker 2000 / 2003 | LCF 原生数据；中文成品带 EasyRPG、字体及启动入口；特殊运行器插件另验 |
+| WOLF RPG Editor | 支持的归档、WolfTL 文字回写、重导出核对与原生字体配置 |
 | TyranoScript | KS 场景、显示名、按钮；标准 Electron ASAR 解包后生成独立应用目录 |
 | KiriKiri / KAG | 标准 XP3 的 raw/zlib 分段、补丁包、EXE 内嵌归档；保留运行器并重建原容器；修改的 KS 使用带 BOM 的 Unicode |
 | Ren'Py | RPY、RPYC、RPA2/3；静态恢复编译脚本，合并引擎规定的补丁优先序，输出可由原运行器加载的源脚本；保留图片和音频 |

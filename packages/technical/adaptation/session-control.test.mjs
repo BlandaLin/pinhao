@@ -35,6 +35,31 @@ async function fixture(t) {
   return { root, gameDir, workspaceDir, state, snapshots, evidence, args, session, call, read, present };
 }
 
+for (const tool of ['read_resource', 'write_adapter']) {
+  test(`restore of an interrupted ${tool} distinguishes reads from writes needing reconciliation`, async t => {
+    const f = await fixture(t);
+    const isReadOnly = name => ['read_resource', 'inspect_context'].includes(name);
+    const control = createSessionControl({ ...f.args, isReadOnly });
+    const operation = await control.begin(tool, { file: 'data/story.json' }, { toolCallId: 'interrupted' });
+    const sibling = await control.begin('inspect_context', {}, { toolCallId: 'finished' });
+    await control.finish(sibling, {}, {}, (await f.evidence.save({})).evidenceId);
+    const state = structuredClone(f.state);
+    assert.equal(state.pendingOperations[operation.operationId].status, 'running');
+    const restored = createSessionControl({ ...f.args, state, isReadOnly });
+    await restored.restore();
+    if (tool === 'read_resource') {
+      assert.deepEqual(Object.keys(state.pendingOperations), []);
+      assert.equal(restored.decision().action, 'continue');
+      const { records } = await f.evidence.readReceipts({ afterSeq: 0, limit: 100 });
+      assert.ok(records.some(row => row.operationId === operation.operationId && row.tool === tool && row.phase === 'cancelled'));
+    } else {
+      assert.equal(state.pendingOperations[operation.operationId].status, 'pending-reconciliation');
+      assert.equal(restored.decision().action, 'pause');
+      assert.equal(restored.decision().reasonCode, 'PENDING_RECONCILIATION');
+    }
+  });
+}
+
 test('completed receipts restore beyond a started snapshot without minting duplicate material', async t => {
   const f = await fixture(t), input = { file: 'data/story.json' };
   const operation = await f.session.begin('read_resource', input, { toolCallId: 'durable-read' });

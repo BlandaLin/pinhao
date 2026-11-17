@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 // Exercise the real component handlers with deterministic hooks, without a game or DOM.
-async function fixture({ baseline = false, saveMode = false, installationStatus, capabilitySupported = false, engine } = {}) {
+async function fixture({ saveMode = false, installationStatus, capabilitySupported = false, engine } = {}) {
   const values = [], refs = [], effects = [];
   let cursor = 0, refCursor = 0;
   const calls = [], errors = [];
@@ -23,8 +23,7 @@ async function fixture({ baseline = false, saveMode = false, installationStatus,
     useEffect(effect, deps) { effects.push({ effect, deps }); },
   };
   const file = new URL('../../src/Assist.tsx', import.meta.url);
-  const baselineFile = process.env.PINHAO_ASSIST_BEFORE;
-  const source = await readFile(baseline && baselineFile ? baselineFile : file, 'utf8');
+  const source = await readFile(file, 'utf8');
   const output = await build({ stdin: { contents: source, loader: 'tsx', resolveDir: fileURLToPath(new URL('.', file)) },
     bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic',
     external: ['react', 'react/jsx-runtime', 'react-dom', 'lucide-react'] });
@@ -49,7 +48,7 @@ const find = (tree, predicate) => nodes(tree).find(predicate);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test('gold draft submits the session from first edit, not a later snapshot', async () => {
-  const f = await fixture({ baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE) });
+  const f = await fixture();
   let tree = f.render();
   find(tree, node => node.props?.['aria-label'] === '新的游戏金钱').props.onChange({ target: { value: '99' } });
   f.values[0] = { ...f.values[0], gameSessionId: 'B' };
@@ -60,7 +59,7 @@ test('gold draft submits the session from first edit, not a later snapshot', asy
 });
 
 test('a disabled build retains the known live enable control', async () => {
-  const f = await fixture({ baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE), installationStatus: 'disabled', capabilitySupported: true, engine: { id: 'mv', assist: true, assistModes: ['live'] } });
+  const f = await fixture({ installationStatus: 'disabled', capabilitySupported: true, engine: { id: 'mv', assist: true, assistModes: ['live'] } });
   f.values[0] = { connected: false };
   const button = find(f.render(), node => node.props?.children === '开启实时辅助');
   assert.ok(button);
@@ -70,7 +69,7 @@ test('a disabled build retains the known live enable control', async () => {
 });
 
 test('a failed installation can retry and an actual connection bypasses the stale build result', async () => {
-  const f = await fixture({ baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE), installationStatus: 'install_failed', capabilitySupported: true, engine: { id: 'mv', assist: true, assistModes: ['live'] } });
+  const f = await fixture({ installationStatus: 'install_failed', capabilitySupported: true, engine: { id: 'mv', assist: true, assistModes: ['live'] } });
   f.values[0] = { connected: false };
   const retry = find(f.render(), node => node.props?.children === '重新安装并连接');
   assert.ok(retry); retry.props.onClick(); await tick();
@@ -83,7 +82,7 @@ test('a failed installation can retry and an actual connection bypasses the stal
 });
 
 test('recovery preserves save-only modes and does not upgrade explicit unsupported games', async () => {
-  const wolf = await fixture({ baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE), installationStatus: 'disabled', capabilitySupported: true, engine: { id: 'wolf', assist: true, assistModes: ['save'] } });
+  const wolf = await fixture({ installationStatus: 'disabled', capabilitySupported: true, engine: { id: 'wolf', assist: true, assistModes: ['save'] } });
   wolf.values[0] = { connected: false };
   const tree = wolf.render();
   assert.ok(find(tree, node => node.props?.children === '恢复存档备份'));
@@ -98,7 +97,7 @@ test('recovery preserves save-only modes and does not upgrade explicit unsupport
 });
 
 test('ordinary item modal freezes its read session', async () => {
-  const f = await fixture({ baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE) });
+  const f = await fixture();
   let tree = f.render();
   find(tree, node => node.props?.['aria-label']?.startsWith('修改物品')).props.onClick();
   f.values[0] = { ...f.values[0], gameSessionId: 'B' };
@@ -108,7 +107,7 @@ test('ordinary item modal freezes its read session', async () => {
 });
 
 test('backup center remains reachable without a selected or readable save', async () => {
-  const f = await fixture({ saveMode: true, baseline: Boolean(process.env.PINHAO_ASSIST_BEFORE) });
+  const f = await fixture({ saveMode: true });
   let tree = f.render();
   const list = find(tree, node => node.props?.children === '恢复存档备份');
   assert.ok(list);

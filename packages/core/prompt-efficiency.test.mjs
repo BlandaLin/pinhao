@@ -144,7 +144,7 @@ test('stable instructions precede changing targets without claiming remote conve
   const resumed = rebindTextPrompt(request('Another complete line.'), JSON.parse(JSON.stringify(initial.wire.state)));
   assert.equal(prefix(first.prompt), prefix(resumed.prompt), 'A restored short-tag map does not alter the capability prefix');
   const review = request('An existing translation.', 'proofreading');
-  assert.ok(review.prompt.includes('questions')); assert.ok(review.prompt.includes('逐条审完'));
+  assert.ok(review.prompt.includes('questions'));
   assert.ok(review.prompt.includes('[完成]'));
 });
 

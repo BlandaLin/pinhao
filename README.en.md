@@ -21,7 +21,7 @@
 
 ![Pinhao 0.5.8 English interface: project overview for The Lighthouse Letter](.github/media/overview-en.jpg)
 
-<p align="center"><sub>Screenshots show the 0.5.8 interface with an original sample project and prefilled translations. Changes in this release are listed below.</sub></p>
+<p align="center"><sub>Original sample project with prefilled translations, shown in the 0.5.8 interface.</sub></p>
 
 ## From One Game to a Workbench
 
@@ -32,25 +32,6 @@ While localizing games, I ran into text that existing tools could not extract. T
 - **Keep and exchange your work.** Translations and progress stay on your computer. Edit them in the workbench, or export a text package for another AI tool or a human translator and import the results.
 
 **Import → Extract → Translate and proofread → Build → Check in the game**
-
-## What's New in 0.6.1
-
-- **Fix progressively shrinking text batches.** Total output usage, including reasoning and fixed overhead, no longer determines future text estimates. Complete units still follow configured capacity limits; genuine truncation reduces only the affected request.
-- **Receive replies before admitting results.** Introductory text no longer interrupts reception. The app retains the body, finish reason, and received usage before checking markers, controls, duplicates, and competing deliveries.
-- **Keep valid work and resume missing targets.** Interrupted replies retain explicitly closed, validated blocks. Before another request, the app checks an exactly matching unfinished saved reply so durable work can be recovered. Proofreading still needs explicit completion; an unfinished trailing block is not a delivery.
-- **Correct auxiliary parsing and progress.** Legal term and remark arrays no longer collide with text markers. Progress counts formally accepted text. Three consecutive format attempts without progress pause unsent work while sent requests drain and save; you can explicitly continue.
-
-[Full changes, verification scope, and known issues](docs/release-notes/v0.6.1.md#english)
-
-## 0.6.0 Release History
-
-- **Short markers and plain-text replies.** Models no longer copy long IDs or wrap translation text in JSON. Proofreading returns corrections and a completion marker; the app keeps writeback locations.
-- **Less repeated input and rework.** Requests separate language context from engineering evidence and send shared background once. Complete, validated results survive interruptions; resumed work requests the remaining text.
-- **Consistent capacity handling.** Default capacity, compression reserves, and pre-send checks use the same limits. Large tool results stay available locally and are read in sections instead of repeatedly filling requests with inventories.
-- **Stronger native extraction and writeback.** CSV/TSV cell adapters, Unity language-column selection and verified text-reader patterns, plus static display-source tracing for MV, RGSS, and Godot. Archives support paged indexes and selected-member reads.
-- **More build checks.** MV/MZ components use static plugin registration. Recognized name-based logic keeps its original identity. JoiPlay exports check missing resources, filename case, and audio-format candidates.
-
-[0.6.0 changes and known issues](docs/release-notes/v0.6.0.md#english)
 
 ## Get Started
 
@@ -83,13 +64,17 @@ The following engines have integrated extraction, writeback, and build tools. Cu
 | Godot / Unity | Supported resource packs, scenes, scripts, and structured text resources |
 | Pixel Game Maker MV / SMILE GAME BUILDER / RPG Developer Bakin | Integrated project formats, resource containers, and display-event text |
 
-See [native engine routes](docs/product/NATIVE_ENGINES.md) and [implementation records](docs/product/IMPLEMENTATION.md) for individual formats.
+For supported resources and limits, see [native engine routes](docs/product/NATIVE_ENGINES.md). Identification, extraction, writeback, and in-game verification are different results.
 
 ## Translation, Proofreading, and the Text Workbench
 
 Translation requests carry complete text units and available scene, character, and terminology references. Requests and replies use short-marked plain-text blocks; engineering locations stay on your computer. Scene proofreading follows the first translation pass; the final terminology check handles actual disagreements. There is no separate full-glossary preparation pass before translation.
 
 Search source text and translations, filter by status, jump to a page, and inspect context. **Reviewed** means the scene review has been saved. **Proofreading complete** means the final checks and submission have finished. Complete, validated results survive interrupted replies and pauses. Unfinished text is not marked reviewed; resumed work requests what remains.
+
+After three consecutive format attempts without progress, partially successful tasks retain valid work and park remaining items for explicit retry; other tasks continue by default. Entirely ineffective delivery, global blockers, or strict-pause settings still pause work while sent requests drain and save.
+
+Players, translators, and coordinators work on the same project. When taking over an existing translation, use the current translations as the baseline for edits. Work on a separate copy; do not overwrite the original game or personal saves. Play assistance that changes gameplay or saves is separate from translation.
 
 ![Pinhao 0.5.8 English Text Workbench: source text, translation, and context](.github/media/text-workbench-en.jpg)
 
@@ -159,7 +144,7 @@ First setup downloads pinned tools and fonts. Compiling the managed bridge requi
 
 </details>
 
-[Product and architecture](docs/product/README.md) · [Engine implementation](docs/product/IMPLEMENTATION.md) · [Contribution guide](docs/CONTRIBUTING.md)
+[Acceptance criteria](docs/product/ACCEPTANCE.md) · [Text delivery protocol](docs/product/TEXT_EXECUTION.md) · [Contributing](docs/CONTRIBUTING.md)
 
 ## License and Sharing
 

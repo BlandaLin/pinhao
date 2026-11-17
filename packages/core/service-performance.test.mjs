@@ -143,7 +143,7 @@ for (const mode of ['translation', 'proofreading']) test(`${mode} fills transpor
       return { ...row, context: { ...row.context, scene: index } };
     },
     seed: store => seedHistory(store, 2048),
-    provider: async ({ prompt, signal, wire }) => {
+    provider: async ({ signal, wire }) => {
       inputs.push(wire.payload.units.map(row => row.id));
       return new Promise((_resolve, reject) => {
         const abort = () => reject(signal.reason);
@@ -164,10 +164,11 @@ for (const mode of ['translation', 'proofreading']) test(`${mode} fills transpor
   let originalIds;
   try {
     const tasks = inspect.tasks('neutral-project', { statuses: ['queued', 'running'] });
-    assert.equal(tasks.length, 16);
-    assert.equal(tasks.filter(task => task.status === 'running').length, 3);
-    assert.ok(tasks.every(task => task.role === mode && task.unitIds.length === 16),
-      'Transport batches keep density in both phases while the frozen story retains semantic scene ownership');
+    const running = tasks.filter(task => task.status === 'running');
+    assert.equal(running.length, 3);
+    assert.ok(tasks.every(task => task.role === mode));
+    assert.ok(inputs.every(ids => ids.length > 1), 'Independent scenes must share transport requests');
+    assert.deepEqual(inputs.map(ids => JSON.stringify(ids)).sort(), running.map(task => JSON.stringify(task.unitIds)).sort());
     const ids = tasks.flatMap(task => task.unitIds);
     assert.equal(new Set(ids).size, ids.length);
     if (mode === 'proofreading') assert.ok(ids.every(id => Number(id.split(':')[1]) < 320));
@@ -178,7 +179,7 @@ for (const mode of ['translation', 'proofreading']) test(`${mode} fills transpor
     await waitUntil(() => inputs.length === 6, 'Resumed batches must fill concurrency');
     const resumed = inspect.tasks('neutral-project', { statuses: ['queued', 'running'] });
     assert.deepEqual(resumed.map(task => task.id), originalIds);
-    assert.equal(inspect.tasks('neutral-project').length, 2048 + 16);
+    assert.equal(inspect.tasks('neutral-project').length, 2048 + originalIds.length);
     assert.deepEqual(inputs.slice(3).map(ids => JSON.stringify(ids)).sort(), inputs.slice(0, 3).map(ids => JSON.stringify(ids)).sort(),
       'The same independent batches resume exactly once; asynchronous artifact writes may reorder their sends');
   } finally { await f.service.cancelProject({ projectId: 'neutral-project' }); inspect.close(); }
@@ -249,18 +250,22 @@ test('cached service views reflect accepted edits, external commits, rollback an
 });
 
 test('accepted text batches refresh only changed rows and cancellation preserves committed results', async t => {
-  const trace = traceReads(t);
+  const trace = traceReads(t), accepted = new Map();
   let requests = 0, startedThird;
   const third = new Promise(resolve => { startedThird = resolve; });
-  const f = await fixture(t, { provider: async ({ prompt, signal, wire }) => {
+  const f = await fixture(t, { provider: async ({ signal, wire }) => {
     requests++;
     if (requests === 1) trace.clear();
     if (requests === 3) {
       startedThird();
       return new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
     }
-    const input = wire.payload;
-    return { records: input.units.map(row => ({ id: row.id, translation: `Translated neutral ${row.id}.`, notes: '' })) };
+    const records = wire.payload.units.map(row => ({ id: row.id, translation: `Translated neutral ${row.id}.`, notes: '' }));
+    for (const record of records) {
+      assert.ok(!accepted.has(record.id), 'An accepted row must not be requested twice');
+      accepted.set(record.id, record.translation);
+    }
+    return { records };
   } });
   const settings = defaultSettings(); settings.connection.model = 'neutral-fixture'; settings.concurrency = 1; settings.proofreading = false;
   settings.connection.contextWindow = 32768; settings.connection.maxOutputTokens = 1360;
@@ -270,20 +275,27 @@ test('accepted text batches refresh only changed rows and cancellation preserves
   assert.equal(trace.count(/SELECT body FROM units WHERE project_id=\? ORDER BY position/), 0);
   const stopped = await f.service.cancelProject({ projectId: 'neutral-project' });
   assert.equal(requests, 3);
-  assert.equal(stopped.translated, 32);
-  assert.equal(stopped.pending, 1468);
-  const rows = await f.service.listText({ projectId: 'neutral-project', limit: 40 });
-  assert.ok(rows.units.slice(0, 32).every(row => row.status === 'translated' && row.translation.startsWith('Translated neutral')));
-  assert.ok(rows.units.slice(32).every(row => row.status === 'pending' && row.translation === row.source));
+  assert.ok(accepted.size > 0 && accepted.size < stopped.total);
+  assert.equal(stopped.translated, accepted.size);
+  assert.equal(stopped.pending, stopped.total - accepted.size);
+  const inspect = createStore(f.dataDir);
+  try {
+    const rows = inspect.units('neutral-project');
+    assert.equal(rows.length, 1500);
+    assert.deepEqual(new Set(rows.filter(row => row.status === 'translated').map(row => row.id)), new Set(accepted.keys()));
+    assert.ok(rows.every(row => accepted.has(row.id) ? row.translation === accepted.get(row.id)
+      : row.status === 'pending' && row.translation === row.source));
+  } finally { inspect.close(); }
 });
 
 test('six ordinary text agents preserve name choices and disjoint commits on resume without terminology jobs', async t => {
-  let release, active = 0, peak = 0;
-  const gate = new Promise(resolve => { release = resolve; }), requests = [];
-  const f = await fixture(t, { count: 112,
+  let release, finish, active = 0, peak = 0;
+  const gate = new Promise(resolve => { release = resolve; }), resumedGate = new Promise(resolve => { finish = resolve; });
+  const requests = [];
+  const f = await fixture(t, { count: 192,
     unit: index => ({ ...unit(index), source: `Person${index}`, translation: `Person${index}`,
       sourceHash: sha256(`Person${index}`), kind: 'character_name' }),
-    provider: async ({ prompt, signal, wire }) => {
+    provider: async ({ signal, wire }) => {
       const input = wire.payload;
       assert.equal(input.task, 'translation');
       requests.push(input.units.map(row => row.id));
@@ -292,10 +304,11 @@ test('six ordinary text agents preserve name choices and disjoint commits on res
       active++; peak = Math.max(peak, active);
       try {
         if (request <= 6) await gate;
-        else await new Promise((_resolve, reject) => {
+        else if (request <= 12) await new Promise((_resolve, reject) => {
           signal.addEventListener('abort', () => reject(signal.reason), { once: true });
           if (signal.aborted) reject(signal.reason);
         });
+        else await resumedGate;
         return { records: input.units.map(row => ({ id: row.id, translation: `姓名${row.source.slice(6)}`, notes: '',
           termChoices: [{ source: row.source, translation: `姓名${row.source.slice(6)}` }] })) };
       } finally { active--; }
@@ -303,28 +316,44 @@ test('six ordinary text agents preserve name choices and disjoint commits on res
   });
   t.after(release);
   const settings = defaultSettings(); settings.connection.model = 'neutral-fixture'; settings.concurrency = 6; settings.proofreading = false;
-  settings.connection.contextWindow = 32768; settings.connection.maxOutputTokens = 1168;
+  settings.connection.contextWindow = 32768; settings.connection.maxOutputTokens = 400;
   await f.service.saveSettings(settings);
   await f.service.startProject({ projectId: 'neutral-project', mode: 'translation' });
   await waitUntil(() => requests.length === 6, 'Six normal text batches must overlap');
   assert.equal(active, 6);
-  assert.equal(new Set(requests.flat()).size, 96);
+  const committed = new Set(requests.flat());
+  assert.equal(committed.size, requests.flat().length);
   const inspect = createStore(f.dataDir);
   try {
     release();
-    await waitUntil(() => inspect.units('neutral-project').filter(row => row.status === 'translated').length === 96,
-      'Every disjoint text commit must survive');
-    await waitUntil(() => requests.length === 7, 'Last pending normal text batch must begin');
+    await waitUntil(() => requests.length === 12, 'All six agents must move on to still-pending names');
+    const interrupted = requests.slice(6);
     await f.service.cancelProject({ projectId: 'neutral-project' });
     const retained = inspect.units('neutral-project').filter(row => row.status === 'translated');
-    assert.equal(retained.length, 96);
+    assert.deepEqual(new Set(retained.map(row => row.id)), committed);
     assert.ok(retained.every(row => row.translation === `姓名${row.source.slice(6)}` && row.revision === 1
-      && row.termChoices[0].translation === row.translation));
+      && row.termChoices[0].source === row.source && row.termChoices[0].translation === row.translation));
+    const previousTasks = inspect.tasks('neutral-project');
     await f.service.startProject({ projectId: 'neutral-project', mode: 'translation' });
-    await waitUntil(() => requests.length === 8, 'Resume must dispatch only pending names');
-    assert.deepEqual(requests[7], requests[6]);
-    assert.equal(inspect.tasks('neutral-project').filter(task => task.role === 'translation').length, 7);
-    assert.ok(inspect.tasks('neutral-project').every(task => !['glossary', 'glossary-repair'].includes(task.kind)));
+    await waitUntil(() => requests.length === 18, 'Resume must refill all six slots with pending names');
+    const resumed = requests.slice(12);
+    assert.deepEqual(resumed.map(ids => JSON.stringify(ids)).sort(), interrupted.map(ids => JSON.stringify(ids)).sort());
+    assert.equal(new Set(resumed.flat()).size, resumed.flat().length);
+    assert.ok(resumed.flat().every(id => !committed.has(id)));
+    const tasks = inspect.tasks('neutral-project');
+    const byId = new Map(tasks.map(task => [task.id, task]));
+    for (const task of previousTasks) assert.deepEqual(byId.get(task.id)?.unitIds, task.unitIds);
+    const assigned = tasks.filter(task => ['running', 'queued'].includes(task.status)).flatMap(task => task.unitIds);
+    assert.equal(new Set(assigned).size, assigned.length, 'Two live tasks must not own the same name');
+    assert.ok(tasks.every(task => task.role === 'translation' && !['glossary', 'glossary-repair'].includes(task.kind)));
+    finish();
+    await waitUntil(() => inspect.counts('neutral-project').translated === 192, 'All remaining names must finish');
+    const answered = [...requests.slice(0, 6), ...requests.slice(12)].flat();
+    assert.equal(answered.length, 192);
+    const finalRows = inspect.units('neutral-project');
+    assert.deepEqual(new Set(answered), new Set(finalRows.map(row => row.id)));
+    assert.ok(finalRows.every(row => row.revision === 1 && row.translation === `姓名${row.source.slice(6)}`
+      && row.termChoices[0].source === row.source && row.termChoices[0].translation === row.translation));
     assert.equal(peak, 6);
-  } finally { await f.service.cancelProject({ projectId: 'neutral-project' }); inspect.close(); }
+  } finally { finish(); await f.service.cancelProject({ projectId: 'neutral-project' }); inspect.close(); }
 });

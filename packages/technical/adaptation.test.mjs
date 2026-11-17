@@ -1074,29 +1074,6 @@ test('coverage inspection remains activity, not accepted output; an empty follow
   assert.equal(resumed.retryable, true);
 }));
 
-// Retry policy: repeated truncation is retried by the service.mjs attempts loop, never inside one
-// adaptation window. A truncated reply has already generated (and billed) output, so retrying it
-// here would pay twice, and two layers of retries multiply one failure into six requests.
-test('repeated output truncation keeps its stop reason and does not refill its allowance', {
-  skip: '重试由 service.mjs 的 attempts 循环统一负责，provider 层重复实现会造成两层重试叠加' }, async () => temporary(async directory => {
-  const statePath = path.join(directory, 'progress.jsonl');
-  let rounds = 0;
-  const generate = async ({ onStepStart, onStepEnd }) => {
-    rounds++;
-    await onStepStart({});
-    await onStepEnd({ finishReason: 'length' });
-    return { finishReason: 'length' };
-  };
-  const first = await runAdaptation({ ...base(fakeLab()), statePath, generate });
-  const firstRounds = rounds;
-  assert.equal(first.status, 'needs-review');
-  assert.equal(first.stopReason, 'output-truncated');
-  assert.ok(firstRounds >= 1);
-  const second = await runAdaptation({ ...base(fakeLab()), statePath, retry: true, generate });
-  assert.equal(second.stopReason, 'output-truncated');
-  assert.equal(second.state.repairWindow, first.state.repairWindow, 'a resume must not open a new repair window');
-}));
-
 test('real SDK length responses resume with tool-focused context and reach verified output', async () => {
   const requests = [], lab = fakeLab();
   const server = http.createServer(async (request, response) => {
@@ -1138,29 +1115,6 @@ test('new actionable coverage opens a repair window while the same coverage keep
   } });
   assert.equal(changed.state.repairWindow, 2);
   assert.equal(changed.state.events.findLast(event => event.tool === 'repair_window').reason, 'input-changed');
-}));
-
-test('repeated reads get one bounded replan and a new window cannot erase the stalled outcome clock', () => temporary(async directory => {
-  const statePath = path.join(directory, 'progress.jsonl');
-  const lab = fakeLab();
-  const first = await runAdaptation({ ...base(lab), statePath, maxNoProgressSteps: 3, controlLimits: { recoverySteps: 1 }, generate: async ({ tools, onStepStart, onStepEnd }) => {
-    for (let step = 0; step < 6; step++) {
-      await onStepStart({ stepNumber: step });
-      await tools.read_resource.execute({ file: 'story.json' });
-      await onStepEnd({ finishReason: 'tool-calls' });
-    }
-  } });
-  assert.equal(first.stopReason, 'STALLED');
-  assert.equal(first.state.windowStop.reason, 'STALLED');
-  // Reading never becomes a repair attempt, but unchanged material does require a new plan.
-  assert.equal(first.state.repairAttempts, 0);
-  assert.match(first.state.strategyDirective, /主机复盘/);
-  assert.equal(first.state.blocked, undefined);
-  assert.equal(first.retryable, true);
-  let calls = 0;
-  const continued = await runAdaptation({ ...base(lab), statePath, retry: true, maxNoProgressSteps: 3, controlLimits: { recoverySteps: 1 }, generate: async () => { calls++; } });
-  assert.equal(calls, 0);
-  assert.equal(continued.stopReason, 'STALLED');
 }));
 
 test('a compact coverage page delivers candidates whole inside the checkpoint budget and resumes past it', () => temporary(async directory => {

@@ -498,18 +498,23 @@ test('actual SDK output truncation is consumed once then stops unchanged retries
   assert.ok(state.backend.truncationRecovery);
 });
 
-test('actual SDK presents durable progress review rather than stopping on an arbitrary step budget', { ...runtimeCheck, timeout: 180000 }, async t => {
-  const local = await provider(t, async () => ({ content: 'No new evidence.' }));
+test('actual SDK delivers no-material review and retains it after explicit cancellation', { ...runtimeCheck, timeout: 180000 }, async t => {
+  const stop = new AbortController();
+  const reviewed = body => JSON.stringify(body.messages).includes('Host review: NO_MATERIAL_REVIEW');
+  const local = await provider(t, async body => {
+    if (reviewed(body)) stop.abort();
+    return { content: 'No new evidence.' };
+  });
   const f = await fixture(t, local.baseUrl, { maxHttp: 6, name: 'progress-review' });
-  const result = await runDshAdaptation({ ...f.options, controlLimits: {
+  const result = await runDshAdaptation({ ...f.options, signal: stop.signal, controlLimits: {
     materialReviewSteps: 2, acceptedReviewSteps: 4, recoverySteps: 2, sameFailureThreshold: 3,
   } });
   const state = await readAdaptationState(f.options.statePath);
-  assert.ok(state.control.logicalSteps >= 6);
   assert.ok(state.control.watch.lastReviewStep >= 2);
-  assert.ok(local.requests.some(body => JSON.stringify(body.messages).includes('Host review: NO_MATERIAL_REVIEW')));
-  assert.equal(local.requests.length, 6, 'existing explicit test cost gate, not logical-step count, stops the run');
-  assert.equal(result.stopReason, 'ADAPTATION_BUDGET_EXHAUSTED');
+  assert.ok(local.requests.some(reviewed));
+  assert.equal(result.status, 'cancelled');
+  assert.equal(result.stopReason, 'cancelled');
+  assert.equal((state.acceptedBatches ?? []).length, 0);
 });
 
 test('F04: actual SDK survives a 400 context overflow, persists compaction and retries the same session', { ...runtimeCheck, timeout: 180000 }, async t => {

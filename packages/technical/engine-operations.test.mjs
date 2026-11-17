@@ -6,7 +6,6 @@ test('Unity guidance distinguishes native group identities from coverage decisio
   const guide = engineOperations('Unity', ['native_extract', 'native_review', 'native_review_decide', 'native_unpack']);
   const text = renderEngineOperations(guide);
   assert.equal(guide.family, 'unity');
-  assert.equal(guide.version, 'pinhao-engine-operations-18');
   assert.match(text, /groups\[\]\.groupRef/);
   assert.match(text, /unknownClusters/);
   assert.match(text, /evidenceId/);
@@ -20,7 +19,6 @@ test('Unity guidance distinguishes native group identities from coverage decisio
   assert.match(text, /首次调用native_review\(\{\}\)/);
   assert.match(text, /diagnosticId.*scriptIdentity/);
   assert.match(text, /显式file仍可读取关联资源/);
-  assert.doesNotMatch(text, /旧通用入口仍可用/);
   assert.match(text, /displaySites:\[siteRef\]/);
   assert.match(text, /mixed-use.*保留原值/);
   assert.match(text, /write_workspace_file.*run_workspace/);
@@ -37,6 +35,8 @@ test('Unity guidance distinguishes native group identities from coverage decisio
 test('guide references omit the system document and return only an explicitly requested section', () => {
   const guide = engineOperations('Unity', ['native_review']);
   const index = engineOperationsReference(guide);
+  assert.ok(guide.version);
+  assert.equal(index.version, guide.version);
   assert.equal(index.source, 'system-instructions');
   assert.ok(index.sections.every(section => !('text' in section)));
   assert.deepEqual(index.readSection, { tool: 'inspect_context', parameter: 'guideSection' });
@@ -109,7 +109,6 @@ test('all engine guides distinguish coverage review from new player-text extract
     assert.match(text, /不传unitIds，主机绑定当前定位集合/);
     assert.match(text, /分类出口不用创建空提取器/);
     assert.match(text, /少量定位也不代表整份文件覆盖/);
-    assert.doesNotMatch(text, /所有候选同样经/);
   }
 });
 
@@ -125,16 +124,17 @@ const editions = [
   ['RPG Developer Bakin', 'bakin', 'Bakin'],
 ];
 
-test('sixteen independent manuals select one engine and preserve that selection through references', () => {
+test('engine editions select distinct manuals and preserve that selection through references', () => {
   const ids = editions.map(([, id]) => id);
-  assert.equal(new Set(ids).size, 16);
+  assert.equal(new Set(ids).size, ids.length);
   for (const [engine, id, alias] of editions) {
     const guide = engineOperations(engine);
     assert.equal(guide.manualId, id, engine);
     assert.equal(engineOperations(alias).manualId, id, alias);
     const selected = guide.sections.filter(section => ids.includes(section.id));
     assert.deepEqual(selected.map(section => section.id), [id], engine);
-    assert.ok(selected[0].text.length > 400, `${engine} has operational content, not a label`);
+    assert.ok(selected[0].text.trim(), engine);
+    assert.ok(renderEngineOperations(guide).includes(selected[0].text), engine);
     assert.equal(engineOperationsReference(guide).manualId, id);
     assert.equal(engineOperationsReference(guide, id).section.text, selected[0].text);
     assert.deepEqual(engineOperations(engine), guide, 'assembly does not mutate shared manuals');

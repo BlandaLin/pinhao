@@ -55,9 +55,12 @@ test('exception recovery isolates divergent linked candidates and retains unrela
   await f.service.startProject({ projectId: f.project.id });
   const done = await finish(f.service, f.project.id);
   const units = (await f.service.listText({ projectId: f.project.id })).units;
-  assert.equal(units.filter(unit => unit.context.syncGroup).every(unit => unit.translation === 'Shared title'), true);
+  const linked = units.filter(unit => unit.context.syncGroup);
+  assert.equal(linked.length, 2);
+  assert.ok(linked.every(unit => unit.status === 'skipped' && unit.translation === 'Shared title'));
   assert.equal(units.find(unit => unit.legacyId === 'c').status, 'translated', JSON.stringify({ error: done.lastError, tasks: done.tasks }));
-  assert.equal(done.status, 'paused');
+  assert.equal(done.status, 'completed');
+  assert.equal(done.skipped, linked.length);
   assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'preserved original');
 });
 

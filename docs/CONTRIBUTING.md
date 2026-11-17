@@ -16,7 +16,7 @@
 
 ### 提交代码
 
-先读[桌面开发说明](../apps/desktop/README.md)和[实现矩阵](product/IMPLEMENTATION.md)。修复附上复现步骤与回归测试；新引擎适配说明提取、原样回写、改文回写、独立成品和游戏内检查各自的结果。
+桌面运行与构建见[桌面开发说明](../apps/desktop/README.md)。修复附上复现步骤与回归测试；新引擎适配按[交付验收](product/ACCEPTANCE.md)说明提取、原样回写、改文回写、独立成品和游戏内检查各自的结果。
 
 改动须保留原文件、存档、已接受译文、控制符和稳定 ID；新增依赖须保留来源与许可证。
 
@@ -34,7 +34,7 @@ Redact keys, account details, and personal paths. Keep full games, private saves
 
 ### Contribute Code
 
-Read the [desktop development guide](../apps/desktop/README.md) and [implementation matrix](product/IMPLEMENTATION.md). Include reproduction steps and a regression test with a fix. For a new adapter, record extraction, unchanged roundtrip, changed-text writeback, standalone assembly, and in-game checks separately.
+For build instructions, see the [desktop development guide](../apps/desktop/README.md). Include reproduction steps and a regression test with a fix. For a new adapter, report extraction, unchanged roundtrip, changed-text writeback, standalone assembly, and in-game checks separately against the [acceptance criteria](product/ACCEPTANCE.md).
 
 Preserve original files, saves, accepted translations, control sequences, and stable IDs. Retain the source and license notices for added dependencies.
 

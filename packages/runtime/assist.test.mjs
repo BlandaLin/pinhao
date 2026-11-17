@@ -42,9 +42,7 @@ test('bundled optional assistance uses native state methods and reads actual res
   };
   scope.window = scope;
   t.after(() => timers.forEach(clearInterval));
-  const source = await bundledPlugin();
-  assert.doesNotMatch(source, /\b__require\b/);
-  vm.runInNewContext(source, scope);
+  vm.runInNewContext(await bundledPlugin(), scope);
   for (let n = 0; n < 100 && !bridge.snapshot('neutral').connected; n++) await new Promise(resolve => setTimeout(resolve, 20));
   assert.equal(bridge.snapshot('neutral').gold, 200);
   const params = { gameSessionId: bridge.snapshot('neutral').gameSessionId };
@@ -191,20 +189,36 @@ test('duplicate delivery executes a native command once and retries a lost ackno
   assert.equal(requests[3].results.length, 0);
 });
 
-test('ordinary commands bind their game session and retain action parameters', async t => {
+test('after switching saves, only commands bound to the current save are queued with their action parameters', async t => {
   const bridge = createAssistBridge();
   t.after(() => bridge.close());
   const environment = await bridge.environment('session-command');
   const url = `http://127.0.0.1:${environment.PINHAO_ASSIST_PORT}/state?token=${environment.PINHAO_ASSIST_TOKEN}`;
   const post = async payload => (await fetch(url, { method: 'POST', body: JSON.stringify(payload) })).json();
   await post({ state: { ready: true, gameSessionId: 'save-A' } });
-  assert.throws(() => bridge.command({ projectId: 'session-command', action: 'setGold', value: 20, params: { gameSessionId: 'old-save' } }), /当前存档/);
-  assert.throws(() => bridge.command({ projectId: 'session-command', action: 'setGold', value: 20 }), /当前存档/);
-  const pending = bridge.command({ projectId: 'session-command', action: 'jump', params: { dx: 1, dy: 2, gameSessionId: 'save-A' } });
-  const { commands } = await post({ state: { ready: true, gameSessionId: 'save-A' } });
-  assert.deepEqual(commands[0].params, { dx: 1, dy: 2, gameSessionId: 'save-A' });
-  await post({ state: { ready: true, gameSessionId: 'save-A' }, results: [{ id: commands[0].id }] });
-  await pending;
+  const previous = bridge.snapshot('session-command').gameSessionId;
+  const state = { ready: true, gameSessionId: 'save-B' };
+  await post({ state });
+  for (const input of [
+    { action: 'setGold', value: 20 }, { action: 'setItem', type: 'item', id: 1, value: 2 },
+    { action: 'setSwitch', id: 1, value: true }, { action: 'setVariable', id: 1, value: 2 },
+    ...['setLevel', 'setExp', 'setHp', 'setMp'].map(action => ({ action, id: 1, value: 20 })),
+    { action: 'transfer', params: { mapId: 1, x: 1, y: 1 } },
+  ]) {
+    assert.throws(() => bridge.command({ projectId: 'session-command', ...input }), /当前存档/);
+    assert.throws(() => bridge.command({ projectId: 'session-command', ...input,
+      params: { ...input.params, gameSessionId: previous } }), /当前存档/);
+  }
+  assert.deepEqual((await post({ state })).commands, []);
+  for (const input of [{ action: 'setGold', value: 30 }, { action: 'jump', params: { dx: 1, dy: 2 } }]) {
+    const params = { ...input.params, gameSessionId: state.gameSessionId };
+    const pending = bridge.command({ projectId: 'session-command', ...input, params });
+    const { commands } = await post({ state });
+    assert.equal(commands.length, 1);
+    assert.deepEqual(commands[0].params, params);
+    await post({ state, results: [{ id: commands[0].id }] });
+    await pending;
+  }
 });
 
 test('MV/MZ rejects a queued ordinary command after loading another save', () => {

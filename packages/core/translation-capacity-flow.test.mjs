@@ -16,7 +16,8 @@ async function until(read, message) {
   while (Date.now() < end) { const value = await read(); if (value) return value; await delay(10); }
   assert.fail(message);
 }
-async function fixture(t, { units = rows(8), provider, seed, connection = { contextWindow: 32768, maxOutputTokens: 4096 } } = {}) {
+async function fixture(t, { units = rows(8), provider, seed, pauseOnLocalFailure = defaultSettings().pauseOnLocalFailure,
+  connection = { contextWindow: 32768, maxOutputTokens: 4096 } } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-text-capacity-flow-'));
   const gameDir = path.join(root, 'neutral-original'), dataDir = path.join(root, 'data');
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'neutral.txt'), 'Immutable neutral fixture.');
@@ -34,7 +35,7 @@ async function fixture(t, { units = rows(8), provider, seed, connection = { cont
       throw new Error(`Unexpected neutral worker command ${command}`);
     } });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 30 }); });
-  await service.saveSettings({ ...defaultSettings(), concurrency: 1, proofreading: false,
+  await service.saveSettings({ ...defaultSettings(), concurrency: 1, proofreading: false, pauseOnLocalFailure,
     connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-selected-model', ...connection } });
   const project = await service.createProject({ gameDir });
   const store = createStore(dataDir);
@@ -144,9 +145,9 @@ test('a truncated optional tail cannot pause an already complete accepted transl
   assert.equal(f.tasks().find(task => task.role === 'translation').commitSummary.unitIds.length, 8);
 });
 
-test('a partially successful task records accepted IDs but pauses uncredited missing targets', async t => {
+test('pause-on-local-failure preserves accepted IDs and leaves only uncredited targets pending', async t => {
   let requests = 0;
-  const f = await fixture(t, { provider: async args => {
+  const f = await fixture(t, { pauseOnLocalFailure: true, provider: async args => {
     if (++requests === 1) return { records: records(args.wire.payload).slice(0, 2), transportRequests: 1 };
     throw Object.assign(new Error('The remaining response did not satisfy the text protocol.'), { code: 'INVALID_RESPONSE', transportRequests: 1 });
   } });

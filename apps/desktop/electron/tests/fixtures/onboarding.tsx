@@ -444,6 +444,23 @@ export async function runOnboardingChecks() {
       await until(() => adaptationRetries === 1);
       assert(starts === 0, "Native review should use scoped adaptation rather than restart translation");
     }],
+    ["settled Unity projects can check omissions from the overview and the release page", async () => {
+      localStorage.setItem(welcomeKey, "seen");
+      for (const release of [false, true]) {
+        const detail = project("completed");
+        detail.engine = "Unity";
+        detail.extractedTotal = detail.total;
+        detail.canContinueAvailableText = true;
+        await mount({ project: detail });
+        if (release) {
+          button("成品与导出").click();
+          await until(() => document.querySelector("h1")?.textContent === "成品与导出");
+        }
+        button("检查遗漏文字").click();
+        await until(() => adaptationRetries === 1);
+        assert(starts === 0 && availableStarts === 0, "An omission check must not start translation");
+      }
+    }],
     ["font hints and informational records stay out of unresolved issue counts", async () => {
       localStorage.setItem(welcomeKey, "seen");
       const detail = project("ready");

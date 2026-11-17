@@ -95,6 +95,24 @@ test('manual pause remains retryable without automatic continuation or a new req
   assert.equal(owners[0], owners[1]);
 });
 
+test('reported progress cannot open another window without a host continuation, and native text is retained', async t => {
+  const f = await fixture(t, { adapt: async () => ({
+    status: 'needs-review', retryable: true, progressMade: true, continuationNeeded: true,
+    reason: 'Found new evidence; not yet verified.',
+  }) });
+  const text = () => f.service.listText({ projectId: f.projectId }).then(result => result.units.map(({ id, source }) => ({ id, source })));
+  const before = await text();
+  assert.equal(before.length, 1);
+  await f.service.startProject({ projectId: f.projectId, mode: 'translation' });
+  const { adaptation } = await waitPaused(f);
+  assert.deepEqual(adaptation.continuation, { action: 'pause', reasonCode: 'NO_HOST_CONTINUATION_DECISION' });
+  assert.equal(adaptation.continuationNeeded, false);
+  assert.equal(adaptation.accounting.limitsEnforced, false);
+  assert.equal(adaptation.accounting.windowsUsed, 1);
+  assert.equal(f.calls.adaptation, 1);
+  assert.deepEqual(await text(), before);
+});
+
 test('explicitly limited evaluation can defer remaining resources without requesting more technical allowance', async t => {
   const f = await fixture(t, { adaptationLimits: { maxWindows: 1, maxHttpAttempts: 1 }, adapt: async () => ({
     status: 'needs-review', retryable: true, reason: 'Evaluation window complete.', continuation: { action: 'continue', reasonCode: 'AUDIT_PENDING' },
