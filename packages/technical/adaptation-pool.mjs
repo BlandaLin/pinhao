@@ -79,7 +79,14 @@ export function scopeAdaptationCoverage(coverage, files) {
   if (unreviewedClusters) triggers.push('unknown-text-clusters');
   if (nativeReviewIssues.length) triggers.push('native-schema-review');
   if (unresolvedExpressions) triggers.push('unresolved-display-expressions');
+  const issues = (coverage?.issues ?? []).filter(item => item.reason === 'issue-limit'
+    ? item.unscoped !== 0 || resources.some(resource => resource.scanIssue)
+    : !item.file || owned.has(fileOf(item)) || item.reason === 'directory-unreadable' && files.some(file => file.startsWith(`${item.file}/`)))
+    .map(item => item.reason === 'issue-limit' ? { ...item, count: resources.filter(resource => resource.scanIssue).length + (item.unscoped ?? item.count ?? 1) } : item);
+  const truncated = Boolean(coverage?.truncated && (issues.some(item => item.kind === 'scan-incomplete')
+    || !(coverage?.issues ?? []).some(item => item.reason === 'json-limit')));
   return { ...coverage, resources, dynamicCandidates, classifiedCandidates, extractionIssues, unknownClusters, nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems,
+    issues, truncated, completeness: triggers.length || truncated || issues.length ? 'review-required' : 'complete',
     displaySites: (coverage?.displaySites ?? []).filter(item => owned.has(fileOf(item))),
     reviewItems: (coverage?.reviewItems ?? []).filter(item => owned.has(fileOf(item))),
     summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, unresolvedCandidates: dynamicCandidates.length, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
@@ -274,7 +281,8 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   // final record shows what the deterministic prefilter settled without asking the model.
   const coverage = merged ? { ...merged, summary: { ...merged.summary, ...prefilteredSummary(merged) } } : merged;
   const native = ordered.find(item => item?.nativeExtraction);
-  const complete = Boolean(native) || (ordered.every(item => ['verified', 'resolved'].includes(item?.status)) && !coverage?.needsAdaptation);
+  const complete = !coverage?.truncated && coverage?.completeness !== 'review-required' && !coverage?.needsAdaptation
+    && (Boolean(native) || ordered.every(item => ['verified', 'resolved'].includes(item?.status)));
   const first = ordered[0];
   const pending = ordered.filter(item => !['verified', 'resolved'].includes(item?.status));
   const reason = complete ? undefined : pending.find(item => item?.reason)?.reason ?? pending.find(item => item?.error?.message)?.error.message ?? '继续处理剩余资源';

@@ -11,6 +11,27 @@ const coverage = {
 };
 const extraction = file => ({ units: [{ id: file, source: 'A complete neutral scene.', locator: { file, pointer: '/text' } }], workspaceDir: `/neutral/${file}` });
 
+test('scan gaps block global completion but not covered local jobs or retained extractions', async () => {
+  const gap = { resources: [], summary: {}, needsAdaptation: false, triggers: [], completeness: 'review-required',
+    issues: [{ kind: 'scan-incomplete', file: 'other.txt', sourceIndex: 0, reason: 'sample-limit' }] };
+  assert.equal(scopeAdaptationCoverage(gap, ['done.json']).completeness, 'complete');
+  assert.equal(scopeAdaptationCoverage(gap, ['other.txt']).completeness, 'review-required');
+  assert.equal(scopeAdaptationCoverage({ ...gap, truncated: true }, ['done.json']).completeness, 'review-required');
+  const result = await runAdaptationPool({ jobs: [{ id: 'done', files: ['done.json'] }], coverage: gap,
+    run: async () => { throw new Error('covered local work must not invoke a model'); }, verifyCoverage: async () => gap });
+  assert.equal(result.jobs[0].status, 'resolved');
+  assert.equal(result.status, 'needs-review');
+  assert.notEqual(result.continuation.action, 'complete');
+  const accepted = extraction('done.json');
+  const native = await runAdaptationPool({ jobs: [{ id: 'native', files: null }], coverage: gap,
+    run: async () => ({ status: 'verified', nativeExtraction: {}, extractions: [accepted] }), verifyCoverage: async () => gap });
+  assert.equal(native.status, 'needs-review');
+  assert.deepEqual(native.extractions, [accepted]);
+  const legacy = await runAdaptationPool({ jobs: [{ id: 'native', files: null }], coverage,
+    run: async () => ({ status: 'verified', nativeExtraction: {} }) });
+  assert.equal(legacy.status, 'needs-review');
+});
+
 test('a technical pool fills released host slots before its first resource finishes, without exceeding the shared limit', { timeout: 5000 }, async t => {
   configureRequestSlots(5);
   const releaseText = [];

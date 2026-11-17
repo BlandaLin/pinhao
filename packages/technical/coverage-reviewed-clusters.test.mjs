@@ -11,6 +11,15 @@ import { createAdapterLab } from './adaptation/adapter-lab.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 
+test('unknown shape overflow remains incomplete without unbounded candidates', async () => {
+  const coverage = await createJsonCoverage({ units: [] }), value = {};
+  for (let index = 0; index < 200; index++) value[`field${index}`] = 'token';
+  value.hidden = 'A missing prose sentence.';
+  const report = coverage.inspect('scene.json', Buffer.from(JSON.stringify(value)));
+  assert.equal(report.unknownClusters.length, 200);
+  assert.equal(report.truncated, true);
+});
+
 test('a reviewed shape expands every current unowned array position, not its three preview examples', async () => {
   const file = 'content/defs.json';
   const bytes = Buffer.from(JSON.stringify({ chapters: [0, 1].map(chapter => ({ segments: Array.from({ length: 7 }, (_, line) => ({

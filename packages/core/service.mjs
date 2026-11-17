@@ -1911,6 +1911,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     // a trigger or an unresolved candidate keeps adapting whatever the per-job outcomes say.
     const coverageSettled = coverage => {
       if (!coverage) return false;
+      if (coverage.truncated || coverage.completeness === 'review-required') return false;
       if (!coverage.needsAdaptation || coverage.completeness === 'complete') return true;
       return !(coverage.triggers?.length) && (coverage.summary?.unresolvedCandidates ?? 0) === 0;
     };
@@ -2328,7 +2329,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const request = requiredProject(projectId).adaptationRequest;
         if (request.kind === 'build-repair') return [{ id: `build-repair-${request.id}`, kind: 'build-repair', files: null }];
         const scopeRequests = [...(request.scopeRequests ?? []), ...(request.jobs ?? []).filter(job => job.files?.length > 1)];
-        const requested = coverageSettled(coverage) && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
+        const requested = !coverage?.needsAdaptation && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
+        if (!requested.length) return [];
         if (scopeRequests.length || requested.some(job => !job.files)) return requested;
         return [...new Map([...(requiredProject(projectId).adaptationRequest.jobs ?? []).filter(job => job.files), ...requested].map(job => [job.id, job])).values()];
       };
@@ -2414,7 +2416,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         onProgress: progress => { if (!signal.aborted && !closed) updateProject(projectId, { stage: `技术资源已处理 ${progress.processedJobs ?? 0} / ${progress.totalJobs ?? jobs.length} · 通过 ${progress.verifiedJobs ?? 0}`,
           adaptationProgress: { ...progress, addedUnits: roundAdded, integratedUnits: requiredProject(projectId).adaptationRequest.integratedUnitIds.length,
             ...(progress.error ? { error: errorMessage(progress.error) } : {}) } }); },
-      }) : { status: 'verified', extractions: [], processedJobs: 0, verifiedJobs: 0, resolvedJobs: 0, pendingJobs: 0, totalJobs: 0, jobs: [] };
+      }) : { status: coverageSettled(project.coverage) ? 'verified' : 'needs-review',
+        reason: '资源扫描仍有未检查范围；已验证文字保留，可明确选择继续制作',
+        extractions: [], processedJobs: 0, verifiedJobs: 0, resolvedJobs: 0, pendingJobs: 0, totalJobs: 0, jobs: [] };
       await commit;
       if (result.yielded) {
         store.putTask(projectId, { ...task, status: 'queued', admissionWindowId: windowId, admissionPass: round, admissionCompletedJobs: [...servedInWindow] });
@@ -2425,13 +2429,19 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       delete task.admissionCompletedJobs;
       servedInWindow.clear();
       if (result.nativeExtraction) {
+        const request = requiredProject(projectId).adaptationRequest;
         const prepared = await prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId, undefined,
           { probe: result.nativeProbe, extraction: result.nativeExtraction, allowAdditional: true });
         const accepted = requiredProject(projectId);
         if (!accepted.prepared) throw new Error(prepared.lastError ?? '原生提取结果正在等待回写验证');
-        store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now() });
-        updateProject(projectId, { status: 'running', stage: '原生提取已接入，继续制作', lastError: undefined });
-        return;
+        if (coverageSettled(accepted.coverage)) {
+          store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now() });
+          updateProject(projectId, { status: 'running', stage: '原生提取已接入，继续制作', lastError: undefined });
+          return;
+        }
+        updateProject(projectId, { adaptationRequest: accepted.adaptationRequest ?? request, status: 'running' });
+        result.status = 'needs-review';
+        result.reason = '原生文字已接入；资源扫描仍有未检查范围';
       }
       const verified = [...new Map([...(result.extractions ?? (result.extraction ? [result.extraction] : [])), ...(result.partialExtractions ?? [])].map(item => [item.workspaceDir, item])).values()];
       if (!(requiredProject(projectId).prepared || requiredProject(projectId).nativePrepared) && verified.length) {

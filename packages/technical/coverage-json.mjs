@@ -101,6 +101,7 @@ export async function createJsonCoverage({ units, signal, rootMetadata = () => u
         cluster.proseLike ||= /\p{L}[,;:.!?，。！？：；]?\s+\p{L}/u.test(node) || /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{2}/u.test(node);
         if (cluster.examples.length < 3) cluster.examples.push({ pointer: key, source: node });
         if (unknownClusters.size < 200 || unknownClusters.has(shape)) unknownClusters.set(shape, cluster);
+        else truncated = true;
         continue;
       }
       if (candidates.length >= 2000) { truncated = true; continue; }

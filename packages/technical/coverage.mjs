@@ -630,14 +630,25 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     for (let index = 0; index < parts.length; index++) processedSuffixes.add(parts.slice(index).join('/'));
   }
   const resources = [], issues = [], seenRoots = new Set();
-  let sampled = 0, sampledUnknown = 0, truncated = false;
+  const unchecked = (file, sourceIndex, reason) => {
+    if (issues.length < 199) { issues.push({ kind: 'scan-incomplete', ...(file ? { file } : {}), sourceIndex, reason }); return false; }
+    else {
+      const unscoped = !file || reason === 'directory-unreadable' ? 1 : 0;
+      const overflow = issues.find(item => item.reason === 'issue-limit');
+      if (overflow) { overflow.count++; overflow.unscoped += unscoped; }
+      else issues.push({ kind: 'scan-incomplete', reason: 'issue-limit', count: 1, unscoped });
+      return true;
+    }
+  };
+  let sampled = 0, sampledUnknown = 0, truncated = false, enumerationTruncated = false;
+  if (!roots.length) unchecked('', 0, 'resource-root-unavailable');
   for (const root of roots) {
     abort(signal);
     let canonical;
     try {
-      if ((await lstat(root)).isSymbolicLink()) { issues.push({ kind: 'resource-root-link', message: '资源清单使用普通工作目录' }); continue; }
+      if ((await lstat(root)).isSymbolicLink()) { unchecked('', roots.indexOf(root), 'resource-root-link'); continue; }
       canonical = await realpath(root);
-    } catch (error) { issues.push({ kind: 'resource-root-unavailable', message: error.code ?? 'read_failed' }); continue; }
+    } catch (error) { unchecked('', roots.indexOf(root), 'resource-root-unavailable'); continue; }
     if (seenRoots.has(canonical)) continue;
     seenRoots.add(canonical);
     const pending = [''];
@@ -646,7 +657,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
       const directory = pending.pop();
       let entries;
       try { entries = await readdir(path.join(canonical, directory), { withFileTypes: true }); }
-      catch (error) { issues.push({ file: resourcePath(directory), kind: 'directory-unreadable', message: error.code ?? 'read_failed' }); continue; }
+      catch (error) { unchecked(resourcePath(directory), roots.indexOf(root), 'directory-unreadable'); continue; }
       for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
         abort(signal);
         if (entry.isSymbolicLink()) continue;
@@ -654,7 +665,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         if (isPrivateGamePath(file, { directory: entry.isDirectory() })) continue;
         if (entry.isDirectory()) { if (!ignoredDirectories.has(entry.name.toLowerCase())) { pending.push(relative); contextDirectories.push(file); } continue; }
         if (!entry.isFile()) continue;
-        if (resources.length >= maxFiles) { truncated = true; break; }
+        if (resources.length >= maxFiles) { truncated = enumerationTruncated = true; break; }
         const target = path.join(canonical, relative), info = await lstat(target);
         if (!info.isFile() || info.isSymbolicLink()) continue;
         // `canonical` is already resolved and every directory on the way here came from a
@@ -668,7 +679,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         const extracted = processedSuffixes.has(file) || parts.some((_, index) => processed.has(parts.slice(index).join('/'))) || native?.units > 0 || ['text_extracted', 'extracted'].includes(native?.status);
         const bindings = [...(supplementalByFile.get(file)?.values() ?? [])].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
         let kind = extracted ? 'extracted' : route === 'image' ? 'image-candidate' : route === 'script' ? 'script-resource' : 'unclassified';
-        let evidence, metadata, resourceReview, completeJsonScan = false;
+        let evidence, metadata, resourceReview, uncheckedReason, semanticScanned = false, completeJsonScan = false;
         let candidateCount = candidateCounts.get(file) ?? parts.map((_, index) => candidateCounts.get(parts.slice(index).join('/'))).find(Boolean) ?? 0;
         const unrepresentedNativeCandidate = native?.status === 'display_candidates' && !parts.some((_, index) => representedCandidateFiles.has(parts.slice(index).join('/')));
         if (candidateCount || unrepresentedNativeCandidate) { kind = 'display-text-candidate'; evidence = '原生提取器记录了待定位的显示文字候选'; }
@@ -699,6 +710,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             else index.want(target, info, { h: hash, j: 0 });
           }
           if (json.parsed) {
+            semanticScanned = true;
             const document = { leafSources: json.leafSources, metadata: json.metadata };
             metadata = json.metadata;
             for (const item of json.protectedFields ?? []) {
@@ -725,7 +737,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
               clusterDocuments.set(cluster, sourceDocument);
             }
           }
-          if (json.truncated) truncated = true;
+          if (json.truncated) { truncated = true; uncheckedReason = 'json-limit'; }
           if (json.candidates.length) {
             jsonCandidates.push(...json.candidates.map(candidate => ({ ...candidate, sourceIndex: seenRoots.size - 1 }))); candidateCount += json.candidates.length;
             kind = 'display-text-candidate'; evidence = '明确显示字段存在尚无精确提取定位的 JSON 字符串';
@@ -752,6 +764,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             } else index.want(target, info, { h: context.hash, u: 0 });
           }
           if (calls) {
+            semanticScanned = true;
             const bound = calls.length ? await resolveByteCandidates(calls, evidenceByFile.get(file) ?? [], [root], signal, documents) : new Map();
             const offsets = calls.some(item => item.requiresAdapter) ? await documents.byteOffsets(target) : null;
             for (const rawCandidate of calls) {
@@ -774,6 +787,13 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             }
           }
         }
+        const sampleEligible = !extracted && !metadata && !nativeScanned && !generatedView && !runtimeResource(file)
+          && isDisplaySampleResource(file) && !/^(?:package(?:-lock)?|project|plugins|config)\./i.test(entry.name);
+        if (sampleEligible && !semanticScanned) {
+          if (info.size > 4 * 1024 * 1024) uncheckedReason = 'size-limit';
+          else if ((route === 'unknown' ? sampledUnknown : sampled) >= sampleFiles) uncheckedReason = 'sample-limit';
+          else if (info.size > 65536) uncheckedReason = 'sample-tail';
+        }
         // Unknown binary-looking files cannot consume the established text/script sampling budget.
         if (!extracted && !metadata && !nativeScanned && !runtimeResource(file) && isDisplaySampleResource(file) && (route === 'unknown' ? sampledUnknown : sampled) < sampleFiles && info.size <= 4 * 1024 * 1024 && !/^(?:package(?:-lock)?|project|plugins|config)\./i.test(entry.name)) {
           if (route === 'unknown') sampledUnknown++; else sampled++;
@@ -788,30 +808,35 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           }
         }
         // A generated locator proves partial work exists; completeness cannot depend on a sampling heuristic.
-        if (generatedPartial || resourceReview) {
-          kind = 'display-text-candidate';
-          evidence = generatedPartial ? '已接入局部文字，仍需核对整个资源的显示文字是否完整定位' : evidence;
+        if (generatedPartial || resourceReview || uncheckedReason && !nativeScanned && !metadata
+          && proposedDecisions.some(decision => decision.kind === 'resource-file' && decision.file === file && decision.sourceIndex === seenRoots.size - 1)) {
+          if (generatedPartial || resourceReview) {
+            kind = 'display-text-candidate';
+            evidence = generatedPartial ? '已接入局部文字，仍需核对整个资源的显示文字是否完整定位' : evidence;
+          }
           const sourceIndex = seenRoots.size - 1, sourceHash = context.hash ?? await documents.hash(target);
           const bindingHash = coverageDigest(bindings);
           resourceReview = { reviewKind: 'resource-file', sourceIndex, sourceHash, bindingHash, bindingCount: bindings.length, partialExtraction: generatedPartial,
             id: `resource-file:${coverageDigest([file, sourceIndex]).slice(0, 24)}`,
             evidenceHash: coverageDigest(['resource-file', file, sourceIndex, sourceHash, info.size, bindingHash]) };
         }
-        resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount, ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
+        const folded = uncheckedReason && !nativeScanned && !metadata && unchecked(file, seenRoots.size - 1, uncheckedReason);
+        resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount, ...(folded ? { scanIssue: { reason: uncheckedReason, sourceIndex: seenRoots.size - 1 } } : {}), ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
       }
     }
-    if (pending.length) truncated = true;
+    if (pending.length) truncated = enumerationTruncated = true;
   }
   const listed = new Set(resources.map(item => item.file));
   for (const [file, native] of nativeByFile) {
     if (!file || listed.has(file)) continue;
-    if (resources.length >= maxFiles) { truncated = true; break; }
+    if (resources.length >= maxFiles) { truncated = enumerationTruncated = true; break; }
     const hasExtractedText = native.units > 0 || ['text_extracted', 'extracted'].includes(native.status);
     const unresolvedCandidates = candidateCounts.get(file) ?? 0;
     const kind = unresolvedCandidates || native.status === 'display_candidates' && !representedCandidateFiles.has(file) ? 'display-text-candidate' : hasExtractedText ? 'extracted' : native.status === 'image_candidate' ? 'image-candidate' : 'unclassified';
     resources.push({ file, root: 'native-manifest', bytes: native.bytes ?? 0, route: resourceRoute(file), kind, hasExtractedText, unresolvedCandidates, nativeStatus: native.status });
     listed.add(file);
   }
+  if (enumerationTruncated) unchecked('', undefined, 'file-limit');
   // Reuse scanned text bytes; large assets contribute names and sizes, not another full read.
   const contextEntries = resources.map(item => [item.file, item.bytes]);
   const hashOf = async (target, info) => {
@@ -857,7 +882,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
       resource.kind = 'display-text-candidate'; resource.unresolvedCandidates += candidates.length;
       resource.evidence = '已审阅显示字段的全部未提取位置等待精确接入';
     }
-    if (expanded.truncated) truncated = true;
+    if (expanded.truncated) { truncated = true; unchecked(file, document.root, 'json-limit'); }
   }
   for (const candidate of exactCandidates) {
     const file = resourcePath(candidate.file ?? candidate.locator?.file ?? candidate.context?.file);
@@ -934,6 +959,12 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
       break;
     }
   }
+  for (const resource of resources) if (['non-display', 'bound-reference'].includes(resource.reviewStatus)) delete resource.scanIssue;
+  const remainingIssues = issues.filter(issue => !issue.file || !resources.some(resource => resource.file === issue.file
+    && resource.sourceIndex === issue.sourceIndex && ['non-display', 'bound-reference'].includes(resource.reviewStatus)))
+    .map(issue => issue.reason === 'issue-limit' ? { ...issue, count: resources.filter(resource => resource.scanIssue).length + issue.unscoped } : issue)
+    .filter(issue => issue.reason !== 'issue-limit' || issue.count);
+  truncated = enumerationTruncated || remainingIssues.some(issue => issue.reason === 'json-limit');
   const reviewItems = (inventory.reviewItems ?? []).map(item => ({ ...item }));
   const contextualReviewItems = [], textCache = new Map();
   let cacheBytes = 0;
@@ -991,11 +1022,11 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const triggers = [...(!unitCount ? ['zero-text'] : []), ...(unresolved.length || dynamicCandidates.length ? ['suspected-omission'] : []), ...(summary.unresolvedExpressions ? ['unresolved-display-expressions'] : []), ...(summary.unreviewedClusters ? ['unknown-text-clusters'] : []), ...(nativeReviewIssues.length ? ['native-schema-review'] : []), ...(extractionIssues.length || structuralRecoveryWarnings ? ['partial-extraction'] : [])];
   return {
     format: 'pinhao-extraction-coverage-1', reviewDiagnosticsVersion: REVIEW_DIAGNOSTICS_VERSION, resourceRoutingVersion: RESOURCE_ROUTING_VERSION, scannedAt: new Date().toISOString(), resources, summary, unitCount,
-    reviewItems, issues, extractionIssues, nativeReviewIssues, presentationItems, informationalItems, dynamicCandidates: [...dynamicCandidates, ...jsonCandidates, ...callCandidates], classifiedCandidates, displaySites, unknownClusters, sourceContextHash, coverageDecisions: [...coverageDecisions.values()], resolvedCandidates: [...exactMatches.values()], nonTextReviewItems, structuralRecoveryWarnings,
+    reviewItems, issues: remainingIssues, extractionIssues, nativeReviewIssues, presentationItems, informationalItems, dynamicCandidates: [...dynamicCandidates, ...jsonCandidates, ...callCandidates], classifiedCandidates, displaySites, unknownClusters, sourceContextHash, coverageDecisions: [...coverageDecisions.values()], resolvedCandidates: [...exactMatches.values()], nonTextReviewItems, structuralRecoveryWarnings,
     imageCandidates: inventory.images ?? [], sampledResources: sampled + sampledUnknown, sampledUnknownResources: sampledUnknown, truncated,
     scanCache: { status: index.status, files: index.size },
     needsAdaptation: triggers.length > 0, triggers,
-    completeness: triggers.length || truncated ? 'review-required' : 'complete',
+    completeness: triggers.length || truncated || remainingIssues.length ? 'review-required' : 'complete',
     runtime: inventory.runtimeVerified ? { status: 'passed' } : { status: 'pending' },
   };
 }

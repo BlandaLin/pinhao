@@ -8,6 +8,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { scanCoverage, resolveNativeLocations } from './coverage.mjs';
 import { planAdaptationJobs, scopeAdaptationCoverage } from './adaptation-pool.mjs';
+import { adaptationTools } from './adaptation.mjs';
+import { createAdapterLab } from './adaptation/adapter-lab.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const quoted = (file, text, literal, source, last = false) => {
@@ -28,6 +30,74 @@ async function fixture(t) {
   await writeFile(path.join(root, 'known.json'), '{"text":"Known scene."}');
   return { root, known: { id: 'known', source: 'Known scene.', context: { file: 'known.json' }, locator: { file: 'known.json', pointer: '/text' } } };
 }
+
+test('scan limits retain unchecked ranges without inventing display work', async t => {
+  const { root, known } = await fixture(t);
+  const scan = extra => scanCoverage({ rootDir: root, units: [known], scanCache: false, ...extra });
+  const incomplete = report => {
+    assert.equal(report.completeness, 'review-required');
+    assert.ok(report.truncated || report.issues.length);
+    assert.equal(report.needsAdaptation, false);
+  };
+  incomplete(await scan({ rootDir: path.join(root, 'absent') }));
+  incomplete(await scan({ sourceRoots: [path.join(root, 'absent')] }));
+  await writeFile(path.join(root, 'z.txt'), 'show_message("Missing scene.")');
+  incomplete(await scan({ maxFiles: 1 }));
+  incomplete(await scan({ sampleFiles: 0 }));
+  assert.equal((await scan()).needsAdaptation, true);
+  await writeFile(path.join(root, 'z.txt'), ' '.repeat(65536) + 'show_message("Missing tail.")');
+  incomplete(await scan());
+  await writeFile(path.join(root, 'z.txt'), ' '.repeat(4 * 1024 * 1024) + 'show_message("Large scene.")');
+  incomplete(await scan());
+  const native = await scan({ sampleFiles: 0, inventory: { coverage: { resources: [{ file: 'z.txt', status: 'text_scanned' }] } } });
+  assert.equal(native.completeness, 'complete');
+  assert.equal(native.issues.length, 0);
+  await rm(path.join(root, 'z.txt'));
+  await writeFile(path.join(root, 'z.json'), JSON.stringify({ pad: ' '.repeat(4 * 1024 * 1024), text: 'Large JSON scene.' }));
+  incomplete(await scan());
+});
+
+test('default sampling exhaustion is visible and bounded', async t => {
+  const { root, known } = await fixture(t);
+  for (let i = 0; i < 300; i++) await writeFile(path.join(root, `a${String(i).padStart(3, '0')}.txt`), 'ordinary data');
+  const report = await scanCoverage({ rootDir: root, units: [known], scanCache: false });
+  assert.equal(report.sampledResources, 96);
+  assert.equal(report.completeness, 'review-required');
+  assert.equal(report.needsAdaptation, false);
+  assert.ok(report.issues.some(item => item.kind === 'scan-incomplete' && item.reason === 'sample-limit'));
+  assert.ok(report.issues.length <= 200);
+  assert.ok(report.issues.some(item => item.reason === 'issue-limit' && item.count > 0));
+  assert.equal(scopeAdaptationCoverage(report, ['known.json']).completeness, 'complete');
+  assert.equal(scopeAdaptationCoverage(report, ['a299.txt']).completeness, 'review-required');
+  const rooted = await scanCoverage({ rootDir: root, sourceRoots: [path.join(root, 'absent')], units: [known], scanCache: false });
+  assert.equal(scopeAdaptationCoverage(rooted, ['known.json']).completeness, 'review-required');
+});
+
+test('fresh decisions settle folded skipped files and decrement only their share', async t => {
+  const { root, known } = await fixture(t), gameDir = path.join(root, 'game'), file = 'z-notes.txt';
+  await mkdir(gameDir); await writeFile(path.join(gameDir, 'known.json'), '{"text":"Known scene."}');
+  for (let i = 0; i < 300; i++) await writeFile(path.join(gameDir, `a${String(i).padStart(3, '0')}.txt`), 'ordinary data');
+  await writeFile(path.join(gameDir, file), 'description "Developer annotation only."');
+  const scan = (decisions = [], sampleFiles = 0) => scanCoverage({ rootDir: gameDir, units: [known], decisions, sampleFiles, scanCache: false });
+  const coverage = await scan([], 1000), resource = coverage.resources.find(item => item.reviewKind === 'resource-file');
+  const before = (await scan()).issues.find(item => item.reason === 'issue-limit').count;
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
+  const session = adaptationTools({ project: { id: 'skip-review', engine: 'Fixture' }, gameDir, lab, coverage,
+    workspaceDir: path.join(root, 'task'), state: { events: [], failures: {}, observations: [], attempts: 0, status: 'running' },
+    verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
+  try {
+    await session.tools.read_resource.execute({ file });
+    const accepted = await session.tools.record_coverage_decisions.execute({ decisions: [{ id: resource.id, evidenceHash: resource.evidenceHash, disposition: 'non-display', reason: 'Full resource is developer documentation, not player display.' }] });
+    assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+    const checked = await scan(accepted.decisions);
+    assert.equal(checked.issues.find(item => item.reason === 'issue-limit').count, before - 1);
+    assert.equal(checked.resources.find(item => item.file === file).scanIssue, undefined);
+    assert.equal(scopeAdaptationCoverage(checked, [file]).completeness, 'complete');
+    assert.equal(checked.completeness, 'review-required');
+    await writeFile(path.join(gameDir, file), 'description "Changed annotation."');
+    assert.equal(scopeAdaptationCoverage(await scan(accepted.decisions), [file]).completeness, 'review-required');
+  } finally { await session.flush(); await session.close(); }
+});
 
 test('resource routes never settle mixed native failures, unknown prose or image review work', async t => {
   const { root, known } = await fixture(t);
