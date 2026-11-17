@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, stat, readFile, writeFile, readdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { createStore } from './workspace-store.mjs';
 import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-budget.mjs';
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches } from './accepted-batches.mjs';
@@ -169,6 +170,33 @@ function extractedUnit(projectId, raw) {
       ...(raw.locator ? { adaptationLocator: raw.locator, adaptationSourceHash: sha256(raw.rawSource ?? raw.source) } : {}),
       ...(raw.controls ? { controlFingerprint: sha256(raw.controls) } : {}), protectedControlSyntax: 'rpgmaker-v1' },
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
+}
+
+function samePreparationFacts(previous, incoming, previousNative, incomingNative) {
+  const adapted = adaptationUnitLocationKey(previous) || adaptationUnitLocationKey(incoming);
+  const native = Array.isArray(previousNative?.targets);
+  if (native !== Array.isArray(incomingNative?.targets)) return false;
+  const location = (unit, record) => {
+    if (adapted) return adaptationUnitLocationKey(unit);
+    if (native) return { file: record.file, targets: record.targets };
+    // Only explicit parser locations are comparable when a manifest is unavailable.
+    const context = unit.context ?? {};
+    return Object.fromEntries(['file', 'map', 'event', 'page', 'common_event', 'troop', 'scene', 'label',
+      'node', 'object', 'record', 'field', 'index', 'command', 'choice']
+      .filter(key => Object.hasOwn(context, key)).map(key => [key, context[key]]));
+  };
+  const emptyFingerprint = sha256({});
+  const controls = unit => {
+    const context = unit.context ?? {};
+    const value = [context.controlFingerprint, context.controlBindings, context.protectedControlSyntax];
+    // Older empty-token rows may predate explicit empty control evidence.
+    return !unit.tokens?.length && [undefined, emptyFingerprint].includes(value[0])
+      && isDeepStrictEqual(value[1] ?? {}, {}) && [undefined, 'rpgmaker-v1'].includes(value[2])
+      ? [emptyFingerprint, {}, 'rpgmaker-v1'] : value;
+  };
+  const facts = (unit, record) => [unit.source, unit.sourceHash, unit.kind, unit.tokens ?? [], controls(unit),
+    unit.context?.syncGroup, unit.context?.adaptationSourceHash, location(unit, record)];
+  return isDeepStrictEqual(facts(previous, previousNative), facts(incoming, incomingNative));
 }
 
 function compactReviewItems(items) {
@@ -2653,6 +2681,12 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       onStarted?.(detail(id));
       let nativePartial;
       try {
+        const nativeUnits = async directory => {
+          if (!directory) return {};
+          try { return JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8')).units ?? {}; }
+          catch (error) { if (error.code !== 'ENOENT') throw error; return {}; }
+        };
+        const previousNative = await nativeUnits(previous?.workbenchDir);
         const probe = supplied?.probe ?? await workerCall('probe', { gameDir: project.gameDir, projectId: id }, signal);
         const engine = typeof probe.engine === 'string' ? probe.engine : probe.engine?.id ?? probe.id ?? 'unknown';
         if (Array.isArray(probe.engines)) engines = probe.engines;
@@ -2712,6 +2746,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const previousIndex = new Map(previousUnits.map((u) => [u.id, u]));
         const incomingIndex = new Map(units.map(unit => [unit.id, unit]));
         if (previousUnits.length && ((!supplied?.allowAdditional && previousUnits.length !== units.length) || previousUnits.some(unit => incomingIndex.get(unit.id)?.sourceHash !== unit.sourceHash))) throw new Error('原版源文已改变，请建立新项目以保留现有文字成果');
+        const incomingNative = await nativeUnits(extractedWorkbench);
+        const assertPreparationFacts = (old, unit) => {
+          if (old && !samePreparationFacts(old, unit, previousNative[old.legacyId ?? old.id], incomingNative[unit.legacyId ?? unit.id])) {
+            throw Object.assign(new Error('重新准备的定位或控制保护事实已改变，已有译文、备注与确认保持原样，请核对原版与提取器'), { code: 'PREPARATION_FACTS_CHANGED' });
+          }
+        };
+        for (const old of previousUnits) assertPreparationFacts(old, incomingIndex.get(old.id));
         updateProject(id, { workbenchDir: extraction.workspaceDir ?? extraction.workDir ?? path.join(attemptDir, 'workbench'), resourceRoot, imageReadRoot, scriptBinding: extractedScripts.binding, inventory: { nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'), reviewItems: compactReviewItems(extraction.reviewItems ?? []).map((item) => ({ ...item, id: item.id ?? `candidate-${sha256(item).slice(0, 24)}` })), images: extraction.images ?? [], dynamicCandidates: extraction.dynamicCandidates ?? [], nativeCoverage: extraction.coverage, processedResources: extraction.processedResources ?? [], unitCount: units.length, kinds: [...new Set(units.map((u) => u.kind))], capabilities: probe.capabilities, scriptUnits: extractedScripts.units?.length ?? 0 }, sourceFingerprint: sha256({ native: extraction.sourceFingerprint ?? sha256(units.map((u) => [u.legacyId, u.sourceHash])), scripts: (extractedScripts.units ?? []).map((u) => [u.id, sha256(u.source)]) }), stage: '无改动回写验证' });
         const current = requiredProject(id);
         await workerCall('roundtrip', { projectId: id, workspaceDir: current.workbenchDir }, signal);
@@ -2730,7 +2771,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         store.transaction(id, () => {
           units.forEach((unit, index) => {
             const old = store.unit(id, unit.id);
-            const next = old ? { ...unit, translation: old.translation, notes: old.notes, revision: old.revision, status: old.status } : unit;
+            assertPreparationFacts(old, unit);
+            const next = old ? { ...unit, ...Object.fromEntries(['translation', 'notes', 'revision', 'status', 'notesOrigin', 'confirmation', 'review']
+              .filter(key => Object.hasOwn(old, key)).map(key => [key, old[key]])) } : unit;
             validateTranslation(next, next.translation); store.putUnit(id, next, index);
             if (!old) store.addRevision(id, next);
           });
@@ -2748,6 +2791,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(id, { prepared: true, nativePrepared: true, nativeStage: { ...requiredProject(id).nativeStage, status: 'verified' },
           adaptationDeferred: false, nativeDependencyFailure: undefined, roundtripError: undefined, status: 'ready', stage: '文字工作台就绪', lastError: undefined });
       } catch (error) {
+        if (error.code === 'PREPARATION_FACTS_CHANGED') {
+          const retained = Object.fromEntries(['workbenchDir', 'nativeStage', 'resourceRoot', 'imageReadRoot', 'scriptBinding', 'inventory',
+            'sourceFingerprint', 'technicalSourceRoots', 'coverage', 'adaptationRequest', 'reviewDiagnosticsVersion'].map(key => [key, previous?.[key]]));
+          updateProject(id, { ...retained, nativeStage: { ...previous?.nativeStage, status: 'facts-changed' },
+            status: 'paused', stage: '原版保护事实待核对', lastError: errorMessage(error) });
+          throw error;
+        }
         let nativeFailure;
         try { nativeFailure = await registerNativeFailure({ error, workspaceDir: path.join(attemptDir, 'workbench'), projectDir: workspaceDir }); }
         catch (invalidArtifact) { error = invalidArtifact; nativeFailure = { code: error.code, message: errorMessage(error) }; }
@@ -2971,6 +3021,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (project.nativeDependencyFailure || catalogAvailable && (project.prepared === false || retryAdaptation)) {
         applyNativeCatalog(await workerCall('catalog', {}));
       }
+      if (project.prepared === false && project.nativeStage?.status === 'facts-changed') return prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId);
       if (project.nativeDependencyFailure) {
         if (project.nativeDependencyFailure.environmentFingerprint === nativeRevision) throw nativeWorkerError(project.nativeDependencyFailure);
         updateProject(projectId, { nativeRetryRevision: nativeRevision });
