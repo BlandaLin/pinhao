@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { ProgressInfo, RuntimeInfo } from "../../../src/status";
 import type {
   DesktopApi,
+  CompletionReport,
   ProjectDetail,
   Settings,
   Snapshot,
@@ -54,15 +55,35 @@ let importProjects: ProjectDetail[] | undefined;
 let importInputs: { gameDir: string }[] = [];
 let droppedFiles = 0;
 let textSaves = 0;
+let reportProjects: ProjectDetail[] | undefined;
+let reportMode: "ready" | "deferred" | "empty" | "failed" = "ready";
+let reportCalls = 0;
+let pendingReports: (() => void)[] = [];
+let finishReportBuild: (() => void) | undefined;
 window.pinhao = {
   snapshot: () => { snapshotReads++; return workspace; },
-  getProject: async ({ projectId }) => { detailReads++; return importProjects
+  getProject: async ({ projectId }) => { detailReads++; return reportProjects
+    ? structuredClone(reportProjects.find(item => item.id === projectId)!) : importProjects
     ? structuredClone(importProjects.find(item => item.id === projectId)!) : currentProject!; },
   listText: async ({ projectId }) => importProjects ? { total: 1, units: [{
     id: "shared-unit", source: "Neutral source", translation: `${projectId}-saved`, notes: `${projectId}-notes`,
     revision: 0, tokens: [], kind: "message", status: "translated", context: {},
   }] } : { units: [], total: 0 },
   saveText: async () => { textSaves++; throw new Error("This navigation fixture must not save text"); },
+  completionReport: async ({ projectId }) => {
+    assert(reportProjects, "Current-report tests must use in-memory projects");
+    reportCalls++;
+    const result = reportResponse(reportProjects.find(item => item.id === projectId)!);
+    if (reportMode === "failed") throw new Error("Neutral report failure");
+    if (reportMode === "empty") return { report: null as unknown as CompletionReport, text: "" };
+    if (reportMode === "deferred") return new Promise(resolve => pendingReports.push(() => resolve(result)));
+    return result;
+  },
+  buildProject: async () => {
+    assert(reportProjects, "Report build must not call a real service");
+    const completion = reportResponse(reportProjects[0]).report;
+    return new Promise(resolve => { finishReportBuild = () => resolve({ ...reportProjects![0].builds[0], completion }); });
+  },
   resolveDroppedGame: async file => {
     assert(importProjects && file.name === "Neutral.exe", "Unexpected dropped fixture file");
     droppedFiles++;
@@ -150,6 +171,7 @@ async function mount(options: {
   deferred?: boolean;
   project?: ProjectDetail;
   importFlow?: boolean;
+  reportFlow?: boolean;
 } = {}) {
   if (root) flushSync(() => root!.unmount());
   currentProject = options.project;
@@ -167,8 +189,10 @@ async function mount(options: {
   importProjects = options.importFlow ? [currentProject!] : undefined;
   importInputs = [];
   droppedFiles = textSaves = 0;
+  reportProjects = options.reportFlow ? [currentProject!, { ...structuredClone(currentProject!), id: "report-B", name: "Report B" }] : undefined;
+  reportMode = "ready"; reportCalls = 0; pendingReports = []; finishReportBuild = undefined;
   const snapshot: Snapshot = {
-    projects: importProjects ?? (currentProject ? [currentProject] : []),
+    projects: reportProjects ?? importProjects ?? (currentProject ? [currentProject] : []),
     settings,
     engines: [],
     fonts: [],
@@ -258,8 +282,121 @@ async function assertImportedB() {
   assert(importEditor("译者备注")?.value === "fixture-B-notes", "B must load its own notes, not A's draft");
 }
 
+function reportResponse(detail: ProjectDetail): { report: CompletionReport; text: string } {
+  const errors = detail.issues.filter(item => item.severity === "error" && !item.resolvedAt).length;
+  const count = detail.translated + detail.proofread;
+  return { text: `REPORT-${detail.id}-V${detail.textVersion ?? detail.updatedAt}-ERRORS${errors}-CHECKS${detail.builds.at(-1)?.checks.length ?? 0}`, report: {
+    summary: { total: 2, translated: count, untranslated: 2 - count, skipped: 0, completeness: count * 50, verdict: count === 2 ? "complete" : "partial" },
+    blockers: [...(count < 2 ? [{ kind: "untranslated", count: 1, samples: [] }] : []), ...(errors ? [{ kind: "open-issue", count: errors, samples: [] }] : [])],
+    sections: [], glossaryUsage: { entries: 0, missing: [] }, latestBuild: null,
+  } };
+}
+const reportCard = () => document.querySelector(".completion-card");
+const reportText = () => document.querySelector(".report-text")?.textContent ?? "";
+async function mountReport(complete = false) {
+  localStorage.setItem(welcomeKey, "seen");
+  const detail = project("completed");
+  Object.assign(detail, { id: "report-A", name: "Report A", total: 2, translated: complete ? 2 : 1, proofread: 0, done: complete ? 2 : 1, pending: complete ? 0 : 1, textVersion: 1 });
+  await mount({ project: detail, reportFlow: true });
+  button("成品与导出").click();
+  await until(() => reportCard()?.querySelector("h2")?.textContent?.includes(complete ? "100.0%" : "50.0%"));
+}
+async function reportUpdate(patch: Partial<ProjectDetail>) {
+  Object.assign(reportProjects![0], patch);
+  currentProject = reportProjects![0];
+  workspace = Promise.resolve(structuredClone({ projects: reportProjects!, settings, engines: [], fonts: [] }));
+  const before = detailReads;
+  workspaceChanged?.();
+  await until(() => detailReads > before); await wait(650);
+}
+async function openReport() {
+  button("查看清单").click(); await until(() => reportText());
+}
+const reportCases: [string, () => Promise<void>][] = [
+  ["current reports refresh on text versions even with the same build and timestamp", async () => {
+    await mountReport();
+    const buildId = reportProjects![0].builds[0].id;
+    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
+    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Current coverage stayed stale after text changed");
+    assert(reportProjects![0].builds[0].id === buildId, "This case must not replace the build");
+  }],
+  ["legacy report projections refresh through updatedAt without textVersion", async () => {
+    await mountReport();
+    await reportUpdate({ textVersion: undefined, updatedAt: "legacy-1" });
+    await reportUpdate({ updatedAt: "legacy-2", translated: 2, done: 2, pending: 0 });
+    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Legacy timestamp refresh stayed stale");
+  }],
+  ...(["issues", "checks"] as const).map(change => [`same-version ${change} invalidate an open current checklist`, async () => {
+    await mountReport(); await openReport();
+    const detail = reportProjects![0], oldText = reportText();
+    await reportUpdate(change === "issues"
+      ? { issues: [{ id: "neutral-error", category: "validation", severity: "error", message: "Neutral report issue", createdAt: detail.createdAt }] }
+      : { builds: [{ ...detail.builds[0], checks: [{ name: "Neutral output check", status: "pending" }] }] });
+    assert(!reportText() || reportText() !== oldText, "Open checklist retained obsolete inputs");
+    if (change === "issues") assert(reportCard()?.textContent?.includes("待处理记录"), "New error blocker is missing");
+    if (guide()) button("关闭").click();
+    await openReport(); assert(reportText().includes(change === "issues" ? "ERRORS1" : "CHECKS1"), "Reopened checklist did not use current inputs");
+  }] as [string, () => Promise<void>]),
+  ["an obsolete slow modal reply cannot reappear after text inputs change", async () => {
+    await mountReport(); reportMode = "deferred"; button("查看清单").click();
+    await until(() => pendingReports.length === 1);
+    reportMode = "ready";
+    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
+    pendingReports.shift()!(); await wait(100);
+    assert(!reportText().includes("V1"), "Obsolete modal reply reappeared");
+    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Slow modal prevented the fresh card");
+  }],
+  ...(["deferred", "empty", "failed"] as const).map(mode => [`${mode} current reports cannot retain an old affirmative card`, async () => {
+      await mountReport(true); reportMode = mode;
+      await reportUpdate({ textVersion: 2 });
+      const retained = Boolean(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"));
+      if (mode === "deferred") { reportMode = "ready"; pendingReports.splice(0).forEach(resolve => resolve()); }
+      assert(!retained, `${mode} report retained the old affirmative card`);
+      if (mode === "failed") assert(document.body.textContent?.includes("Neutral report failure"), "Current failure is hidden");
+  }] as [string, () => Promise<void>]),
+  ["obsolete automatic replies cannot win after multiple report invalidations", async () => {
+    await mountReport(); reportMode = "deferred";
+    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
+    const firstRequest = pendingReports.shift();
+    reportMode = "ready";
+    await reportUpdate({ textVersion: 3, translated: 0, done: 0, pending: 2 });
+    firstRequest?.(); await wait(650);
+    assert(reportCard()?.querySelector("h2")?.textContent?.includes("0.0%"), "An obsolete automatic response won");
+    assert(reportCalls >= 2 && reportCalls <= 3, "Invalidations were not coalesced into bounded requests");
+  }],
+  ["a build receipt cannot overwrite a newer current report", async () => {
+    await mountReport(); button("生成汉化版").click(); await until(() => finishReportBuild);
+    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
+    finishReportBuild!(); await until(() => !button("生成汉化版").disabled); await wait(100);
+    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Historical build receipt overwrote current coverage");
+  }],
+  ["project and build changes reject old report replies and do not retain old success", async () => {
+    await mountReport(true); reportMode = "deferred";
+    await reportUpdate({ builds: [{ ...reportProjects![0].builds[0], id: "next-build" }] });
+    const oldRequest = pendingReports.shift(); reportMode = "failed";
+    openImportLibrary(); await until(() => document.querySelectorAll(".project-card").length === 2);
+    [...document.querySelectorAll<HTMLButtonElement>(".project-card")].find(item => item.querySelector("h2")?.textContent === "Report B")!.click();
+    await until(() => document.querySelector(".overview-hero h1")?.textContent === "Report B" || document.querySelector(".project-switch strong")?.textContent === "Report B");
+    button("成品与导出").click(); await until(() => document.body.textContent?.includes("Neutral report failure"));
+    oldRequest?.(); await wait(100);
+    assert(!reportCard() && !reportText(), "Old project/build success leaked into the failed current project");
+  }],
+  ["coverage warnings stay current while character progress bursts do not recompute reports", async () => {
+    await mountReport(); const before = reportCalls;
+    await reportUpdate({ coverage: { unitCount: 2, stale: true, needsAdaptation: true, completeness: "partial", summary: {}, triggers: [] } });
+    assert(reportCard()?.textContent?.includes("仍有游戏资源待检查"), "Current coverage warning is missing");
+    const afterCoverage = reportCalls;
+    Object.assign(reportProjects![0], { updatedAt: "progress-only", stage: "Neutral character progress", tasks: [{ id: "task", role: "translation", status: "running", unitIds: [], attempts: 1, progress: { receivedCharacters: 123 } }] });
+    workspace = Promise.resolve(structuredClone({ projects: reportProjects!, settings, engines: [], fonts: [] }));
+    for (let index = 0; index < 100; index++) workspaceChanged?.();
+    await wait(700);
+    assert(reportCalls === afterCoverage && afterCoverage <= before + 1, "Progress-only events caused report recomputation");
+  }],
+];
+
 export async function runOnboardingChecks() {
   const cases = [
+    ...reportCases,
     ["cancelling a dropped import retains the current project translation and notes", async () => {
       await mountImport(); await dropImport();
       button("取消").click(); await until(() => !guide());

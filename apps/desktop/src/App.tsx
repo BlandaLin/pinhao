@@ -51,7 +51,6 @@ import {
   ResourceCoverageSummary,
   TechnicalPublicationStatus,
   ProgressPanel,
-  completionFrom,
   readProgress,
   requestCompletionReport,
   type CompletionInfo,
@@ -1243,9 +1242,11 @@ function Release({
   } | null>(null);
   const [completion, setCompletion] = useState<{
     projectId: string;
+    key: string;
     value: CompletionInfo;
   } | null>(null);
-  const [completionLoad, setCompletionLoad] = useState({ loading: false, error: "" });
+  const [completionLoad, setCompletionLoad] = useState({ key: "", loading: false, error: "" });
+  const [completionRevision, setCompletionRevision] = useState(0);
   const currentProjectId = useRef(project.id);
   currentProjectId.current = project.id;
   useEffect(() => {
@@ -1253,19 +1254,42 @@ function Release({
     return () => { currentProjectId.current = ""; };
   }, [project.id]);
   const latest = project.builds.at(-1);
+  const completionKey = JSON.stringify([
+    project.id, project.textVersion ?? project.updatedAt, project.total, project.translated, project.proofread, project.skipped,
+    project.issues.filter(issue => issue.severity === "error").map(issue =>
+      [issue.id, issue.unitId, issue.category, issue.message, issue.resolvedAt]),
+    latest?.id, latest?.checks, project.glossaryProgress,
+    project.reviewRound?.id, project.reviewRound?.stage, project.reviewRound?.committedAt,
+    project.status, project.runMode, project.coverage?.needsAdaptation, project.coverage?.stale, completionRevision,
+  ]);
+  const completionInput = useRef({ projectId: project.id, key: completionKey, hasBuild: Boolean(latest) });
+  completionInput.current = { projectId: project.id, key: completionKey, hasBuild: Boolean(latest) };
+  const completionQueue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
   useEffect(() => {
-    let current = true;
-    setCompletion(null);
-    setCompletionLoad({ loading: Boolean(latest?.id), error: "" });
-    if (latest?.id) void requestCompletionReport({ projectId: project.id }).then(result => {
-      if (!current) return;
-      if (result.report) setCompletion({ projectId: project.id, value: result.report });
-      setCompletionLoad({ loading: false, error: "" });
-    }).catch(failure => {
-      if (current) setCompletionLoad({ loading: false, error: errorMessage(failure) });
+    let active = true;
+    const queue = createRefreshQueue(async () => {
+      const input = completionInput.current;
+      if (!input.hasBuild) return;
+      try {
+        const result = await requestCompletionReport({ projectId: input.projectId });
+        if (!active || completionInput.current.key !== input.key) return;
+        if (!result.report) throw new Error(tr("未返回有效的文字检查清单"));
+        setCompletion({ projectId: input.projectId, key: input.key, value: result.report });
+        setCompletionLoad({ key: input.key, loading: false, error: "" });
+      } catch (failure) {
+        if (!active || completionInput.current.key !== input.key) return;
+        setCompletion(null);
+        setCompletionLoad({ key: input.key, loading: false, error: errorMessage(failure) });
+      }
     });
-    return () => { current = false; };
-  }, [project.id, latest?.id]);
+    completionQueue.current = queue;
+    return () => { active = false; queue.dispose(); completionQueue.current = null; };
+  }, []);
+  useEffect(() => {
+    setCompletion(null);
+    setCompletionLoad({ key: completionKey, loading: Boolean(latest), error: "" });
+    if (latest) completionQueue.current?.notify();
+  }, [completionKey]);
   const outstanding = project.issues.filter((issue) => !issue.resolvedAt && issue.severity !== "info");
   const information = project.issues.filter((issue) => !issue.resolvedAt && issue.severity === "info");
   const resolved = project.issues.filter((issue) => issue.resolvedAt);
@@ -1288,6 +1312,7 @@ function Release({
     }
   }
   async function runBuild() {
+    const input = completionInput.current;
     const result = await action(
       "build",
       () =>
@@ -1297,8 +1322,8 @@ function Release({
         }),
       tr("游戏文件已生成，请查看成品检查"),
     );
-    const report = completionFrom(result);
-    if (report) setCompletion({ projectId: project.id, value: report });
+    if (result && currentProjectId.current === input.projectId && completionInput.current.key === input.key)
+      setCompletionRevision(value => value + 1);
   }
   async function clean() {
     const result = await action(
@@ -1456,11 +1481,11 @@ function Release({
           </p>
         )}
       </section>
-      {completion?.projectId === project.id && (
-        <CompletionCard projectId={project.id} completion={completion.value} needsAdaptation={project.coverage?.needsAdaptation || project.coverage?.stale} />
+      {completion?.key === completionKey && completion.projectId === project.id && (
+        <CompletionCard key={completionKey} projectId={project.id} completion={completion.value} needsAdaptation={project.coverage?.needsAdaptation || project.coverage?.stale} />
       )}
-      {completionLoad.loading && <p className="muted" role="status">{tr("正在读取当前文字检查清单…")}</p>}
-      {completionLoad.error && <p className="muted" role="alert">{tr("文字检查清单读取失败：")}{completionLoad.error}{tr("。重新打开此页可再次读取。")}</p>}
+      {completionLoad.key === completionKey && completionLoad.loading && <p className="muted" role="status">{tr("正在读取当前文字检查清单…")}</p>}
+      {completionLoad.key === completionKey && completionLoad.error && <p className="muted" role="alert">{tr("文字检查清单读取失败：")}{completionLoad.error}{tr("。重新打开此页可再次读取。")}</p>}
       <section className="panel">
         <div className="panel-heading">
           <h2>{tr("处理摘要")}</h2>
