@@ -348,22 +348,30 @@ export async function runDshAdaptation(options) {
     const recoveredControl = await bridge.session.control.restore();
     if (previous && recoveredControl.environmentChanged) throw fault('DSH_SESSION_SOURCE_CHANGED', 'The actual source receipts changed; reconcile the saved execution before continuing');
     await persist(state);
-    const unknownOperations = Object.values(state.dshToolBridge?.operations ?? {}).filter(row => ['executing', 'pending-reconciliation'].includes(row.status));
-    for (const operation of unknownOperations) {
-      const recovered = await bridge.reconcile(operation.operationId);
-      if (recovered.status === 'pending-reconciliation' && !recovered.readOnly) throw fault('DSH_OPERATION_RECONCILIATION', `Operation ${operation.operationId} has an unknown side effect`);
+    const operations = state.dshToolBridge.operations;
+    const unknownOperationIds = new Set([
+      ...Object.values(operations).filter(row => ['executing', 'pending-reconciliation'].includes(row.status)).map(row => row.operationId),
+      ...Object.keys(state.pendingOperations ?? {}).filter(id => operations[id]),
+    ]);
+    for (const operationId of unknownOperationIds) {
+      const recovered = await bridge.reconcile(operationId);
+      if (recovered.status === 'pending-reconciliation' && !recovered.readOnly) {
+        state.pendingOperations[operationId] ??= { tool: operations[operationId].toolName, status: 'pending-reconciliation' };
+      }
     }
-    const unknownLegacy = Object.entries(state.pendingOperations ?? {}).filter(([id, operation]) =>
-      !isDshReadOnlyTool(operation.tool) && operation.tool !== 'host-control' && !state.dshToolBridge.operations[id]);
-    if (unknownLegacy.length) throw Object.assign(fault('DSH_OPERATION_RECONCILIATION', '旧操作缺少终态证据，已保留历史；请先核对候选、进程和接受回执，不能重复执行未知写入'),
-      { details: { operations: unknownLegacy.map(([operationId, operation]) => ({ operationId, tool: operation.tool, receiptId: operation.receiptId })) } });
+    const unresolvedOperations = Object.entries(state.pendingOperations ?? {}).filter(([, operation]) =>
+      !isDshReadOnlyTool(operation.tool) && operation.tool !== 'host-control');
+    if (unresolvedOperations.length) throw Object.assign(fault('DSH_OPERATION_RECONCILIATION', '操作缺少可信终态证据，已保留历史；请先核对候选、进程和接受回执，不能重复执行未知写入'),
+      { details: { operations: unresolvedOperations.map(([operationId, operation]) => ({ operationId, tool: operation.tool, receiptId: operation.receiptId })) } });
+    restored = bridge.session.partialExtractions();
+    coverage = bridge.session.coverage();
     if (rotation) {
       await bridge.close();
       state.backend = backend();
       state.backend.transition = { reason: rotation, archive: archiveRecord, previousSessionId: oldBackend?.sessionId, at: stamp() };
       delete state.dshToolBridge; delete state.messages;
       binding = { ...binding, jobExecutionId: state.backend.jobExecutionId, sessionId: state.backend.sessionId };
-      bridge = await createDshToolBridge({ ...businessOptions, binding });
+      bridge = await createDshToolBridge({ ...businessOptions, coverage, initialExtractions: restored, binding });
       await bridge.session.control.restore();
       await persist(state);
       await onProgress({ status: 'running', phase: 'runtime-reconfigured', reason: '模型或运行环境已更新，保留成果并建立新的技术会话' });

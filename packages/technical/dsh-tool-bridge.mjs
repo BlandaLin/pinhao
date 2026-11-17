@@ -68,7 +68,10 @@ export async function createDshToolBridge(options) {
     if (!row) throw fault('DSH_OPERATION_MISSING', 'Unknown operation');
     if (row.outputEvidenceId) {
       const value = (await evidence.load(row.outputEvidenceId)).value;
-      return { status: row.status, output: projectOutput({ ...value, evidenceId: value.evidenceId ?? row.outputEvidenceId }) };
+      if ((readOnlyTools.has(row.toolName) || value.error?.code !== 'CANCELLED')
+          && !(row.toolName === 'submit_recipe' && state.pendingOperations[operationId])) {
+        return { status: row.status, output: projectOutput({ ...value, evidenceId: value.evidenceId ?? row.outputEvidenceId }) };
+      }
     }
     if (inFlight.has(operationId)) return { status: 'running' };
     const receipts = await receiptsFor(operationId), terminal = receipts.find(item => item.phase !== 'started');
@@ -86,11 +89,19 @@ export async function createDshToolBridge(options) {
           await session.control.finish({ operationId, tool: started.tool, toolCallId: started.toolCallId,
             inputEvidenceId: started.inputEvidenceId }, input, output, saved.evidenceId);
         }
+        await session.control.reconcileOperation(operationId, accepted[0].id);
         await saveResult(row, output, 'reconciled');
         return { status: 'reconciled', output };
       }
     }
-    if (terminal?.outputEvidenceId) {
+    const unknownCancellation = terminal?.phase === 'cancelled' && !readOnlyTools.has(row.toolName)
+      && terminal.hostEventPayload?.executionStarted !== false;
+    if (unknownCancellation) await commit(async () => {
+      state.pendingOperations[operationId] = { tool: row.toolName, receiptId: terminal.receiptId,
+        namespaceId: terminal.namespaceId, status: 'pending-reconciliation' };
+      await persist(state);
+    });
+    if (terminal?.outputEvidenceId && !unknownCancellation) {
       const value = (await evidence.load(terminal.outputEvidenceId)).value;
       const output = projectOutput({ ...value, evidenceId: terminal.outputEvidenceId, receiptId: terminal.receiptId, recovered: true });
       await saveResult(row, output, 'reconciled');
@@ -144,7 +155,9 @@ export async function createDshToolBridge(options) {
             toolCallId: row.toolCallId, operationId: row.operationId, abortSignal: options.signal });
           return await saveResult(row, output);
         } catch (error) {
-          await commit(async () => { row.status = 'pending-reconciliation'; row.error = { code: error.code, message: String(error.message) }; await persist(state); });
+          // No business start receipt means the wrapper never admitted the operation.
+          const status = (await receiptsFor(row.operationId)).length ? 'pending-reconciliation' : 'allocated';
+          await commit(async () => { row.status = status; row.error = { code: error.code, message: String(error.message) }; await persist(state); });
           throw error;
         }
       })();

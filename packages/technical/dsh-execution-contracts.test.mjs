@@ -7,6 +7,8 @@ import path from 'node:path';
 import { dshModelCapacity, dshCompactionConfig, runDshAdaptation, verifiedDshRuntime, DSH_BACKEND_VERSION } from './dsh-runner.mjs';
 import { readAdaptationState } from './adaptation.mjs';
 import { runAdaptationPool } from './adaptation-pool.mjs';
+import { createDshToolBridge } from './dsh-tool-bridge.mjs';
+import { createEvidenceStore } from './adaptation/evidence.mjs';
 
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 const cleanup = (t, root) => t.after(() => rm(root, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 }));
@@ -27,6 +29,83 @@ async function runnerFixture(t) {
         resumeSession: async id => { sessions.push({ method: 'resume', id }); return session(id); } };
     }, relayFactory: async () => ({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'job-token', model: 'model-a', failure: () => null, close: async () => {} }) } };
   return { options, launches, sessions };
+}
+
+async function legacyCancelledCheckpoint(f, { accepted = false } = {}) {
+  await runDshAdaptation(f.options);
+  const state = await readAdaptationState(f.options.statePath), stop = new AbortController();
+  let effects = 0;
+  const execute = async () => { effects++; stop.abort(new Error('Synthetic unknown effect')); throw stop.signal.reason; };
+  const bridge = await createDshToolBridge({ ...f.options, state, signal: stop.signal,
+    binding: { projectId: f.options.project.id, adaptationRequestId: 'request', jobId: 'coordinator',
+      jobExecutionId: state.backend.jobExecutionId, sessionId: state.backend.sessionId },
+    lab: { ...f.options.lab, listTools: async () => [{ name: 'probe' }], runTool: execute, submitRecipe: execute } });
+  let envelope;
+  try {
+    envelope = await bridge.allocateCall({ toolCallId: 'legacy-cancelled', toolName: accepted ? 'submit_recipe' : 'run_tool',
+      arguments: accepted ? { candidateId: 'candidate-1', validationId: 'proof-1', metadata: {} } : { tool: 'probe', args: [] } });
+    await assert.rejects(bridge.execute(envelope), /Synthetic unknown effect/);
+  } finally { await bridge.close(); }
+  const evidence = createEvidenceStore(f.options.workspaceDir), receipts = await evidence.readReceipts({ limit: 100 });
+  const cancelled = receipts.records.find(row => row.operationId === envelope.operationId && row.phase === 'cancelled');
+  Object.assign(state.dshToolBridge.operations[envelope.operationId], {
+    status: 'reconciled', outputEvidenceId: cancelled.outputEvidenceId,
+  });
+  delete state.pendingOperations[envelope.operationId];
+  if (accepted) {
+    // Pre-existing synthetic accepted files exercise verification/recovery without publishing hard links.
+    const canonicalHash = value => createHash('sha256').update(JSON.stringify(value, (_key, item) =>
+      item && typeof item === 'object' && !Array.isArray(item) ? Object.fromEntries(Object.keys(item).sort()
+        .filter(key => item[key] !== undefined).map(key => [key, item[key]])) : item)).digest('hex');
+    const source = 'A complete sentence.';
+    const extraction = { workspaceDir: f.options.workspaceDir, units: [{ id: 'neutral-story-1', source,
+      kind: 'dialogue', context: { file: 'story.txt' },
+      locator: { file: 'story.txt', byteStart: 0, byteEnd: Buffer.byteLength(source) } }], binding: { recipeId: 'recipe-1' } };
+    const payload = { schemaVersion: 1, projectId: f.options.project.id, adaptationRequestId: 'request',
+      originOwnerId: 'coordinator', assignmentRevision: 0, operationId: envelope.operationId,
+      recipeId: 'recipe-1', extractionHash: canonicalHash(extraction) };
+    const record = { id: canonicalHash(payload), payload, payloadHash: canonicalHash(payload) };
+    const directory = path.join(f.options.project.workspaceDir, 'technical/request/accepted-receipts');
+    await mkdir(directory, { recursive: true });
+    await writeFile(path.join(directory, `${payload.extractionHash}.extraction.json`), JSON.stringify(extraction));
+    await writeFile(path.join(directory, `${record.id}.receipt.json`), JSON.stringify(record));
+  }
+  await writeFile(f.options.statePath, JSON.stringify(state));
+  return { operationId: envelope.operationId, sessionId: state.backend.sessionId, effects: () => effects };
+}
+
+for (const rotate of [false, true]) {
+  test(`W01: runner blocks legacy cancelled cache before coverage shortcut and rotation ${rotate}`, async t => {
+    const f = await runnerFixture(t), prior = await legacyCancelledCheckpoint(f);
+    const result = await runDshAdaptation({ ...f.options, coverage: { needsAdaptation: false },
+      ...(rotate ? { connection: { ...f.options.connection, model: 'model-b' } } : {}) });
+    assert.equal(result.status, 'needs-review');
+    assert.equal(result.stopReason, 'DSH_OPERATION_RECONCILIATION');
+    assert.equal(result.state.pendingOperations[prior.operationId].status, 'pending-reconciliation');
+    assert.equal(result.state.backend.sessionId, prior.sessionId);
+    assert.equal(result.state.backend.transition, undefined);
+    assert.equal(f.launches.length, 1); assert.equal(prior.effects(), 1);
+  });
+}
+
+for (const rotate of [false, true]) {
+test(`W01: runner retains accepted legacy cancellation without resubmission across rotation ${rotate}`, async t => {
+  const f = await runnerFixture(t), prior = await legacyCancelledCheckpoint(f, { accepted: true });
+  let integrated = 0;
+  const result = await runDshAdaptation({ ...f.options, coverage: { needsAdaptation: false },
+    ...(rotate ? { connection: { ...f.options.connection, model: 'model-b' } } : {}),
+    onAcceptedBatch: async () => { integrated++; } });
+  assert.equal(result.status, 'verified');
+  assert.equal(integrated, 1); assert.equal(prior.effects(), 1);
+  assert.equal(f.launches.length, 1);
+  assert.equal(result.extractions.length, 1);
+  assert.equal(result.extractions[0].binding.recipeId, 'recipe-1');
+  assert.equal(result.units.length, 1);
+  assert.equal(result.units[0].source, 'A complete sentence.');
+  assert.deepEqual(result.units[0].locator, { file: 'story.txt', byteStart: 0, byteEnd: 20 });
+  assert.deepEqual(result.state.pendingOperations, {});
+  assert.equal(result.state.backend.sessionId === prior.sessionId, !rotate);
+});
 }
 
 test('model capacity is explicit or labelled conservative, never an assumed one-million-token model', () => {

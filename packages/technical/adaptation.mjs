@@ -583,7 +583,6 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       ...(entry.itemIds ? { itemIds: entry.itemIds } : {}), hints: await normalizeConsumerHints(entry.hints ?? [], { resolveReceipt }) })));
     const { consumerHints, ...adapterInput } = input;
     const candidate = await lab.writeAdapter({ ...adapterInput, ...(producerHints.length ? { producerHints } : {}), gameDir, workDir: workspaceDir });
-    signal?.throwIfAborted();
     state.candidateId = candidate.candidateId;
     state.validationId = null;
     state.attempts++;
@@ -638,8 +637,14 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       if (closed) return { paused: true, reason: '任务进度已保存' };
       if (result) return { completed: true, recipeId: result.recipe?.recipeId };
       if (legacyControl && state.windowStop) return { paused: true, reason: state.windowStop.message };
+      if (!readOnly && Object.values(state.pendingOperations ?? {}).some(row => row.status === 'pending-reconciliation'
+        && !readTools.has(row.tool) && row.tool !== 'host-control')) {
+        throw Object.assign(new Error('Unknown side effects require reconciliation before another mutation'), { code: 'DSH_OPERATION_RECONCILIATION' });
+      }
       const started = Date.now(), inputHash = hash([name, input]);
       const operation = await control.begin(name, clean(input), options);
+      operation.executionStarted = false;
+      let completed = false;
       // Workspace processes can change their outputs between any two tool calls.
       const cacheable = cachedTools.has(name) && input.root !== 'work';
       let failureInput = ['validate_adapter', 'submit_recipe'].includes(name) ? assignment?.files : input;
@@ -659,13 +664,16 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           output = clean(await cache.get(inputHash));
           cached = true;
         } else {
-          const execution = Promise.resolve().then(() => execute(input, { operation, toolCallId: options?.toolCallId }));
+          const execution = Promise.resolve().then(() => {
+            signal?.throwIfAborted();
+            operation.executionStarted = true;
+            return execute(input, { operation, toolCallId: options?.toolCallId });
+          });
           if (cacheable) cache.set(inputHash, execution);
           output = clean(await execution);
           if (output?.error || output?.passed === false) cache.delete(inputHash);
         }
         if (output?.storageFailure) throw Object.assign(new Error(output.error ?? '技术日志无法保存，制作已暂停'), { code: output.errorCode ?? 'LOG_WRITE_FAILED', hostFailure: true, evidence: output });
-        signal?.throwIfAborted();
         if (!readOnly) cache.clear();
         const modelOutput = modelCoverageView(output);
         // The evidence view is created after redaction; raw source bytes remain in sourcePage.
@@ -679,6 +687,8 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           evidenceId: receipt.evidenceId, inputEvidenceId: inputReceipt.evidenceId, evidenceSource: 'tool-output' });
         if (state.observations.length > 12) state.observations.shift();
         const occurrence = await control.finish(operation, clean(input), modelOutput, receipt.evidenceId);
+        completed = true;
+        signal?.throwIfAborted();
         if (name === 'run_tool' && input.tool === 'native_review' && output?.schema === 'pinhao-native-field-review-v1') {
           const groups = output.groups ?? [], files = [...new Set(groups.map(group => group.file).filter(Boolean))];
           const completePage = output.offset === 0 && output.nextOffset === null && groups.length === output.total && files.length === 1;
@@ -715,6 +725,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         const presented = projected && typeof projected === 'object' && !Array.isArray(projected) ? projected : { value: projected };
         return boundedToolOutput({ ...receipt, receiptId: occurrence.receiptId, ...presented, ...(cached ? { cached: true } : {}), ...(directive ? { mustChangeStrategy: directive } : {}) }, { input, maxCharacters });
       } catch (error) {
+        if (completed) throw error;
         if (['ENOSPC', 'EDQUOT', 'EROFS', 'LOG_WRITE_FAILED'].includes(error.code)) error.hostFailure = true;
         if (error.hostFailure) {
           const value = clean({ ...(error.evidence ?? {}), error: { code: error.code, message: error.message }, hostFailure: true });
@@ -1200,7 +1211,6 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
     validate_adapter: define('validate_adapter', '运行配方，检查稳定定位、原样往返、控制符、改文小样与独立显示用途。失败逐项证据保存在返回结果中。', schema({ candidateId: string }), async ({ candidateId }) => {
       if (assigned) await ownedCandidate(candidateId);
       const validation = await lab.validateAdapter({ candidateId, gameDir, workspaceDir, signal });
-      signal?.throwIfAborted();
       state.candidateId = candidateId;
       state.validationId = validation.validationId ?? null;
       state.validation = clean({ validationId: validation.validationId, passed: validation.passed, checks: validation.checks, runtime: validation.runtime, error: validation.error, evidence: validation.evidence, sample: validation.sample, dependencies: validation.dependencies,

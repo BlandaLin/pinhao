@@ -60,6 +60,22 @@ for (const tool of ['read_resource', 'write_adapter']) {
   });
 }
 
+for (const executionStarted of [undefined, false, true]) {
+  test(`W01: cancelled mutation retains uncertainty unless executionStarted is false (${executionStarted})`, async t => {
+    const f = await fixture(t);
+    const operation = await f.session.begin('write_adapter', {});
+    if (executionStarted !== undefined) operation.executionStarted = executionStarted;
+    const output = { error: { code: 'CANCELLED' } };
+    await f.session.finish(operation, {}, output, (await f.evidence.save(output)).evidenceId, 'cancelled');
+    const expected = executionStarted !== false;
+    assert.equal(Boolean(f.state.pendingOperations[operation.operationId]), expected);
+    // An old snapshot may already have consumed the cancellation and cleared pending.
+    delete f.state.pendingOperations[operation.operationId];
+    await createSessionControl(f.args).restore();
+    assert.equal(Boolean(f.state.pendingOperations[operation.operationId]), expected);
+  });
+}
+
 test('completed receipts restore beyond a started snapshot without minting duplicate material', async t => {
   const f = await fixture(t), input = { file: 'data/story.json' };
   const operation = await f.session.begin('read_resource', input, { toolCallId: 'durable-read' });
