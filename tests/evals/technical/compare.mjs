@@ -6,9 +6,7 @@ const settings = run => {
   return Object.fromEntries(['baseUrl', 'model', 'reasoning', 'concurrency', 'mode', 'limits'].map(key => [key, config[key]]));
 };
 const dependencies = run => Object.fromEntries(Object.entries(run.freeze?.sourceBefore ?? {})
-  .filter(([key]) => key.startsWith('dependencies/') || key.startsWith('evaluator/') || key.startsWith('dsh/')
-    || key.startsWith('source/packages/technical/dsh-tools-plugin/')
-    || ['source/packages/technical/dsh-profile.patch.yml', 'source/packages/technical/dsh-runtime-entry.mjs', 'source/package-lock.json', 'pythonExecutable', 'nodeExecutable'].includes(key)));
+  .filter(([key]) => key.startsWith('dependencies/') || key.startsWith('evaluator/') || ['source/package-lock.json', 'pythonExecutable', 'nodeExecutable'].includes(key)));
 
 export function compareTechnicalRuns(before, after, { expectations } = {}) {
   const beforeGrade = gradeTechnicalRun(before, { expectations }), afterGrade = gradeTechnicalRun(after, { expectations });

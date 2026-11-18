@@ -196,14 +196,8 @@ async function lockRuntime(directory) {
   const file = path.join(directory, 'runner.lock');
   const claim = async () => {
     const handle = await open(file, 'wx');
-    const owner = Buffer.from(JSON.stringify({ pid: process.pid, at: stamp() }));
-    await handle.writeFile(owner);
-    const release = async () => { await handle.close(); await unlink(file); };
-    release.stillOwned = async () => {
-      try { return owner.equals(await readFile(file)); }
-      catch (error) { if (error.code === 'ENOENT') return false; throw error; }
-    };
-    return release;
+    await handle.writeFile(JSON.stringify({ pid: process.pid, at: stamp() }));
+    return async () => { await handle.close(); await unlink(file); };
   };
   try { return await claim(); }
   catch (error) {
@@ -242,68 +236,36 @@ export async function runDshAdaptation(options) {
   activeJobs.add(jobKey);
   const controller = new AbortController(), signal = AbortSignal.any([controller.signal, userSignal].filter(Boolean));
   const clean = value => sanitizeTechnicalData(value, [connection.apiKey]);
-  const writeState = createAdaptationStateWriter(statePath), finalWrite = createAdaptationStateWriter(statePath);
-  let pendingStateWrites = Promise.resolve();
-  const persist = state => pendingStateWrites = writeState(clean(state));
+  const writeState = createAdaptationStateWriter(statePath), persist = state => writeState(clean(state));
   let state, bridge, relay, server, harness, session, releaseLock, runtimeFailure, ownsState = false;
   let coverage = initialCoverage, result, events = Promise.resolve(), windowMaterial = 0;
   const hostLab = lab;
   const boundLab = new Proxy(hostLab, { get(target, key) { const value = target[key]; return typeof value === 'function'
     ? (input = {}, ...rest) => value.call(target, { ...input, requestContext }, ...rest) : value; } });
-  let quiescence, harnessClosing, primaryError, lastTerminalInput, terminalSnapshotSaved = false, terminalSnapshotFailed = false;
-  let acceptingEvents = true, snapshotCleanupCount = 0;
-  const cleanupFailures = [];
-  const cleanupStage = async (stage, action) => {
-    try { return await action(); }
-    catch (error) { cleanupFailures.push({ stage, error }); }
-  };
-  const closeHarness = () => !harness ? Promise.resolve() : harnessClosing ??= Promise.resolve().then(() => harness.close());
+  let quiescence;
   const quiesce = () => quiescence ??= (async () => {
     if (!ownsState) return;
     // Stop admission before taking the final business snapshot. Accepted
     // receipts and their already-started commit callbacks are then drained.
-    acceptingEvents = false;
-    const closingServer = cleanupStage('server-close', () => server?.close());
+    const closingServer = server?.close();
     if (!controller.signal.aborted) controller.abort(fault('DSH_RUNTIME_STOPPED', 'Runtime execution ended'));
-    await cleanupStage('harness-close', closeHarness);
+    await harness?.close();
     await closingServer;
-    await cleanupStage('settle', () => boundLab.settleWorkspaceRuns?.({ workDir: workspaceDir, cancelled: true }));
-    await cleanupStage('bridge-flush', () => bridge?.flush());
-    await cleanupStage('events', () => events);
-    await cleanupStage('relay-close', () => relay?.close());
-    await cleanupStage('bridge-close', () => bridge?.close());
-    // A rejected ordinary writer is settled, not reusable. No old snapshot may outlive this barrier.
-    await cleanupStage('state-writes', () => pendingStateWrites);
+    await boundLab.settleWorkspaceRuns?.({ workDir: workspaceDir, cancelled: true });
+    await bridge?.flush();
+    await events;
+    await relay?.close();
   })();
   const stopRuntime = error => {
     runtimeFailure ??= error;
     if (!signal.aborted) controller.abort(error);
-    void closeHarness().catch(() => {});
-  };
-  const writeTerminal = async result => {
-    const failed = cleanupFailures.length > 0;
-    if (failed) state.cleanupErrors = clean(cleanupFailures.map(({ stage, error }) => ({ stage,
-      code: error.code ?? 'DSH_RUNTIME_CLEANUP_FAILED', message: String(error.message ?? error) })));
-    else delete state.cleanupErrors;
-    if (failed) {
-      const stopReason = result.status === 'verified' ? 'DSH_RUNTIME_CLEANUP_FAILED' : result.stopReason ?? 'DSH_RUNTIME_CLEANUP_FAILED';
-      result = { ...result, status: result.status === 'cancelled' ? 'cancelled' : 'needs-review', stopReason,
-        ...(result.status !== 'cancelled' ? { error: result.error ?? { code: stopReason, message: 'Runtime cleanup did not fully succeed' } } : {}),
-        continuation: { action: 'pause', reasonCode: stopReason } };
-      state.error = result.error;
-    }
-    coverage = bridge?.session.coverage() ?? coverage;
-    return finishAdaptationBusinessResult({ state, session: bridge?.session,
-      result: { ...result, coverage }, coverage, windowMaterial, continuation: result.continuation,
-      persist: async value => {
-        try { await finalWrite(clean(value)); terminalSnapshotSaved = true; snapshotCleanupCount = cleanupFailures.length; }
-        catch (error) { terminalSnapshotFailed = true; cleanupFailures.push({ stage: 'terminal-snapshot', error }); throw error; }
-      }, onProgress });
+    void harness?.close().catch(() => {});
   };
   const finish = async result => {
-    lastTerminalInput = result;
     await quiesce();
-    return writeTerminal(result);
+    coverage = bridge?.session.coverage() ?? coverage;
+    return finishAdaptationBusinessResult({ state, session: bridge?.session,
+      result: { ...result, coverage }, coverage, windowMaterial, continuation: result.continuation, persist, onProgress });
   };
   try {
     userSignal?.throwIfAborted();
@@ -386,30 +348,22 @@ export async function runDshAdaptation(options) {
     const recoveredControl = await bridge.session.control.restore();
     if (previous && recoveredControl.environmentChanged) throw fault('DSH_SESSION_SOURCE_CHANGED', 'The actual source receipts changed; reconcile the saved execution before continuing');
     await persist(state);
-    const operations = state.dshToolBridge.operations;
-    const unknownOperationIds = new Set([
-      ...Object.values(operations).filter(row => ['executing', 'pending-reconciliation'].includes(row.status)).map(row => row.operationId),
-      ...Object.keys(state.pendingOperations ?? {}).filter(id => operations[id]),
-    ]);
-    for (const operationId of unknownOperationIds) {
-      const recovered = await bridge.reconcile(operationId);
-      if (recovered.status === 'pending-reconciliation' && !recovered.readOnly) {
-        state.pendingOperations[operationId] ??= { tool: operations[operationId].toolName, status: 'pending-reconciliation' };
-      }
+    const unknownOperations = Object.values(state.dshToolBridge?.operations ?? {}).filter(row => ['executing', 'pending-reconciliation'].includes(row.status));
+    for (const operation of unknownOperations) {
+      const recovered = await bridge.reconcile(operation.operationId);
+      if (recovered.status === 'pending-reconciliation' && !recovered.readOnly) throw fault('DSH_OPERATION_RECONCILIATION', `Operation ${operation.operationId} has an unknown side effect`);
     }
-    const unresolvedOperations = Object.entries(state.pendingOperations ?? {}).filter(([, operation]) =>
-      !isDshReadOnlyTool(operation.tool) && operation.tool !== 'host-control');
-    if (unresolvedOperations.length) throw Object.assign(fault('DSH_OPERATION_RECONCILIATION', '操作缺少可信终态证据，已保留历史；请先核对候选、进程和接受回执，不能重复执行未知写入'),
-      { details: { operations: unresolvedOperations.map(([operationId, operation]) => ({ operationId, tool: operation.tool, receiptId: operation.receiptId })) } });
-    restored = bridge.session.partialExtractions();
-    coverage = bridge.session.coverage();
+    const unknownLegacy = Object.entries(state.pendingOperations ?? {}).filter(([id, operation]) =>
+      !isDshReadOnlyTool(operation.tool) && operation.tool !== 'host-control' && !state.dshToolBridge.operations[id]);
+    if (unknownLegacy.length) throw Object.assign(fault('DSH_OPERATION_RECONCILIATION', '旧操作缺少终态证据，已保留历史；请先核对候选、进程和接受回执，不能重复执行未知写入'),
+      { details: { operations: unknownLegacy.map(([operationId, operation]) => ({ operationId, tool: operation.tool, receiptId: operation.receiptId })) } });
     if (rotation) {
       await bridge.close();
       state.backend = backend();
       state.backend.transition = { reason: rotation, archive: archiveRecord, previousSessionId: oldBackend?.sessionId, at: stamp() };
       delete state.dshToolBridge; delete state.messages;
       binding = { ...binding, jobExecutionId: state.backend.jobExecutionId, sessionId: state.backend.sessionId };
-      bridge = await createDshToolBridge({ ...businessOptions, coverage, initialExtractions: restored, binding });
+      bridge = await createDshToolBridge({ ...businessOptions, binding });
       await bridge.session.control.restore();
       await persist(state);
       await onProgress({ status: 'running', phase: 'runtime-reconfigured', reason: '模型或运行环境已更新，保留成果并建立新的技术会话' });
@@ -443,7 +397,7 @@ export async function runDshAdaptation(options) {
       ...dsh.launch };
     const factory = dsh.harnessFactory ?? (args => createFixedDshHarness(args, { runtime }));
     harness = await factory(launch);
-    const onAbort = () => { void closeHarness().catch(() => {}); };
+    const onAbort = () => { void harness.close().catch(error => { runtimeFailure ??= error; }); };
     signal.addEventListener('abort', onAbort, { once: true });
     const started = Date.now();
     await harness.start();
@@ -452,7 +406,6 @@ export async function runDshAdaptation(options) {
     session = state.backend.sessionStarted ? await harness.resumeSession(binding.sessionId) : harness.session(binding.sessionId);
     await onProgress({ status: 'running', phase: 'runtime-ready', backend: 'dsh', sessionId: binding.sessionId, readyMs: state.backend.readyMs });
     const record = notification => {
-      if (!acceptingEvents) return;
       events = events.then(async () => {
         const event = notification.params.event;
         const indexed = diagnostics ? clean(notification) : { schema: 'pinhao-dsh-event-reference-1',
@@ -491,27 +444,8 @@ export async function runDshAdaptation(options) {
       state.backend.pendingPrompt.settled = true;
       await persist(state);
     }
-    const controlBoundary = async () => {
-      if (bridge.session.control.decision({ complete: bridge.session.done() }).action === 'wait') await bridge.flush();
-      // Observe the original processes before judging an idle interval; never restart them.
-      if (server.hasPendingRuns()) {
-        let completed = await server.completedRuns({ wait: true });
-        while (server.hasPendingRuns() && !completed.length) {
-          signal.throwIfAborted(); completed = await server.completedRuns({ wait: true });
-        }
-      }
-      signal.throwIfAborted();
-      const decision = bridge.session.control.decision({ complete: bridge.session.done() });
-      // No live work survived the drain. A saved pending record cannot justify a model retry.
-      return decision.action === 'wait' ? { ...decision, action: 'pause' } : decision;
-    };
-    const pauseForControl = continuation => finish({ status: 'needs-review', stopReason: continuation.reasonCode,
-      reason: '宿主已暂停技术任务，现有成果和待核对操作已保存', continuation });
     while (!bridge.session.done()) {
       signal.throwIfAborted();
-      let decision = await controlBoundary();
-      if (bridge.session.done()) break;
-      if (decision.action === 'pause') return await pauseForControl(decision);
       const completed = await server.completedRuns();
       if (completed.length) prompt += `\n\nCompleted original processes (do not restart):\n${JSON.stringify(completed)}`;
       state.backend.pendingPrompt = { at: stamp(), digest: hash(prompt), settled: false };
@@ -526,9 +460,6 @@ export async function runDshAdaptation(options) {
       const turnError = interval.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error')?.data.reason.error;
       if (turnError) throw fault(turnError.code ?? 'DSH_MODEL_FAILED', turnError.message ?? 'Runtime model turn failed');
       if (bridge.session.done()) break;
-      decision = await controlBoundary();
-      if (bridge.session.done()) break;
-      if (decision.action === 'pause') return await pauseForControl(decision);
       const truncated = interval.events?.some(event => event.type === 'turn/end' && event.data?.reason?.kind === 'max-tokens');
       if (truncated) {
         const material = state.control?.materialSerial ?? 0;
@@ -580,9 +511,7 @@ export async function runDshAdaptation(options) {
     if (state.coordinationPending) result.continuation = { action: 'replan', reasonCode: 'SCOPE_CHANGE' };
     return await finish(result);
   } catch (error) {
-    if (terminalSnapshotFailed) { primaryError ??= error; throw error; }
     error = runtimeFailure ?? relay?.failure() ?? error;
-    primaryError = userSignal?.aborted ? userSignal.reason ?? error : error;
     if (!state || !ownsState) throw error;
     coverage = bridge?.session.coverage() ?? coverage;
     const cancelled = Boolean(userSignal?.aborted);
@@ -593,27 +522,11 @@ export async function runDshAdaptation(options) {
     if (error.hostFailure && !cancelled) throw error;
     return stopped;
   } finally {
-    try {
-      await quiesce();
-      await cleanupStage('lock-release', () => releaseLock?.());
-      // Lock release happens after the first snapshot. Persist a late failure once, without retrying failed storage.
-      if (terminalSnapshotSaved && !terminalSnapshotFailed && cleanupFailures.length > snapshotCleanupCount) {
-        let stillOwned = false;
-        await cleanupStage('lock-ownership', async () => { stillOwned = await releaseLock.stillOwned(); });
-        if (stillOwned) {
-          try { await writeTerminal(lastTerminalInput); }
-          catch (error) { if (!terminalSnapshotFailed) cleanupFailures.push({ stage: 'terminal-notification', error }); }
-        }
-      }
-    } finally { activeJobs.delete(jobKey); }
-    if (cleanupFailures.length) {
-      const errors = cleanupFailures.map(({ stage, error }) => Object.assign(new Error(`${stage}: ${error.message ?? error}`, { cause: error }),
-        { stage, code: error.code ?? 'DSH_RUNTIME_CLEANUP_FAILED' }));
-      if (primaryError) errors.unshift(primaryError);
-      throw Object.assign(new AggregateError(errors, 'DSH runtime cleanup failed', { cause: primaryError ?? cleanupFailures[0].error }),
-        { code: primaryError?.code ?? 'DSH_RUNTIME_CLEANUP_FAILED',
-          cleanupDiagnosticsPersisted: terminalSnapshotSaved && snapshotCleanupCount === cleanupFailures.length,
-          ...(primaryError?.hostFailure || cleanupFailures.some(item => item.error.hostFailure) ? { hostFailure: true } : {}) });
+    const failures = [];
+    for (const close of [quiesce, () => bridge?.close(), releaseLock]) {
+      try { await close?.(); } catch (error) { failures.push(error); }
     }
+    activeJobs.delete(jobKey);
+    if (failures.length) throw new AggregateError(failures, 'DSH runtime cleanup failed');
   }
 }

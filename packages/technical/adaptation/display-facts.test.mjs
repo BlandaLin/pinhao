@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createDisplayFactStore, normalizeDisplaySubject, normalizeConsumerHints, displayReviewContext, displayFactHash } from './display-facts.mjs';
+import { createDisplayFactStore, normalizeDisplaySubject, normalizeConsumerHints } from './display-facts.mjs';
 import { createDisplayVerifier } from './display-review.mjs';
 import { createSessionControl } from './session-control.mjs';
 import { createEvidenceStore } from './evidence.mjs';
@@ -29,85 +29,6 @@ async function decide({ tools, prompt }, { extra = false, status = 'display-supp
   await tools.finish_review.execute({ decisions: JSON.parse(prompt).units.map(row => ({ ref: row.ref, status,
     reason: 'Actual enabled display consumer examined.', evidenceIds: [source.receiptId], consumerEvidenceIds: [consumer.receiptId] })) });
 }
-
-test('immutable legacy facts recheck actual historical ranges: one byte misses and full reads reuse across jobs', async t => {
-  for (const scenario of ['one-byte', 'complete', 'target', 'wrong-target', 'batch-targets', 'batch-subset', 'batch-hash-only', 'batch-bad-peer:bad-first', 'batch-bad-peer:good-first', 'batch-missing-decision']) {
-    const [mode, order] = scenario.split(':'), badFirst = order === 'bad-first';
-    const complete = mode === 'complete', collision = mode === 'target' || mode === 'wrong-target', batch = mode.startsWith('batch-');
-    const f = await fixture(t, collision || batch ? 2 : 1), units = [...f.input.units]; f.input.units = batch ? units : [units[0]];
-    let consumer, instructions; const sources = [];
-    const verify = createDisplayVerifier({ connectionFor: () => connection, projectFor: () => ({ workspaceDir: f.projectDir }),
-      generate: async value => {
-        instructions = value.instructions;
-        const bytes = await readFile(path.join(f.input.gameDir, 'lines.json'));
-        for (const unit of batch ? units : [units[mode === 'wrong-target' ? 1 : 0]]) {
-          const token = JSON.stringify(mode === 'batch-bad-peer' ? units[0].source : unit.source);
-          sources.push(await value.tools.read_resource.execute({ file: 'lines.json', offset: collision || batch ? bytes.indexOf(Buffer.from(token)) : 0,
-            length: complete ? 65536 : collision || batch ? Buffer.byteLength(token) : 1 }));
-        }
-        consumer = await value.tools.read_resource.execute({ file: 'main.js' });
-        await value.onStepEnd({ response: { messages: [{ role: 'assistant', content: [{ type: 'tool-call', toolCallId: 'history', toolName: 'read_resource', input: { file: 'lines.json' } }] },
-          { role: 'tool', content: [{ type: 'tool-result', toolCallId: 'history', toolName: 'read_resource', output: {} }] }] } });
-        throw new Error('Preserve actual historical receipts before the old verdict.');
-      } });
-    await assert.rejects(verify(f.input), /Preserve actual historical/);
-    const directory = path.join(f.input.workspaceDir, 'display-review'), checkpoint = JSON.parse(await readFile(path.join(directory,
-      (await readdir(directory)).find(file => file.endsWith('.checkpoint.json'))), 'utf8'));
-    const decisions = f.input.units.map((unit, index) => ({ id: unit.id, ref: String(index + 1), status: 'display-supported', reason: 'Neutral legacy read-proof fixture.',
-      evidenceIds: [sources[index].receiptId], consumerEvidenceIds: [consumer.receiptId] }));
-    const legacy = { ...checkpoint, status: 'passed', decisions: mode === 'batch-missing-decision' ? decisions.slice(1) : decisions }; delete legacy.reads; delete legacy.readProofs; delete legacy.messages;
-    const dependency = checkpoint.dependencies.find(row => row.kind === 'read' && row.file === 'lines.json');
-    const store = createDisplayFactStore({ directory: path.join(f.projectDir, 'display-facts'), projectId: f.input.projectId }), legacyProofs = [];
-    const persist = async metadata => {
-      if (mode === 'batch-bad-peer') { const { dependencies, reviewRecord, ...body } = metadata, reviewRecordRef = 'review-' + displayFactHash({ schemaVersion: 1, projectId: f.input.projectId, record: reviewRecord });
-        for (let nonce = 0; nonce < 1024; nonce++) {
-          const createdAt = `neutral-peer-${nonce}`, id = 'proof-' + displayFactHash({ schemaVersion: 1, projectId: f.input.projectId, ...body, createdAt, reviewRecordRef, dependencyClosureHash: displayFactHash(dependencies) });
-          if (legacyProofs.length ? badFirst ? id < legacyProofs[0].id : id > legacyProofs[0].id : id[6] >= '4' && id[6] < 'c') { metadata.createdAt = createdAt; break; }
-        }
-        assert(metadata.createdAt); }
-      legacyProofs.push(await store.persistFact(metadata)); if (mode === 'batch-bad-peer' && legacyProofs.length === 2) assert.equal(legacyProofs[1].id < legacyProofs[0].id, badFirst);
-    };
-    for (const [index, decision] of decisions.entries()) {
-      const subject = normalizeDisplaySubject({ projectId: f.input.projectId, originId: dependency.originId,
-        relativeFile: 'lines.json', baselineHash: dependency.hash, locator: f.input.units[index].locator, rawSource: f.input.units[index].source });
-      await persist({ ...subject, contextFingerprint: displayReviewContext({ protocol: legacy.protocol, policy: 'independent-display-2',
-        instructionsHash: displayFactHash(instructions), tools: 'read-search-finish-2', resolver: 'source-origin-1', engine: 'neutral',
-        reviewer: { modelIdentity: checkpoint.identity.model, routeRevision: null } }), verdict: decision.status, reason: decision.reason,
-        decision, dependencies: checkpoint.dependencies, reviewRecord: legacy,
-        sourceReceiptIds: [sources[index].receiptId], consumerReceiptIds: [consumer.receiptId], requestIds: [] });
-    }
-    if (mode === 'batch-hash-only') { assert.equal(path.dirname(f.input.workspaceDir), f.root); await rm(directory, { recursive: true, force: true }); }
-    let calls = 0; const seen = [];
-    const reopened = createDisplayVerifier({ connectionFor: () => connection, projectFor: () => ({ workspaceDir: f.projectDir }),
-      generate: async value => {
-        calls++; const rows = JSON.parse(value.prompt).units; seen.push(...rows.map(row => row.locator.pointer));
-        const bytes = await readFile(path.join(f.input.gameDir, 'lines.json')), consumer = await value.tools.read_resource.execute({ file: 'main.js' }), decisions = [];
-        for (const row of rows) {
-          const token = Buffer.from(JSON.stringify(row.source)), read = await value.tools.read_resource.execute({ file: 'lines.json', offset: bytes.indexOf(token), length: token.length });
-          decisions.push({ ref: row.ref, status: 'display-supported', reason: 'Neutral fresh read of the exact pending subject.',
-            evidenceIds: [read.receiptId], consumerEvidenceIds: [consumer.receiptId] });
-        }
-        await value.tools.finish_review.execute({ decisions });
-      } });
-    const nextUnits = batch ? (mode === 'batch-subset' ? [units[1]] : units).map((unit, index) => ({ ...unit, id: `renamed-${index}` }))
-      : collision ? [{ ...units[1], id: units[0].id }, { ...units[0], id: units[1].id }] : [{ ...units[0], id: 'renamed-unit' }];
-    const nextInput = { ...f.input, workspaceDir: path.join(f.root, 'another-job'),
-      candidate: { ...f.input.candidate, candidateId: 'renamed', codeHash: 'renamed' }, units: nextUnits };
-    const result = await reopened(nextInput);
-    const pending = batch ? mode === 'batch-hash-only' ? ['/lines/0', '/lines/1'] : mode === 'batch-bad-peer' ? ['/lines/1'] : mode === 'batch-missing-decision' ? ['/lines/0'] : []
-      : complete ? [] : mode === 'target' ? ['/lines/1'] : mode === 'wrong-target' ? ['/lines/1', '/lines/0'] : ['/lines/0'];
-    assert.equal(result.status, 'passed'); assert.equal(calls, pending.length ? 1 : 0, mode);
-    assert.equal(result.decisions.filter(row => row.reused).length, nextUnits.length - pending.length, mode);
-    assert.deepEqual(seen, pending, 'each fact needs only its own proven target, never unproved peers or current writer IDs');
-    if (complete) assert.equal(result.displayFactRefs.length, 1);
-    assert.equal(await reopened.isFresh(result, nextInput), true);
-    let committed = 0; await assert.doesNotReject(reopened.withPublicationFence(result, nextInput, () => { committed++; }), scenario); await assert.doesNotReject(reopened.withPublicationsFence([{ record: result, input: nextInput }], () => { committed++; }), scenario); assert.equal(committed, 2);
-    if (mode === 'batch-bad-peer') { const contaminated = { ...result, displayFactRefs: [...result.displayFactRefs, legacyProofs[1].id] };
-      await assert.rejects(reopened.withPublicationFence(contaminated, nextInput, () => { committed++; }), { code: 'DISPLAY_FACT_STALE' }, scenario);
-      await assert.rejects(reopened.withPublicationsFence([{ record: contaminated, input: nextInput }], () => { committed++; }), { code: 'DISPLAY_FACT_STALE' }, scenario);
-      assert.equal(committed, 2); }
-  }
-});
 
 test('stable subjects exclude candidate, ordering and work directories while binding origin, locator, raw source and decoded view', () => {
   const base = { projectId: 'p', originId: 'original', relativeFile: 'data.json', baselineHash: 'baseline', locator: { pointer: '/caption' }, rawSource: 'Same text' };

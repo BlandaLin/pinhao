@@ -51,6 +51,7 @@ import {
   ResourceCoverageSummary,
   TechnicalPublicationStatus,
   ProgressPanel,
+  completionFrom,
   readProgress,
   requestCompletionReport,
   type CompletionInfo,
@@ -66,7 +67,6 @@ import { primaryProjectAction, requestProjectWork, technicalNeeds } from "./tech
 
 type Page =
   "overview" | "library" | "workbench" | "release" | "assist" | "settings";
-type Navigation = { page: Page; projectId?: string };
 const pages = [
   { id: "overview", label: tr("制作总览"), icon: LayoutDashboard },
   { id: "library", label: tr("游戏项目"), icon: LibraryBig },
@@ -105,30 +105,6 @@ const adaptationStops: Record<string, string> = {
 function canCheckOmissions(project: ProjectDetail | null) {
   return Boolean(project?.engine === "Unity" && project.canContinueAvailableText &&
     project.extractedTotal !== undefined && !project.adaptationAvailable);
-}
-
-export function omissionInput(files: string, reason: string) {
-  const rows = files.split(/\r?\n/).map(file => file.trim()).filter(Boolean);
-  return rows.length && rows.length <= 8 && reason.trim() && reason.length <= 1000
-    ? { files: [...new Set(rows)], reason: reason.trim() } : null;
-}
-
-export function OmissionIntake({ files, reason, busy, error, onChange, onSubmit, onClose }: {
-  files: string; reason: string; busy: boolean; error: string;
-  onChange: (draft: { files: string; reason: string }) => void;
-  onSubmit: (input: { files: string[]; reason: string }) => void; onClose: () => void;
-}) {
-  const input = omissionInput(files, reason);
-  return <Modal title={tr("按线索补漏")} busy={busy} error={error} onClose={onClose}>
-    <form onSubmit={event => { event.preventDefault(); if (input && !busy) onSubmit(input); }}>
-      <p className="dialog-intro">{tr("只调查指定资源，不翻译或生成成品。线索尚未验证，技术调查使用当前技术模型和预算。")}</p>
-      <label>{tr("资源相对文件，每行一个，最多8个")}<textarea value={files} disabled={busy} onChange={event => onChange({ files: event.target.value, reason })} required /></label>
-      <label>{tr("遗漏说明，最多1000字")}<textarea value={reason} disabled={busy} maxLength={1000} onChange={event => onChange({ files, reason: event.target.value })} required /></label>
-      <p className="muted">{tr("请填写项目资源内的文件，不使用存档或私人配置。取消会保留本项目的线索草稿。")}</p>
-      <div className="button-row"><Button type="button" disabled={busy} onClick={onClose}>{tr("取消")}</Button>
-        <Button type="submit" variant="primary" busy={busy} disabled={!input || busy}>{tr("提交技术调查")}</Button></div>
-    </form>
-  </Modal>;
 }
 function engineFor(engines: EngineCapability[], name: string | undefined) {
   const normalize = (value: string) =>
@@ -207,10 +183,8 @@ export default function App() {
   const dragDepth = useRef(0);
   const [deleting, setDeleting] = useState<ProjectDetail | null>(null);
   const [executionProject, setExecutionProject] = useState<ProjectDetail | null>(null);
-  const [omissionProject, setOmissionProject] = useState<ProjectDetail | null>(null);
-  const [omissionDrafts, setOmissionDrafts] = useState<Record<string, { files: string; reason: string }>>({});
   const [removeWorkspace, setRemoveWorkspace] = useState(false);
-  const [pendingNavigation, setPendingNavigation] = useState<Navigation | null>(null);
+  const [pendingPage, setPendingPage] = useState<Page | null>(null);
   const currentId = useRef(projectId);
   currentId.current = projectId;
   const refreshQueue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
@@ -226,23 +200,14 @@ export default function App() {
     setGuideOpen(false);
   }
 
-  function applyNavigation(next: Navigation) {
-    editorDirty.current = false;
-    if (next.projectId !== undefined) {
-      currentId.current = next.projectId;
-      setProjectId(next.projectId);
-    }
-    setCurrentPage(next.page);
-  }
-
-  function setPage(next: Page, nextProjectId?: string) {
-    if (next === page && (nextProjectId === undefined || nextProjectId === currentId.current)) return true;
-    const navigation = { page: next, projectId: nextProjectId };
+  function setPage(next: Page) {
+    if (next === page) return true;
     if (page === "workbench" && editorDirty.current) {
-      setPendingNavigation(navigation);
+      setPendingPage(next);
       return false;
     }
-    applyNavigation(navigation);
+    editorDirty.current = false;
+    setCurrentPage(next);
     return true;
   }
 
@@ -325,7 +290,10 @@ export default function App() {
   }
 
   function selectProject(id: string) {
-    setPage("overview", id);
+    if (setPage("overview")) {
+      currentId.current = id;
+      setProjectId(id);
+    }
   }
   async function reconnectProject() {
     const result = await action("reconnect", async () => {
@@ -760,9 +728,6 @@ export default function App() {
                         <RefreshCw size={17} />{canCheckOmissions(project) ? tr("检查遗漏文字") : tr("提取剩余文字")}
                       </Button>
                     )}
-                    {!active && project.canContinueAvailableText && !project.adaptationAvailable && (
-                      <Button disabled={Boolean(busy)} onClick={() => { setError(""); setOmissionProject(project); }}>{tr("按线索补漏")}</Button>
-                    )}
                     {project.status === "completed" && project.builds.length > 0 && (
                       <Button variant="primary" onClick={() => setPage("release")}>
                         <Gamepad2 size={17} />{project.builds.at(-1)?.launchPath ? tr("查看成品与试玩") : tr("查看输出文件")}
@@ -1023,19 +988,16 @@ export default function App() {
               api.beginProject(input),
             );
             if (created) {
-              selectProject(created.id);
+              currentId.current = created.id;
+              setProjectId(created.id);
+              setProject(created);
+              setPage("overview");
               setCreating(false);
               setImportDir("");
             }
           }}
         />
       )}
-      {omissionProject && <OmissionIntake {...(omissionDrafts[omissionProject.id] ?? { files: "", reason: "" })}
-        busy={busy === "omission-intake"} error={error} onClose={() => setOmissionProject(null)}
-        onChange={draft => setOmissionDrafts(previous => ({ ...previous, [omissionProject.id]: draft }))}
-        onSubmit={input => void action("omission-intake", () => api.retryAdaptation({ projectId: omissionProject.id, omission: input })).then(result => {
-          if (result) { setOmissionDrafts(previous => ({ ...previous, [omissionProject.id]: { files: "", reason: "" } })); setOmissionProject(null); }
-        })} />}
       {deleting && (
         <Modal title={tr("删除项目")} error={error} busy={busy === "delete"} onClose={() => setDeleting(null)}>
           <p className="dialog-intro">
@@ -1072,18 +1034,19 @@ export default function App() {
           </div>
         </Modal>
       )}
-      {pendingNavigation && (
-        <Modal title={tr("处理译文修改")} onClose={() => setPendingNavigation(null)}>
+      {pendingPage && (
+        <Modal title={tr("处理译文修改")} onClose={() => setPendingPage(null)}>
           <p className="dialog-intro">
             {tr("当前译文有修改。请选择继续编辑，或放弃本次修改后离开。")}
           </p>
           <div className="dialog-actions">
-            <Button onClick={() => setPendingNavigation(null)}>{tr("继续编辑")}</Button>
+            <Button onClick={() => setPendingPage(null)}>{tr("继续编辑")}</Button>
             <Button
               variant="danger"
               onClick={() => {
-                applyNavigation(pendingNavigation);
-                setPendingNavigation(null);
+                editorDirty.current = false;
+                setCurrentPage(pendingPage);
+                setPendingPage(null);
               }}
             >
               {tr("放弃修改并离开")}
@@ -1242,11 +1205,9 @@ function Release({
   } | null>(null);
   const [completion, setCompletion] = useState<{
     projectId: string;
-    key: string;
     value: CompletionInfo;
   } | null>(null);
-  const [completionLoad, setCompletionLoad] = useState({ key: "", loading: false, error: "" });
-  const [completionRevision, setCompletionRevision] = useState(0);
+  const [completionLoad, setCompletionLoad] = useState({ loading: false, error: "" });
   const currentProjectId = useRef(project.id);
   currentProjectId.current = project.id;
   useEffect(() => {
@@ -1254,42 +1215,19 @@ function Release({
     return () => { currentProjectId.current = ""; };
   }, [project.id]);
   const latest = project.builds.at(-1);
-  const completionKey = JSON.stringify([
-    project.id, project.textVersion ?? project.updatedAt, project.total, project.translated, project.proofread, project.skipped,
-    project.issues.filter(issue => issue.severity === "error").map(issue =>
-      [issue.id, issue.unitId, issue.category, issue.message, issue.resolvedAt]),
-    latest?.id, latest?.checks, project.glossaryProgress,
-    project.reviewRound?.id, project.reviewRound?.stage, project.reviewRound?.committedAt,
-    project.status, project.runMode, project.coverage?.needsAdaptation, project.coverage?.stale, completionRevision,
-  ]);
-  const completionInput = useRef({ projectId: project.id, key: completionKey, hasBuild: Boolean(latest) });
-  completionInput.current = { projectId: project.id, key: completionKey, hasBuild: Boolean(latest) };
-  const completionQueue = useRef<ReturnType<typeof createRefreshQueue> | null>(null);
   useEffect(() => {
-    let active = true;
-    const queue = createRefreshQueue(async () => {
-      const input = completionInput.current;
-      if (!input.hasBuild) return;
-      try {
-        const result = await requestCompletionReport({ projectId: input.projectId });
-        if (!active || completionInput.current.key !== input.key) return;
-        if (!result.report) throw new Error(tr("未返回有效的文字检查清单"));
-        setCompletion({ projectId: input.projectId, key: input.key, value: result.report });
-        setCompletionLoad({ key: input.key, loading: false, error: "" });
-      } catch (failure) {
-        if (!active || completionInput.current.key !== input.key) return;
-        setCompletion(null);
-        setCompletionLoad({ key: input.key, loading: false, error: errorMessage(failure) });
-      }
-    });
-    completionQueue.current = queue;
-    return () => { active = false; queue.dispose(); completionQueue.current = null; };
-  }, []);
-  useEffect(() => {
+    let current = true;
     setCompletion(null);
-    setCompletionLoad({ key: completionKey, loading: Boolean(latest), error: "" });
-    if (latest) completionQueue.current?.notify();
-  }, [completionKey]);
+    setCompletionLoad({ loading: Boolean(latest?.id), error: "" });
+    if (latest?.id) void requestCompletionReport({ projectId: project.id }).then(result => {
+      if (!current) return;
+      if (result.report) setCompletion({ projectId: project.id, value: result.report });
+      setCompletionLoad({ loading: false, error: "" });
+    }).catch(failure => {
+      if (current) setCompletionLoad({ loading: false, error: errorMessage(failure) });
+    });
+    return () => { current = false; };
+  }, [project.id, latest?.id]);
   const outstanding = project.issues.filter((issue) => !issue.resolvedAt && issue.severity !== "info");
   const information = project.issues.filter((issue) => !issue.resolvedAt && issue.severity === "info");
   const resolved = project.issues.filter((issue) => issue.resolvedAt);
@@ -1312,7 +1250,6 @@ function Release({
     }
   }
   async function runBuild() {
-    const input = completionInput.current;
     const result = await action(
       "build",
       () =>
@@ -1322,8 +1259,8 @@ function Release({
         }),
       tr("游戏文件已生成，请查看成品检查"),
     );
-    if (result && currentProjectId.current === input.projectId && completionInput.current.key === input.key)
-      setCompletionRevision(value => value + 1);
+    const report = completionFrom(result);
+    if (report) setCompletion({ projectId: project.id, value: report });
   }
   async function clean() {
     const result = await action(
@@ -1481,11 +1418,11 @@ function Release({
           </p>
         )}
       </section>
-      {completion?.key === completionKey && completion.projectId === project.id && (
-        <CompletionCard key={completionKey} projectId={project.id} completion={completion.value} needsAdaptation={project.coverage?.needsAdaptation || project.coverage?.stale} />
+      {completion?.projectId === project.id && (
+        <CompletionCard projectId={project.id} completion={completion.value} needsAdaptation={project.coverage?.needsAdaptation || project.coverage?.stale} />
       )}
-      {completionLoad.key === completionKey && completionLoad.loading && <p className="muted" role="status">{tr("正在读取当前文字检查清单…")}</p>}
-      {completionLoad.key === completionKey && completionLoad.error && <p className="muted" role="alert">{tr("文字检查清单读取失败：")}{completionLoad.error}{tr("。重新打开此页可再次读取。")}</p>}
+      {completionLoad.loading && <p className="muted" role="status">{tr("正在读取当前文字检查清单…")}</p>}
+      {completionLoad.error && <p className="muted" role="alert">{tr("文字检查清单读取失败：")}{completionLoad.error}{tr("。重新打开此页可再次读取。")}</p>}
       <section className="panel">
         <div className="panel-heading">
           <h2>{tr("处理摘要")}</h2>

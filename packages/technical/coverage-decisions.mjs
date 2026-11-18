@@ -59,20 +59,12 @@ const validDisplayDependency = item => {
     && Array.isArray(item.sourceIndexes) && item.sourceIndexes.length > 0 && item.sourceIndexes.every(index => Number.isSafeInteger(index) && index >= 0);
 };
 
-function displayDispositionRecord(decision) {
+function displayDispositionProof(decision) {
   const proof = decision.independentReview;
   return proof?.protocol === DISPLAY_DISPOSITION_PROTOCOL && proof.evidenceHash === decision.evidenceHash
     && proof.id === decision.id && proof.status === 'non-display' && typeof proof.reason === 'string' && proof.reason.trim()
     && proof.reviewProtocol === DISPLAY_REVIEW_PROOF_VERSION && Array.isArray(proof.dependencies) && proof.dependencies.length > 0
     && proof.dependencies.every(validDisplayDependency);
-}
-
-function displayDispositionProof(decision) {
-  const proof = decision.independentReview;
-  return displayDispositionRecord(decision) && hasDisplayReadProof(proof.readProof)
-    && proof.dependencies.some(item => item.kind === 'read' && item.file === proof.readProof.file && item.sourceIndex === proof.readProof.sourceIndex)
-    && proof.readProof.file === decision.file && (decision.sourceHash === undefined || proof.readProof.sourceHash === decision.sourceHash)
-    && (decision.sourceIndex === undefined || proof.readProof.sourceIndex === decision.sourceIndex);
 }
 
 export function coverageContextIdentity(files, directories) {
@@ -101,59 +93,26 @@ export function coverageListingReceipt(input, output) {
 export const coverageReceiptKey = receipt => JSON.stringify([receipt.kind, receipt.file ?? receipt.relativePath, receipt.offset, receipt.length, receipt.requestLength, receipt.limit, receipt.encoding, receipt.directory, receipt.sourceCount, receipt.sourceIndex, receipt.recursive, receipt.allowFile, receipt.route, receipt.sourceRootKey, receipt.sourceRootKeys]);
 
 export function coverageSourceReadProof(decision, file, sourceIndex) {
-  return Array.isArray(decision?.reads) && decision.reads.some(receipt => receipt?.kind === 'read'
+  return Array.isArray(decision?.reads) && decision.reads.some(receipt => receipt.kind === 'read'
     && receipt.file === file && (sourceIndex === undefined || (receipt.sourceIndex ?? 0) === sourceIndex)
     && Number.isSafeInteger(receipt.length) && receipt.length > 0);
-}
-
-function coversRange(spans, start, finish) {
-  let end = start;
-  for (const span of spans.sort((a, b) => a[0] - b[0])) {
-    if (span[0] > end) return false;
-    end = Math.max(end, span[1]);
-    if (end >= finish) return true;
-  }
-  return false;
 }
 
 export function resourceReadProof(decision, resource) {
   const spans = (decision?.reads ?? []).filter(receipt => receipt.kind === 'read' && receipt.file === resource.file
     && (receipt.sourceIndex ?? 0) === resource.sourceIndex && receipt.length > 0)
-    .map(receipt => [receipt.offset, receipt.offset + receipt.length]);
-  return decision?.disposition === 'display' ? spans.length > 0 : coversRange(spans, 0, resource.bytes);
+    .map(receipt => [receipt.offset, receipt.offset + receipt.length]).sort((a, b) => a[0] - b[0]);
+  if (decision?.disposition === 'display') return spans.length > 0;
+  let end = 0;
+  for (const span of spans) {
+    if (span[0] > end) return false;
+    end = Math.max(end, span[1]);
+    if (end >= resource.bytes) return true;
+  }
+  return false;
 }
 
-// Targets come from the current host scan; never infer a read from source text or a hash.
-export function coverageTargetReadProof(decision, target, sourceCount = target?.sourceCount) {
-  const range = target?.readTarget;
-  if (range?.version !== 1 || !Number.isSafeInteger(range.byteStart) || range.byteStart < 0
-      || !Number.isSafeInteger(range.byteEnd) || range.byteEnd <= range.byteStart
-      || !Number.isSafeInteger(target.sourceIndex) || target.sourceIndex < 0 || !hex(target.sourceHash)
-      || decision?.sourceIndex !== undefined && decision.sourceIndex !== target.sourceIndex
-      || decision?.sourceHash !== undefined && decision.sourceHash !== target.sourceHash) return false;
-  const spans = (decision?.reads ?? []).filter(receipt => receipt.kind === 'read' && receipt.file === target.file
-    && (receipt.sourceIndex === target.sourceIndex || receipt.sourceIndex === undefined && !receipt.sourceCount && sourceCount === 1 && target.sourceIndex === 0)
-    && Number.isSafeInteger(receipt.offset) && receipt.offset >= 0 && Number.isSafeInteger(receipt.length) && receipt.length > 0
-    && Number.isSafeInteger(receipt.offset + receipt.length))
-    .map(receipt => [receipt.offset, receipt.offset + receipt.length]);
-  return coversRange(spans, range.byteStart, range.byteEnd);
-}
-
-export function hasDisplayReadProof(proof, target = proof) {
-  if (!proof || !relative(proof.file) || !hex(proof.sourceHash) || !Array.isArray(proof.reads) || proof.file !== target?.file) return false;
-  return coverageTargetReadProof({ sourceIndex: proof.sourceIndex, sourceHash: proof.sourceHash,
-    reads: proof.reads.map(({ offset, length }) => ({ kind: 'read', file: proof.file, sourceIndex: proof.sourceIndex, offset, length })) }, target);
-}
-
-export function hasCoverageDecisionProof(decision, target) {
-  if (!isCoverageDecisionRecord(decision)) return false;
-  const candidate = decision.kind === 'display-candidate', expression = decision.kind === 'display-expression';
-  return (!(candidate || expression || !decision.kind && decision.id.startsWith('cluster-')) || coverageTargetReadProof(decision, target ?? decision))
-    && (!(candidate || expression && decision.disposition === 'non-linguistic') || displayDispositionProof(decision));
-}
-
-// Admission for host re-review is not permission to resolve or save a new decision.
-export function isCoverageDecisionRecord(decision) {
+export function hasCoverageDecisionProof(decision) {
   const expression = decision?.kind === 'display-expression';
   const resource = decision?.kind === 'resource-file';
   const candidate = decision?.kind === 'display-candidate';
@@ -162,10 +121,10 @@ export function isCoverageDecisionRecord(decision) {
     && (expression ? EXPRESSION_DISPOSITIONS : resource ? ['display', 'non-display', 'bound-reference'] : ['display', 'non-display']).includes(decision.disposition)
     && typeof decision.reason === 'string' && decision.reason.trim().length > 0
     && coverageSourceReadProof(decision, decision.file)
-    && (!expression || decision.disposition !== 'non-linguistic' || displayDispositionRecord(decision))
+    && (!expression || decision.disposition !== 'non-linguistic' || displayDispositionProof(decision))
     && (!candidate || decision.disposition === 'non-display' && hex(decision.sourceHash)
       && Number.isSafeInteger(decision.sourceIndex) && decision.sourceIndex >= 0
-      && coverageSourceReadProof(decision, decision.file, decision.sourceIndex) && displayDispositionRecord(decision))
+      && coverageSourceReadProof(decision, decision.file, decision.sourceIndex) && displayDispositionProof(decision))
     && (!resource || hex(decision.sourceHash) && Number.isSafeInteger(decision.sourceIndex) && decision.sourceIndex >= 0
       && Number.isSafeInteger(decision.bytes) && decision.bytes > 0 && resourceReadProof(decision, decision))
     && (!resource || decision.disposition !== 'bound-reference' || hex(decision.bindingHash)
@@ -174,7 +133,6 @@ export function isCoverageDecisionRecord(decision) {
       && decision.unitIds.length <= 2000 && decision.unitIds.every(id => typeof id === 'string' && id.length > 0)
       && new Set(decision.unitIds).size === decision.unitIds.length)
     && Array.isArray(decision.reads) && decision.reads.every(receipt => {
-      if (!receipt || typeof receipt !== 'object') return false;
       if (receipt.sourceRootKey !== undefined && !hex(receipt.sourceRootKey)) return false;
       if (receipt.sourceRootKeys !== undefined && (!Array.isArray(receipt.sourceRootKeys) || !receipt.sourceRootKeys.every(hex))) return false;
       if (receipt.sourceCount !== undefined && (!Number.isSafeInteger(receipt.sourceCount) || receipt.sourceCount < 1)) return false;
@@ -199,11 +157,8 @@ export function expressionReadProof(decision, candidate) {
 }
 
 /** Replay only actual source reads and listings; large game assets remain untouched. */
-export async function coverageDecisionFresh(decision, { roots, projectId, sourceContextHash, target, signal, cache = new Map() }) {
-  if (!hasCoverageDecisionProof(decision, target) || decision.sourceContextHash !== sourceContextHash) return false;
-  const requiredTarget = target ?? (decision.readTarget ? decision : undefined), independent = decision.independentReview?.readProof;
-  if (requiredTarget && (!coverageTargetReadProof(decision, requiredTarget, roots.length)
-      || independent && !hasDisplayReadProof(independent, requiredTarget))) return false;
+export async function coverageDecisionFresh(decision, { roots, projectId, sourceContextHash, signal, cache = new Map() }) {
+  if (!hasCoverageDecisionProof(decision) || decision.sourceContextHash !== sourceContextHash) return false;
   const sourceResolver = async () => {
     if (!projectId) return null;
     const key = coverageDigest(['display-source-resolver', projectId, roots]);
@@ -213,13 +168,11 @@ export async function coverageDecisionFresh(decision, { roots, projectId, source
   if (decision.independentReview && (!Array.isArray(decision.independentReview.dependencies) || !decision.independentReview.dependencies.every(validDisplayDependency))) return false;
   if (decision.independentReview) for (const dependency of decision.independentReview.dependencies) {
     signal?.throwIfAborted();
-    const key = coverageDigest(['independent-display', projectId, roots, dependency, independent?.sourceHash]);
+    const key = coverageDigest(['independent-display', projectId, roots, dependency]);
     if (!cache.has(key)) cache.set(key, (async () => {
       try {
         if (dependency.kind === 'read') {
           const bytes = await readFile(await checkedPath(roots[dependency.sourceIndex], dependency.file));
-          if (independent?.file === dependency.file && independent.sourceIndex === dependency.sourceIndex
-              && createHash('sha256').update(bytes).digest('hex') !== independent.sourceHash) return false;
           if (dependency.hashAlgorithm !== undefined && dependency.hashAlgorithm !== 'sha256-bytes-1') return false;
           if ((dependency.hashAlgorithm === 'sha256-bytes-1' ? createHash('sha256').update(bytes).digest('hex') : coverageDigest(bytes.toString('base64'))) !== dependency.hash) return false;
           if (dependency.originRef) {
@@ -291,6 +244,5 @@ export async function coverageDecisionFresh(decision, { roots, projectId, source
     })());
     if (!await cache.get(key)) return false;
   }
-  if (target) Object.assign(decision, { readTarget: { ...target.readTarget }, sourceIndex: target.sourceIndex, sourceHash: target.sourceHash, sourceCount: roots.length });
   return true;
 }

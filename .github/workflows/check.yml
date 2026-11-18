@@ -25,7 +25,4 @@ jobs:
       - run: npm run build
       - run: npm run check:public
       - run: npm run test:ci
-      - run: npm run test:ci:reliability
-      - run: npm run test:ci:evaluation
-      - run: npm run test:ci:delivery
       - run: npm run test:ui

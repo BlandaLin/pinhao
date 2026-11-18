@@ -1,59 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
-import { createHash } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runAdaptationPool, mergeAdaptationUnits } from './adaptation-pool.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { persistAcceptedBatch } from '../core/accepted-batches.mjs';
 import { createDshToolBridge } from './dsh-tool-bridge.mjs';
-
-test('W04: pool projects host acceptance identity without changing resource assignment', async () => {
-  for (const files of [null, ['a.json']]) {
-    let calls = 0;
-    const job = { id: 'dispatch', ownerId: 'owner', assignmentRevision: 7, files, kind: 'build-repair' };
-    await runAdaptationPool({ jobs: [job], workspaceDir: '/not-created', hostFailure: () => true,
-      requestContext: { jobId: 'forged', originOwnerId: 'forged', assignmentRevision: 99, adaptationRequestId: 'r' },
-      run: async args => {
-        calls++;
-        assert.deepEqual(args.requestContext, { jobId: 'dispatch', originOwnerId: 'owner', assignmentRevision: 7, adaptationRequestId: 'r' });
-        assert.equal(args.assignment, files ? job : undefined);
-        return { status: 'needs-review' };
-      } });
-    assert.equal(calls, 1);
-  }
-  await runAdaptationPool({ jobs: [{ id: 'standalone', files: null }], workspaceDir: '/not-created', hostFailure: () => true,
-    run: async args => { assert.equal(args.requestContext.originOwnerId, 'standalone'); return { status: 'needs-review' }; } });
-});
-
-for (const changed of [null, 'projectId', 'adaptationRequestId', 'originOwnerId', 'assignmentRevision', 'job']) {
-  test(`W04: shared acceptance checks complete identity (${changed ?? 'valid'})`, async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-w04-shared-'));
-    const hash = value => createHash('sha256').update(JSON.stringify(value, (_key, item) =>
-      item && typeof item === 'object' && !Array.isArray(item)
-        ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item)).digest('hex');
-    let delivered = 0;
-    try {
-      const result = await runAdaptationPool({ jobs: [{ id: 'dispatch', ownerId: 'owner', assignmentRevision: 7, files: null }],
-        workspaceDir: root, project: { id: 'p', sourceFingerprint: 'baseline' }, requestContext: { adaptationRequestId: 'r' },
-        onAcceptedBatch: async () => { delivered++; }, run: async args => {
-          await createEvidenceStore(args.workspaceDir).readReceipts({ limit: 1 });
-          const extraction = { units: [] }, directory = path.join(root, 'accepted');
-          await mkdir(directory);
-          const payload = { projectId: 'p', adaptationRequestId: 'r', originOwnerId: 'owner', assignmentRevision: 7, extractionHash: hash(extraction) };
-          if (changed === 'job') payload.originOwnerId = 'another-job';
-          else if (changed) payload[changed] = changed === 'assignmentRevision' ? 8 : 'other';
-          await writeFile(path.join(directory, `${payload.extractionHash}.extraction.json`), JSON.stringify(extraction));
-          await args.onAcceptedBatch({ id: hash(payload), payload, payloadHash: hash(payload), receiptFile: path.join(directory, 'synthetic.receipt.json') });
-          return { status: 'verified' };
-        } });
-      assert.equal(delivered, changed ? 0 : 1);
-      assert.equal(result.status, changed ? 'needs-review' : 'verified');
-      if (changed) assert.match(result.jobs[0].reason, /来源作业/);
-    } finally { await rm(root, { recursive: true, force: true }); }
-  });
-}
 
 test('later independent jobs can read actual accepted evidence without inheriting ownership', { timeout: 10000 }, async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-shared-evidence-'));

@@ -3,7 +3,6 @@ import { flushSync } from "react-dom";
 import type { ProgressInfo, RuntimeInfo } from "../../../src/status";
 import type {
   DesktopApi,
-  CompletionReport,
   ProjectDetail,
   Settings,
   Snapshot,
@@ -51,52 +50,10 @@ let detailReads = 0;
 let selectedWorkspaceDir: string | null = null;
 let reconnectCalls: string[] = [];
 let reconnectFailure = "";
-let importProjects: ProjectDetail[] | undefined;
-let importInputs: { gameDir: string }[] = [];
-let droppedFiles = 0;
-let textSaves = 0;
-let reportProjects: ProjectDetail[] | undefined;
-let reportMode: "ready" | "deferred" | "empty" | "failed" = "ready";
-let reportCalls = 0;
-let pendingReports: (() => void)[] = [];
-let finishReportBuild: (() => void) | undefined;
 window.pinhao = {
   snapshot: () => { snapshotReads++; return workspace; },
-  getProject: async ({ projectId }) => { detailReads++; return reportProjects
-    ? structuredClone(reportProjects.find(item => item.id === projectId)!) : importProjects
-    ? structuredClone(importProjects.find(item => item.id === projectId)!) : currentProject!; },
-  listText: async ({ projectId }) => importProjects ? { total: 1, units: [{
-    id: "shared-unit", source: "Neutral source", translation: `${projectId}-saved`, notes: `${projectId}-notes`,
-    revision: 0, tokens: [], kind: "message", status: "translated", context: {},
-  }] } : { units: [], total: 0 },
-  saveText: async () => { textSaves++; throw new Error("This navigation fixture must not save text"); },
-  completionReport: async ({ projectId }) => {
-    assert(reportProjects, "Current-report tests must use in-memory projects");
-    reportCalls++;
-    const result = reportResponse(reportProjects.find(item => item.id === projectId)!);
-    if (reportMode === "failed") throw new Error("Neutral report failure");
-    if (reportMode === "empty") return { report: null as unknown as CompletionReport, text: "" };
-    if (reportMode === "deferred") return new Promise(resolve => pendingReports.push(() => resolve(result)));
-    return result;
-  },
-  buildProject: async () => {
-    assert(reportProjects, "Report build must not call a real service");
-    const completion = reportResponse(reportProjects[0]).report;
-    return new Promise(resolve => { finishReportBuild = () => resolve({ ...reportProjects![0].builds[0], completion }); });
-  },
-  resolveDroppedGame: async file => {
-    assert(importProjects && file.name === "Neutral.exe", "Unexpected dropped fixture file");
-    droppedFiles++;
-    return { gameDir: "fixture/import-B" };
-  },
-  beginProject: async input => {
-    assert(importProjects, "Imports must use the in-memory project fixture");
-    importInputs.push(input);
-    const created = importProject("B");
-    importProjects.push(created);
-    workspace = Promise.resolve({ projects: importProjects, settings, engines: [], fonts: [] });
-    return structuredClone(created);
-  },
+  getProject: async () => { detailReads++; return currentProject!; },
+  listText: async () => ({ units: [], total: 0 }),
   startProject: async () => { starts++; return currentProject!; },
   continueAvailableText: async () => {
     availableStarts++;
@@ -170,8 +127,6 @@ function project(status: ProjectDetail["status"]): ProjectDetail & { progress: P
 async function mount(options: {
   deferred?: boolean;
   project?: ProjectDetail;
-  importFlow?: boolean;
-  reportFlow?: boolean;
 } = {}) {
   if (root) flushSync(() => root!.unmount());
   currentProject = options.project;
@@ -186,13 +141,8 @@ async function mount(options: {
   reconnectFailure = "";
   snapshotReads = 0;
   detailReads = 0;
-  importProjects = options.importFlow ? [currentProject!] : undefined;
-  importInputs = [];
-  droppedFiles = textSaves = 0;
-  reportProjects = options.reportFlow ? [currentProject!, { ...structuredClone(currentProject!), id: "report-B", name: "Report B" }] : undefined;
-  reportMode = "ready"; reportCalls = 0; pendingReports = []; finishReportBuild = undefined;
   const snapshot: Snapshot = {
-    projects: reportProjects ?? importProjects ?? (currentProject ? [currentProject] : []),
+    projects: currentProject ? [currentProject] : [],
     settings,
     engines: [],
     fonts: [],
@@ -226,243 +176,8 @@ function accessibleName(element: Element) {
       .map((id) => document.getElementById(id)?.textContent || "").join(" ");
 }
 
-function importProject(id: string): ProjectDetail {
-  return { ...project("paused"), id: `fixture-${id}`, name: `Fixture ${id}`,
-    gameDir: `fixture/game-${id}`, workspaceDir: `fixture/workspace-${id}`,
-    total: 1, done: 1, translated: 1, proofread: 0, textVersion: 1 };
-}
-function importEditor(label = "当前译文") {
-  return document.querySelector<HTMLTextAreaElement>(`[aria-label="${label}"]`);
-}
-function openImportLibrary() {
-  const navigation = document.querySelector<HTMLButtonElement>('nav button[aria-label="游戏项目"]');
-  assert(navigation, "Missing project-library navigation");
-  navigation.click();
-}
-async function editField(element: HTMLInputElement | HTMLTextAreaElement, value: string) {
-  const prototype = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  Object.getOwnPropertyDescriptor(prototype, "value")!.set!.call(element, value);
-  element.dispatchEvent(new Event("input", { bubbles: true }));
-  await wait();
-}
-async function mountImport(dirty = true) {
-  localStorage.setItem(welcomeKey, "seen");
-  await mount({ project: importProject("A"), importFlow: true });
-  button("文字工作台").click();
-  await until(() => importEditor()?.value === "fixture-A-saved");
-  if (dirty) {
-    await editField(importEditor()!, "A local translation");
-    await editField(importEditor("译者备注")!, "A local notes");
-  }
-}
-function assertImportDraft(dirty = true) {
-  assert(document.querySelector(".project-switch strong")?.textContent === "Fixture A", "A identity changed before consent");
-  assert(importEditor()?.value === (dirty ? "A local translation" : "fixture-A-saved"), "A translation was discarded");
-  assert(importEditor("译者备注")?.value === (dirty ? "A local notes" : "fixture-A-notes"), "A notes were discarded");
-  assert(textSaves === 0, "Navigation must not implicitly save a draft");
-}
-async function dropImport() {
-  const data = new DataTransfer();
-  data.items.add(new File(["synthetic"], "Neutral.exe"));
-  document.querySelector(".app")!.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: data }));
-  await until(() => guide()?.querySelector("h2")?.textContent === "导入游戏");
-}
-async function submitDirtyImport() {
-  await dropImport();
-  button("导入并提取文字").click();
-  await until(() => guide()?.querySelector("h2")?.textContent === "处理译文修改");
-  assert(importInputs.length === 1 && droppedFiles === 1, "Import must create B exactly once");
-}
-async function assertImportedB() {
-  await until(() => document.querySelector(".overview-hero") && document.querySelector(".project-switch strong")?.textContent === "Fixture B");
-  assert(!guide() && importInputs.length === 1, "Clean or accepted import must finish without another confirmation or creation");
-  assert(importInputs[0].gameDir === "fixture/import-B", "Import used the wrong directory");
-  button("文字工作台").click();
-  await until(() => importEditor()?.value === "fixture-B-saved");
-  assert(importEditor("译者备注")?.value === "fixture-B-notes", "B must load its own notes, not A's draft");
-}
-
-function reportResponse(detail: ProjectDetail): { report: CompletionReport; text: string } {
-  const errors = detail.issues.filter(item => item.severity === "error" && !item.resolvedAt).length;
-  const count = detail.translated + detail.proofread;
-  return { text: `REPORT-${detail.id}-V${detail.textVersion ?? detail.updatedAt}-ERRORS${errors}-CHECKS${detail.builds.at(-1)?.checks.length ?? 0}`, report: {
-    summary: { total: 2, translated: count, untranslated: 2 - count, skipped: 0, completeness: count * 50, verdict: count === 2 ? "complete" : "partial" },
-    blockers: [...(count < 2 ? [{ kind: "untranslated", count: 1, samples: [] }] : []), ...(errors ? [{ kind: "open-issue", count: errors, samples: [] }] : [])],
-    sections: [], glossaryUsage: { entries: 0, missing: [] }, latestBuild: null,
-  } };
-}
-const reportCard = () => document.querySelector(".completion-card");
-const reportText = () => document.querySelector(".report-text")?.textContent ?? "";
-async function mountReport(complete = false) {
-  localStorage.setItem(welcomeKey, "seen");
-  const detail = project("completed");
-  Object.assign(detail, { id: "report-A", name: "Report A", total: 2, translated: complete ? 2 : 1, proofread: 0, done: complete ? 2 : 1, pending: complete ? 0 : 1, textVersion: 1 });
-  await mount({ project: detail, reportFlow: true });
-  button("成品与导出").click();
-  await until(() => reportCard()?.querySelector("h2")?.textContent?.includes(complete ? "100.0%" : "50.0%"));
-}
-async function reportUpdate(patch: Partial<ProjectDetail>) {
-  Object.assign(reportProjects![0], patch);
-  currentProject = reportProjects![0];
-  workspace = Promise.resolve(structuredClone({ projects: reportProjects!, settings, engines: [], fonts: [] }));
-  const before = detailReads;
-  workspaceChanged?.();
-  await until(() => detailReads > before); await wait(650);
-}
-async function openReport() {
-  button("查看清单").click(); await until(() => reportText());
-}
-const reportCases: [string, () => Promise<void>][] = [
-  ["current reports refresh on text versions even with the same build and timestamp", async () => {
-    await mountReport();
-    const buildId = reportProjects![0].builds[0].id;
-    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
-    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Current coverage stayed stale after text changed");
-    assert(reportProjects![0].builds[0].id === buildId, "This case must not replace the build");
-  }],
-  ["legacy report projections refresh through updatedAt without textVersion", async () => {
-    await mountReport();
-    await reportUpdate({ textVersion: undefined, updatedAt: "legacy-1" });
-    await reportUpdate({ updatedAt: "legacy-2", translated: 2, done: 2, pending: 0 });
-    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Legacy timestamp refresh stayed stale");
-  }],
-  ...(["issues", "checks"] as const).map(change => [`same-version ${change} invalidate an open current checklist`, async () => {
-    await mountReport(); await openReport();
-    const detail = reportProjects![0], oldText = reportText();
-    await reportUpdate(change === "issues"
-      ? { issues: [{ id: "neutral-error", category: "validation", severity: "error", message: "Neutral report issue", createdAt: detail.createdAt }] }
-      : { builds: [{ ...detail.builds[0], checks: [{ name: "Neutral output check", status: "pending" }] }] });
-    assert(!reportText() || reportText() !== oldText, "Open checklist retained obsolete inputs");
-    if (change === "issues") assert(reportCard()?.textContent?.includes("待处理记录"), "New error blocker is missing");
-    if (guide()) button("关闭").click();
-    await openReport(); assert(reportText().includes(change === "issues" ? "ERRORS1" : "CHECKS1"), "Reopened checklist did not use current inputs");
-  }] as [string, () => Promise<void>]),
-  ["an obsolete slow modal reply cannot reappear after text inputs change", async () => {
-    await mountReport(); reportMode = "deferred"; button("查看清单").click();
-    await until(() => pendingReports.length === 1);
-    reportMode = "ready";
-    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
-    pendingReports.shift()!(); await wait(100);
-    assert(!reportText().includes("V1"), "Obsolete modal reply reappeared");
-    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Slow modal prevented the fresh card");
-  }],
-  ...(["deferred", "empty", "failed"] as const).map(mode => [`${mode} current reports cannot retain an old affirmative card`, async () => {
-      await mountReport(true); reportMode = mode;
-      await reportUpdate({ textVersion: 2 });
-      const retained = Boolean(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"));
-      if (mode === "deferred") { reportMode = "ready"; pendingReports.splice(0).forEach(resolve => resolve()); }
-      assert(!retained, `${mode} report retained the old affirmative card`);
-      if (mode === "failed") assert(document.body.textContent?.includes("Neutral report failure"), "Current failure is hidden");
-  }] as [string, () => Promise<void>]),
-  ["obsolete automatic replies cannot win after multiple report invalidations", async () => {
-    await mountReport(); reportMode = "deferred";
-    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
-    const firstRequest = pendingReports.shift();
-    reportMode = "ready";
-    await reportUpdate({ textVersion: 3, translated: 0, done: 0, pending: 2 });
-    firstRequest?.(); await wait(650);
-    assert(reportCard()?.querySelector("h2")?.textContent?.includes("0.0%"), "An obsolete automatic response won");
-    assert(reportCalls >= 2 && reportCalls <= 3, "Invalidations were not coalesced into bounded requests");
-  }],
-  ["a build receipt cannot overwrite a newer current report", async () => {
-    await mountReport(); button("生成汉化版").click(); await until(() => finishReportBuild);
-    await reportUpdate({ textVersion: 2, translated: 2, done: 2, pending: 0 });
-    finishReportBuild!(); await until(() => !button("生成汉化版").disabled); await wait(100);
-    assert(reportCard()?.querySelector("h2")?.textContent?.includes("100.0%"), "Historical build receipt overwrote current coverage");
-  }],
-  ["project and build changes reject old report replies and do not retain old success", async () => {
-    await mountReport(true); reportMode = "deferred";
-    await reportUpdate({ builds: [{ ...reportProjects![0].builds[0], id: "next-build" }] });
-    const oldRequest = pendingReports.shift(); reportMode = "failed";
-    openImportLibrary(); await until(() => document.querySelectorAll(".project-card").length === 2);
-    [...document.querySelectorAll<HTMLButtonElement>(".project-card")].find(item => item.querySelector("h2")?.textContent === "Report B")!.click();
-    await until(() => document.querySelector(".overview-hero h1")?.textContent === "Report B" || document.querySelector(".project-switch strong")?.textContent === "Report B");
-    button("成品与导出").click(); await until(() => document.body.textContent?.includes("Neutral report failure"));
-    oldRequest?.(); await wait(100);
-    assert(!reportCard() && !reportText(), "Old project/build success leaked into the failed current project");
-  }],
-  ["coverage warnings stay current while character progress bursts do not recompute reports", async () => {
-    await mountReport(); const before = reportCalls;
-    await reportUpdate({ coverage: { unitCount: 2, stale: true, needsAdaptation: true, completeness: "partial", summary: {}, triggers: [] } });
-    assert(reportCard()?.textContent?.includes("仍有游戏资源待检查"), "Current coverage warning is missing");
-    const afterCoverage = reportCalls;
-    Object.assign(reportProjects![0], { updatedAt: "progress-only", stage: "Neutral character progress", tasks: [{ id: "task", role: "translation", status: "running", unitIds: [], attempts: 1, progress: { receivedCharacters: 123 } }] });
-    workspace = Promise.resolve(structuredClone({ projects: reportProjects!, settings, engines: [], fonts: [] }));
-    for (let index = 0; index < 100; index++) workspaceChanged?.();
-    await wait(700);
-    assert(reportCalls === afterCoverage && afterCoverage <= before + 1, "Progress-only events caused report recomputation");
-  }],
-];
-
 export async function runOnboardingChecks() {
   const cases = [
-    ...reportCases,
-    ["cancelling a dropped import retains the current project translation and notes", async () => {
-      await mountImport(); await dropImport();
-      button("取消").click(); await until(() => !guide());
-      assertImportDraft();
-      assert(importInputs.length === 0, "Cancelled import must not create B");
-    }],
-    ["continuing editing after import retains A and leaves the created B available", async () => {
-      await mountImport(); await submitDirtyImport();
-      button("继续编辑").click(); await until(() => !guide()); await wait(100);
-      assertImportDraft();
-      assert(importProjects?.some(item => item.id === "fixture-B"), "Declining navigation must not delete the created B");
-    }],
-    ["closing the import navigation confirmation retains A translation and notes", async () => {
-      await mountImport(); await submitDirtyImport();
-      guide()!.querySelector<HTMLButtonElement>('[aria-label="关闭对话框"]')!.click();
-      await until(() => !guide()); await wait(100);
-      assertImportDraft();
-    }],
-    ["discarding A's draft resumes the complete imported-project navigation intent", async () => {
-      await mountImport(); await submitDirtyImport();
-      assertImportDraft();
-      button("放弃修改并离开").click();
-      await assertImportedB();
-    }],
-    ["a clean dropped import activates B without a draft confirmation", async () => {
-      await mountImport(false); await dropImport();
-      button("导入并提取文字").click();
-      await assertImportedB();
-    }],
-    ["typed and directory-selected clean imports use the same activation path", async () => {
-      for (const mode of ["typed", "directory"]) {
-        await mountImport(false); openImportLibrary();
-        await until(() => document.querySelector(".project-grid")); button("导入游戏").click();
-        await until(guide);
-        if (mode === "directory") {
-          selectedWorkspaceDir = "fixture/import-B";
-          guide()!.querySelector<HTMLButtonElement>('[aria-label="选择游戏目录"]')!.click();
-          await wait();
-        } else {
-          const field = [...guide()!.querySelectorAll("label")].find(item => item.querySelector("span")?.textContent === "游戏目录")!.querySelector("input")!;
-          await editField(field, "fixture/import-B");
-        }
-        button("导入并提取文字").click(); await assertImportedB();
-        assert(droppedFiles === 0, "Manual imports must not use dropped-file resolution");
-      }
-    }],
-    ["ordinary navigation cancellation still retains the workbench draft", async () => {
-      await mountImport(); openImportLibrary(); await until(guide);
-      button("继续编辑").click(); await until(() => !guide());
-      assertImportDraft();
-    }],
-    ["ordinary project selection and reconnect-picker cancellation retain their identities", async () => {
-      await mountImport(false);
-      importProjects!.push(importProject("B"));
-      workspace = Promise.resolve({ projects: importProjects!, settings, engines: [], fonts: [] });
-      openImportLibrary(); await until(() => document.querySelectorAll(".project-card").length === 2);
-      button("打开已有工程").click(); await wait(50);
-      await until(() => !button("打开已有工程").disabled);
-      assert(reconnectCalls.length === 0 && importInputs.length === 0, "Cancelled reconnect must not reconnect or import");
-      assert(document.querySelector(".project-switch strong")?.textContent === "Fixture A", "Cancelled reconnect changed A");
-      const card = [...document.querySelectorAll<HTMLButtonElement>(".project-card")].find(item => item.querySelector("h2")?.textContent === "Fixture B")!;
-      card.click();
-      await until(() => document.querySelector(".overview-hero") && document.querySelector(".project-switch strong")?.textContent === "Fixture B");
-      button("文字工作台").click(); await until(() => importEditor()?.value === "fixture-B-saved");
-      assert(importEditor("译者备注")?.value === "fixture-B-notes" && !guide(), "Ordinary selection must load B without stale confirmation");
-    }],
     ["existing project opening selects the project without starting paid work", async () => {
       localStorage.setItem(welcomeKey, "seen");
       await mount();

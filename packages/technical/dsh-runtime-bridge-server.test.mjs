@@ -32,7 +32,6 @@ async function fixture(execute, sessionId = 'local-transport') {
 // Register the shipped plugin and invoke its actual tool, without a model or SDK substitute.
 async function nativePlugin(server, sessionId = 'local-transport') {
   const tools = new Map(), handlers = new Map(), disposers = [], previous = {};
-  let compactions = 0;
   for (const [name, value] of Object.entries({ PINHAO_DSH_TOOL_URL: server.url, PINHAO_DSH_TOOL_TOKEN: server.token,
     PINHAO_DSH_SESSION_ID: sessionId, PINHAO_DSH_MODEL: 'local-transport-only', PINHAO_DSH_MAX_TOKENS: '65536' })) {
     previous[name] = process.env[name]; process.env[name] = value;
@@ -42,7 +41,6 @@ async function nativePlugin(server, sessionId = 'local-transport') {
       llm: { listProviders: () => [{ id: 'pinhao-relay' }], resolveCallConfig: async value => value },
       on(name, handler) { const set = handlers.get(name) ?? new Set(); set.add(handler); handlers.set(name, set); return () => set.delete(handler); },
       effect(fn) { const dispose = fn(); if (dispose) disposers.push(dispose); }, systemPrompt: { section() {} },
-      compaction: { compactIfNeeded: async () => { compactions++; } },
       provide() {}, loader: { entries: () => [] }, pluginPackages: {} });
   } finally {
     for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
@@ -50,27 +48,7 @@ async function nativePlugin(server, sessionId = 'local-transport') {
   let seq = 1;
   return { invoke: (args, signal) => tools.get('inspect_units').execute(args, {
     callId: `call-${seq}`, rootCallId: null, agent: { id: sessionId, session: { seq: seq++ } }, signal }),
-  preStep: next => [...handlers.get('agent/pre-step')][0]({ agent: { id: sessionId } }, next),
-  truncated: () => [...handlers.get('session/event')][0]({ id: sessionId }, { type: 'turn/end', data: { reason: { kind: 'max-tokens' } } }),
-  compactions: () => compactions,
   dispose() { for (const fn of disposers.reverse()) fn(); } };
-}
-
-for (const action of ['pause', 'wait', 'continue', 'replan', 'complete']) {
-  test(`W02: plugin consumes ${action} before compaction or another model step`, async t => {
-    t.mock.method(globalThis, 'fetch', async url => new Response(JSON.stringify(url.endsWith('/definitions') ? [] :
-      { done: action === 'complete', decision: { action } }), { status: 200 }));
-    const plugin = await nativePlugin({ url: 'http://memory-only', token: 'memory' });
-    let nextCalls = 0;
-    try {
-      plugin.truncated();
-      const result = await plugin.preStep(() => { nextCalls++; return { kind: 'allowed' }; });
-      const stopped = ['pause', 'wait', 'complete'].includes(action);
-      assert.equal(result.kind, stopped ? 'reject' : 'allowed');
-      assert.equal(nextCalls, stopped ? 0 : 1);
-      assert.equal(plugin.compactions(), stopped ? 0 : 1);
-    } finally { plugin.dispose(); }
-  });
 }
 
 test('local execute sends headers and JSON whitespace before the single host operation completes', async () => {

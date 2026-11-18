@@ -25,7 +25,7 @@ import { createResourceDiscovery } from './adaptation/resource-discovery.mjs';
 import { RESOURCE_ROUTES } from './resource-routing.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
 import { reasoningPreference } from '../core/model-reasoning.mjs';
-import { COVERAGE_DECISION_VERSION, displayCandidateIdentity, coverageReadReceipt, coverageListingReceipt, coverageReceiptKey, coverageSourceReadProof, coverageTargetReadProof, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
+import { COVERAGE_DECISION_VERSION, displayCandidateIdentity, coverageReadReceipt, coverageListingReceipt, coverageReceiptKey, coverageSourceReadProof, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
 import { engineOperations, engineOperationsReference, renderEngineOperations } from './engine-operations.mjs';
 import { distillLessons, mergeLessons, renderLessons, lessonsForSource } from './lessons.mjs';
 
@@ -457,9 +457,6 @@ native_archive_index 只读分页目录；native_unpack 可用 --files 与成员
 export function adaptationTools({ project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir = gameDir, readRoots = [], copySourceFiles, workspaceDir, state, signal, persist = async () => {}, onProgress = () => {}, onLessons = async () => {}, onAcceptedBatch, research = {}, maxAttempts = 6, secrets = [], verifyCoverage, assignment, initialExtractions = [], requestScopeChange, trustedToolNames, trustedToolCatalog, requestContext, controlLimits, connection, getSharedEvidence = () => [], runtimePolicy = 'legacy' }) {
   if (!['legacy', 'external'].includes(runtimePolicy)) throw new Error('Unknown adaptation runtime policy');
   const legacyControl = runtimePolicy === 'legacy';
-  // Acceptance ownership is host-projected independently of file-scoped assignment.
-  const acceptanceAssignment = requestContext?.originOwnerId === undefined ? assignment
-    : { ownerId: requestContext.originOwnerId, assignmentRevision: requestContext.assignmentRevision ?? 0 };
   let registeredNames = trustedToolNames === undefined && !trustedToolCatalog ? null : new Set(trustedToolNames ?? trustedToolCatalog.map(item => item.name));
   const typedNames = new Set(['native_review', 'native_review_decide'].filter(name => registeredNames?.has(name)));
   const genericNames = registeredNames === null ? null : [...registeredNames].filter(name => !typedNames.has(name));
@@ -586,6 +583,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       ...(entry.itemIds ? { itemIds: entry.itemIds } : {}), hints: await normalizeConsumerHints(entry.hints ?? [], { resolveReceipt }) })));
     const { consumerHints, ...adapterInput } = input;
     const candidate = await lab.writeAdapter({ ...adapterInput, ...(producerHints.length ? { producerHints } : {}), gameDir, workDir: workspaceDir });
+    signal?.throwIfAborted();
     state.candidateId = candidate.candidateId;
     state.validationId = null;
     state.attempts++;
@@ -640,14 +638,8 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       if (closed) return { paused: true, reason: '任务进度已保存' };
       if (result) return { completed: true, recipeId: result.recipe?.recipeId };
       if (legacyControl && state.windowStop) return { paused: true, reason: state.windowStop.message };
-      if (!readOnly && Object.values(state.pendingOperations ?? {}).some(row => row.status === 'pending-reconciliation'
-        && !readTools.has(row.tool) && row.tool !== 'host-control')) {
-        throw Object.assign(new Error('Unknown side effects require reconciliation before another mutation'), { code: 'DSH_OPERATION_RECONCILIATION' });
-      }
       const started = Date.now(), inputHash = hash([name, input]);
       const operation = await control.begin(name, clean(input), options);
-      operation.executionStarted = false;
-      let completed = false;
       // Workspace processes can change their outputs between any two tool calls.
       const cacheable = cachedTools.has(name) && input.root !== 'work';
       let failureInput = ['validate_adapter', 'submit_recipe'].includes(name) ? assignment?.files : input;
@@ -667,16 +659,13 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           output = clean(await cache.get(inputHash));
           cached = true;
         } else {
-          const execution = Promise.resolve().then(() => {
-            signal?.throwIfAborted();
-            operation.executionStarted = true;
-            return execute(input, { operation, toolCallId: options?.toolCallId });
-          });
+          const execution = Promise.resolve().then(() => execute(input, { operation, toolCallId: options?.toolCallId }));
           if (cacheable) cache.set(inputHash, execution);
           output = clean(await execution);
           if (output?.error || output?.passed === false) cache.delete(inputHash);
         }
         if (output?.storageFailure) throw Object.assign(new Error(output.error ?? '技术日志无法保存，制作已暂停'), { code: output.errorCode ?? 'LOG_WRITE_FAILED', hostFailure: true, evidence: output });
+        signal?.throwIfAborted();
         if (!readOnly) cache.clear();
         const modelOutput = modelCoverageView(output);
         // The evidence view is created after redaction; raw source bytes remain in sourcePage.
@@ -690,8 +679,6 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           evidenceId: receipt.evidenceId, inputEvidenceId: inputReceipt.evidenceId, evidenceSource: 'tool-output' });
         if (state.observations.length > 12) state.observations.shift();
         const occurrence = await control.finish(operation, clean(input), modelOutput, receipt.evidenceId);
-        completed = true;
-        signal?.throwIfAborted();
         if (name === 'run_tool' && input.tool === 'native_review' && output?.schema === 'pinhao-native-field-review-v1') {
           const groups = output.groups ?? [], files = [...new Set(groups.map(group => group.file).filter(Boolean))];
           const completePage = output.offset === 0 && output.nextOffset === null && groups.length === output.total && files.length === 1;
@@ -728,7 +715,6 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         const presented = projected && typeof projected === 'object' && !Array.isArray(projected) ? projected : { value: projected };
         return boundedToolOutput({ ...receipt, receiptId: occurrence.receiptId, ...presented, ...(cached ? { cached: true } : {}), ...(directive ? { mustChangeStrategy: directive } : {}) }, { input, maxCharacters });
       } catch (error) {
-        if (completed) throw error;
         if (['ENOSPC', 'EDQUOT', 'EROFS', 'LOG_WRITE_FAILED'].includes(error.code)) error.hostFailure = true;
         if (error.hostFailure) {
           const value = clean({ ...(error.evidence ?? {}), error: { code: error.code, message: error.message }, hostFailure: true });
@@ -894,7 +880,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         offset, nextOffset, nextPage: nextOffset === null ? null : { tool: 'inspect_coverage', input: { offset: nextOffset, limit, ...(kind ? { kind } : {}) } },
         assignment, sourceRoot: 'source', guidance: '候选 id 和定位保持成组；read_resource 可按 file/line/sourceIndex 查看上下文，已有文字用 inspect_units 核对。record_coverage_decisions使用本页资源reviewKind:resource-file、unknownClusters、expressionCandidates或dynamicCandidates的id/evidenceHash。display-*精确候选只可提交有消费者依据的non-display，主机另做独立负面复核；表达式non-linguistic同样需独立复核，正文在别处不能据此结案。资源级non-display须完整读取并证明非玩家显示用途，且nonDisplayAllowed为true；boundReferenceAllowed时，完整通读并确认本资源显示文字均有定位后可用bound-reference，主机绑定当前定位集合，不传unitIds。受保护命令的显示正文用write_embedded_text_adapter，整条命令仍禁止直接翻译。接入少量文字不等于完成；display仍需精确提取。' };
     }),
-    record_coverage_decisions: define('record_coverage_decisions', '先用read_resource读取实际来源；摘要不算读取。精确候选须完整覆盖readTarget字节范围，可连续分页；字段簇须完整读取同一sourceIndex的来源全文，预览不能代替。资源结案须完整读取同一sourceIndex，可分页：nonDisplayAllowed时证明非玩家显示用途可non-display；boundReferenceAllowed时通读并证明显示内容均由当前已接受定位覆盖可bound-reference，不传unitIds，主机绑定本机定位集合。只接入少量文字不能视为全文件完成，强子任务不能被覆盖；display仍需适配。字段簇用display/non-display；表达式bound-reference仍须unitIds。必须说明消费者依据，不确定时保留。', schema({ decisions: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'object', additionalProperties: false, required: ['id', 'evidenceHash', 'disposition', 'reason'], properties: { id: string, evidenceHash: string, disposition: { type: 'string', enum: ['display', 'non-display', ...EXPRESSION_DISPOSITIONS] }, unitIds: { type: 'array', minItems: 1, maxItems: 2000, uniqueItems: true, items: string }, reason: { type: 'string', minLength: 1, maxLength: 4000 } } } } }), async ({ decisions }) => {
+    record_coverage_decisions: define('record_coverage_decisions', '先用read_resource读取实际来源；摘要不算读取。资源结案须完整读取同一sourceIndex，可分页：nonDisplayAllowed时证明非玩家显示用途可non-display；boundReferenceAllowed时通读并证明显示内容均由当前已接受定位覆盖可bound-reference，不传unitIds，主机绑定本机定位集合。只接入少量文字不能视为全文件完成，强子任务不能被覆盖；display仍需适配。字段簇用display/non-display；表达式bound-reference仍须unitIds。必须说明消费者依据，不确定时保留。', schema({ decisions: { type: 'array', minItems: 1, maxItems: 200, items: { type: 'object', additionalProperties: false, required: ['id', 'evidenceHash', 'disposition', 'reason'], properties: { id: string, evidenceHash: string, disposition: { type: 'string', enum: ['display', 'non-display', ...EXPRESSION_DISPOSITIONS] }, unitIds: { type: 'array', minItems: 1, maxItems: 2000, uniqueItems: true, items: string }, reason: { type: 'string', minLength: 1, maxLength: 4000 } } } } }), async ({ decisions }) => {
       const invalidInput = (field, message) => Object.assign(new Error(`${field} ${message}`), { code: 'COVERAGE_DECISION_INPUT',
         nextAction: `只修正${field}后重试；每项使用id、evidenceHash、disposition、reason。id/evidenceHash逐字取自inspect_coverage，不新增文件调查来代替参数修正。` });
       if (!Array.isArray(decisions) || decisions.length < 1 || decisions.length > 200) throw invalidInput('decisions', '需要1至200项的结构化数组，不能编码成字符串');
@@ -928,7 +914,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         const dispositions = expression ? EXPRESSION_DISPOSITIONS : precise ? ['non-display'] : resource ? ['display', 'non-display', 'bound-reference'] : ['display', 'non-display'];
         if (!dispositions.includes(decision.disposition)) throw invalidInput(`${field}.disposition`, `当前候选仅接受${dispositions.join('、')}`);
         if (!coverageSourceReadProof({ reads: state.investigationReads }, cluster.file)) throw new Error(`请先用read_resource读取实际来源文件 ${cluster.file} 的非空内容；候选摘要或其他文件的读取不能代替`);
-        if ((precise || !resource && !expression) && !coverageTargetReadProof({ reads: state.investigationReads }, cluster)) throw new Error('请先用read_resource读取同一sourceIndex的完整目标范围；精确候选使用readTarget字节范围，字段簇须完整读取来源全文，其他位置或来源不能代替');
+        if (precise && !coverageSourceReadProof({ reads: state.investigationReads }, cluster.file, cluster.sourceIndex)) throw new Error('请先用read_resource读取精确候选所在sourceIndex的实际来源；同名的其他来源不能代替');
         if (resource && (!resourceReadProof({ ...decision, reads: state.investigationReads }, cluster)
             || decision.disposition === 'non-display' && !cluster.nonDisplayAllowed
             || decision.disposition === 'bound-reference' && !cluster.boundReferenceAllowed)) throw new Error('资源结案需要完整读取相同sourceIndex的全部字节；non-display不能覆盖已提取文字，bound-reference需要本资源已接受定位，二者均不能覆盖精确候选或原生失败');
@@ -943,7 +929,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         }
         updated.set(decision.id, { ...decision, version: COVERAGE_DECISION_VERSION, sourceContextHash: coverage.sourceContextHash,
           ...(precise ? { kind: 'display-candidate', sourceHash: cluster.sourceHash, sourceIndex: cluster.sourceIndex } : expression ? { kind: 'display-expression' } : resource ? { kind: 'resource-file', sourceHash: cluster.sourceHash, sourceIndex: cluster.sourceIndex, bytes: cluster.bytes,
-            ...(decision.disposition === 'bound-reference' ? { bindingHash: cluster.bindingHash, bindingCount: cluster.bindingCount } : {}) } : { sourceIndex: cluster.sourceIndex, sourceHash: cluster.sourceHash, bytes: cluster.bytes }),
+            ...(decision.disposition === 'bound-reference' ? { bindingHash: cluster.bindingHash, bindingCount: cluster.bindingCount } : {}) } : {}),
           reads: structuredClone(state.investigationReads), file: cluster.file, field: cluster.field, decidedAt: stamp(), decidedBy: 'technical-agent' });
       }
       if (independentCandidates.length) {
@@ -1214,6 +1200,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
     validate_adapter: define('validate_adapter', '运行配方，检查稳定定位、原样往返、控制符、改文小样与独立显示用途。失败逐项证据保存在返回结果中。', schema({ candidateId: string }), async ({ candidateId }) => {
       if (assigned) await ownedCandidate(candidateId);
       const validation = await lab.validateAdapter({ candidateId, gameDir, workspaceDir, signal });
+      signal?.throwIfAborted();
       state.candidateId = candidateId;
       state.validationId = validation.validationId ?? null;
       state.validation = clean({ validationId: validation.validationId, passed: validation.passed, checks: validation.checks, runtime: validation.runtime, error: validation.error, evidence: validation.evidence, sample: validation.sample, dependencies: validation.dependencies,
@@ -1237,7 +1224,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         const directory = path.join(project.workspaceDir ?? workspaceDir, 'technical', requestContext?.adaptationRequestId ?? 'local', 'accepted-receipts');
         const acceptanceProof = await lab.assertAcceptedFresh?.({ extraction, gameDir, signal });
         const record = await persistAcceptedBatch({ directory, projectId: project.id,
-          adaptationRequestId: requestContext?.adaptationRequestId ?? 'local', assignment: acceptanceAssignment,
+          adaptationRequestId: requestContext?.adaptationRequestId ?? 'local', assignment,
           windowId: requestContext?.windowId, operationId: execution.operation?.operationId,
           extraction, candidateId: input.candidateId, validationId: input.validationId, acceptanceProof });
         state.acceptedReceiptRefs = [...new Map([...(state.acceptedReceiptRefs ?? []), record].map(item => [item.id, item])).values()];
@@ -1331,8 +1318,8 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
   return { tools, control, result: () => result, partialExtractions: () => accepted, coverage: () => coverage, done: () => Boolean(result || legacyControl && state.windowStop || state.coordinationPending), event, recordModelToolError,
     recoverAcceptedBatch: async (record, extraction) => {
       if (record.payload.projectId !== project.id || record.payload.adaptationRequestId !== (requestContext?.adaptationRequestId ?? 'local')
-          || record.payload.originOwnerId !== (acceptanceAssignment?.ownerId ?? acceptanceAssignment?.id ?? 'coordinator')
-          || record.payload.assignmentRevision !== (acceptanceAssignment?.assignmentRevision ?? 0)) throw new Error('接受回执不属于当前技术任务');
+          || record.payload.originOwnerId !== (assignment?.ownerId ?? assignment?.id ?? 'coordinator')
+          || record.payload.assignmentRevision !== (assignment?.assignmentRevision ?? 0)) throw new Error('接受回执不属于当前技术任务');
       await lab.assertAcceptedFresh?.({ extraction, gameDir, signal });
       if (verifyCoverage) {
         const batches = accumulateVerifiedExtractions(accepted, [extraction]);

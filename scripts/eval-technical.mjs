@@ -26,7 +26,6 @@ try {
       + '    Credential: one private stdin JSON line {"apiKey":"..."}; never a CLI option.\n'
       + 'grade --episode=episode-directory [--expectations=answers.json] [--output=grade.json]\n'
       + 'compare --before=episode-directory --after=episode-directory [--expectations=answers.json]\n'
-      + 'Default run requires explicit config.dshRuntimeRoot with a complete compiled runtime; old configs are diagnostic plans only.\n'
       + 'All runs are unisolated-development. Grade answers are read only after model execution.\n');
   } else if (command === 'plan') {
     await output(await planTechnicalRun(await readConfig(required('config'))));

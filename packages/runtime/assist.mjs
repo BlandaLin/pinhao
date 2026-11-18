@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, open, readFile, writeFile, rename, rm, rmdir } from 'node:fs/promises';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { access, mkdir, mkdtemp, open, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { commitAssistFiles } from './assist-install.mjs';
@@ -362,57 +362,7 @@ function gameBridge() {
 
 export const assistPluginSource = `/* Pinhao optional play assistance; no connection when launched independently. */\n(${gameBridge.toString()})();\n`;
 
-// Only complete observed official bytes can migrate a receipt-less installation.
-const legacyAssistHashes = new Set([
-  '118db0449e19f8997467acf235eef31056171e3f7db2814731c9801772329796',
-  'e95805e08c606ea54780d948002e7317ff234126515204f33a8847b157c1ba5f',
-]);
-const assistHash = value => value === null ? null : createHash('sha256').update(value).digest('hex');
-async function assistBytes(file) {
-  try { return await readFile(file); }
-  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
-}
-async function assistInstallEntries(root, original, source) {
-  const plugin = path.join(root, 'js/plugins/PinhaoAssist.js'), before = await assistBytes(plugin);
-  const directory = path.join(root, '.pinhao-assist-js-install'), receiptFile = path.join(directory, 'receipt.json');
-  const receiptRaw = await assistBytes(receiptFile), target = Buffer.from(assistPluginSource);
-  const conflict = () => Object.assign(new Error('辅助插件、安装凭证或备份已有变化，请保留现有文件并使用新的成品副本'), { code: 'ASSIST_INSTALL_CONFLICT' });
-  const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
-  const backupFile = hash => path.join(directory, 'backups', hash + '.bin');
-  let history = [];
-  if (receiptRaw !== null) {
-    let record;
-    try { record = JSON.parse(receiptRaw.toString('utf8')); } catch { throw conflict(); }
-    if (!record || record.schema !== 'pinhao-rpgmaker-js-assist-v1' || !digest(record.installedSha256)
-      || record.installedSha256 !== assistHash(before) || !Array.isArray(record.backups) || !record.backups.length) throw conflict();
-    history = record.backups;
-    for (const item of history) {
-      if (!item || !(item.pluginSha256 === null || digest(item.pluginSha256)) || !digest(item.pluginsSha256)) throw conflict();
-      for (const hash of [item.pluginSha256, item.pluginsSha256].filter(Boolean)) {
-        const raw = await assistBytes(backupFile(hash));
-        if (raw === null || assistHash(raw) !== hash) throw conflict();
-      }
-    }
-  } else {
-    const directoryExists = await access(directory).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
-    if (directoryExists || before !== null && !before.equals(target) && !legacyAssistHashes.has(assistHash(before))) throw conflict();
-  }
-  if (before !== null && before.equals(target) && original.equals(Buffer.from(source))) return { entries: [], fresh: false };
-  const entries = [];
-  for (const raw of [before, original].filter(value => value !== null)) {
-    const hash = assistHash(raw), file = backupFile(hash), existing = await assistBytes(file);
-    if (existing !== null && !existing.equals(raw)) throw conflict();
-    if (existing === null && !entries.some(entry => entry.file === file)) entries.push({ file, content: raw, expected: null });
-  }
-  const record = { schema: 'pinhao-rpgmaker-js-assist-v1', installedSha256: assistHash(target),
-    backups: [...history, { pluginSha256: assistHash(before), pluginsSha256: assistHash(original) }] };
-  entries.push({ file: plugin, content: target, expected: before },
-    { file: path.join(root, 'js/plugins.js'), content: Buffer.from(source), expected: original },
-    { file: receiptFile, content: Buffer.from(JSON.stringify(record)), expected: receiptRaw });
-  return { entries, fresh: receiptRaw === null };
-}
-
-export async function installAssistPlugin(outputDir, { worker, commit = commitAssistFiles } = {}) {
+export async function installAssistPlugin(outputDir, { worker } = {}) {
   const normalize = result => ({ ...result, status: result.status ?? (result.supported ? 'installed' : 'unsupported') });
   for (const prefix of ['', 'www']) {
     const root = path.join(outputDir, prefix);
@@ -431,21 +381,10 @@ export async function installAssistPlugin(outputDir, { worker, commit = commitAs
     } catch (error) {
       return { supported: false, status: 'unsupported', detail: error.message };
     }
-    let plan;
-    try { plan = await assistInstallEntries(root, original, source); }
-    catch (error) {
-      if (error.code !== 'ASSIST_INSTALL_CONFLICT') throw error;
-      return { supported: false, status: 'install_failed', restored: true, detail: error.message,
-        installationError: { code: error.code, message: error.message } };
-    }
-    const result = plan.entries.length ? await commit(plan.entries) : { status: 'installed' };
-    if (plan.fresh && result.status === 'install_failed' && result.restored === true) {
-      // The shared transaction restores files, not directories. Remove only our empty new metadata folders.
-      const directory = path.join(root, '.pinhao-assist-js-install');
-      for (const folder of [path.join(directory, 'backups'), directory]) {
-        await rmdir(folder).catch(error => { if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(error.code)) throw error; });
-      }
-    }
+    const result = await commitAssistFiles([
+      { file: path.join(root, 'js/plugins/PinhaoAssist.js'), content: Buffer.from(assistPluginSource) },
+      { file, content: Buffer.from(source), expected: original },
+    ]);
     return result.status === 'installed' ? { supported: true, status: 'installed', engine, transport: 'http' } : result;
   }
   if (worker) {

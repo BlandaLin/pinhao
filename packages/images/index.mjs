@@ -243,8 +243,8 @@ async function ocrPayload(bytes, width, height) {
   if (longEdge <= OCR_LONG_EDGE) {
     return { image: await sharp(bytes, decoderOptions).png().toBuffer(), mediaType: 'image/png', width, height, sx: 1, sy: 1, resized: false };
   }
-  const scale = OCR_LONG_EDGE / longEdge;
-  const scaledWidth = Math.max(1, Math.round(width * scale)), scaledHeight = Math.max(1, Math.round(height * scale));
+  const scaleX = OCR_LONG_EDGE / width, scaleY = OCR_LONG_EDGE / height;
+  const scaledWidth = Math.max(1, Math.round(width * scaleX)), scaledHeight = Math.max(1, Math.round(height * scaleY));
   const pipeline = sharp(bytes, decoderOptions).resize({ width: scaledWidth, height: scaledHeight, fit: 'fill', kernel: 'lanczos3' });
   let image = await pipeline.clone().png({ compressionLevel: 9 }).toBuffer();
   let mediaType = 'image/png';

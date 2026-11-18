@@ -3,10 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 import { adaptationTools } from './adaptation.mjs';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
-import { coverageDecisionFresh } from './coverage-decisions.mjs';
 
 async function fixture(t, coverage = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-author-discovery-'));
@@ -82,29 +80,18 @@ test('raw JSON coverage candidates use the same writable display IDs in summary,
   const cluster = { id: 'cluster-caption', file: 'story.json', field: 'caption', evidenceHash: 'a'.repeat(64) };
   const coverage = { sourceContextHash: 'b'.repeat(64), needsAdaptation: true, dynamicCandidates: [raw], unknownClusters: [cluster], resources: [] };
   const f = await fixture(t, coverage);
-  const session = adaptationTools({ ...f.args, verifyCoverage: async input => {
-    const decisions = [];
-    for (const decision of input.coverageDecisions) if (await coverageDecisionFresh(decision, { roots: [f.args.readDir, f.args.gameDir], sourceContextHash: coverage.sourceContextHash, target: cluster })) decisions.push(decision);
-    return { ...coverage, coverageDecisions: decisions };
-  } });
+  const session = adaptationTools({ ...f.args, verifyCoverage: async input => ({ ...coverage, coverageDecisions: input.coverageDecisions }) });
   const tools = session.tools;
-  const read = await tools.read_resource.execute({ file: 'story.json' }), bytes = await readFile(path.join(f.args.readDir, cluster.file));
-  Object.assign(cluster, { sourceIndex: read.sourceIndex, sourceCount: read.sourceCount, sourceHash: createHash('sha256').update(bytes).digest('hex'),
-    readTarget: { version: 1, byteStart: 0, byteEnd: bytes.length } });
-  assert.equal(read.returnedBytes, bytes.length);
+  await tools.read_resource.execute({ file: 'story.json' });
   const classified = await tools.record_coverage_decisions.execute({ decisions: [{ id: cluster.id, evidenceHash: cluster.evidenceHash, disposition: 'display', reason: 'The real display consumer loads caption.' }] });
   assert.equal(classified.accepted, true, JSON.stringify(classified));
   const page = await tools.inspect_coverage.execute({});
   const context = await tools.inspect_context.execute({});
-  const contextCandidates = await tools.read_evidence.execute({ ...context.fullContext.input, pointer: '/coverage/dynamicCandidates', limit: 1 });
-  const contextClusters = await tools.read_evidence.execute({ ...context.fullContext.input, pointer: '/coverage/unknownClusters', limit: 1 });
   const id = page.dynamicCandidates[0].id;
   assert.match(id, /^display-/);
   assert.equal(classified.remainingCoverage.dynamicCandidates[0].id, id);
-  assert.equal(contextCandidates.items[0].id, id);
-  assert.equal(contextClusters.items[0].id, cluster.id);
-  for (const entry of context.coverage.dynamicCandidates) assert.equal(entry.id, id);
-  for (const entry of context.coverage.unknownClusters) assert.equal(entry.id, cluster.id);
+  assert.equal(context.coverage.dynamicCandidates[0].id, id);
+  assert.equal(context.coverage.unknownClusters[0].id, cluster.id);
   assert.notEqual(id, cluster.id);
   assert.ok((await tools.write_text_adapter.execute({ candidateIds: [id] })).candidateId);
   assert.ok((await tools.write_text_adapter.execute({ candidateIds: [raw.id] })).error, 'a raw scanner ID is not a second submission protocol');

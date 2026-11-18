@@ -39,7 +39,7 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
       || unknown.some(item => !validFile(fileOf(item)))
       || coverage?.nativeReviewIssues?.some(item => !validFile(fileOf(item)))) return [{ id: 'coordinator', files: null }];
   const files = new Set();
-  for (const item of coverage?.resources ?? []) if ((item.kind === 'display-text-candidate' || item.userInvestigation?.status === 'pending') && validFile(fileOf(item))) files.add(fileOf(item));
+  for (const item of coverage?.resources ?? []) if (item.kind === 'display-text-candidate' && validFile(fileOf(item))) files.add(fileOf(item));
   for (const item of coverage?.dynamicCandidates ?? []) if (validFile(fileOf(item))) files.add(fileOf(item));
   for (const file of adapterRequiredFiles(coverage)) files.add(file);
   for (const item of unknown) files.add(fileOf(item));
@@ -79,15 +79,7 @@ export function scopeAdaptationCoverage(coverage, files) {
   if (unreviewedClusters) triggers.push('unknown-text-clusters');
   if (nativeReviewIssues.length) triggers.push('native-schema-review');
   if (unresolvedExpressions) triggers.push('unresolved-display-expressions');
-  if (resources.some(item => item.userInvestigation?.status === 'pending')) triggers.push('user-reported-omission');
-  const issues = (coverage?.issues ?? []).filter(item => item.reason === 'issue-limit'
-    ? item.unscoped !== 0 || resources.some(resource => resource.scanIssue)
-    : !item.file || owned.has(fileOf(item)) || item.reason === 'directory-unreadable' && files.some(file => file.startsWith(`${item.file}/`)))
-    .map(item => item.reason === 'issue-limit' ? { ...item, count: resources.filter(resource => resource.scanIssue).length + (item.unscoped ?? item.count ?? 1) } : item);
-  const truncated = Boolean(coverage?.truncated && (issues.some(item => item.kind === 'scan-incomplete')
-    || !(coverage?.issues ?? []).some(item => item.reason === 'json-limit')));
   return { ...coverage, resources, dynamicCandidates, classifiedCandidates, extractionIssues, unknownClusters, nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems,
-    issues, truncated, completeness: triggers.length || truncated || issues.length ? 'review-required' : 'complete',
     displaySites: (coverage?.displaySites ?? []).filter(item => owned.has(fileOf(item))),
     reviewItems: (coverage?.reviewItems ?? []).filter(item => owned.has(fileOf(item))),
     summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, unresolvedCandidates: dynamicCandidates.length, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
@@ -131,8 +123,7 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
       workspaceDir, evidenceFingerprint, referenceOnly: true, accepted: [] };
     if (record) {
       if (record.payload?.projectId !== args.project?.id || record.payload?.adaptationRequestId !== (args.requestContext?.adaptationRequestId ?? 'local')
-          || record.payload?.originOwnerId !== (job.ownerId ?? job.id)
-          || record.payload?.assignmentRevision !== (job.assignmentRevision ?? 0)) throw new Error('共享成果回执不属于当前来源作业');
+          || record.payload?.originOwnerId !== (job.ownerId ?? job.id)) throw new Error('共享成果回执不属于当前来源作业');
       const extraction = await readAcceptedBatch({ directory: path.dirname(record.receiptFile), record });
       if (!entry.accepted.some(item => item.acceptedBatchId === record.id)) entry.accepted.push({ acceptedBatchId: record.id,
         recipeId: record.payload.recipeId, candidateId: record.payload.candidateId, validationId: record.payload.validationId,
@@ -204,8 +195,7 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
           getSharedEvidence: () => structuredClone([...sharedEvidence.values()].filter(item => item.jobId !== job.id)),
           onAcceptedBatch: async record => { await publishEvidence(job, record); return onAcceptedBatch?.(job, record); },
           inheritStates: args.inheritStatesByJob?.[job.id] ?? [],
-          requestContext: { ...args.requestContext, jobId: job.id,
-            originOwnerId: job.ownerId ?? job.id, assignmentRevision: job.assignmentRevision ?? 0 },
+          ...(args.requestContext ? { requestContext: { ...args.requestContext, jobId: job.id } } : {}),
           onLessons: lessons => shareLessons(lessons, job.id), assignment: job.files ? job : undefined,
           coverage: jobCoverage,
           workspaceDir: jobDirectory(job),
@@ -284,8 +274,7 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   // final record shows what the deterministic prefilter settled without asking the model.
   const coverage = merged ? { ...merged, summary: { ...merged.summary, ...prefilteredSummary(merged) } } : merged;
   const native = ordered.find(item => item?.nativeExtraction);
-  const complete = !coverage?.truncated && coverage?.completeness !== 'review-required' && !coverage?.needsAdaptation
-    && (Boolean(native) || ordered.every(item => ['verified', 'resolved'].includes(item?.status)));
+  const complete = Boolean(native) || (ordered.every(item => ['verified', 'resolved'].includes(item?.status)) && !coverage?.needsAdaptation);
   const first = ordered[0];
   const pending = ordered.filter(item => !['verified', 'resolved'].includes(item?.status));
   const reason = complete ? undefined : pending.find(item => item?.reason)?.reason ?? pending.find(item => item?.error?.message)?.error.message ?? '继续处理剩余资源';

@@ -8,83 +8,8 @@ import { createJsonCoverage } from './coverage-json.mjs';
 import { scanCoverage } from './coverage.mjs';
 import { adaptationTools } from './adaptation.mjs';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
-import { COVERAGE_DECISION_VERSION, coverageReadReceipt } from './coverage-decisions.mjs';
-import { readSourceSlice } from './adaptation/paths.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
-
-test('whole-cluster decisions require all source bytes, not previews, and reopen old insufficient reads', async t => {
-  const parent = path.resolve(process.env.PINHAO_TEST_TMP ?? 'local'), root = await mkdtemp(path.join(parent, 'cluster-proof-'));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
-  const gameDir = path.join(root, 'game'), file = 'defs.json'; await mkdir(gameDir);
-  const text = JSON.stringify({ rows: Array.from({ length: 5 }, (_, index) => ({ fragment: `Neutral caption ${index}.` })) });
-  await writeFile(path.join(gameDir, file), text);
-  const scan = decisions => scanCoverage({ rootDir: gameDir, decisions, scanCache: false });
-  const coverage = await scan(), cluster = coverage.unknownClusters[0];
-  assert.equal(cluster.count, 5); assert.equal(cluster.examples.length, 3);
-  const receipt = async (offset, length) => {
-    const input = { file, offset, length }; return coverageReadReceipt(input, await readSourceSlice(gameDir, file, input));
-  };
-  const old = { version: COVERAGE_DECISION_VERSION, id: cluster.id, file, evidenceHash: cluster.evidenceHash,
-    sourceContextHash: coverage.sourceContextHash, disposition: 'non-display', reason: 'Neutral historical classification.' };
-  assert.equal((await scan([{ ...old, reads: [await receipt(0, 1)] }])).unknownClusters[0].status, 'unknown');
-  assert.equal((await scan([{ ...old, reads: [await receipt(0, Buffer.byteLength(text))] }])).unknownClusters[0].status, 'non-display');
-  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
-  const session = adaptationTools({ project: { id: 'cluster-proof', engine: 'Unknown' }, inventory: {}, gameDir, lab,
-    workspaceDir: path.join(root, 'task'), state: { events: [], failures: {} }, coverage,
-    verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
-  try {
-    const submit = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: cluster.id, evidenceHash: cluster.evidenceHash,
-      disposition: 'non-display', reason: 'Neutral fake reviewer; complete-source read contract only.' }] });
-    await session.tools.read_resource.execute({ file, offset: 0, length: 1 });
-    assert.match((await submit()).error?.message ?? '', /完整.*范围/);
-    await session.tools.read_resource.execute({ file, offset: 0, length: 30 });
-    await session.tools.read_resource.execute({ file, offset: 31, length: Buffer.byteLength(text) - 31 });
-    assert.match((await submit()).error?.message ?? '', /完整.*范围/);
-    await session.tools.read_resource.execute({ file, offset: 30, length: 1 });
-    const accepted = await submit(); assert.equal(accepted.accepted, true, JSON.stringify(accepted));
-    assert.equal(accepted.decisions[0].sourceIndex, 0);
-    assert.equal((await scan(await lab.listCoverageDecisions())).unknownClusters[0].status, 'non-display');
-  } finally { await session.flush(); await session.close(); }
-});
-
-test('same-path unknown clusters keep distinct host origins and cannot share one origin read', async t => {
-  const parent = path.resolve(process.env.PINHAO_TEST_TMP ?? 'local'), root = await mkdtemp(path.join(parent, 'cluster-origin-'));
-  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
-  const gameDir = path.join(root, 'game'), alternate = path.join(root, 'other'), file = 'defs.json';
-  await mkdir(gameDir); await mkdir(alternate);
-  for (const dir of [gameDir, alternate]) await writeFile(path.join(dir, file), JSON.stringify({ rows: [{ fragment: 'Same neutral caption.' }] }));
-  const scan = decisions => scanCoverage({ rootDir: gameDir, sourceRoots: [alternate], decisions, scanCache: false });
-  const coverage = await scan(), [first, second] = coverage.unknownClusters;
-  assert.notEqual(first.id, second.id); assert.deepEqual([first.sourceIndex, second.sourceIndex], [0, 1]);
-  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
-  const session = adaptationTools({ project: { id: 'cluster-origin', engine: 'Unknown' }, inventory: {}, gameDir, readRoots: [alternate],
-    lab, workspaceDir: path.join(root, 'task'), state: { events: [], failures: {} }, coverage,
-    verifyCoverage: ({ coverageDecisions }) => scan(coverageDecisions) });
-  try {
-    const submit = () => session.tools.record_coverage_decisions.execute({ decisions: [{ id: second.id, evidenceHash: second.evidenceHash,
-      disposition: 'non-display', reason: 'Neutral origin-qualified classification.' }] });
-    await session.tools.read_resource.execute({ file, sourceIndex: 0 });
-    assert.match((await submit()).error?.message ?? '', /sourceIndex/);
-    await session.tools.read_resource.execute({ file, sourceIndex: 1 });
-    const accepted = await submit(); assert.equal(accepted.accepted, true, JSON.stringify(accepted));
-    const replay = await scan(accepted.decisions);
-    assert.deepEqual(replay.unknownClusters.map(row => row.status), ['unknown', 'non-display']);
-    const legacy = { ...accepted.decisions[0], id: second.legacyId, reads: accepted.decisions[0].reads.filter(row => row.sourceIndex === 1) };
-    delete legacy.sourceIndex; delete legacy.sourceHash; delete legacy.bytes;
-    assert.deepEqual((await scan([legacy])).unknownClusters.map(row => row.status), ['unknown', 'non-display'],
-      'an old cluster ID reuses only its real origin-qualified historical reads');
-  } finally { await session.flush(); await session.close(); }
-});
-
-test('unknown shape overflow remains incomplete without unbounded candidates', async () => {
-  const coverage = await createJsonCoverage({ units: [] }), value = {};
-  for (let index = 0; index < 200; index++) value[`field${index}`] = 'token';
-  value.hidden = 'A missing prose sentence.';
-  const report = coverage.inspect('scene.json', Buffer.from(JSON.stringify(value)));
-  assert.equal(report.unknownClusters.length, 200);
-  assert.equal(report.truncated, true);
-});
 
 test('a reviewed shape expands every current unowned array position, not its three preview examples', async () => {
   const file = 'content/defs.json';

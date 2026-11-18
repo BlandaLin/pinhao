@@ -54,14 +54,8 @@ export function createSessionControl({ state, project, assignment, readDir, read
     return null;
   };
   const apply = receipt => {
-    const events = receipt.hostEventPayload?.events ?? [];
-    const unknownCancellation = receipt.phase === 'cancelled' && !isReadOnly(receipt.tool) && receipt.tool !== 'host-control'
-      && receipt.hostEventPayload?.executionStarted !== false;
-    if (receipt.phase === 'started' || unknownCancellation) state.pendingOperations[receipt.operationId] = {
-      tool: receipt.tool, receiptId: receipt.receiptId, namespaceId: receipt.namespaceId, status: 'pending-reconciliation' };
-    else delete state.pendingOperations[receipt.operationId];
-    for (const event of events) if (['interrupted_read_resolved', 'operation_reconciled'].includes(event.type)) delete state.pendingOperations[event.operationId];
     if ((state.appliedReceiptPositions[receipt.namespaceId] ?? 0) >= receipt.seq) return;
+    const events = receipt.hostEventPayload?.events ?? [];
     for (const event of events) {
       const fact = { ...event, receiptId: receipt.receiptId, at: receipt.occurredAt };
       state.control = reduceControl(state.control, fact);
@@ -70,6 +64,9 @@ export function createSessionControl({ state, project, assignment, readDir, read
         state.candidateItems[fact.candidateId] = [...new Set([...(state.candidateItems[fact.candidateId] ?? []), fact.itemId])];
       }
     }
+    if (receipt.phase === 'started') state.pendingOperations[receipt.operationId] = { tool: receipt.tool, receiptId: receipt.receiptId, namespaceId: receipt.namespaceId, status: 'pending-reconciliation' };
+    else delete state.pendingOperations[receipt.operationId];
+    for (const event of events) if (event.type === 'interrupted_read_resolved') delete state.pendingOperations[event.operationId];
     state.appliedReceiptPositions[receipt.namespaceId] = receipt.seq;
   };
   const record = async record => {
@@ -196,9 +193,8 @@ export function createSessionControl({ state, project, assignment, readDir, read
   return {
     async restore() {
       const head = await evidence.readReceipts({ afterSeq: 0, limit: 1 });
-      // Rebuild cancellation uncertainty even when an older snapshot consumed its terminal receipt.
-      // Other reducers still use the per-namespace cursor and do not replay material progress.
-      let afterSeq = 0;
+      let afterSeq = state.appliedReceiptPositions[head.namespaceId] ?? 0;
+      // Each namespace owns its own cursor; never take a maximum across different journals.
       for (;;) {
         const page = await evidence.readReceipts({ afterSeq, limit: 100 });
         if (!page.records.length) break;
@@ -244,13 +240,8 @@ export function createSessionControl({ state, project, assignment, readDir, read
       return commit(async () => {
         const details = await workEvents(operation.tool, input, output, operation);
         return record({ ...operation, phase, outputEvidenceId, resourceRefs: details.resourceRefs, itemIds: details.itemIds,
-          ...(output?.runId ? { run: { runId: output.runId } } : {}), hostEventPayload: { events: details.events,
-            ...(phase === 'cancelled' ? { executionStarted: operation.executionStarted !== false } : {}) } });
+          ...(output?.runId ? { run: { runId: output.runId } } : {}), hostEventPayload: { events: details.events } });
       });
-    },
-    reconcileOperation(operationId, acceptedBatchId) {
-      return commit(() => record({ operationId: `reconciled:${operationId}:${acceptedBatchId}`, tool: 'host-control', phase: 'completed',
-        hostEventPayload: { events: [{ type: 'operation_reconciled', operationId, acceptedBatchId }] } }));
     },
     async step() { return commit(() => record({ operationId: `step:${state.id}:${state.executionWindow}:${state.control.logicalSteps + 1}`,
       tool: 'host-control', phase: 'completed', hostEventPayload: { events: [{ type: 'step_completed' }] } })); },

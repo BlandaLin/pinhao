@@ -2,7 +2,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdir, stat, readFile, writeFile, readdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import { createStore } from './workspace-store.mjs';
 import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-budget.mjs';
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches } from './accepted-batches.mjs';
@@ -16,11 +15,10 @@ import { scanTerminology, terminologyUpdates, terminologyHints, terminologyRevie
 import { removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
-import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
+import { planAdaptationJobs, runAdaptationPool } from '../technical/adaptation-pool.mjs';
 import { createCoverageBatcher } from '../technical/coverage-batcher.mjs';
 import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from '../technical/adaptation/paths.mjs';
 import { createDisplaySourceResolver } from '../technical/adaptation/source-origins.mjs';
-import { isPrivateGamePath } from './private-paths.mjs';
 import { selectSupplementalUnits, adaptationUnitLocationKey } from './adaptation-results.mjs';
 import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } from './native-tools.mjs';
 import { nativeWorkerError, isNativeDependencyFailure, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
@@ -173,33 +171,6 @@ function extractedUnit(projectId, raw) {
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
 }
 
-function samePreparationFacts(previous, incoming, previousNative, incomingNative) {
-  const adapted = adaptationUnitLocationKey(previous) || adaptationUnitLocationKey(incoming);
-  const native = Array.isArray(previousNative?.targets);
-  if (native !== Array.isArray(incomingNative?.targets)) return false;
-  const location = (unit, record) => {
-    if (adapted) return adaptationUnitLocationKey(unit);
-    if (native) return { file: record.file, targets: record.targets };
-    // Only explicit parser locations are comparable when a manifest is unavailable.
-    const context = unit.context ?? {};
-    return Object.fromEntries(['file', 'map', 'event', 'page', 'common_event', 'troop', 'scene', 'label',
-      'node', 'object', 'record', 'field', 'index', 'command', 'choice']
-      .filter(key => Object.hasOwn(context, key)).map(key => [key, context[key]]));
-  };
-  const emptyFingerprint = sha256({});
-  const controls = unit => {
-    const context = unit.context ?? {};
-    const value = [context.controlFingerprint, context.controlBindings, context.protectedControlSyntax];
-    // Older empty-token rows may predate explicit empty control evidence.
-    return !unit.tokens?.length && [undefined, emptyFingerprint].includes(value[0])
-      && isDeepStrictEqual(value[1] ?? {}, {}) && [undefined, 'rpgmaker-v1'].includes(value[2])
-      ? [emptyFingerprint, {}, 'rpgmaker-v1'] : value;
-  };
-  const facts = (unit, record) => [unit.source, unit.sourceHash, unit.kind, unit.tokens ?? [], controls(unit),
-    unit.context?.syncGroup, unit.context?.adaptationSourceHash, location(unit, record)];
-  return isDeepStrictEqual(facts(previous, previousNative), facts(incoming, incomingNative));
-}
-
 function compactReviewItems(items) {
   const groups = groupReviewDiagnostics(items);
   return [...groups.nativeReviewIssues, ...groups.extractionIssues, ...groups.presentationItems,
@@ -326,16 +297,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     catch (error) { if (lab === pending) lab = undefined; throw error; }
   };
   const adaptiveWorker = createAdaptiveWorker({ nativeWorker: worker, getLab });
-  const scanResources = async args => {
-    const request = availableProject(args.projectId).adaptationRequest;
-    args = { ...args, omission: args.omission ?? request?.omission, omissionRequestId: args.omissionRequestId ?? request?.id };
-    if (coverageScanner) return coverageScanner(args);
+  const scanResources = coverageScanner ?? (async args => {
     const adapter = await getLab();
     const saved = await adapter.listCoverageDecisions?.({ projectId: args.projectId }) ?? [];
     return (await import('../technical/coverage.mjs')).scanCoverage({ ...args,
       scanCacheFile: args.scanCache === false ? undefined : path.join(availableProject(args.projectId).workspaceDir, 'coverage-index.json'),
       decisions: [...saved, ...(args.decisions ?? [])] });
-  };
+  });
   const adaptResources = adaptationProvider ?? (async () => {
     throw Object.assign(new Error('技术运行环境未接入，请检查当前程序的 DSH 运行文件'), { code: 'DSH_RUNTIME_NOT_CONFIGURED' });
   });
@@ -769,13 +737,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const project = requiredProject(projectId);
     const offset = project.imageOffset ?? 0;
     const connection = project.runConfig?.connections.technical ?? (settings.roles.technical.useShared ? settings.connection : settings.roles.technical.connection);
-    const fingerprint = sha256({ kind: 'image-ocr', source: project.imageSourceBase ?? project.sourceFingerprint, round: project.imageRound?.id, offset, model: connection.model, endpoint: connection.baseUrl });
+    const fingerprint = sha256({ kind: 'image-ocr', source: project.imageSourceBase ?? project.sourceFingerprint, offset, model: connection.model, endpoint: connection.baseUrl });
     const existing = store.taskByFingerprint(projectId, fingerprint);
     if (existing) {
       if (['paused', 'stale', 'queued'].includes(existing.status)) store.putTask(projectId, { ...existing, status: 'queued', connection: clone(connection), attempts: existing.status === 'stale' ? 0 : existing.attempts, error: undefined });
       return;
     }
-    store.putTask(projectId, { id: randomUUID(), projectId, role: 'technical', kind: 'image-ocr', imageRound: project.imageRound?.id, status: 'queued', fingerprint, connection: clone(connection), offset, unitIds: [], input: [], attempts: 0, createdAt: now() });
+    store.putTask(projectId, { id: randomUUID(), projectId, role: 'technical', kind: 'image-ocr', status: 'queued', fingerprint, connection: clone(connection), offset, unitIds: [], input: [], attempts: 0, createdAt: now() });
   }
   function projectStory(projectId, units = textSnapshot(projectId).units) {
     const project = requiredProject(projectId);
@@ -974,7 +942,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       enqueue('technical', [], 'adaptation');
       if (!project.prepared || !project.workbenchDir || project.roundtripError || project.acceptance?.pendingIntegration) return;
     }
-    if (project.runConfig?.mode === 'adaptation') return;
     if (['all', 'translation'].includes(project.runConfig?.mode ?? 'all') && (project.runConfig?.processImages ?? settings.processImages) && !project.imagesPrepared) { queueImages(projectId); return; }
     let units = planningUnits = textSnapshot(projectId).units;
     let glossary = project.nameGlossary ?? scanTerminology([], undefined, project.runConfig?.targetLanguage ?? settings.targetLanguage);
@@ -1163,7 +1130,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   }
   function dispatchQueued(projectId) {
     if (closing || closed || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) return [];
-    const tasks = store.tasks(projectId, { statuses: ['queued'] }).filter(task => requiredProject(projectId).runConfig?.mode !== 'adaptation' || task.kind === 'adaptation');
+    const tasks = store.tasks(projectId, { statuses: ['queued'] });
     const lastLane = requiredProject(projectId).executionLanes?.lastServed;
     tasks.sort((left, right) => Number((left.kind === 'adaptation' ? 'technical' : 'text') === lastLane)
       - Number((right.kind === 'adaptation' ? 'technical' : 'text') === lastLane));
@@ -1212,7 +1179,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (!tasks.length && ![...active.values()].some((job) => job.projectId === project.id) && !building.has(project.id)) {
         const current = requiredProject(project.id);
         if (current.adaptationRequest && !current.adaptationDeferred) { scheduleAdaptationWake(project.id); continue; }
-        if (current.runConfig?.mode === 'adaptation') { updateProject(project.id, { status: 'ready', stage: '技术调查已结束，文字成果已保留' }); continue; }
         if (active.size >= settings.concurrency) return;
         const inScope = createRunScope(project.runConfig?.scopeUnitIds);
         const unfinished = store.units(project.id).some((u) => inScope(u) && ((u.status === 'pending' && !['proofreading', 'review-issues'].includes(project.runConfig?.mode)) || ((project.runConfig?.proofreading ?? settings.proofreading) && u.status === 'translated')));
@@ -1909,19 +1875,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     addIssue(projectId, 'coverage-deferred', `已验证文字继续制作；${describeRemainingCoverage(project.coverage)}。尚未处理的内容保留原文，可继续补漏。`, undefined, 'warning');
   }
 
-  const repairRecoveryTask = (project, records) => {
-    const request = project.adaptationRequest, windows = project.adaptationAccounting?.[request.id]?.windows ?? [];
-    const matches = store.tasks(project.id).filter(task => task.kind === 'adaptation' && task.role === 'technical' && !task.unitIds?.length && !task.input?.length
-      && task.fingerprint === sha256({ role: task.role, kind: task.kind, adaptation: request.id, prompt: task.promptVersion,
-        source: project.sourceFingerprint, targetLanguage: task.targetLanguage, endpoint: task.connection?.baseUrl,
-        model: task.connection?.model, dependencyHash: task.dependencyHash, units: [] })
-      && records.every(record => !record.payload.windowId || windows.includes(record.payload.windowId)
-        && (record.payload.windowId === task.admissionWindowId || record.payload.windowId.startsWith(`${task.id}:`)
-          && String(Number(record.payload.windowId.slice(task.id.length + 1))) === record.payload.windowId.slice(task.id.length + 1)
-          && Number(record.payload.windowId.slice(task.id.length + 1)) > 0
-          && Number(record.payload.windowId.slice(task.id.length + 1)) <= task.attempts)));
-    return matches.length === 1 ? matches[0] : undefined;
-  };
   async function executeAdaptation(initial, signal) {
     const projectId = initial.projectId;
     const task = { ...initial, status: 'running', attempts: initial.attempts + 1 };
@@ -1930,7 +1883,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     // a trigger or an unresolved candidate keeps adapting whatever the per-job outcomes say.
     const coverageSettled = coverage => {
       if (!coverage) return false;
-      if (coverage.truncated || coverage.completeness === 'review-required') return false;
       if (!coverage.needsAdaptation || coverage.completeness === 'complete') return true;
       return !(coverage.triggers?.length) && (coverage.summary?.unresolvedCandidates ?? 0) === 0;
     };
@@ -1967,14 +1919,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     try {
       budgetOwner = budgetFor(project);
       budgetOwner.reconcile();
-      let connection = initial.reconciliationOnly || repairRequired ? undefined : await connectionFor('technical', task.connection);
+      const connection = initial.reconciliationOnly ? undefined : await connectionFor('technical', task.connection);
       const technicalDir = path.join(project.workspaceDir, 'technical', project.adaptationRequest.id);
       await recoverAdaptationBudget({ owner: budgetOwner, directory: technicalDir, signal });
       nativeWorkDir = path.join(technicalDir, 'adapter-workbench');
       const sourceRoot = project.prepared || project.nativePrepared ? (project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.')) : project.gameDir;
       const sourceRoots = [...new Set([sourceRoot, path.resolve(project.gameDir, project.resourceRoot ?? '.'), ...(project.technicalSourceRoots ?? [])])];
       const sourceCopyPath = path.join(technicalDir, 'source');
-      const resourceJobs = project.adaptationRequest.omission ? project.adaptationRequest.omission.files.map(file => ({ files: [file] })) : repairRequired ? [] : planAdaptationJobs(project.coverage, { partition: Boolean(project.prepared || project.nativePrepared),
+      const resourceJobs = repairRequired ? [] : planAdaptationJobs(project.coverage, { partition: Boolean(project.prepared || project.nativePrepared),
         scopeRequests: project.adaptationRequest.scopeRequests ?? [] });
       const files = resourceJobs.length && resourceJobs.every(job => job.files?.length)
         ? [...new Set(resourceJobs.flatMap(job => job.files))] : undefined;
@@ -2179,7 +2131,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         }
       }
       const initialCoverage = await refreshCoverage();
-      const integrate = async (item, acceptedRecord, { bootstrapAdded = 0, inspectOnly = false } = {}) => {
+      const integrate = async (item, acceptedRecord, { bootstrapAdded = 0 } = {}) => {
         const current = requiredProject(projectId);
         if (!(current.prepared || current.nativePrepared)) throw Object.assign(new Error('已接受成果等待首次工作台准备'), { code: 'INTEGRATION_PENDING', hostFailure: true });
         const baseGeneration = publication().generation;
@@ -2219,7 +2171,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           const adapter = await getLab();
           return adapter.withAcceptedPublication ? adapter.withAcceptedPublication({ extraction: item, projectId, gameDir: sourceDir, signal, commit: commitPublication }) : commitPublication();
         };
-        if (inspectOnly) return { checkProof, assertPublication };
         if (!item.workspaceDir || !Array.isArray(item.units)) throw new Error('已验证配方需要独立工作台和文字定位');
         if (current.adaptationRequest?.kind === 'build-repair') {
           const sameIdentity = (raw, previous) => previous && raw.source === previous.source
@@ -2337,60 +2288,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         commit = operation.catch(() => {});
         return operation;
       };
-      const acceptedRecords = await discoverAcceptedBatches(acceptanceDirectory);
-      for (const record of acceptedRecords) await enqueueAccepted(record);
-      if (repairRequired && acceptedRecords.some(record => store.one('acceptance_receipts', record.id)?.status === 'integrated')) {
-        const pending = message => Object.assign(new Error(`返修发布需要核对：${message}`), { code: 'BUILD_REPAIR_RECONCILIATION_REQUIRED', hostFailure: true });
-        const current = requiredProject(projectId), request = current.adaptationRequest;
-        const recoveringTask = repairRecoveryTask(current, acceptedRecords);
-        const rows = acceptedRecords.map(record => store.one('acceptance_receipts', record.id));
-        if (!recoveringTask || request.jobs?.length !== 1 || request.jobs[0].kind !== 'build-repair' || request.jobs[0].files
-            || acceptance.pending().length || rows.some(row => !row)) throw pending('当前任务或未完成作业身份不明确');
-        const completed = rows.filter(row => row.status === 'integrated' && row.result?.generation === publication().generation
-          && row.result.registryChanged && row.result.addedUnits === 0);
-        if (completed.length !== 1) throw pending('缺少当前代次的唯一写入器替换回执');
-        const record = completed[0], item = await readAcceptedBatch({ directory: acceptanceDirectory, record });
-        const proof = await integrate(item, record, { inspectOnly: true });
-        const recoveryIdentity = () => sha256([requiredProject(projectId).adaptationRequest, publication(),
-          requiredProject(projectId).sourceFingerprint, store.unitVersion(projectId), store.one('tasks', recoveringTask.id)]);
-        const identity = recoveryIdentity();
-        let writerDir = current.workbenchDir;
-        if (writerDir !== item.workspaceDir) {
-          const composite = await readSupplementManifest(writerDir, current.publication?.compositeManifestRef);
-          const writer = composite.adapters.find(adapter => adapter.workspaceDir === item.workspaceDir
-            && item.units.every(unit => adapter.unitIds.includes(unit.legacyId ?? unit.id)));
-          if (!writer) throw pending('当前组合写入器与回执不一致');
-          writerDir = writer.workspaceDir;
-        }
-        const binding = await readAdapterRecord(path.join(writerDir, 'pinhao-adapter-binding.json'));
-        if (!item.binding?.candidateId || !item.binding?.recipeId
-            || ['candidateId', 'recipeId', 'validationId'].some(key => binding[key] !== item.binding[key])) throw pending('当前写入器绑定已变化');
-        const coverage = await refreshCoverage();
-        if (!coverageSettled(coverage) || coverage.completeness === 'review-required' || adapterAttemptPending(coverage)) throw pending('资源覆盖尚未完成');
-        await workerCall('roundtrip', { projectId, workspaceDir: current.workbenchDir, compositeManifestRef: current.publication?.compositeManifestRef }, signal);
-        await proof.checkProof();
-        if (sha256(binding) !== sha256(await readAdapterRecord(path.join(writerDir, 'pinhao-adapter-binding.json')))) throw pending('核对期间写入器绑定已变化');
-        if (writerDir !== current.workbenchDir) await readSupplementManifest(current.workbenchDir, current.publication?.compositeManifestRef);
-        const finish = () => store.transaction(projectId, () => {
-          proof.assertPublication();
-          if (identity !== recoveryIdentity()) throw pending('核对期间发布或任务身份已变化');
-          // This budget reducer runs inside the existing project transaction, not a nested SQLite transaction.
-          createAdaptationBudget({ readProject: requiredProject, patchProject: updateProject, transaction: (_id, action) => action() })
-            .forRequest(projectId, request.id).close('verified-and-integrated');
-          store.putTask(projectId, { ...recoveringTask, status: 'succeeded', finishedAt: now(), error: undefined });
-          updateProject(projectId, { prepared: true, adaptationRequest: undefined, adaptationDeferred: false, coverage,
-            adaptationProgress: { ...requiredProject(projectId).adaptationProgress, status: 'verified', retryable: false, blocked: false,
-              continuationNeeded: false, stopReason: '适配完成', reason: '返修发布已核对，继续文字制作' }, lastError: undefined,
-            stage: '返修发布已核对，等待继续', acceptance: acceptance.summary() });
-        });
-        const adapter = await getLab();
-        if (adapter.withAcceptedPublication) await adapter.withAcceptedPublication({ extraction: item, projectId, gameDir: sourceDir, signal, commit: finish });
-        else finish();
-        resolveIssues(projectId, ['adapter', 'adaptation', 'coverage']);
-        return;
-      }
+      for (const record of await discoverAcceptedBatches(acceptanceDirectory)) await enqueueAccepted(record);
       if (initial.reconciliationOnly) return;
-      connection ??= await connectionFor('technical', task.connection);
       project = requiredProject(projectId);
       const retryContext = adaptationRetryContext(project);
       const previousRequest = project.adaptationRequest;
@@ -2401,13 +2300,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const request = requiredProject(projectId).adaptationRequest;
         if (request.kind === 'build-repair') return [{ id: `build-repair-${request.id}`, kind: 'build-repair', files: null }];
         const scopeRequests = [...(request.scopeRequests ?? []), ...(request.jobs ?? []).filter(job => job.files?.length > 1)];
-        if (request.omission) {
-          const selected = scopeAdaptationCoverage(coverage, request.omission.files);
-          return selected.needsAdaptation || adapterAttemptPending(selected) ? planAdaptationJobs(selected, { partition: true,
-            scopeRequests: scopeRequests.filter(scope => scope.files?.every(file => request.omission.files.includes(file))) }) : [];
-        }
-        const requested = !coverage?.needsAdaptation && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
-        if (!requested.length) return [];
+        const requested = coverageSettled(coverage) && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
         if (scopeRequests.length || requested.some(job => !job.files)) return requested;
         return [...new Map([...(requiredProject(projectId).adaptationRequest.jobs ?? []).filter(job => job.files), ...requested].map(job => [job.id, job])).values()];
       };
@@ -2493,9 +2386,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         onProgress: progress => { if (!signal.aborted && !closed) updateProject(projectId, { stage: `技术资源已处理 ${progress.processedJobs ?? 0} / ${progress.totalJobs ?? jobs.length} · 通过 ${progress.verifiedJobs ?? 0}`,
           adaptationProgress: { ...progress, addedUnits: roundAdded, integratedUnits: requiredProject(projectId).adaptationRequest.integratedUnitIds.length,
             ...(progress.error ? { error: errorMessage(progress.error) } : {}) } }); },
-      }) : { status: coverageSettled(project.coverage) ? 'verified' : 'needs-review',
-        reason: '资源扫描仍有未检查范围；已验证文字保留，可明确选择继续制作',
-        extractions: [], processedJobs: 0, verifiedJobs: 0, resolvedJobs: 0, pendingJobs: 0, totalJobs: 0, jobs: [] };
+      }) : { status: 'verified', extractions: [], processedJobs: 0, verifiedJobs: 0, resolvedJobs: 0, pendingJobs: 0, totalJobs: 0, jobs: [] };
       await commit;
       if (result.yielded) {
         store.putTask(projectId, { ...task, status: 'queued', admissionWindowId: windowId, admissionPass: round, admissionCompletedJobs: [...servedInWindow] });
@@ -2506,19 +2397,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       delete task.admissionCompletedJobs;
       servedInWindow.clear();
       if (result.nativeExtraction) {
-        const request = requiredProject(projectId).adaptationRequest;
         const prepared = await prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId, undefined,
           { probe: result.nativeProbe, extraction: result.nativeExtraction, allowAdditional: true });
         const accepted = requiredProject(projectId);
         if (!accepted.prepared) throw new Error(prepared.lastError ?? '原生提取结果正在等待回写验证');
-        if (coverageSettled(accepted.coverage)) {
-          store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now() });
-          updateProject(projectId, { status: 'running', stage: '原生提取已接入，继续制作', lastError: undefined });
-          return;
-        }
-        updateProject(projectId, { adaptationRequest: accepted.adaptationRequest ?? request, status: 'running' });
-        result.status = 'needs-review';
-        result.reason = '原生文字已接入；资源扫描仍有未检查范围';
+        store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now() });
+        updateProject(projectId, { status: 'running', stage: '原生提取已接入，继续制作', lastError: undefined });
+        return;
       }
       const verified = [...new Map([...(result.extractions ?? (result.extraction ? [result.extraction] : [])), ...(result.partialExtractions ?? [])].map(item => [item.workspaceDir, item])).values()];
       if (!(requiredProject(projectId).prepared || requiredProject(projectId).nativePrepared) && verified.length) {
@@ -2711,34 +2596,17 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         return;
       }
       const connection = await connectionFor('technical', task.connection);
-      if (task.imageRound !== project.imageRound?.id) throw new Error('图片任务与当前识别轮次不一致');
-      const inventory = project.imageRound?.inventory ?? project.inventory?.images ?? [];
-      const result = await imageAdapter.prepareImages({ gameDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), inventory, connection, fontPath: settings.fontPath, signal, offset: task.offset, limit: 1,
+      const result = await imageAdapter.prepareImages({ gameDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), inventory: project.inventory?.images ?? [], connection, fontPath: settings.fontPath, signal, offset: task.offset, limit: 1,
         materialize: project.workbenchDir ? files => nativeTools.materializeSource({ gameDir: project.gameDir, workspaceDir: project.workbenchDir, files, signal }) : undefined,
         artifactDir: path.join(project.workspaceDir, 'requests', 'images'),
         onProgress: ({ completed, total }) => { if (!closed && !signal.aborted) updateProject(projectId, { stage: `识别图片文字 ${completed}/${total}` }); },
       });
       if (signal.aborted) throw new Error('图片识别已暂停');
       if (!Array.isArray(result.units) || result.binding?.format !== 'pinhao-images-1' || !Array.isArray(result.binding.files) || !Number.isInteger(result.nextOffset) || typeof result.done !== 'boolean' || (!result.done && result.nextOffset <= task.offset)) throw new Error('图片模块返回无效检查点');
-      const requestedFiles = new Set(inventory.map(item => (typeof item === 'string' ? item : item.file).replaceAll('\\', '/')));
-      const committedFiles = new Set((project.imageBinding?.files ?? []).map(file => file.relative));
-      const returnedFiles = new Set(), regions = new Map();
-      for (const file of result.binding.files) {
-        if (!requestedFiles.has(file.relative) || committedFiles.has(file.relative) || returnedFiles.has(file.relative) || !Array.isArray(file.regions)) throw new Error('图片结果包含未请求或已提交文件');
-        returnedFiles.add(file.relative);
-        for (const region of file.regions) {
-          if (regions.has(region.id)) throw new Error('图片定位 ID 重复');
-          regions.set(region.id, { file, region });
-        }
-      }
-      if (regions.size !== result.units.length) throw new Error('图片文字与定位数量不一致');
       const ids = new Set(store.units(projectId).map((unit) => unit.legacyId));
       const units = [];
       for (const raw of result.units) {
         if (typeof raw.id !== 'string' || !raw.id.startsWith('image:') || ids.has(raw.id) || typeof raw.source !== 'string') throw new Error('图片模块返回重复或无效 ID');
-        const bound = regions.get(raw.id);
-        if (!bound || raw.context?.file !== bound.file.relative || raw.context?.imageSourceHash !== bound.file.sourceHash
-          || raw.source !== bound.region.source || !isDeepStrictEqual(raw.context?.region, bound.region.box)) throw new Error('图片文字来源与区域定位不一致');
         const unit = { id: `u-${sha256(`${projectId}:${raw.id}`).slice(0, 24)}`, legacyId: raw.id, kind: 'image_text', source: raw.source, sourceHash: sha256(raw.source), translation: raw.source, notes: raw.notes ?? '', tokens: raw.tokens ?? [], context: { ...raw.context, controlFingerprint: sha256({}) }, revision: 0, status: 'pending' };
         try { validateTranslation(unit, unit.source); units.push(unit); ids.add(raw.id); }
         catch (error) { addIssue(projectId, 'image-text', errorMessage(error)); }
@@ -2785,12 +2653,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       onStarted?.(detail(id));
       let nativePartial;
       try {
-        const nativeUnits = async directory => {
-          if (!directory) return {};
-          try { return JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8')).units ?? {}; }
-          catch (error) { if (error.code !== 'ENOENT') throw error; return {}; }
-        };
-        const previousNative = await nativeUnits(previous?.workbenchDir);
         const probe = supplied?.probe ?? await workerCall('probe', { gameDir: project.gameDir, projectId: id }, signal);
         const engine = typeof probe.engine === 'string' ? probe.engine : probe.engine?.id ?? probe.id ?? 'unknown';
         if (Array.isArray(probe.engines)) engines = probe.engines;
@@ -2850,13 +2712,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const previousIndex = new Map(previousUnits.map((u) => [u.id, u]));
         const incomingIndex = new Map(units.map(unit => [unit.id, unit]));
         if (previousUnits.length && ((!supplied?.allowAdditional && previousUnits.length !== units.length) || previousUnits.some(unit => incomingIndex.get(unit.id)?.sourceHash !== unit.sourceHash))) throw new Error('原版源文已改变，请建立新项目以保留现有文字成果');
-        const incomingNative = await nativeUnits(extractedWorkbench);
-        const assertPreparationFacts = (old, unit) => {
-          if (old && !samePreparationFacts(old, unit, previousNative[old.legacyId ?? old.id], incomingNative[unit.legacyId ?? unit.id])) {
-            throw Object.assign(new Error('重新准备的定位或控制保护事实已改变，已有译文、备注与确认保持原样，请核对原版与提取器'), { code: 'PREPARATION_FACTS_CHANGED' });
-          }
-        };
-        for (const old of previousUnits) assertPreparationFacts(old, incomingIndex.get(old.id));
         updateProject(id, { workbenchDir: extraction.workspaceDir ?? extraction.workDir ?? path.join(attemptDir, 'workbench'), resourceRoot, imageReadRoot, scriptBinding: extractedScripts.binding, inventory: { nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'), reviewItems: compactReviewItems(extraction.reviewItems ?? []).map((item) => ({ ...item, id: item.id ?? `candidate-${sha256(item).slice(0, 24)}` })), images: extraction.images ?? [], dynamicCandidates: extraction.dynamicCandidates ?? [], nativeCoverage: extraction.coverage, processedResources: extraction.processedResources ?? [], unitCount: units.length, kinds: [...new Set(units.map((u) => u.kind))], capabilities: probe.capabilities, scriptUnits: extractedScripts.units?.length ?? 0 }, sourceFingerprint: sha256({ native: extraction.sourceFingerprint ?? sha256(units.map((u) => [u.legacyId, u.sourceHash])), scripts: (extractedScripts.units ?? []).map((u) => [u.id, sha256(u.source)]) }), stage: '无改动回写验证' });
         const current = requiredProject(id);
         await workerCall('roundtrip', { projectId: id, workspaceDir: current.workbenchDir }, signal);
@@ -2868,8 +2723,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(id, { coverage, reviewDiagnosticsVersion: REVIEW_DIAGNOSTICS_VERSION, adaptationRequest: coverage.needsAdaptation || adapterPending
           ? { id: previous?.adaptationRequest?.id ?? randomUUID(), nativeRevision, failure: { code: 'EXTRACTION_COVERAGE', message: adapterPending && !coverage.needsAdaptation ? '资源覆盖记录发现需要外部适配器的显示文字' : '资源覆盖记录发现显示文字缺口', triggers: coverage.triggers, ...(nativePartial?.repairBundle ? { repairBundle: nativePartial.repairBundle } : {}) } }
           : undefined });
-        if (previous?.adaptationRequest?.omission && requiredProject(id).adaptationRequest) updateProject(id, { adaptationRequest: {
-          ...requiredProject(id).adaptationRequest, omission: previous.adaptationRequest.omission, failure: previous.adaptationRequest.failure } });
         if (!units.length) {
           updateProject(id, { nativePrepared: true });
           throw Object.assign(new Error('原生资源往返已完成，技术 Agent 继续定位显示文字'), { code: 'ZERO_TEXT_UNITS' });
@@ -2877,9 +2730,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         store.transaction(id, () => {
           units.forEach((unit, index) => {
             const old = store.unit(id, unit.id);
-            assertPreparationFacts(old, unit);
-            const next = old ? { ...unit, ...Object.fromEntries(['translation', 'notes', 'revision', 'status', 'notesOrigin', 'confirmation', 'review']
-              .filter(key => Object.hasOwn(old, key)).map(key => [key, old[key]])) } : unit;
+            const next = old ? { ...unit, translation: old.translation, notes: old.notes, revision: old.revision, status: old.status } : unit;
             validateTranslation(next, next.translation); store.putUnit(id, next, index);
             if (!old) store.addRevision(id, next);
           });
@@ -2897,13 +2748,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(id, { prepared: true, nativePrepared: true, nativeStage: { ...requiredProject(id).nativeStage, status: 'verified' },
           adaptationDeferred: false, nativeDependencyFailure: undefined, roundtripError: undefined, status: 'ready', stage: '文字工作台就绪', lastError: undefined });
       } catch (error) {
-        if (error.code === 'PREPARATION_FACTS_CHANGED') {
-          const retained = Object.fromEntries(['workbenchDir', 'nativeStage', 'resourceRoot', 'imageReadRoot', 'scriptBinding', 'inventory',
-            'sourceFingerprint', 'technicalSourceRoots', 'coverage', 'adaptationRequest', 'reviewDiagnosticsVersion'].map(key => [key, previous?.[key]]));
-          updateProject(id, { ...retained, nativeStage: { ...previous?.nativeStage, status: 'facts-changed' },
-            status: 'paused', stage: '原版保护事实待核对', lastError: errorMessage(error) });
-          throw error;
-        }
         let nativeFailure;
         try { nativeFailure = await registerNativeFailure({ error, workspaceDir: path.join(attemptDir, 'workbench'), projectDir: workspaceDir }); }
         catch (invalidArtifact) { error = invalidArtifact; nativeFailure = { code: error.code, message: errorMessage(error) }; }
@@ -3084,42 +2928,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再切换处理阶段');
       while ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId)) await new Promise(resolve => setTimeout(resolve, 10));
       await deferRemainingAdaptation(projectId);
-      return api.startProject({ projectId, mode: mode ?? (project.runConfig?.mode === 'adaptation' ? 'all' : undefined) });
+      return api.startProject({ projectId, mode });
     },
-    async retryAdaptation({ projectId, omission }) {
+    async retryAdaptation({ projectId }) {
       let project = availableProject(projectId);
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再补充剩余资源');
       project = await refreshVerificationCapabilities(project);
       assertAdaptationAllowance(project);
-      if (omission !== undefined) {
-        if (cleaning.has(projectId) || building.has(projectId) || [...active.values()].some(job => job.projectId === projectId)) throw new Error('请等待当前任务停止后再提交线索');
-        if (project.adaptationRequest || project.adaptationProgress?.blocked || project.acceptance?.pendingIntegration || project.roundtripError)
-          throw new Error('已有技术任务或阻碍，请先处理当前任务，不能用新线索覆盖');
-        if (!project.prepared || !project.workbenchDir || !store.hasUnits(projectId)) throw new Error('请先准备文字工作台');
-        if (!Array.isArray(omission?.files) || !omission.files.length || omission.files.length > 8
-          || typeof omission.reason !== 'string' || !omission.reason.trim() || omission.reason.length > 1000) throw new Error('请填写最多8个资源相对文件和1000字以内的遗漏说明');
-        const files = [...new Set(omission.files)], roots = [...new Set([project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), path.resolve(project.gameDir, project.resourceRoot ?? '.'), ...(project.technicalSourceRoots ?? [])])];
-        for (const file of files) {
-          if (isPrivateGamePath(file)) throw new Error('私人文件不能用于补漏调查');
-          const matches = new Set();
-          for (const root of roots) {
-            try { const target = await checkedAdapterPath(root, file), info = await stat(target); if (!info.isFile() || info.nlink > 1) throw new Error('补漏只接受普通非链接资源文件'); matches.add(await realpath(target)); }
-            catch (error) { if (error.code !== 'ENOENT') throw error; }
-          }
-          if (matches.size !== 1) throw new Error('资源不存在或来源有歧义，请填写明确的资源相对路径');
-        }
-        await connectionFor('technical');
-        const input = { files, reason: omission.reason.trim() }, workbenchDir = project.workbenchDir, requestId = randomUUID();
-        const coverage = await scanResources({ projectId, rootDir: roots[0], sourceRoots: roots.slice(1), units: textSnapshot(projectId).units,
-          inventory: { ...project.inventory, coverage: project.inventory?.nativeCoverage }, decisions: project.coverageDecisions ?? [], omission: input, omissionRequestId: requestId, scanCache: false });
-        project = requiredProject(projectId);
-        if (project.status === 'running' || preparing.has(projectId) || project.workbenchDir !== workbenchDir || project.adaptationRequest
-          || project.adaptationProgress?.blocked || project.acceptance?.pendingIntegration) throw new Error('项目已改变，请重新提交线索');
-        if (!files.every(file => coverage.resources?.some(item => item.file === file && item.userInvestigation && item.reviewKind === 'resource-file'))) throw new Error('指定资源超出当前扫描范围，线索尚未受理');
-        updateProject(projectId, { coverage, adaptationDeferred: false, adaptationRequest: { id: requestId, nativeRevision, omission: input,
-          failure: { code: 'USER_OMISSION', message: '用户报告的资源遗漏尚待调查，不是显示事实', omission: input } } });
-        return api.startProject({ projectId, mode: 'adaptation', retryAdaptation: true });
-      }
       if (!project.adaptationRequest) {
         if (project.engine !== 'Unity' || !(project.prepared || project.nativePrepared) || !project.nativeStage?.path || !project.workbenchDir) throw new Error('当前资源适配已完成');
         const workbenchDir = project.workbenchDir;
@@ -3147,7 +2962,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         code: project.adaptationProgress.stopReasonCode ?? 'ADAPTATION_PENDING', blockedNeeds: project.adaptationProgress.blockedNeeds,
         candidateId: project.adaptationProgress.candidateId, validationId: project.adaptationProgress.validationId });
       updateProject(projectId, { adaptationDeferred: false });
-      return api.startProject({ projectId, retryAdaptation: true, ...(project.adaptationRequest.omission ? { mode: 'adaptation' } : {}) });
+      return api.startProject({ projectId, retryAdaptation: true });
     },
     async startProject({ projectId, mode, retryAdaptation = false }) {
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
@@ -3156,7 +2971,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (project.nativeDependencyFailure || catalogAvailable && (project.prepared === false || retryAdaptation)) {
         applyNativeCatalog(await workerCall('catalog', {}));
       }
-      if (project.prepared === false && project.nativeStage?.status === 'facts-changed') return prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId);
       if (project.nativeDependencyFailure) {
         if (project.nativeDependencyFailure.environmentFingerprint === nativeRevision) throw nativeWorkerError(project.nativeDependencyFailure);
         updateProject(projectId, { nativeRetryRevision: nativeRevision });
@@ -3184,14 +2998,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (!project.adaptationDeferred && project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext === adaptationRetryContext(project)) throw Object.assign(new Error(project.adaptationProgress.reason ?? '已保存具体阻碍，请先补充所需条件'), {
         code: project.adaptationProgress.stopReasonCode ?? 'ADAPTATION_PENDING', blockedNeeds: project.adaptationProgress.blockedNeeds,
         candidateId: project.adaptationProgress.candidateId, validationId: project.adaptationProgress.validationId });
-      if (mode === 'adaptation') {
-        if (!project.adaptationRequest?.omission) throw new Error('技术调查需要已受理的明确补漏线索');
-        assertAdaptationAllowance(project); await connectionFor('technical');
-        if ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId)) throw new Error('请等待当前任务停止后再调查');
-        updateProject(projectId, { status: 'running', stage: '调查指定资源遗漏', lastError: undefined,
-          runConfig: { ...project.runConfig, runId: randomUUID(), mode, connections: { technical: clone(settings.roles.technical.useShared ? settings.connection : settings.roles.technical.connection) } } });
-        await plan(projectId); wake(); return detail(projectId);
-      }
       const continuing = project.status === 'paused' || Boolean(project.textRound && project.textRound.phase !== 'committed');
       mode ??= continuing ? project.runConfig?.mode ?? 'all' : 'all';
       if (!['all', 'translation', 'proofreading', 'review-issues', 'repair'].includes(mode)) throw new Error('制作阶段无效');
@@ -3213,15 +3019,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       const languageChanged = (project.runConfig?.targetLanguage ?? project.targetLanguage) !== settings.targetLanguage;
       if (languageChanged && ['proofreading', 'review-issues', 'repair'].includes(mode)) throw new Error('目标语言已改变，请先翻译当前项目');
       const resuming = continuing && mode === (project.runConfig?.mode ?? 'all') && !languageChanged;
-      let imageRound = project.imageRound;
-      const newImageRound = !resuming && ['all', 'translation'].includes(mode) && settings.processImages;
-      if (newImageRound) {
-        const committed = new Set((project.imageBinding?.files ?? []).map(file => file.relative));
-        const inventory = (project.inventory?.images ?? []).map(item => typeof item === 'string'
-          ? { file: item.replaceAll('\\', '/') } : { ...item, file: item.file.replaceAll('\\', '/') });
-        // Freeze only uncommitted files; a paused round keeps its original list and offset.
-        imageRound = { id: randomUUID(), inventory: inventory.filter(item => !committed.has(item.file)) };
-      }
       const glossary = resuming && project.nameGlossary ? project.nameGlossary : scanTerminology(store.units(projectId), project.nameGlossary, settings.targetLanguage);
       const allText = store.units(projectId);
       const questionIds = new Set(store.all('issues', projectId).filter(issue => !issue.resolvedAt && ['review-evidence', 'text-question'].includes(issue.category)).map(issue => issue.unitId));
@@ -3260,10 +3057,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         // `attempts` is a cumulative record of spent model retries and is never zeroed; only the
         // per-continuation window is renewed, so the history stays visible while paid work is bounded.
         for (const task of store.tasks(projectId, { statuses: ['skipped', 'failed', 'paused', 'queued', 'stale'] })) {
-          if (task.kind === 'image-ocr' && task.imageRound !== imageRound?.id) {
-            if (task.status === 'queued') store.putTask(projectId, { ...task, status: 'cancelled' });
-            continue;
-          }
           if (resuming && mode !== 'repair' && !languageChanged && task.status === 'skipped') {
             const connectionRole = task.role === 'proofreading' ? 'translation' : task.role;
             const selected = settings.roles[connectionRole]?.useShared ? settings.connection : settings.roles[connectionRole]?.connection;
@@ -3274,7 +3067,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           store.putTask(projectId, { ...task, status: ['glossary', 'glossary-repair'].includes(task.kind) ? 'cancelled' : 'paused', windowAttempts: 0, transportWindowAttempts: 0 });
         }
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
-          ...(newImageRound ? { imageRound, imageOffset: 0, imagesPrepared: false } : {}),
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
           nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages, connections: Object.fromEntries(roles.map((role) => [role, clone(settings.roles[role === 'proofreading' ? 'translation' : role].useShared ? settings.connection : settings.roles[role === 'proofreading' ? 'translation' : role].connection)])) } });
@@ -3830,13 +3622,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       addIssue(project.id, 'acceptance-recovery', errorMessage(error), undefined, 'error');
       continue;
     }
-    const repairing = project.adaptationRequest.kind === 'build-repair';
-    if (!records.length || !repairing && !records.some(record => !['integrated', 'stale'].includes(store.one('acceptance_receipts', record.id)?.status))) continue;
-    const task = repairing ? repairRecoveryTask(requiredProject(project.id), records) : store.tasks(project.id).find(task => task.kind === 'adaptation');
-    if (repairing && !task) {
-      updateProject(project.id, { status: 'paused', stage: '返修任务身份需要核对', lastError: '返修回执无法唯一关联当前请求任务，记录与成果已保留' });
-      continue;
-    }
+    if (!records.some(record => !['integrated', 'stale'].includes(store.one('acceptance_receipts', record.id)?.status))) continue;
+    const task = store.tasks(project.id).find(task => task.kind === 'adaptation');
     if (task) await executeAdaptation({ ...task, reconciliationOnly: true }, new AbortController().signal);
   }
   return api;

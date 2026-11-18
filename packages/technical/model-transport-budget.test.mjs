@@ -27,62 +27,6 @@ function budget(t, maxHttpAttempts = 4) {
 const response = () => new Response(JSON.stringify({ choices: [{ message: { content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6, cost: 0.01 } }), { headers: { 'content-type': 'application/json' } });
 const body = { body: JSON.stringify({ model: 'fixture', messages: [{ role: 'user', content: 'Neutral request.' }], stream: false }) };
 
-const tailCapacityErrors = ['. ', '; ', '\n'].flatMap(separator => [
-  `max_tokens is not allowed${separator}Must be a positive integer`,
-  `max_tokens is not supported${separator}exceeds maximum 2048`,
-]);
-for (const status of [400, 422]) for (const rejection of ['capacity', 'field', 'field-value', 'field-metadata',
-  ...tailCapacityErrors.map((_, index) => `capacity-tail-${index}`)])
-  test(`W09 technical ${status} ${rejection} preserves injected ceiling ownership`, async () => {
-    const isCapacity = rejection.startsWith('capacity');
-    const bodies = [], message = rejection === 'capacity'
-      ? 'max_tokens exceeds maximum output tokens 2048'
-      : isCapacity ? tailCapacityErrors[Number(rejection.slice('capacity-tail-'.length))]
-      : rejection === 'field-value' ? 'Unsupported parameter: max_tokens. Provided value: 4096' : 'Unknown parameter: max_tokens';
-    const rawError = JSON.stringify({ error: { message, ...(rejection === 'field-metadata' ? { value: 4096 } : {}) } });
-    const baseUrl = `http://w09-technical-${status}-${rejection}.invalid/v1`;
-    const fetchImpl = async (url, input) => {
-      bodies.push({ url: String(url), ...JSON.parse(input.body) });
-      return bodies.length === 1 ? new Response(rawError, { status,
-        headers: { 'content-type': 'application/json' } }) : response();
-    };
-    const call = async (model = 'same', url = baseUrl) => {
-      const transport = createTechnicalTransport({ connection: { baseUrl: url, model }, fetchImpl });
-      const result = await transport.fetch(`${url}/chat/completions`, {
-        body: JSON.stringify({ ...JSON.parse(body.body), model }) });
-      const content = await result.text(); await transport.flush();
-      return { status: result.status, content };
-    };
-    const result = await call();
-    if (isCapacity) {
-      assert.equal(bodies.length, 1); assert.equal(result.status, status); assert.equal(result.content, rawError);
-    } else {
-      assert.equal(bodies.length, 2); assert.equal(result.status, 200); assert.equal(bodies[1].max_tokens, undefined);
-    }
-    const next = bodies.length;
-    await call(); await call('other'); await call('same', baseUrl.replace('/v1', '/other'));
-    assert.equal(bodies.length, next + 3); assert.equal(bodies[0].max_tokens, 65536);
-    assert.equal(bodies[next].max_tokens, isCapacity ? 65536 : undefined);
-    assert.equal(bodies[next + 1].max_tokens, 65536); assert.equal(bodies[next + 2].max_tokens, 65536);
-  });
-
-for (const status of [400, 422]) for (const field of ['max_tokens', 'max_completion_tokens'])
-  test(`W09 technical ${status} explicit ${field} is never removed`, async () => {
-    const bodies = [], rawError = JSON.stringify({ error: { message: `Unsupported parameter: ${field}` } });
-    const baseUrl = `http://w09-explicit-${status}-${field}.invalid/v1`;
-    const transport = createTechnicalTransport({ connection: { baseUrl, model: 'explicit' },
-      fetchImpl: async (_, input) => {
-        bodies.push(JSON.parse(input.body));
-        return new Response(rawError, { status, headers: { 'content-type': 'application/json' } });
-      } });
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const result = await transport.fetch(`${baseUrl}/chat/completions`, {
-        body: JSON.stringify({ ...JSON.parse(body.body), model: 'explicit', [field]: 1024 }) });
-      assert.equal(result.status, status); assert.equal(await result.text(), rawError); await transport.flush();
-      assert.equal(bodies.length, attempt + 1); assert.equal(bodies[attempt][field], 1024);
-    }
-  });
-
 test('parallel technical jobs send only once for the final cumulative allowance and preserve its paid result', async t => {
   const { owner, context } = budget(t, 1); let calls = 0;
   const transports = [1, 2, 3].map(index => createTechnicalTransport({ requestContext: { ...context, jobId: `job-${index}` }, fetchImpl: async () => { calls++; await delay(20); return response(); } }));

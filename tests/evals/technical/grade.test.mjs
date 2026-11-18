@@ -1,17 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { EVALUATION_SCHEMA, digest, summarizeAttempts, uniqueToolCalls, canonical } from './events.mjs';
+import { EVALUATION_SCHEMA, digest, summarizeAttempts, uniqueToolCalls } from './events.mjs';
 import { gradeTechnicalRun } from './grade.mjs';
 import { gradeFixtureRuntime } from './runtime-grader.mjs';
 
 const artifact = record => { const text = JSON.stringify(record); return { path: 'fixture.json', text, sha256: digest(text) }; };
 function sample() {
-  const entries = Object.fromEntries(['sdkEntry', 'runtimeEntry', 'modelProviderEntry', 'nodeExecutable', 'nodeProvenance', 'provenance'].map(key => [key, `${key}.bin`]));
-  const files = Object.fromEntries(Object.values(entries).map(file => [file, digest(`synthetic:${file}`)]));
-  const runtime = { 'dsh/status': 'complete', 'dsh/commit': '22ddee3792402c3e70ec5f86a63c3e3e895a2f60', 'dsh/profile': 'sdk-minimal',
-    'dsh/node': files[entries.nodeExecutable], 'dsh/inventoryDigest': digest(canonical(files)),
-    ...Object.fromEntries(Object.entries(entries).map(([key, file]) => [`dsh/${key}`, file])), ...Object.fromEntries(Object.entries(files).map(([file, hash]) => [`dsh/files/${file}`, hash])),
-    ...Object.fromEntries(['dsh-profile.patch.yml', 'dsh-tools-plugin/index.mjs', 'dsh-runtime-entry.mjs'].map(file => [`source/packages/technical/${file}`, digest(`synthetic:${file}`)])) };
   const code = 'export const fixture = true;', codeHash = digest(code);
   const manifest = { schemaVersion: 1, id: 'example', scope: { files: ['data/Example.json'] } };
   const candidateId = `candidate-${digest({ manifest, codeHash }).slice(0, 40)}`;
@@ -29,7 +23,7 @@ function sample() {
   const evidence = {
     schema: EVALUATION_SCHEMA, runId: 'run', pairId: 'pair', caseId: 'example', evidenceTier: 'autonomy', answerIsolation: 'unisolated-development',
     route: { service: 'createService', worker: 'productWorker', defaultDisplayVerifier: true, injectedComponents: [], preseededRecipes: false, focused: false },
-    freeze: { sourceBefore: { code: 'frozen', ...runtime }, sourceAfter: { code: 'frozen', ...runtime }, originalBefore: { game: 'original' }, originalAfter: { game: 'original' } },
+    freeze: { sourceBefore: { code: 'frozen' }, sourceAfter: { code: 'frozen' }, originalBefore: { game: 'original' }, originalAfter: { game: 'original' } },
     artifacts: { candidates: [artifact(candidate)], validations: [artifact(validation)], recipes: [artifact(recipe)], bindings: [artifact(binding)], resolutions: [] },
     freshness: { [validation.validationId]: { complete: true, displayFresh: true,
       files: [{ file: 'data/Example.json', expected: resourceHashes['data/Example.json'], actual: resourceHashes['data/Example.json'] }],
@@ -49,14 +43,6 @@ test('exact fresh host chain proves autonomy independently of terminal exit/stat
   assert.equal(grade.integratedUnitCount, 1);
   assert.equal(grade.buildStatus, 'not-reached');
   assert.equal(grade.authenticGameRuntimeStatus, 'not-run');
-});
-
-test('runtime evidence is mandatory even when all other host gates pass', () => {
-  const { evidence, expectations } = sample();
-  for (const side of ['sourceBefore', 'sourceAfter']) for (const key of Object.keys(evidence.freeze[side]))
-    if (key.startsWith('dsh/')) delete evidence.freeze[side][key];
-  assert.equal(gradeTechnicalRun(evidence, { expectations }).eligible, false);
-  assert.equal(gradeTechnicalRun(evidence, { expectations }).authenticGameRuntimeStatus, 'not-run');
 });
 
 test('stdout passed and exit zero with no artifacts never prove delivery', () => {

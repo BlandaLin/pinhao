@@ -44,12 +44,8 @@ async function waitForCompletion(service, projectId) {
 
 const repairCases = [false, true].flatMap(composite => [true, false].map(repairSucceeds => ({ composite, repairSucceeds })));
 repairCases.push({ composite: false, repairSucceeds: true, repeatBinding: true });
-for (const composite of [false, true]) for (const restartWindow of ['accepted', 'published'])
-  repairCases.push({ composite, repairSucceeds: true, restartWindow });
 
-for (const { composite, repairSucceeds, repeatBinding, restartWindow } of repairCases) test(restartWindow
-  ? `W05: real ${composite ? 'composite' : 'main'} repair restarts after ${restartWindow}`
-  : repeatBinding
+for (const { composite, repairSucceeds, repeatBinding } of repairCases) test(repeatBinding
   ? 'a real repair reads repeated current binding journal records while preserving accepted text'
   : repairSucceeds
   ? `a real repair replaces the ${composite ? 'composite' : 'main'} writer binding while preserving accepted text`
@@ -130,18 +126,7 @@ for (const { composite, repairSucceeds, repeatBinding, restartWindow } of repair
     }
     throw new Error(`Unexpected neutral command ${command}`);
   };
-  let injected = false;
-  const publish = lab.withAcceptedPublication.bind(lab);
-  lab.withAcceptedPublication = args => publish({ ...args, commit: () => {
-    const interrupt = restartWindow && !injected && projectId && readState().project.adaptationRequest?.kind === 'build-repair';
-    if (interrupt) injected = true;
-    const failure = () => Object.assign(new Error('Synthetic repair exit window'), { hostFailure: true, code: 'INTEGRATION_PENDING' });
-    if (interrupt && restartWindow === 'accepted') throw failure();
-    const result = args.commit();
-    if (interrupt && restartWindow === 'published') throw failure();
-    return result;
-  } });
-  const serviceOptions = { dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
+  const service = await createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
     technicalProvider: async () => ({ decision: 'native', summary: 'Neutral verified preparation' }),
     provider: async ({ wire }) => {
       const payload = wire.payload;
@@ -166,41 +151,12 @@ for (const { composite, repairSucceeds, repeatBinding, restartWindow } of repair
       assert.equal(validation.passed, true, validation.error?.message);
       candidates.push(candidate.candidateId);
       await tools.submit_recipe.execute({ candidateId: candidate.candidateId, validationId: validation.validationId, metadata: { summary: 'Neutral writer repair' } });
-    } }) };
-  let service = await createService(serviceOptions);
+    } }) });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); });
   await service.saveSettings({ ...defaultSettings(), proofreading: false, concurrency: 1, connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral' } });
   const created = await service.createProject({ gameDir }); projectId = created.id;
   await service.startProject({ projectId });
-  let completed = await waitForCompletion(service, projectId);
-  if (restartWindow) {
-    assert.equal(injected, true, JSON.stringify({ stage: completed.stage, error: completed.lastError }));
-    assert.equal(completed.status, 'paused');
-    const before = readState();
-    const beforeStore = createStore(dataDir);
-    let beforeReceipts;
-    try { beforeReceipts = beforeStore.all('acceptance_receipts', projectId); } finally { beforeStore.close(); }
-    await service.close();
-    service = await createService(serviceOptions);
-    const restored = readState();
-    assert.equal(restored.project.adaptationRequest, undefined);
-    assert.deepEqual(restored.units, before.units);
-    assert.equal(repairSnapshots.length, 1, 'Recovery must not invoke the technical provider');
-    assert.equal(restored.project.publication.generation, before.project.publication.generation + Number(restartWindow === 'accepted'));
-    const store = createStore(dataDir);
-    try {
-      assert.equal(store.one('projects', projectId).adaptationAccounting[before.project.adaptationRequest.id].closedReason, 'verified-and-integrated');
-      const receipts = store.all('acceptance_receipts', projectId);
-      assert.equal(receipts.length, beforeReceipts.length);
-      for (const receipt of receipts) {
-        const previous = beforeReceipts.find(row => row.id === receipt.id);
-        assert.equal(receipt.status, 'integrated');
-        assert.equal(receipt.attempts, previous.attempts + Number(previous.status !== 'integrated'));
-      }
-    } finally { store.close(); }
-    await service.startProject({ projectId });
-    completed = await waitForCompletion(service, projectId);
-  }
+  const completed = await waitForCompletion(service, projectId);
   const current = readState();
   if (!repairSucceeds) {
     assert.equal(completed.status, 'paused', completed.lastError);

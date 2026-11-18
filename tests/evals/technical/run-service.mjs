@@ -4,16 +4,7 @@ import readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { EVALUATION_SCHEMA, canonical, digest, summarizeAttempts } from './events.mjs';
-import { collectArtifacts, freezeEnvironment, loadSource, planTechnicalRun, tree, within, runtimeFrozen } from './io.mjs';
-
-export async function evaluationProvider(config, injected) {
-  if (injected) return injected;
-  const { createDshAdaptationProvider } = await loadSource(config.sourceRoot, 'packages/technical/dsh-runner.mjs');
-  return createDshAdaptationProvider({ sourceRoot: config.dshRuntimeRoot });
-}
-export const evaluationRoute = (previous, injected) => ({ service: 'createService', worker: 'productWorker', defaultDisplayVerifier: true,
-  preseededRecipes: false, ...previous, focused: Boolean(previous?.focused || previous?.injectedComponents?.length || injected),
-  injectedComponents: [...new Set([...(previous?.injectedComponents ?? []), ...(injected ? ['adaptationProvider'] : [])])] });
+import { collectArtifacts, freezeEnvironment, loadSource, planTechnicalRun, tree, within } from './io.mjs';
 
 const now = () => new Date().toISOString();
 const asManifest = rows => Object.fromEntries(rows.map(row => [row.path, row.sha256]));
@@ -58,9 +49,7 @@ const projectSummary = project => ({ ...Object.fromEntries(['id', 'engine', 'sta
 
 export async function runTechnicalService(config, { apiKey, resume, adaptationProvider } = {}) {
   if (typeof apiKey !== 'string' || !apiKey.trim()) throw new Error('Credential is required before any project or network work.');
-  if (!adaptationProvider && !config.dshRuntimeRoot) throw new Error('Select an explicit complete DSH runtime before a default run.');
   const plan = await planTechnicalRun(config);
-  if (!adaptationProvider && !runtimeFrozen(plan.sourceAndDependencies)) throw new Error('Selected DSH runtime is incomplete or diagnostic-only.');
   const previous = resume ? JSON.parse(await fs.readFile(path.join(path.resolve(resume), 'episode.json'), 'utf8')) : undefined;
   if (previous && canonical(previous.configuration) !== canonical(config)) throw new Error('Resume must preserve the same model, source, budget and episode configuration.');
   if (previous && canonical(previous.freeze.sourceBefore) !== canonical(plan.sourceAndDependencies)) throw new Error('Frozen source or dependencies changed; resume is not a comparable evaluation.');
@@ -74,7 +63,6 @@ export async function runTechnicalService(config, { apiKey, resume, adaptationPr
     evidenceTier: 'autonomy', answerIsolation: 'unisolated-development', configuration: config, episodeDir, startedAt: now(),
     route: { service: 'createService', worker: 'productWorker', defaultDisplayVerifier: true, injectedComponents: adaptationProvider ? ['adaptationProvider'] : [], preseededRecipes: false, focused: Boolean(adaptationProvider) },
     freeze: { sourceBefore: plan.sourceAndDependencies }, attempts: [], segments: [], activeElapsedMs: 0, states: [] };
-  report.route = evaluationRoute(report.route, adaptationProvider);
   const segment = { id: randomUUID(), startedAt: now(), firstAttemptIndex: report.attempts.length, resumed: Boolean(previous) };
   report.segments.push(segment);
   for (const attempt of report.attempts) if (!attempt.settledAt && !attempt.notSentAt) {
@@ -202,7 +190,7 @@ export async function runTechnicalService(config, { apiKey, resume, adaptationPr
     const { createService, defaultSettings } = await loadSource(config.sourceRoot, 'packages/core/service.mjs');
     worker = productWorker({ pythonPath: config.pythonPath, dependencyDir: config.dependencyDir,
       workerPath: path.join(config.sourceRoot, 'adapters/python/worker.py'), toolkitPath: path.join(config.sourceRoot, 'kits/workbench-tutorial/toolkit') });
-    service = await createService({ dataDir, worker, adaptationProvider: await evaluationProvider(config, adaptationProvider), adaptationLimits: { maxHttpAttempts: config.limits.maxHttp, maxWindows: config.limits.maxWindows },
+    service = await createService({ dataDir, worker, adaptationProvider, adaptationLimits: { maxHttpAttempts: config.limits.maxHttp, maxWindows: config.limits.maxWindows },
       secrets: { encrypt: async value => { const token = `eval-${randomUUID()}`; tokens.set(token, value); return token; },
         decrypt: async token => { if (!tokens.has(token)) throw new Error('An isolated credential must be supplied again on resume.'); return tokens.get(token); } } });
     const settings = defaultSettings();

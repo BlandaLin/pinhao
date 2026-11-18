@@ -91,7 +91,7 @@ export async function apply(ctx) {
     const status = await request('/step', {}, signal);
     sharedFacts = status.lessons ?? '';
     strategy = status.strategy ?? '';
-    if (status.done || ['pause', 'wait'].includes(status.decision?.action)) return { kind: 'reject' };
+    if (status.done) return { kind: 'reject' };
     if (recoverTruncation) {
       recoverTruncation = false;
       await ctx.compaction.compactIfNeeded(agent, 'context-overflow', signal);
