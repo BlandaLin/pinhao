@@ -156,6 +156,42 @@ class GodotPackContracts(unittest.TestCase):
                          ['\u6d77\u6e2f\u4e4b\u5149\n\u65b0\u7684\u6e05\u6668', 'Continue'])
         self.assertEqual(path.read_bytes(), original)
 
+    def test_versioned_control_fields_belong_to_their_scene_nodes(self):
+        for major, scene, expected in (
+            (3, '[node name="Story" type="RichTextLabel"]\nbbcode_enabled = true\ntext = "Shadowed copy"\n'
+                'bbcode_text = "[b]The last ferry leaves at sunset.[/b]"\n',
+             ['[b]The last ferry leaves at sunset.[/b]']),
+            (4, '[node name="Board" type="ConfirmationDialog"]\ndialog_text = "Cross the river?"\n'
+                'ok_button_text = "Board the ferry"\ncancel_button_text = "Stay in town"\n'
+                '[node name="Notice" type="AcceptDialog"]\nok_button_text = "Read the tide table"\n',
+             ['Cross the river?', 'Board the ferry', 'Stay in town', 'Read the tide table']),
+        ):
+            with self.subTest(major=major):
+                path = self.root / 'ferry.tscn'
+                scene += ('[node name="Custom" type="Node"]\nok_button_text = "route_id"\n'
+                          'bbcode_text = "schema_key"\n[node name="Menu" type="Label"]\ntext = "Start"\n')
+                path.write_text(scene, encoding='utf-8')
+                collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+                file, document = collector.document(path)
+                godot.scene_entries(document, collector, file, major)
+                self.assertEqual([row['source_preview'] for row in collector.rows], [*expected, 'Start'])
+                if major == 3:
+                    unit = collector.units[collector.rows[0]['id']]
+                    self.assertEqual(list(unit['controls'].values()), ['[b]', '[/b]'])
+
+    def test_rich_text_empty_override_and_untyped_instance(self):
+        path = self.root / 'inherited.tscn'
+        path.write_text('[node name="Cleared" type="RichTextLabel"]\ntext = "Hidden"\nbbcode_text = ""\n'
+                        '[node name="Plain" type="RichTextLabel"]\nbbcode_text = ""\ntext = "Visible"\n'
+                        '[node name="Instance" parent="." instance=ExtResource(1)]\nbbcode_text = "Check my type"\n',
+                        encoding='utf-8')
+        collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+        file, document = collector.document(path)
+        godot.scene_entries(document, collector, file, 3)
+        self.assertEqual([row['source_preview'] for row in collector.rows], ['Visible'])
+        self.assertEqual([(row['file'], row['line'], row['property'], row['kind']) for row in collector.review],
+                         [(file, 8, 'bbcode_text', 'godot_control_type_required')])
+
     def test_script_display_data_helpers_and_unresolved_coverage(self):
         source = self.root / 'source'
         source.mkdir()

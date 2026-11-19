@@ -26,6 +26,12 @@ READY = 'native_godot_pack_roundtrip'
 ROOT = Path(__file__).resolve().parents[2]
 MAGIC = b'GDPC'
 DISPLAY = r'text|title|placeholder_text|tooltip_text|hint_tooltip|dialog_text|item_\d+/text|tab_\d+/title'
+# These property names are display bindings on specific engine controls.
+SCENE_CONTROL_TEXT = {
+    3: {'bbcode_text': {'RichTextLabel'}},
+    4: {'ok_button_text': {'AcceptDialog', 'ConfirmationDialog'},
+        'cancel_button_text': {'ConfirmationDialog'}},
+}
 DISPLAY_FIELDS = {'text', 'title', 'body', 'description', 'desc', 'caption', 'label',
                   'tooltip', 'hint', 'dialogue', 'dialog', 'message', 'prompt',
                   'say', 'pages', 'paragraphs', 'short', 'plea', 'summary'}
@@ -358,20 +364,48 @@ def value_at(text, start):
     return None
 
 
-def scene_entries(text, collector, file):
-    node = ''
-    for line in re.finditer(r'[^\n]*\n|[^\n]+$', text):
-        if line[0].startswith('[node '):
-            node = line[0].strip()
-        display = re.match(r'\s*(' + DISPLAY + r')\s*=\s*', line[0])
-        if not display:
+def scene_entries(text, collector, file, major=None):
+    control_fields = SCENE_CONTROL_TEXT.get(major, {})
+    node, node_type = '', None
+    fields = []
+
+    def collect_node():
+        # Godot 3 serializes both properties on some labels. Nonempty BBCode
+        # supplies the visible text; an explicit empty value clears earlier text.
+        bbcode = None
+        if major == 3 and node_type == 'RichTextLabel':
+            bbcode = next((row for row in fields if row[0] == 'bbcode_text'), None)
+        for field, source, start, end, number in fields:
+            if field == 'text' and bbcode and (bbcode[1] or start < bbcode[2]):
+                continue
+            context = {'node': node, 'property': field, 'line': number}
+            if field not in control_fields or node_type in control_fields[field]:
+                collector.add(file, formats.span(start, end, 'quoted'), source, 'ui_text', context, 'renpy')
+            elif node and node_type is None and source.strip():
+                collector.review.append({'file': file, 'kind': 'godot_control_type_required', **context})
+        fields.clear()
+
+    string_end = 0
+    for number, line in enumerate(re.finditer(r'[^\n]*\n|[^\n]+$', text), 1):
+        if line.start() < string_end:
             continue
-        offset = line.start() + display.end()
+        if line[0].startswith('['):
+            collect_node()
+            node = line[0].strip() if line[0].startswith('[node ') else ''
+            type_match = re.search(r'\stype="(\w+)"', node)
+            node_type = type_match[1] if type_match else None
+            continue
+        assignment = re.match(r'''\s*([^\s=]+)\s*=\s*(?=["'])''', line[0])
+        if not assignment:
+            continue
+        offset = line.start() + assignment.end()
         value = value_at(text, offset)
         if value:
-            source, end = value
-            collector.add(file, formats.span(offset, end, 'quoted'), source, 'ui_text',
-                          {'node': node, 'property': display[1], 'line': text.count('\n', 0, offset) + 1}, 'renpy')
+            source, string_end = value
+            field = assignment[1]
+            if field in control_fields or re.fullmatch(DISPLAY, field):
+                fields.append((field, source, offset, string_end, number))
+    collect_node()
 
 
 def configuration_entries(text, collector, file):
@@ -846,7 +880,7 @@ def _extract(game, work, info, helpers, args, attempt):
             except (ValueError, RecursionError) as error:
                 collector.review.append({'file': file, 'kind': 'godot_json_resource', 'message': str(error)[:300]})
         else:
-            scene_entries(text, collector, file)
+            scene_entries(text, collector, file, index['version'][0])
     current = translation_tables(source, messages, collector)
     message_catalog(source, collector, messages, current)
     recovery_summary = {name: int(match[1]) for name, pattern in (
