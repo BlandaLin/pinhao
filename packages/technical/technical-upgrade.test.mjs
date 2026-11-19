@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import { adaptationTools, runAdaptation } from './adaptation.mjs';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
+import { createTextAdapter } from './adaptation/text-adapter.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { boundedToolOutput } from './adaptation/tool-output.mjs';
 import { scanCoverage } from './coverage.mjs';
@@ -13,7 +14,7 @@ import { planAdaptationJobs } from './adaptation-pool.mjs';
 import { createNativeTools } from '../core/native-tools.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
-import { registerSupplement, createAdaptiveWorker } from '../core/adaptive-worker.mjs';
+import { registerSupplement, createAdaptiveWorker, applySupplementalText } from '../core/adaptive-worker.mjs';
 import { accumulateVerifiedExtractions } from './adaptation/verified-batches.mjs';
 import { selectSupplementalUnits } from '../core/adaptation-results.mjs';
 
@@ -389,10 +390,14 @@ test('failure artifacts use opaque handles and read-only checked relative paths'
   assert.ok((await session.tools.read_failure.execute({ artifactId: 'other', file: 'result.json' })).error);
 });
 
-test('real ZIP codec carries generated member adapters through validation, build, repack and readback', async t => {
-  const f = await fixture(t), bundledPython = path.resolve('local/runtime/python/python.exe');
+async function archiveWorker() {
+  const bundledPython = path.resolve('local/runtime/python/python.exe');
   const pythonPath = process.env.PINHAO_PYTHON ?? await access(bundledPython).then(() => bundledPython, () => process.platform === 'win32' ? 'python' : 'python3');
-  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
+  return productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
+}
+
+test('real ZIP codec carries generated member adapters through validation, build, repack and readback', async t => {
+  const f = await fixture(t), worker = await archiveWorker();
   const loose = path.join(f.root, 'loose');
   await mkdir(path.join(loose, 'data'), { recursive: true });
   await writeFile(path.join(loose, 'data/story.json'), await readFile(path.join(f.gameDir, 'data/story.json')));
@@ -462,4 +467,61 @@ test('real ZIP codec carries generated member adapters through validation, build
   await writeFile(originalArchive, Buffer.concat([originalCarrier, Buffer.from('changed source carrier')]));
   await assert.rejects(lab.dispatch('roundtrip', { workspaceDir }), /资源|依赖|验证|摘要/);
   await writeFile(originalArchive, originalCarrier);
+});
+
+test('joint ZIP assembly rejects overlapping pointers, replaced sources and unverified writes before replacing the product', async t => {
+  const f = await fixture(t), worker = await archiveWorker(), native = createNativeTools({ worker });
+  const lab = await createAdapterLab({ dataDir: path.join(f.root, 'archive-lab'), archiveResolver: native });
+  const gameDir = path.join(f.root, 'packed'), outputDir = path.join(f.root, 'product');
+  await mkdir(gameDir); await mkdir(outputDir);
+  const container = { file: 'story.zip', format: 'zip' }, file = 'data/story.json';
+  const source = path.join(gameDir, container.file), output = path.join(outputDir, container.file);
+  const document = JSON.parse(await readFile(path.join(f.gameDir, file), 'utf8'));
+  document.lines.splice(2, 0, 'Third complete scene.', 'Fourth complete scene.', 'Fifth complete scene.');
+  await writeFile(path.join(f.gameDir, file), JSON.stringify(document));
+  const pack = outputFile => worker('native_repack', { inputDir: f.gameDir, outputFile, format: 'zip' });
+  await pack(source);
+  const original = await readFile(source);
+  await writeFile(output, original);
+  const adapterFor = index => createTextAdapter({ gameDir: f.gameDir, container, engine: 'Fixture',
+    candidates: [{ source: document.lines[index], locator: { file, pointer: `/lines/${index}` } }] });
+  async function build(name, adapter, translation) {
+    const saved = await lab.writeAdapter(adapter);
+    const validation = await lab.validateAdapter({ ...saved, gameDir });
+    assert.equal(validation.passed, true, validation.error?.message);
+    const recipe = await lab.submitRecipe({ ...saved, validationId: validation.validationId });
+    const workspaceDir = path.join(f.root, name);
+    const extracted = await lab.extractRecipe({ recipeId: recipe.recipeId, workspaceDir, gameDir });
+    const translations = [{ id: extracted.units[0].id, translation }];
+    const result = await lab.dispatch('build', { workspaceDir, outputDir: path.join(f.root, `built-${name}`), translations });
+    return { ...result, workspaceDir, translations };
+  }
+  const targets = ['城门开了。', '你听见了吗？', '是河对岸的钟声。', '快上船！', '我们明天再回来。'];
+  const batches = [];
+  for (const [index, target] of targets.entries()) batches.push(await build(`scene-${index}`, await adapterFor(index), target));
+  const [first, second] = batches;
+  const overlapping = await build('overlapping', { manifest: { ...manifest, container }, code }, '城门关了。');
+  assert.notEqual(first.translations[0].id, overlapping.translations[0].id);
+  const apply = adapterBuilds => applySupplementalText({ adapterBuilds, outputDir, gameDir, lab });
+  async function rejected(batches, code) {
+    await assert.rejects(apply(batches), { code });
+    assert.deepEqual(await readFile(output), original);
+  }
+  await rejected([first, overlapping], 'FORMAT_SCOPE_CONFLICT');
+  await writeFile(path.join(f.gameDir, 'unrelated.bin'), Buffer.from([0, 1, 255]));
+  const replacement = path.join(f.root, 'replacement.zip');
+  await pack(replacement);
+  await cp(replacement, source);
+  assert.notDeepEqual(await readFile(source), original);
+  await rejected([first, second], 'ADAPTER_ACCEPTED_STALE');
+  await writeFile(source, original);
+  const member = path.join(second.buildDir, file), verified = await readFile(member);
+  await writeFile(member, JSON.stringify({ ...JSON.parse(verified), count: 999 }));
+  await rejected([first, second], 'FORMAT_SOURCE_STALE');
+  await writeFile(member, verified);
+  await apply(batches);
+  const check = path.join(f.root, 'reopened');
+  await worker('native_unpack', { archive: output, outputDir: check, format: 'zip' });
+  assert.deepEqual(JSON.parse(await readFile(path.join(check, file), 'utf8')), {
+    lines: [...targets, 'Last complete scene.'], count: 7 });
 });

@@ -3460,10 +3460,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const buildProofs = [
           ...(data.buildReceiptId ? [{ workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, buildReceiptId: data.buildReceiptId,
             gameDir: project.gameDir, outputDir: path.resolve(resultPath, project.resourceRoot ?? '.'), finalGameDir: resultPath }] : []),
-          ...(data.adapterBuilds ?? []).filter(item => item.buildReceiptId).map(item => ({ workspaceDir: item.workspaceDir, buildDir: item.buildDir,
+          ...(data.adapterBuilds ?? []).filter(item => item.buildReceiptId && !item.primaryContainer).map(item => ({ workspaceDir: item.workspaceDir, buildDir: item.buildDir,
             buildReceiptId: item.buildReceiptId, unitIds: item.unitIds, sourceRoot: item.sourceRoot, resourceRoot: item.resourceRoot,
             gameDir: project.gameDir, nativeWorkspaceDir: project.workbenchDir,
-            outputDir: path.resolve(resultPath, item.resourceRoot ?? '.'), finalGameDir: resultPath })),
+            outputDir: path.resolve(resultPath, item.resourceRoot ?? '.'), finalGameDir: item.sourceView ? path.resolve(resultPath, item.resourceRoot ?? '.') : resultPath })),
         ];
         await publishBuild(buildProofs, proofs => {
           build.validationProofs = proofs;

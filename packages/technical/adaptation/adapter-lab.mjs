@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { StringDecoder } from 'node:string_decoder';
 import { createReadStream, lstatSync } from 'node:fs';
-import { mkdir, readFile, readdir, lstat, copyFile, open, rename, unlink } from 'node:fs/promises';
+import { mkdir, readFile, readdir, lstat, copyFile, open, rename, unlink, rm } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { runSandbox, DEFAULT_LIMITS } from './sandbox.mjs';
@@ -588,29 +588,107 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         return commit();
       });
     },
-    async applyContainerBuild({ workspaceDir, buildDir, buildReceiptId, sourceView: expectedView, outputDir, signal }) {
-      const state = await readBinding(workspaceDir, signal);
-      if (!state?.binding.sourceView || !isDeepStrictEqual(state.binding.sourceView, expectedView)) throw formatFailure('FORMAT_SOURCE_STALE', '容器补充绑定与已验证成员视图不一致');
-      const { binding, candidate } = state;
-      if (binding.recordNamespace?.root && executionContext.getStore()?.recordRoot !== binding.recordNamespace.root) return executionContext.run({ ...executionContext.getStore(), recordRoot: binding.recordNamespace.root }, () => lab.applyContainerBuild({ workspaceDir, buildDir, buildReceiptId, sourceView: expectedView, outputDir, signal }));
-      await independentRoot(binding.sourceView.originalGameDir, outputDir);
-      await lab.assertBuildOutputFresh({ workspaceDir, buildDir, buildReceiptId, signal });
-      const carrier = binding.sourceView.container.file;
-      if (await archiveHash(outputDir, carrier) !== binding.sourceView.archiveHash) throw formatFailure('FORMAT_SCOPE_CONFLICT', '成品容器已有其他写入，请联合适配，不能覆盖原生改动');
-      if (!archiveResolver?.repackArchive) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器缺少成熟封包能力');
+    async applyContainerBuild({ outputDir, signal, ...build }) {
+      return lab.applyContainerBuilds({ builds: [build], outputDir, signal });
+    },
+    async applyContainerBuilds({ builds, outputDir, signal, mergeMembers }) {
+      const conflict = message => formatFailure('FORMAT_SCOPE_CONFLICT', message);
+      if (!Array.isArray(builds) || !builds.length) throw conflict('缺少容器构建批次');
+      const joint = builds.length > 1;
+      if (joint && typeof mergeMembers !== 'function') throw conflict('归档的多批文字需要先合并到同一成员视图');
+      const checked = [], writers = new Map();
+      for (const item of builds) {
+        signal?.throwIfAborted();
+        const state = await readBuildBinding(item.workspaceDir, signal);
+        if (!state?.binding.sourceView || !isDeepStrictEqual(state.binding.sourceView, item.sourceView)) {
+          throw formatFailure('FORMAT_SOURCE_STALE', '容器补充绑定与已验证成员视图不一致');
+        }
+        const { binding } = state, view = binding.sourceView;
+        await independentRoot(view.originalGameDir, outputDir);
+        const { workspaceDir, buildDir, buildReceiptId } = item;
+        if (!buildDir) throw formatFailure('FORMAT_BUILD_PROOF_REQUIRED', '缺少实际构建的成员目录');
+        const proofInput = { workspaceDir, buildDir, buildReceiptId, signal };
+        const fresh = await lab.assertBuildOutputFresh(proofInput);
+        if (!joint) {
+          checked.push({ proofInput, sourceView: view, buildDir });
+          continue;
+        }
+        const first = checked[0]?.sourceView;
+        if (view.container.format !== 'zip' || first && (view.container.file !== first.container.file || view.archiveHash !== first.archiveHash)) {
+          throw conflict('共同封包需要同一原版 ZIP 和物理路径');
+        }
+        const context = { ...executionContext.getStore(), recordRoot: binding.recordNamespace?.root ?? storageRoot() };
+        const [validation, receipt] = await executionContext.run(context, () => Promise.all([
+          readJson(fileFor('validations', binding.validationId)), readJson(fileFor('build-artifacts', buildReceiptId)),
+        ]));
+        if (!isDeepStrictEqual(validation.sourceView, view) || !isDeepStrictEqual(binding.units, unitsFromValidation(validation))) {
+          throw formatFailure('FORMAT_SOURCE_STALE', '成员归属与已验证的工作台不一致');
+        }
+        const unitIds = item.unitIds ?? binding.units.map(unit => unit.id);
+        const selected = new Set(unitIds), units = binding.units.filter(unit => selected.has(unit.id));
+        const translations = Array.isArray(item.translations) ? item.translations : Object.entries(item.translations ?? {}).map(([id, translation]) => ({ id, translation }));
+        if (!units.length || units.length !== unitIds.length || selected.size !== unitIds.length ||
+            hash(rawTranslations(units, translations)) !== fresh.targetSetHash) throw conflict('归档批次与实际构建的文字或译文不符');
+        const groups = receipt.verificationPlan?.writeGroups ?? [];
+        if (groups.some(group => group.unitIds.some(id => !selected.has(id)))) throw conflict('格式写入组不能按部分文字封包');
+        const groupFiles = new Set(groups.flatMap(group => group.writeSet));
+        const memberFiles = new Set([...units.map(unit => unit.locator.file), ...groupFiles]);
+        for (const [file, outputHash] of Object.entries(receipt.resourceHashes)) {
+          if (!memberFiles.has(file) && outputHash !== validation.resourceHashes[file]) throw conflict(`归档构建改动了本批未登记的成员：${file}`);
+        }
+        const files = [...memberFiles];
+        for (const file of files) {
+          if (!Object.hasOwn(validation.resourceHashes, file) || !Object.hasOwn(receipt.resourceHashes, file)) throw conflict('归档成员超出已验证的读写范围');
+          const fields = units.filter(unit => unit.locator.file === file);
+          const group = groups.find(group => group.writeSet.includes(file));
+          if (group && fields.some(unit => !group.unitIds.includes(unit.id))) throw conflict('独占成员的格式写入组与其他文字范围重叠');
+          const exclusive = groupFiles.has(file) || fields.some(unit => typeof unit.locator.pointer !== 'string' || unit.locator.segment);
+          const pointers = fields.map(unit => unit.locator.pointer);
+          const previous = writers.get(file);
+          if (previous && (exclusive || previous.exclusive || pointers.some(pointer => previous.pointers.has(pointer)))) throw conflict('同一归档成员的写入范围重叠，需要联合修正配方');
+          const claims = previous ?? { exclusive, pointers: new Set() };
+          for (const pointer of pointers) claims.pointers.add(pointer);
+          writers.set(file, claims);
+        }
+        checked.push({ proofInput: { ...proofInput, unitIds }, sourceView: view, buildDir, units, files,
+          translations, baselineDir: validation.gameDir, baselineHashes: validation.resourceHashes,
+          buildHashes: receipt.resourceHashes, representationContracts: receipt.representationContracts });
+      }
+      const { sourceView: view, buildDir } = checked[0], { container, originalGameDir, archiveHash: baseline } = view, carrier = container.file;
+      if (await archiveHash(outputDir, carrier, signal) !== baseline) throw conflict('成品容器已有其他写入，请联合适配，不能覆盖原生改动');
+      if (!archiveResolver?.repackArchive || !archiveResolver.resolveArchive) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器缺少成熟封包和回读能力');
       const staging = await ensureRoot(path.join(storageRoot(), 'runs', `supplement-repack-${randomUUID()}`));
-      const outputFile = await checkedPath(staging, carrier, { write: true });
-      await mkdir(path.dirname(outputFile), { recursive: true });
-      await archiveResolver.repackArchive({ gameDir: binding.sourceView.originalGameDir, container: binding.sourceView.container, inputDir: buildDir, outputFile, signal });
-      const view = await sourceView(candidate, staging, signal);
-      await lab.assertBuildOutputFresh({ workspaceDir, buildDir, buildReceiptId, outputDir: view.gameDir, strictResourceHashes: true, signal });
-      const target = await checkedPath(outputDir, carrier, { write: true });
-      // Publish only after the physical archive was reopened and every member read back.
-      if (await archiveHash(outputDir, carrier) !== binding.sourceView.archiveHash) throw formatFailure('FORMAT_SOURCE_STALE', '容器在发布前发生变化');
-      const temporary = `${target}.${randomUUID()}.tmp`;
-      try { await copyFile(outputFile, temporary); await rename(temporary, target); }
-      finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
-      return { carrier, archiveHash: await archiveHash(outputDir, carrier), readback: 'passed' };
+      try {
+        const packedRoot = await ensureRoot(path.join(staging, 'packed'));
+        let inputDir = buildDir, hashes;
+        if (joint) {
+          const mergeRoot = await ensureRoot(path.join(staging, 'merge'));
+          const merged = await mergeMembers(checked, mergeRoot, signal);
+          inputDir = await checkedPath(mergeRoot, path.relative(mergeRoot, merged.inputDir).split(path.sep).join('/'), { directory: true });
+          hashes = merged.hashes;
+          const expectedFiles = [...writers.keys()].sort(), actual = await listFiles(inputDir, '', expectedFiles.length + 1);
+          if (actual.truncated || !isDeepStrictEqual(actual.files.map(row => row.path).sort(), expectedFiles)
+              || !isDeepStrictEqual(Object.keys(hashes).sort(), expectedFiles)) throw conflict('合并输出与已登记成员范围不一致');
+          await buildFingerprintsMatch(inputDir, hashes, signal);
+        }
+        const outputFile = await checkedPath(packedRoot, carrier, { write: true });
+        await mkdir(path.dirname(outputFile), { recursive: true });
+        await archiveResolver.repackArchive({ gameDir: originalGameDir, container, inputDir, outputFile, signal });
+        const reopened = await archiveResolver.resolveArchive({ gameDir: packedRoot, container, workDir: path.join(staging, 'readback'), signal });
+        if (joint) await buildFingerprintsMatch(reopened.sourceDir, hashes, signal);
+        for (const batch of checked) {
+          await lab.assertBuildOutputFresh({ ...batch.proofInput, outputDir: reopened.sourceDir, strictResourceHashes: !joint });
+        }
+        const target = await checkedPath(outputDir, carrier, { write: true }), temporary = `${target}.${randomUUID()}.tmp`;
+        try {
+          await copyFile(outputFile, temporary);
+          if (await archiveHash(outputDir, path.relative(outputDir, temporary).split(path.sep).join('/'), signal) !== reopened.archiveHash ||
+              await archiveHash(outputDir, carrier, signal) !== baseline) throw formatFailure('FORMAT_SOURCE_STALE', '容器在发布前发生变化');
+          signal?.throwIfAborted();
+          await rename(temporary, target);
+        } finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+        return { carrier, archiveHash: reopened.archiveHash, readback: 'passed' };
+      } finally { await rm(staging, { recursive: true, force: true, maxRetries: 3 }).catch(() => {}); }
     },
     withAcceptedPublication: async function withAcceptedPublication(input){
       const {extraction,gameDir,commit,signal}=input,binding=extraction?.binding;
@@ -1083,7 +1161,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       }
       if (command === 'build') {
         const output = await independentRoot(binding.gameDir, payload.outputDir);
-        return validateBuild(candidate, binding.gameDir, binding.units, payload.translations, output, signal, binding.representationContracts ?? {}, binding.verificationPlan);
+        const build = await validateBuild(candidate, binding.gameDir, binding.units, payload.translations, output, signal, binding.representationContracts ?? {}, binding.verificationPlan);
+        return binding.sourceView ? { ...build, sourceView: binding.sourceView, unitIds: binding.units.map(unit => unit.id) } : build;
       }
       const buildPointer = await readJson(fileFor('build-pointers',`build-${hash([candidate.candidateId,path.resolve(payload.buildDir)]).slice(0,40)}`));
       await lab.assertBuildOutputFresh({ workspaceDir:payload.workspaceDir,buildDir:payload.buildDir,buildReceiptId:buildPointer.buildReceiptId,signal });
@@ -1098,7 +1177,11 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         await copyFile(await checkedPath(payload.buildDir, file.path), target);
       }
       let assembled;
-      if (binding.sourceView) {
+      const primary = payload.adapterBuilds?.find(item => item.primaryContainer && item.workspaceDir === payload.workspaceDir
+        && item.buildReceiptId === buildPointer.buildReceiptId && isDeepStrictEqual(item.sourceView, binding.sourceView));
+      const deferContainer = primary?.sourceView?.container.format === 'zip' && payload.adapterBuilds.some(item => !item.primaryContainer
+        && item.sourceView && path.resolve(item.resourceRoot ?? '.', item.sourceView.container.file) === path.resolve(primary.sourceView.container.file));
+      if (binding.sourceView && !deferContainer) {
         if (!archiveResolver?.repackArchive) throw new Error('归档组装需要已登记的封包能力');
         const staging = await ensureRoot(path.join(storageRoot(), 'runs', `repack-${randomUUID()}`));
         const outputFile = path.join(staging, path.basename(binding.sourceView.container.file));
@@ -1107,15 +1190,18 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         const target = await checkedPath(payload.outputDir, binding.sourceView.container.file, { write: true });
         await mkdir(path.dirname(target), { recursive: true });
         await copyFile(outputFile, target);
-      } else assembled = (await run(candidate, 'assemble', { gameDir: payload.outputDir, input: { files: files.files }, signal })).result;
-      const finalView = await sourceView(candidate,payload.outputDir,signal);
-      await lab.assertBuildOutputFresh({ workspaceDir:payload.workspaceDir,buildDir:payload.buildDir,buildReceiptId:buildPointer.buildReceiptId,outputDir:finalView.gameDir,strictResourceHashes:true,signal });
+      } else if (!binding.sourceView) assembled = (await run(candidate, 'assemble', { gameDir: payload.outputDir, input: { files: files.files }, signal })).result;
+      if (!deferContainer) {
+        const finalView = await sourceView(candidate,payload.outputDir,signal);
+        await lab.assertBuildOutputFresh({ workspaceDir:payload.workspaceDir,buildDir:payload.buildDir,buildReceiptId:buildPointer.buildReceiptId,outputDir:finalView.gameDir,strictResourceHashes:true,signal });
+      }
       const inventory = await listFiles(payload.outputDir);
       const entries = inventory.files.filter(file => /\.exe$/i.test(file.path));
       const preferred = candidate.manifest.launchFile ?? (entries.some(file => file.path === 'Game.exe') ? 'Game.exe' : entries.length === 1 ? entries[0].path : undefined);
       const launchPath = preferred ? await checkedPath(payload.outputDir, preferred) : undefined;
       if (launchPath && !(await lstat(launchPath)).isFile()) throw new Error('配方启动入口须为普通文件');
-      return { outputDir: payload.outputDir, files: files.files.length, ...(launchPath ? { launchPath } : { sourceOnly: true }), structuralStatus: 'passed', runtime: binding.runtime, adapterResult: assembled };
+      return { outputDir: payload.outputDir, files: files.files.length, ...(launchPath ? { launchPath } : { sourceOnly: true }),
+        structuralStatus: deferContainer ? 'pending-container' : 'passed', runtime: binding.runtime, adapterResult: assembled };
     },
     async runTool({ tool, args = [], gameDir, workDir, signal }) {
       const descriptor = toolCatalog[tool];

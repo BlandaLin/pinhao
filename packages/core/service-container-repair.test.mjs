@@ -14,12 +14,14 @@ import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
 const member = 'data/story.json';
-const carriers = ['a.pak', 'b.dat'];
 const originalCaption = 'A complete hidden caption.';
+const secondCaption = 'A second scene in the same chapter.';
+const secondTranslation = '同一章节的第二幕。';
 const translations = { 'a.pak': '第一份档案的完整译文。', 'b.dat': '第二份档案的不同译文。' };
 const nativeTranslation = '保留已有人工校对的原生译文。';
 
-async function fixture(t) {
+async function fixture(t, unknownEngine) {
+  const carriers = unknownEngine ? ['a.pak'] : ['a.pak', 'b.dat'];
   const base = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? path.join(os.tmpdir(), 'pinhao-service-container'));
   await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'repair-'));
@@ -40,13 +42,15 @@ async function fixture(t) {
   await mkdir(path.join(gameDir, 'save'));
   await writeFile(path.join(gameDir, 'Game.exe'), 'Neutral marker, not a playable game.');
   await writeFile(path.join(gameDir, 'save', 'private.sav'), 'Neutral save must remain unchanged.');
-  const nativeDocument = { text: 'An existing complete native caption.', logic: { switch: 9 } };
+  const nativeDocument = { logic: { switch: 9 } };
+  if (!unknownEngine) nativeDocument.text = 'An existing complete native caption.';
   await writeFile(path.join(gameDir, 'data', 'native.json'), JSON.stringify(nativeDocument));
   const memberDocuments = new Map(), binaryMembers = new Map();
   for (const [index, carrier] of carriers.entries()) {
     const loose = path.join(root, `loose-${index}`);
     await mkdir(path.join(loose, 'data'), { recursive: true });
     const document = { text: originalCaption, untouchedText: `Do not translate this field ${index}.`, logic: { id: index + 10 } };
+    if (index === 0) document.dialogue = secondCaption;
     const binary = Buffer.from([0, index, 2, 3, 255]);
     memberDocuments.set(carrier, document); binaryMembers.set(carrier, binary);
     await writeFile(path.join(loose, member), JSON.stringify(document));
@@ -71,8 +75,10 @@ async function fixture(t) {
     if (command === 'native_unpack' || command === 'native_repack') return realCodec(command, args, options);
     if (command === 'catalog') return { engines: [] };
     if (command === 'assistInfo') return { supported: false, modes: [] };
-    if (command === 'probe') return { engine: 'Neutral Native', root: '.', capabilities: { extract: true, nativeBuild: true, assist: false } };
+    if (command === 'probe') return { engine: unknownEngine ? 'unknown' : 'Neutral Native', root: '.',
+      capabilities: { extract: !unknownEngine, nativeBuild: !unknownEngine, assist: false } };
     if (command === 'extract') {
+      if (unknownEngine) throw Object.assign(new Error('No native extractor for the synthetic game.'), { code: 'ENGINE_ADAPTER_REQUIRED' });
       await mkdir(args.workspaceDir, { recursive: true });
       await writeFile(path.join(args.workspaceDir, 'manifest.json'), JSON.stringify({ units: { 'native:caption': { controls: {} } } }));
       return { workspaceDir: args.workspaceDir, sourceFingerprint: sha256(nativeDocument), units: [{ id: 'native:caption',
@@ -104,28 +110,34 @@ async function fixture(t) {
     provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => {
       const current = withStore(store => store.unit(project.id, unit.id));
       const carrier = current.context.carrier;
-      calls.translated.push(carrier);
       assert.ok(Object.hasOwn(translations, carrier), 'Existing manual native translation must not be repurchased');
-      return { id: unit.id, translation: translations[carrier], notes: '' };
+      const translation = current.source === secondCaption ? secondTranslation : translations[carrier];
+      calls.translated.push(translation);
+      return { id: unit.id, translation, notes: '' };
     }) }),
     adaptationProvider: async args => {
       const outcome = await runAdaptation({ ...args,
       onAcceptedBatch: async record => { calls.accepted.push(record); return args.onAcceptedBatch(record); },
       generate: async ({ tools }) => {
-        const owned = args.assignment?.files;
+        const owned = args.assignment?.files ?? (unknownEngine ? carriers : undefined);
         assert.equal(owned?.length, 1, 'The normal service assigns each physical carrier to a resource job');
         const carrier = owned[0]; assert.ok(carriers.includes(carrier)); calls.sessions.push(carrier);
-        const coverage = await tools.inspect_coverage.execute({ kind: 'display-text-candidate' });
-        assert.deepEqual(coverage.records.map(item => item.file), [carrier]);
-        assert.deepEqual(coverage.records[0].archiveMembers, [member]);
-        const candidates = coverage.dynamicCandidates.filter(candidate => candidate.source === originalCaption);
-        assert.equal(candidates.length, 1, `Expected one selectable caption in ${carrier}, got ${JSON.stringify(coverage.dynamicCandidates)}`);
-        const saved = await tools.write_text_adapter.execute({ candidateIds: candidates.map(candidate => candidate.id) });
-        assert.ok(saved.candidateId, JSON.stringify(saved.error));
-        const validated = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
-        assert.equal(validated.passed, true, JSON.stringify(validated.error));
-        const accepted = await tools.submit_recipe.execute({ candidateId: saved.candidateId, validationId: validated.validationId, metadata: {} });
-        assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+        const submitted = new Set();
+        while (true) {
+          const coverage = await tools.inspect_coverage.execute({ kind: 'display-text-candidate' });
+          assert.deepEqual(coverage.records.map(item => item.file), [carrier]);
+          assert.deepEqual(coverage.records[0].archiveMembers, [member]);
+          const next = coverage.dynamicCandidates.find(candidate => [originalCaption, secondCaption].includes(candidate.source));
+          assert.ok(next && !submitted.has(next.id), `Expected a remaining display field in ${carrier}, got ${JSON.stringify(coverage.dynamicCandidates)}`);
+          const saved = await tools.write_text_adapter.execute({ candidateIds: [next.id] });
+          assert.ok(saved.candidateId, JSON.stringify(saved.error));
+          const validated = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
+          assert.equal(validated.passed, true, JSON.stringify(validated.error));
+          const accepted = await tools.submit_recipe.execute({ candidateId: saved.candidateId, validationId: validated.validationId, metadata: {} });
+          assert.equal(accepted.accepted, true, JSON.stringify(accepted));
+          submitted.add(next.id);
+          if (accepted.taskComplete) break;
+        }
         return { finishReason: 'stop' };
       } });
       calls.outcomes.push({ status: outcome.status, reason: outcome.reason, error: outcome.error,
@@ -142,42 +154,58 @@ async function fixture(t) {
     await delay(15);
     project = await service.getProject({ projectId: project.id });
   }
-  assert.equal(project.status, 'ready'); assert.equal(project.total, 1); assert.equal(project.coverage.needsAdaptation, true);
-  const existing = (await service.listText({ projectId: project.id })).units[0];
-  await service.saveText({ projectId: project.id, unitId: existing.id, expectedRevision: existing.revision,
-    translation: nativeTranslation, notes: 'Preserved independent native edit.', action: 'confirm' });
+  if (unknownEngine) {
+    assert.equal(project.status, 'failed'); assert.equal(project.total, 0);
+  } else {
+    assert.equal(project.status, 'ready'); assert.equal(project.total, 1); assert.equal(project.coverage.needsAdaptation, true);
+    const existing = (await service.listText({ projectId: project.id })).units[0];
+    await service.saveText({ projectId: project.id, unitId: existing.id, expectedRevision: existing.revision,
+      translation: nativeTranslation, notes: 'Preserved independent native edit.', action: 'confirm' });
+  }
   const reopen = async () => { await service.close(); service = await openService(); return service; };
-  return { service, reopen, project, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
+  return { service, reopen, project, carriers, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
 }
 
-test('default service coverage finds two renamed ZIPs and publishes independent member translations without touching originals', { timeout: 90000 }, async t => {
-  const f = await fixture(t);
+async function checkPublishedProject(t, { unknownEngine }) {
+  const f = await fixture(t, unknownEngine);
+  const { carriers } = f;
+  const batchCount = carriers.length + 1;
   await f.service.startProject({ projectId: f.project.id });
   let completed;
   const deadline = Date.now() + 60000;
   while (Date.now() < deadline) {
     const detail = await f.service.getProject({ projectId: f.project.id });
     assert.ok(!['failed', 'paused'].includes(detail.status), JSON.stringify({ status: detail.status, error: detail.lastError,
+      units: detail.total, integrated: detail.publication?.integrated, builds: detail.builds.length, translated: f.calls.translated,
       issues: detail.issues, tasks: f.withStore(store => store.tasks(f.project.id)).map(task => ({ role: task.role, status: task.status, error: task.error })) }));
     if (detail.status === 'completed') { completed = detail; break; }
     await delay(15);
   }
   assert.ok(completed, 'The service did not reach a published build');
-  assert.equal(completed.total, 3, JSON.stringify({ calls: f.calls, issues: completed.issues,
+  assert.equal(completed.total, batchCount + (unknownEngine ? 0 : 1), JSON.stringify({ calls: f.calls, issues: completed.issues,
     tasks: f.withStore(store => store.tasks(f.project.id)).map(task => ({ role: task.role, status: task.status, error: task.error })) }));
-  assert.equal(completed.publication.integrated, 2);
+  assert.equal(completed.publication.integrated, batchCount);
   assert.equal(completed.coverage.needsAdaptation, false);
   assert.equal(completed.coverage.completeness, 'review-required', 'unclassified prose alongside the accepted captions still needs review');
   assert.equal(completed.publication.pendingIntegration, 0); assert.equal(completed.builds.length, 1);
   assert.deepEqual(f.calls.sessions.slice().sort(), carriers);
-  assert.equal(f.calls.accepted.length, 2); assert.deepEqual(f.calls.translated.slice().sort(), Object.keys(translations));
+  assert.equal(f.calls.accepted.length, batchCount);
+  assert.deepEqual(f.calls.translated.slice().sort(), [...carriers.map(carrier => translations[carrier]), secondTranslation].sort());
   const units = (await f.service.listText({ projectId: f.project.id, limit: 20 })).units;
   const storedProject = f.withStore(store => store.one('projects', f.project.id));
   const registry = await readSupplementManifest(storedProject.workbenchDir, storedProject.publication.compositeManifestRef);
-  assert.equal(registry.adapters.length, 2);
+  assert.equal(registry.adapters.length, batchCount - (unknownEngine ? 1 : 0));
+  const recipeIds = new Set();
+  if (unknownEngine) {
+    const binding = JSON.parse((await readFile(path.join(storedProject.workbenchDir, 'pinhao-adapter-binding.json'), 'utf8')).trim().split('\n').at(-1));
+    assert.equal(binding.sourceView.container.file, carriers[0]);
+    assert.equal(registry.adapters[0].sourceView.container.file, carriers[0]);
+    recipeIds.add(binding.recipeId);
+  }
   for (const item of registry.adapters) {
     assert.deepEqual(item.files, [member]);
     const binding = JSON.parse((await readFile(path.join(item.workspaceDir, 'pinhao-adapter-binding.json'), 'utf8')).trim().split('\n').at(-1));
+    recipeIds.add(binding.recipeId);
     assert.equal(item.baselineDir, binding.gameDir);
     if (process.platform === 'win32' && !process.env.PINHAO_SERVICE_TEST_TEMP) {
       assert.ok(path.join(item.baselineDir, member).length > 260, 'Default service acceptance must exercise the real deep member path');
@@ -185,16 +213,23 @@ test('default service coverage finds two renamed ZIPs and publishes independent 
     assert.notEqual(path.resolve(item.baselineDir), path.resolve(item.sourceView.originalGameDir));
     assert.deepEqual(Object.keys(item.carrierHashes), [item.sourceView.container.file]);
   }
+  assert.equal(recipeIds.size, batchCount, 'Each separately submitted batch must retain its own recipe');
   const product = completed.builds[0];
   assert.equal(product.checks.find(check => check.name === '资源文字覆盖').status, 'pending');
   assert.equal(product.runtimeVerified, false, 'Archive readback is not gameplay verification');
-  assert.equal(product.validationProofs.length, 2); assert.ok(product.validationProofs.every(proof => proof.finalProofRef));
-  assert.ok(f.calls.nativeBuild > 0); assert.ok(f.calls.nativeAssemble > 0);
-  assert.ok(f.calls.nativeBuildTargets.some(ids => ids.includes('native:caption')), 'Final native build must include the preserved native target');
-  assert.deepEqual(JSON.parse(await readFile(path.join(product.path, 'data/native.json'), 'utf8')),
-    { text: nativeTranslation, logic: { switch: 9 } });
+  assert.equal(product.validationProofs.length, batchCount); assert.ok(product.validationProofs.every(proof => proof.finalProofRef));
+  if (unknownEngine) {
+    assert.equal(f.calls.nativeBuild, 0); assert.equal(f.calls.nativeAssemble, 0);
+    assert.equal(sha256(await readFile(path.join(product.path, 'Game.exe'))), f.originalHashes.get('Game.exe'));
+  } else {
+    assert.ok(f.calls.nativeBuild > 0); assert.ok(f.calls.nativeAssemble > 0);
+    assert.ok(f.calls.nativeBuildTargets.some(ids => ids.includes('native:caption')), 'Final native build must include the preserved native target');
+    assert.deepEqual(JSON.parse(await readFile(path.join(product.path, 'data/native.json'), 'utf8')),
+      { text: nativeTranslation, logic: { switch: 9 } });
+    assert.equal(sha256(await readFile(path.join(product.path, 'save/private.sav'))), f.originalHashes.get('save/private.sav'));
+  }
   for (const carrier of carriers) {
-    const unit = units.find(unit => unit.context.carrier === carrier);
+    const unit = units.find(unit => unit.context.carrier === carrier && unit.source === originalCaption);
     assert.ok(unit, `The ${carrier} location must become a formal workbench unit`);
     assert.equal(unit.context.carrier, carrier); assert.equal(unit.context.file, member);
     assert.equal(unit.context.carrierHash, f.originalHashes.get(carrier));
@@ -203,18 +238,23 @@ test('default service coverage finds two renamed ZIPs and publishes independent 
     const unpacked = await f.codec('native_unpack', { archive: path.join(product.path, carrier), outputDir: checked, format: 'zip' });
     assert.equal(unpacked.files, 2, JSON.stringify(unpacked.error));
     assert.deepEqual(JSON.parse(await readFile(path.join(checked, member), 'utf8')),
-      { ...f.memberDocuments.get(carrier), text: translations[carrier] });
+      { ...f.memberDocuments.get(carrier), text: translations[carrier], ...(carrier === carriers[0] ? { dialogue: secondTranslation } : {}) });
     assert.equal(sha256(await readFile(path.join(checked, 'untouched.bin'))), sha256(f.binaryMembers.get(carrier)));
     assert.notEqual(sha256(await readFile(path.join(product.path, carrier))), f.originalHashes.get(carrier));
     assert.ok(f.codecCalls.some(call => call.command === 'native_repack' && call.outputFile?.endsWith(carrier)));
   }
   await assert.rejects(access(path.join(product.path, member)), { code: 'ENOENT' }, 'Members remain packed, not emitted as loose substitutes');
   for (const [file, hash] of f.originalHashes) assert.equal(sha256(await readFile(path.join(f.gameDir, file))), hash, `Original ${file} changed`);
-  assert.equal(sha256(await readFile(path.join(product.path, 'save/private.sav'))), f.originalHashes.get('save/private.sav'));
   const reopened = await f.reopen();
   const detail = await reopened.getProject({ projectId: f.project.id });
   assert.equal(detail.id, f.project.id);
-  assert.equal(detail.publication.integrated, 2);
+  assert.equal(detail.publication.integrated, batchCount);
   const restored = (await reopened.listText({ projectId: detail.id, limit: 20 })).units;
   assert.deepEqual(new Map(restored.map(row => [row.id, row.translation])), new Map(units.map(row => [row.id, row.translation])));
-});
+}
+
+test('default service coverage publishes separate batches in one ZIP member and independent translations in a second renamed ZIP',
+  { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: false }));
+
+test('an unknown game builds a single ZIP using its first accepted workbench and a supplemental writer for another field',
+  { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: true }));

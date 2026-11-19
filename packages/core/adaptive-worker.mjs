@@ -192,10 +192,68 @@ async function mergeResources(item, nativeRoot, outputRoot, signal, previous = n
   return rows;
 }
 
+const carrierPath = (root, item) => path.resolve(root, item.resourceRoot ?? '.', relativeFile(item.sourceView.container.file));
+
+async function mergeContainerMembers(builds, staging, signal) {
+  const inputDir = await ensureRoot(path.join(staging, 'members'));
+  const byMember = new Map();
+  for (const item of builds) {
+    for (const file of item.files) {
+      const writers = byMember.get(file) ?? [];
+      writers.push(item);
+      byMember.set(file, writers);
+    }
+  }
+  const hashes = Object.create(null);
+  for (const [file, writers] of byMember) {
+    signal?.throwIfAborted();
+    if (writers.length === 1) {
+      await copyRelative(writers[0].buildDir, inputDir, file);
+      hashes[file] = writers[0].buildHashes[file];
+      continue;
+    }
+    let nativeFile = await checkedPath(writers[0].baselineDir, file);
+    const baselineHash = writers[0].baselineHashes[file];
+    let previousHash = baselineHash;
+    for (const [index, item] of writers.entries()) {
+      // Keep only two scratch copies no matter how many batches touch this member.
+      const root = index === writers.length - 1 ? inputDir : await ensureRoot(path.join(staging, 'steps', String(index % 2)));
+      const outputFile = await checkedPath(root, file, { write: true });
+      await ensureRoot(path.dirname(outputFile));
+      const units = item.units.filter(unit => unit.locator.file === file);
+      const ids = new Set(units.map(unit => unit.id));
+      const merged = await mergeAdapterResource({ baselineFile: await checkedPath(item.baselineDir, file), nativeFile,
+        adapterFile: await checkedPath(item.buildDir, file), outputFile, units, translations: item.translations.filter(row => ids.has(row.id)),
+        representationContracts: item.representationContracts, signal });
+      if (merged.hashes.baseline !== baselineHash || merged.hashes.native !== previousHash || merged.hashes.adapter !== item.buildHashes[file]) {
+        throw formatFailure('FORMAT_SOURCE_STALE', '归档成员与本次构建的基线或译文不一致');
+      }
+      nativeFile = merged.outputFile;
+      previousHash = merged.hashes.output;
+    }
+    hashes[file] = previousHash;
+  }
+  return { inputDir, hashes };
+}
+
 export async function applySupplementalText({ adapterBuilds = [], gameDir, buildDir, outputDir, signal, lab }) {
+  const containers = new Map();
   for (const item of adapterBuilds.filter(item => item.sourceView)) {
-    if (!lab?.applyContainerBuild) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器补充需要宿主封包与回读能力');
-    await lab.applyContainerBuild({ ...item, outputDir: path.resolve(outputDir, item.resourceRoot ?? '.'), signal });
+    const carrier = carrierPath(outputDir, item);
+    const builds = containers.get(carrier) ?? [];
+    builds.push(item);
+    containers.set(carrier, builds);
+  }
+  for (const builds of containers.values()) {
+    const [item] = builds;
+    const target = path.resolve(outputDir, item.resourceRoot ?? '.');
+    if (builds.length > 1) {
+      if (!lab?.applyContainerBuilds) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器多批写入需要宿主联合封包能力');
+      await lab.applyContainerBuilds({ builds, outputDir: target, signal, mergeMembers: mergeContainerMembers });
+    } else {
+      if (!lab?.applyContainerBuild) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器补充需要宿主封包与回读能力');
+      await lab.applyContainerBuild({ ...item, outputDir: target, signal });
+    }
   }
   const loose = adapterBuilds.filter(item => !item.sourceView && path.resolve(item.sourceRoot) === path.resolve(gameDir, item.resourceRoot ?? '.'));
   for (const [index, item] of loose.entries()) {
@@ -232,6 +290,13 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
       const wrapped = native?.ok === true && Object.hasOwn(native, 'result');
       const result = wrapped ? native.result : native;
       const adapterBuilds = [];
+      // An unknown game's first accepted recipe can be the base workbench. Its ZIP
+      // must be assembled together with later writers of the same physical archive.
+      if (result.sourceView?.container.format === 'zip' && composite.adapters.some(item => item.sourceView &&
+          carrierPath(args.outputDir, item) === carrierPath(args.outputDir, result))) {
+        adapterBuilds.push({ workspaceDir: args.workspaceDir, sourceView: result.sourceView, unitIds: result.unitIds,
+          buildDir: result.buildDir, buildReceiptId: result.buildReceiptId, translations: nativeArgs.translations, primaryContainer: true });
+      }
       for (let index = 0; index < composite.adapters.length; index++) {
         const item = composite.adapters[index];
         const selected = translations.filter(record => item.unitIds.includes(record.id ?? record.legacyId));
@@ -260,7 +325,10 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
     if (native?.ok === false) return native;
     const wrapped = native?.ok === true && Object.hasOwn(native, 'result');
     const result = wrapped ? native.result : native;
-    if (!args.deferSupplementalText) await applySupplementalText({ adapterBuilds: builds, gameDir: args.gameDir, buildDir: args.buildDir, outputDir: result.outputDir ?? args.outputDir, signal: control.signal, lab });
+    if (!args.deferSupplementalText) {
+      await applySupplementalText({ adapterBuilds: builds, gameDir: args.gameDir, buildDir: args.buildDir, outputDir: result.outputDir ?? args.outputDir, signal: control.signal, lab });
+      if (result.structuralStatus === 'pending-container') result.structuralStatus = 'passed';
+    }
     for (const item of builds.filter(item => !item.sourceView && item.buildReceiptId && path.resolve(item.sourceRoot) === path.resolve(args.gameDir,item.resourceRoot ?? '.'))) await lab.assertBuildOutputFresh({ projectId:args.projectId,workspaceDir:item.workspaceDir,buildDir:item.buildDir,buildReceiptId:item.buildReceiptId,unitIds:item.unitIds,outputDir:args.deferSupplementalText ? undefined : path.resolve(result.outputDir ?? args.outputDir,item.resourceRoot ?? '.'),signal:control.signal });
     return native;
   };
