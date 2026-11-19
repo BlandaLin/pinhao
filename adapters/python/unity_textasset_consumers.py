@@ -234,15 +234,20 @@ def _direct_display(code, loop):
             'sink': sink['operand'], 'proof': 'direct-resources-textasset-line-tail-to-ui'}
 
 
-def match_resource(report, container_path):
+def match_resource(report, container_path, *, logical_key=False):
     """Return a unique qualified contract for an actual Unity Resources container key."""
     path = str(container_path).replace('\\', '/').lower()
     candidates = []
     for contract in report.get('contracts', []):
         if contract.get('displayQualified') is not True or contract.get('proof') != 'direct-resources-textasset-line-tail-to-ui':
             continue
-        key = contract['resourceKey'].replace('\\', '/').strip('/').lower()
-        if re.search(r'(?:^|/)resources/' + re.escape(key) + r'(?:\.[^/]+)?$', path):
+        key = contract['resourceKey'].lower()
+        if logical_key:
+            matches = container_path.lower() == key and '\\' not in key
+        else:
+            key = key.replace('\\', '/').strip('/')
+            matches = re.search(r'(?:^|/)resources/' + re.escape(key) + r'(?:\.[^/]+)?$', path)
+        if matches:
             candidates.append(contract)
     # Conflicting readers never choose a delimiter/count by traversal order.
     signatures = {(item['delimiter'], item['skipFields']) for item in candidates}

@@ -877,13 +877,7 @@ def _extract(game, work, info, helpers, args, attempt):
     records, fonts, prefiltered_groups = {}, [], {}
     # The source snapshot is immutable during this extract; new operations get a new scope.
     reader_report = unity_textasset_consumers.discover(source, assemblies)
-    paths = unity_textasset_delimited.resource_paths(loaded) if reader_report['contracts'] else {}
-    reader_bindings = {}
-    for identity, names in paths.items():
-        matches = [unity_textasset_consumers.match_resource(reader_report, name) for name in names]
-        matches = [match for match in matches if match]
-        if len(matches) == 1:
-            reader_bindings[identity] = matches[0]
+    reader_bindings = unity_textasset_delimited.resource_bindings(loaded, reader_report, info.get('dataRoots', []), game)
     schema_context = {'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
                       'textAssetContracts': reader_bindings}
     objectless = []

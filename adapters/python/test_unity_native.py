@@ -31,14 +31,14 @@ def node_default(node):
     return False if node.m_Type == 'bool' else 0
 
 
-def fixture_nodes(extra=False, container=False, dropdowns=False, input_fields=False):
+def fixture_nodes(extra=False, container=False, dropdowns=False, input_fields=False, extra_types=()):
     from UnityPy.helpers.Tpk import get_typetree_node
     from UnityPy.helpers.TypeTreeNode import TypeTreeNode
     def clone(node):
         return TypeTreeNode(node.m_Level, node.m_Type, node.m_Name, node.m_ByteSize, node.m_Version,
                             [clone(child) for child in node.m_Children], m_TypeFlags=node.m_TypeFlags or 0,
                             m_Index=node.m_Index or 0, m_MetaFlag=node.m_MetaFlag or 0)
-    result = {kind: clone(get_typetree_node(kind, (2019, 4, 40, 1))) for kind in (49, 128, 115, 114, 102)}
+    result = {kind: clone(get_typetree_node(kind, (2019, 4, 40, 1))) for kind in (49, 128, 115, 114, 102, *extra_types)}
     if container:
         result[142] = clone(get_typetree_node(142, (2019, 4, 40, 1)))
     text = clone(result[49].m_Children[1])
@@ -157,6 +157,11 @@ def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<'
                     ('', {})), start=6):
                 add(first + offset, 114, m_Name=control, m_Text=(control + ' ' + label if label else ''),
                     **(defaults | fields))
+    return serialized_file(nodes, records, stripped=stripped, endian=endian)
+
+
+def serialized_file(nodes, records, stripped=False, endian='<', externals=()):
+    from UnityPy.streams import EndianBinaryWriter
     meta, data = EndianBinaryWriter(endian=endian), EndianBinaryWriter(endian=endian)
     meta.write_string_to_null('2019.4.40f1')
     meta.write_int(5)
@@ -182,7 +187,12 @@ def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<'
         data.write_bytes(raw)
         data.align_stream(8)
     meta.write_int(0)
-    meta.write_int(0)
+    meta.write_int(len(externals))
+    for external in externals:
+        meta.write_string_to_null('')
+        meta.write_bytes(bytes(16))
+        meta.write_int(0)
+        meta.write_string_to_null(external)
     meta.write_string_to_null('Neutral fixture')
     offset = (20 + len(meta.bytes) + 15) // 16 * 16
     header = struct.pack('>IIII', len(meta.bytes), offset + len(data.bytes), 17, offset) + bytes([endian == '>']) + b'\0' * 3

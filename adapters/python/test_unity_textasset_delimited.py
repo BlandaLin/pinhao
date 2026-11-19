@@ -1,5 +1,4 @@
 """Normal native import and physical writeback using fresh managed reader proof."""
-import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -11,23 +10,27 @@ from unittest import mock
 import worker
 import unity_native as unity
 import unity_textasset_delimited as delimited
-from test_unity_native import unity_serialized, unity_bundle
+from test_unity_native import fixture_nodes, serialized_file, unity_serialized, unity_bundle
 from test_unity_textasset_consumers import COMPILER, fixture_assembly
 
 
 @unittest.skipUnless(unity.available() and COMPILER.is_file(), 'UnityPy and the existing compiler are required')
 class DelimiterNativeTests(unittest.TestCase):
+    def reader_tools(self, root):
+        tools = root / 'tools'
+        tools.mkdir()
+        cecil = worker.ROOT / 'local/dependencies/managed/Mono.Cecil.dll'
+        self.assertTrue(cecil.is_file(), 'Prepare the existing managed tools')
+        shutil.copyfile(cecil, tools / cecil.name)
+        subprocess.run([str(COMPILER), '/nologo', '/target:exe', '/out:' + str(tools / 'Pinhao.UnityTextAsset.exe'),
+                        '/r:' + str(tools / cecil.name), '/r:System.Web.Extensions.dll',
+                        str(worker.ROOT / 'packages/runtime/managed/UnityTextAsset.cs')], check=True, capture_output=True)
+        return tools
+
     def test_fresh_reader_proof_native_import_and_independent_physical_readback(self):
         with tempfile.TemporaryDirectory(prefix='unity-tail-native-') as temporary:
             root = Path(temporary)
-            tools = root / 'tools'
-            tools.mkdir()
-            cecil = worker.ROOT / 'local/dependencies/managed/Mono.Cecil.dll'
-            self.assertTrue(cecil.is_file(), 'Prepare the existing managed tools')
-            shutil.copyfile(cecil, tools / cecil.name)
-            subprocess.run([str(COMPILER), '/nologo', '/target:exe', '/out:' + str(tools / 'Pinhao.UnityTextAsset.exe'),
-                            '/r:' + str(tools / cecil.name), '/r:System.Web.Extensions.dll',
-                            str(worker.ROOT / 'packages/runtime/managed/UnityTextAsset.cs')], check=True, capture_output=True)
+            tools = self.reader_tools(root)
             game = root / 'game'
             managed = game / 'Fixture_Data/Managed'
             managed.mkdir(parents=True)
@@ -71,6 +74,83 @@ class DelimiterNativeTests(unittest.TestCase):
             pending = dict(contracts[0], displayQualified=False)
             with self.assertRaisesRegex(ValueError, 'not display authorization'):
                 delimited.entries(original_text, pending, unity.readable)
+
+    def test_resources_load_uses_player_table_before_bundle_or_other_data_folder(self):
+        from UnityPy.helpers.TypeTreeHelper import write_typetree
+        from UnityPy.streams import EndianBinaryWriter
+
+        def manager(refs, external='resources.assets'):
+            tree = fixture_nodes(extra_types=(147,))[147]
+            out = EndianBinaryWriter(endian='<')
+            rows = [('neutral/dialog', {'m_FileID': 1, 'm_PathID': ident}) for ident in refs]
+            write_typetree({'m_Container': rows, 'm_DependentAssets': []}, tree, out, None)
+            return serialized_file({147: tree}, [(71, 147, out.bytes)], externals=[external])
+
+        with tempfile.TemporaryDirectory(prefix='unity-player-table-') as temporary:
+            root = Path(temporary)
+            tools = self.reader_tools(root)
+            game = root / 'game'
+            data = game / 'Fixture_Data'
+            managed = data / 'Managed'
+            managed.mkdir(parents=True)
+            fixture_assembly(managed).rename(managed / 'Reader.dll')
+            (game / 'UnityPlayer.dll').touch()
+            (game / 'Game.exe').touch()
+            original = 'id,a,The morning boat has sailed.\nid,b,Listen to the bell.'
+            draft = 'id,x,A sentence from the draft.'
+            for file, text, bundle in [('resources.assets', original, False), ('draft.bundle', draft, True)]:
+                raw = unity_serialized(container=bundle)
+                _, top = unity.load_carrier_bytes(unity_bundle(raw) if bundle else raw)
+                target = next(obj for obj in unity.objects(top).values() if obj.path_id == 1)
+                tree = target.parse_as_dict()
+                tree.update(m_Name='opaque.csv', m_Script=text)
+                target.save_typetree(tree)
+                (data / file).write_bytes(top.save(packer='original'))
+            global_file = data / 'globalgamemanagers'
+            global_file.write_bytes(manager([1]))
+            peer = game / 'Peer_Data'
+            peer.mkdir()
+            for file in ('globalgamemanagers', 'resources.assets'):
+                shutil.copyfile(data / file, peer / file)
+            work = root / 'work'
+            with mock.patch.dict(os.environ, {'PINHAO_MANAGED_TOOLS': str(tools)}):
+                result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+            rows = [u for u in result['units'] if u['context'].get('asset') == 'opaque.csv']
+            self.assertEqual([u['source'] for u in rows], ['The morning boat has sailed.', 'Listen to the bell.'])
+            self.assertEqual({u['context']['carrier'] for u in rows}, {'Fixture_Data/resources.assets'})
+            self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+            built = root / 'built'
+            worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                          'translations': [{'id': rows[0]['id'], 'translation': '早班船已开走。'}]})
+            # Resolve from the packaged manager and its external table, independently of the binder.
+            _, actual = unity.load_carrier(built / 'Fixture_Data/globalgamemanagers')
+            path, ref = actual.objects[71].parse_as_dict()['m_Container'][0]
+            self.assertEqual(path, 'neutral/dialog')
+            _, target_file = unity.load_carrier(built / 'Fixture_Data' / actual.externals[ref['m_FileID'] - 1].path)
+            self.assertEqual(target_file.objects[ref['m_PathID']].parse_as_dict()['m_Script'],
+                             original.replace(rows[0]['source'], '早班船已开走。'))
+            for rel in ('Fixture_Data/globalgamemanagers', 'Fixture_Data/draft.bundle', 'Peer_Data/resources.assets'):
+                self.assertEqual((built / rel).read_bytes(), (game / rel).read_bytes())
+            report = worker.native.read(work / 'technical/product-source.json')['textAssetReaderEvidence']
+            info = unity.probe(game)
+            loaded = {rel: unity.load_carrier(game / rel) for rel in info['carriers']}
+            name = 'Fixture_Data/globalgamemanagers'
+            # No directory/name guessing if keys collide, the PPtr is stale or its owner is missing.
+            for raw in (manager([1, 2]), manager([10000]), manager([1], '../Peer_Data/resources.assets'),
+                        manager([1], 'missing/resources.assets')):
+                with self.subTest(manager=raw[-60:]):
+                    loaded[name] = unity.load_carrier_bytes(raw)
+                    self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
+            _, damaged = unity.load_carrier_bytes(manager([1]))
+            damaged.objects[71].set_raw_data(b'\x01')
+            loaded[name] = unity.load_carrier_bytes(damaged.save())
+            with self.assertRaises(Exception):
+                loaded[name][1].objects[71].parse_as_dict()
+            self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
+            loaded[name] = unity.load_carrier_bytes(unity_serialized())
+            self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
+            del loaded[name]
+            self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
 
 
 if __name__ == '__main__':

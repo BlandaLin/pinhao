@@ -1,7 +1,12 @@
 """Original-object span bindings for statically qualified delimiter readers."""
+from collections import defaultdict
+from pathlib import Path
 import re
 
 import text_formats as formats
+import unity_semantics
+import unity_textasset_consumers
+from native_attempt import filesystem_path
 
 
 def entries(original, contract, readable):
@@ -53,3 +58,83 @@ def resource_paths(loaded):
             if key:
                 result.setdefault((carrier, key), []).append(path)
     return result
+
+
+def player_resource_targets(loaded, root, wanted, game):
+    """A Player ResourceManager owns Resources.Load keys for this data root."""
+    from UnityPy.files.SerializedFile import SerializedFile
+
+    standalone = {name: top for name, (_, top) in loaded.items() if isinstance(top, SerializedFile)}
+    files = defaultdict(list)
+    for name in standalone:
+        files[name.casefold()].append(name)
+    manager_name = root + '/globalgamemanagers'
+    managers = files[manager_name.casefold()]
+    if not managers:
+        # A present but unreadable player file cannot give an adjacent bundle ownership.
+        return {} if filesystem_path(Path(game) / manager_name).is_file() else None
+    if len(managers) != 1:
+        return {}
+    carrier = managers[0]
+    serialized = standalone[carrier]
+    objects = [obj for obj in serialized.objects.values() if obj.type.name == 'ResourceManager']
+    targets = defaultdict(set)
+    for obj in objects:
+        try:
+            rows = obj.parse_as_dict()['m_Container']
+        except Exception:
+            # UnityPy can raise format-specific exceptions for a truncated or stripped tree.
+            return {}
+        try:
+            for path, pointer in rows:
+                key = path.lower()
+                if key not in wanted:
+                    continue
+                file_id, path_id = pointer['m_FileID'], pointer['m_PathID']
+                target_file = carrier if file_id == 0 else None
+                if 0 < file_id <= len(serialized.externals):
+                    reference = serialized.externals[file_id - 1].path.replace('\\', '/')
+                    # Match the external's full path relative to this manager. A bundle
+                    # member, or a file in another game's data root, cannot satisfy it.
+                    if all(part not in ('', '.', '..') for part in reference.split('/')) and ':' not in reference:
+                        owners = files[(root + '/' + reference).casefold()]
+                        if len(owners) == 1:
+                            target_file = owners[0]
+                target = standalone[target_file].objects.get(path_id) if target_file and path_id else None
+                location = (target_file, '@:' + str(path_id)) if target and target.type.name == 'TextAsset' else None
+                targets[key].add(location)
+        except (ValueError, TypeError, KeyError, AttributeError, EOFError):
+            # An incomplete manager cannot establish uniqueness or authorize a bundle substitute.
+            return {}
+    return targets
+
+
+def resource_bindings(loaded, report, data_roots, game):
+    matches = defaultdict(list)
+    for root in data_roots:
+        contracts = [item for item in report['contracts'] if item['assemblyFile'].split('/', 1)[0] == root
+                     and item.get('displayQualified')]
+        if not contracts:
+            continue
+        scope = {name: value for name, value in loaded.items()
+                 if unity_semantics.managed_root(name, {'dataRoots': data_roots}) == root}
+        scoped_report = {'contracts': contracts}
+        wanted = {item['resourceKey'].lower() for item in contracts}
+        targets = player_resource_targets(scope, root, wanted, game)
+        if targets is None:
+            targets = defaultdict(set)
+            readers = {}
+            for location, names in resource_paths(scope).items():
+                for name in names:
+                    reader = unity_textasset_consumers.match_resource(scoped_report, name)
+                    if reader:
+                        key = reader['resourceKey'].lower()
+                        readers[key] = reader
+                        targets[key].add(location)
+        else:
+            readers = {key: unity_textasset_consumers.match_resource(scoped_report, key, logical_key=True)
+                       for key in targets}
+        for key, locations in targets.items():
+            if len(locations) == 1 and None not in locations and readers.get(key):
+                matches[next(iter(locations))].append(readers[key])
+    return {location: readers[0] for location, readers in matches.items() if len(readers) == 1}
