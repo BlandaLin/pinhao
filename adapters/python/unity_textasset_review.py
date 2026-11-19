@@ -10,6 +10,7 @@ from rgss_archive import destination
 
 KINDS = {'csv_language_selection_required', 'json_language_selection_required'}
 VERSION = 'pinhao-unity-textasset-language-v1'
+REVIEW_GUIDANCE = '先调用 native_review 查看该表的候选语言列，再查游戏实际使用的语言设置，只提交对应的一列。'
 
 
 def locales(name, text):
@@ -27,11 +28,27 @@ def locales(name, text):
                     visit(child)
         visit(value)
         return sorted(found)
-    delimiter = '\t' if Path(name).suffix.lower() == '.tsv' else ','
+    suffix = Path(name).suffix.lower()
+    delimiter = '\t' if suffix == '.tsv' else ','
+    if not suffix:
+        delimiter = policy.table_delimiter(text.splitlines()[0], set()) or delimiter
     import csv
     import io
     header = next(csv.reader(io.StringIO(text), delimiter=delimiter), [])
     return sorted({policy.LANGUAGES[key.lower()] for key in header if key.lower() in policy.LANGUAGES})
+
+
+def language_fields(tree):
+    import unity_native as unity
+    raw = tree['m_Script'].encode('utf-8', 'surrogateescape')
+    text, _, _ = formats.decode_source(raw)
+    for language in locales(tree['m_Name'], text):
+        _, entries, issue = unity.text_asset_entries(tree['m_Name'], tree['m_Script'], source_language=language, indexed=True)
+        chosen = [entry for entry in entries if entry.get('language') == language]
+        if chosen and issue is None:
+            yield {'path': ['language', language], 'count': len(chosen),
+                   'examples': [{'value': entry['source'][:240], 'path': entry['path'],
+                                 'truncated': len(entry['source']) > 240} for entry in chosen[:3]]}
 
 
 def groups(source, metadata, helpers, file=None):
@@ -49,16 +66,9 @@ def groups(source, metadata, helpers, file=None):
             loaded[carrier] = unity.objects(unity.load_carrier(path)[1])
         obj = loaded[carrier][key]
         tree = obj.parse_as_dict()
-        raw = tree['m_Script'].encode('utf-8', 'surrogateescape')
-        text, _, _ = formats.decode_source(raw)
-        fields = []
-        for language in locales(tree['m_Name'], text):
-            _, entries, issue = unity.text_asset_entries(tree['m_Name'], tree['m_Script'], source_language=language)
-            chosen = [entry for entry in entries if entry.get('language') == language]
-            if chosen and issue is None:
-                fields.append({'path': ['language', language], 'count': len(chosen),
-                               'examples': [{'value': entry['source'][:240], 'path': entry['path'],
-                                             'truncated': len(entry['source']) > 240} for entry in chosen[:3]]})
+        fields = list(language_fields(tree))
+        if not fields:
+            continue
         identity = [VERSION, carrier, key]
         group_id = 'native-review-v1:' + core.sha(carrier.encode())[:16] + ':' + core.sha(core.serialized(identity))[:24]
         evidence = core.sha(core.serialized([VERSION, carrier, key, expected, core.sha(obj.get_raw_data()), fields]))
@@ -82,7 +92,7 @@ def extend(work, manifest, metadata, group, decision, collector, updated_files, 
     language = decision['fields'][0]['path'][1]
     key, obj = next(iter(group['_objects'].items()))
     tree = obj['tree']
-    binding, entries, issue = unity.text_asset_entries(tree['m_Name'], tree['m_Script'], source_language=language)
+    binding, entries, issue = unity.text_asset_entries(tree['m_Name'], tree['m_Script'], source_language=language, indexed=True)
     if issue:
         raise ValueError('Selected TextAsset language cannot be parsed: ' + issue)
     virtual = '__unity_text__/' + hashlib.sha256((group['file'] + '\0' + key).encode()).hexdigest()[:24] + '.json'
@@ -101,6 +111,7 @@ def extend(work, manifest, metadata, group, decision, collector, updated_files, 
         index = len(content['entries'])
         content['entries'].append(entry)
         existing_paths[target_key] = (virtual, index)
-        collector.add(virtual, ['entries', index, 'source'], entry['source'], entry['kind'],
+        unity.collect_display_entry(collector, virtual, index, entry,
                       {'carrier': group['file'], 'object': key, 'asset': tree['m_Name'], 'field': entry['path'],
-                       'type': 'TextAsset', **{name: entry[name] for name in ('language', 'key') if name in entry}}, 'formatted')
+                       'type': 'TextAsset', **{name: entry[name] for name in ('language', 'key') if name in entry}},
+                      'unity_display' if 'language' in entry else 'formatted', metadata['issues'])

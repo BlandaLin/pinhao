@@ -12,11 +12,17 @@ from rgss_archive import destination
 
 LITERAL = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
 KS_TAG = r'''\[(?:[^\[\]\r\n"']|"[^"\r\n]*"|'[^'\r\n]*'|\[[^\]\r\n]*\])*\]'''
+FORMATTED = r'\{[^{}\r\n]*\}|<[^>\r\n]*>'
+# Match escaped delimiters before single format arguments, e.g. the three pieces in {{{0}}}.
+UNITY_BRACES = r'\{\{(?:CTRL|LINE)\d{4}\}\}|\{\{|\}\}'
+UNITY_DISPLAY = UNITY_BRACES + '|' + FORMATTED + r'''|(?i:https?://)[^\s<>"'{}、。，；！？「」〈〉《》【】]+|[{}]'''
 EXTRA = {
     'renpy': r'\[\[|\]\]|\{\{|\}\}|\{[^{}\r\n]*\}|\[[^\[\]\r\n]*\]',
     'ks': KS_TAG,
     'twine': r'<<script\b[\s\S]*?<</script>>|<script\b[\s\S]*?</script\s*>|<style\b[\s\S]*?</style\s*>|<<(?:(?!>>)[^"\x27]|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27)*>>|\[\[[\s\S]*?\]\]|\([^\r\n]*?:[^\r\n]*?\)|<[^>\r\n]*>|\$[A-Za-z_]\w*(?:\.\w+)*|\b_[A-Za-z]\w*',
-    'formatted': r'\{[^{}\r\n]*\}|<[^>\r\n]*>',
+    'formatted': FORMATTED,
+    'unity_display': UNITY_DISPLAY,
+    'unity_smart': UNITY_DISPLAY + r'|[{}|\\]',
     'wolf': r'\\font\[3\][\s\S]*?\\font\[0\]|@\d+',
     'yukar': r'\{\{|\}\}|\{\d+(?:\s*,\s*-?\d+)?(?::[^{}\r\n]+)?\}',
     'plain': r'(?!)',
@@ -37,6 +43,10 @@ def check_plain(text, syntax):
         raise ValueError('New Twine macro/link delimiter')
 
 
+class SourceControlError(ValueError):
+    """Source controls could not be represented reversibly in a translation unit."""
+
+
 def protected(text, syntax):
     controls, tokens = {}, []
     def replace(match):
@@ -45,7 +55,7 @@ def protected(text, syntax):
         return token
     result = control_pattern(syntax).sub(replace, text)
     if core.TOKEN.findall(result) != tokens or '{{' in core.TOKEN.sub('', result) or '}}' in core.TOKEN.sub('', result):
-        raise ValueError('Reserved placeholder syntax in source')
+        raise SourceControlError('Reserved placeholder syntax in source')
     return result, controls, tokens
 
 
@@ -77,9 +87,7 @@ class Collector:
         if not core.TOKEN.sub('', value).strip(): return
         key = (file, tuple(target) if isinstance(target, list) else (target['start'], target['end']))
         if key in self.targets: raise ValueError('Repeated source target')
-        self.targets.add(key)
-        self.counts[file] += 1
-        ident = file + ':%05d' % self.counts[file]
+        ident = file + ':%05d' % (self.counts[file] + 1)
         current = value
         if initial is not None and initial.strip():
             current, current_controls, current_tokens = protected(initial, syntax)
@@ -87,10 +95,18 @@ class Collector:
                 raise ValueError('Existing translation has different controls; inspect before extracting: ' + ident)
         unit = {'id': ident, 'file': file, 'targets': [target], 'source': value, 'initial_value': current,
                 'kind': kind, 'syntax': syntax, 'controls': controls, 'tokens': tokens, 'contexts': [context]}
-        core.restore(current, unit)
+        try:
+            core.restore(current, unit)
+        except ValueError as error:
+            if initial is not None:
+                raise
+            raise SourceControlError(str(error)) from error
+        self.targets.add(key)
+        self.counts[file] += 1
         self.units[ident] = unit
         self.rows.append({'id': ident, 'kind': kind, 'source': value, 'translation': current,
                           'source_preview': source, 'tokens': tokens, 'context': context, 'notes': ''})
+        return ident
 
     def finish(self, output, allow_empty=False):
         output = core.fresh(output, (self.root,))
@@ -342,8 +358,9 @@ def po_entries(text, collector, file):
         if '#, fuzzy' in block[0]: collector.review.append({'file': file, 'kind': 'fuzzy_flag_requires_import_review'})
 
 
-def csv_cells(text):
+def csv_cells(text, delimiter=','):
     rows, row, pos = [], [], 0
+    boundaries = delimiter + '\r\n'
     while pos < len(text):
         start = pos
         if text[pos] == '"':
@@ -354,14 +371,14 @@ def csv_cells(text):
                     pos += 1; break
                 pos += 1
             else: raise ValueError('Unclosed CSV field')
-            if pos < len(text) and text[pos] not in ',\r\n': raise ValueError('Unsupported CSV spacing/delimiter')
+            if pos < len(text) and text[pos] not in boundaries: raise ValueError('Unsupported CSV spacing/delimiter')
         else:
-            while pos < len(text) and text[pos] not in ',\r\n': pos += 1
+            while pos < len(text) and text[pos] not in boundaries: pos += 1
         raw = text[start:pos]
-        value = next(csv.reader(io.StringIO(raw), strict=True), [''])[0]
+        value = next(csv.reader(io.StringIO(raw), delimiter=delimiter, strict=True), [''])[0]
         row.append((value, start, pos))
         if pos == len(text): rows.append(row); break
-        if text[pos] == ',':
+        if text[pos] == delimiter:
             pos += 1
             if pos == len(text): row.append(('', pos, pos)); rows.append(row)
             continue

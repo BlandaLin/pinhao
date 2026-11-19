@@ -5,6 +5,7 @@ import re
 
 import text_formats as formats
 import unity_semantics
+import unity_player_files
 import unity_textasset_consumers
 from native_attempt import filesystem_path
 
@@ -42,14 +43,18 @@ def entries(original, contract, readable):
     return {'format': 'txt', 'encoding': encoding, 'bom': bom, 'readerEvidence': evidence}, result, None
 
 
-def resource_paths(loaded):
+def resource_paths(loaded, *, table_files_only=False):
     """Use dereferenced member identity, never a bare pathID or TextAsset name."""
     result = {}
     for carrier, (environment, top) in loaded.items():
         from unity_native import objects
-        indexed = objects(top)
-        by_identity = {(id(obj.assets_file), obj.path_id): key for key, obj in indexed.items()}
+        by_identity = None
         for path, pointer in getattr(environment, 'container', {}).items():
+            if table_files_only and Path(path).suffix.lower() not in ('.csv', '.tsv'):
+                continue
+            if by_identity is None:
+                by_identity = {(id(obj.assets_file), obj.path_id): key for key, obj in objects(top).items()
+                               if obj.type.name == 'TextAsset'}
             try:
                 obj = pointer.deref()
             except (ValueError, FileNotFoundError, AttributeError):
@@ -62,32 +67,11 @@ def resource_paths(loaded):
 
 def player_resource_targets(loaded, root, wanted, game):
     """A Player ResourceManager owns Resources.Load keys for this data root."""
-    from UnityPy.files.BundleFile import BundleFile
-    from UnityPy.files.SerializedFile import SerializedFile
     from unity_native import object_key
 
-    # A compressed Player keeps its manager and external files in a single
-    # ArchiveFile. Keep that namespace separate from loose assets and DLC.
-    pack_path = root + '/data.unity3d'
-    packs = [(name, top) for name, (_, top) in loaded.items() if name.casefold() == pack_path.casefold()]
-    loose_manager = root + '/globalgamemanagers'
-    files = defaultdict(list)
-    if packs or filesystem_path(Path(game) / pack_path).is_file():
-        if (len(packs) != 1 or not isinstance(packs[0][1], BundleFile)
-                or filesystem_path(Path(game) / loose_manager).is_file()
-                or any(name.casefold() == loose_manager.casefold() for name in loaded)):
-            return {}
-        carrier, archive = packs[0]
-        for member, serialized in archive.files.items():
-            if isinstance(serialized, SerializedFile):
-                files[member.casefold()].append((carrier, member, serialized))
-    else:
-        for name, (_, serialized) in loaded.items():
-            if name.startswith(root + '/') and isinstance(serialized, SerializedFile):
-                files[name[len(root) + 1:].casefold()].append((name, '@', serialized))
-        if not files.get('globalgamemanagers') and not filesystem_path(Path(game) / loose_manager).is_file():
-            return None   # Bundle-only layout with no Player directory.
-
+    files, packed = unity_player_files.files_for_root(loaded, root, game)
+    if not packed and not files.get('globalgamemanagers') and not filesystem_path(Path(game) / root / 'globalgamemanagers').is_file():
+        return None   # Bundle-only layout with no Player directory.
     managers = files['globalgamemanagers']
     if len(managers) != 1:
         return {}
@@ -104,19 +88,13 @@ def player_resource_targets(loaded, root, wanted, game):
         try:
             for path, pointer in rows:
                 key = path.lower()
-                if key not in wanted:
+                if wanted is not None and key not in wanted:
                     continue
-                file_id, path_id = pointer['m_FileID'], pointer['m_PathID']
-                owner = manager if file_id == 0 else None
-                if 0 < file_id <= len(serialized.externals):
-                    reference = serialized.externals[file_id - 1].path.replace('\\', '/')
-                    # Only an unambiguous external in the manager's own namespace qualifies.
-                    if all(part not in ('', '.', '..') for part in reference.split('/')) and ':' not in reference:
-                        owners = files[reference.casefold()]
-                        if len(owners) == 1:
-                            owner = owners[0]
-                target = owner[2].objects.get(path_id) if owner and path_id else None
-                location = (owner[0], object_key(owner[1], target)) if target and target.type.name == 'TextAsset' else None
+                resolved = unity_player_files.target(files, manager, pointer)
+                location = None
+                if resolved and resolved[1].type.name == 'TextAsset':
+                    owner, obj = resolved
+                    location = (owner[0], object_key(owner[1], obj))
                 targets[key].add(location)
         except (ValueError, TypeError, KeyError, AttributeError, EOFError):
             # An incomplete manager cannot establish uniqueness or authorize a bundle substitute.
@@ -124,31 +102,36 @@ def player_resource_targets(loaded, root, wanted, game):
     return targets
 
 
-def resource_bindings(loaded, report, data_roots, game):
+def resource_bindings(loaded, report, data_roots, game, *, published_tables=None):
     matches = defaultdict(list)
     for root in data_roots:
         contracts = [item for item in report['contracts'] if item['assemblyFile'].split('/', 1)[0] == root
                      and item.get('displayQualified')]
-        if not contracts:
+        if not contracts and published_tables is None:
             continue
         scope = {name: value for name, value in loaded.items()
                  if unity_semantics.managed_root(name, {'dataRoots': data_roots}) == root}
         scoped_report = {'contracts': contracts}
         wanted = {item['resourceKey'].lower() for item in contracts}
-        targets = player_resource_targets(scope, root, wanted, game)
+        targets = player_resource_targets(scope, root, wanted if published_tables is None else None, game)
         if targets is None:
             targets = defaultdict(set)
             readers = {}
-            for location, names in resource_paths(scope).items():
-                for name in names:
+            for location, names in resource_paths(scope, table_files_only=not contracts).items():
+                if published_tables is not None and any(Path(name).suffix.lower() in ('.csv', '.tsv') for name in names):
+                    published_tables.add(location)
+                for name in names if contracts else ():
                     reader = unity_textasset_consumers.match_resource(scoped_report, name)
                     if reader:
                         key = reader['resourceKey'].lower()
                         readers[key] = reader
                         targets[key].add(location)
         else:
+            if published_tables is not None:
+                published_tables.update(next(iter(locations)) for locations in targets.values()
+                                        if len(locations) == 1 and None not in locations)
             readers = {key: unity_textasset_consumers.match_resource(scoped_report, key, logical_key=True)
-                       for key in targets}
+                       for key in wanted & targets.keys()}
         for key, locations in targets.items():
             if len(locations) == 1 and None not in locations and readers.get(key):
                 matches[next(iter(locations))].append(readers[key])

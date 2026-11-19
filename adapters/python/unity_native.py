@@ -26,9 +26,13 @@ import asset_overlay
 import adapter_overlay
 import private_paths
 import unity_semantics
+import unity_localization
 import unity_textasset_policy
+import unity_textasset_review
+from unity_textasset_policy import valid_text, visible_text
 import unity_textasset_consumers
 import unity_textasset_delimited
+import unity_uitoolkit
 from native_attempt import NativeAttempt, filesystem_path
 
 ENGINE = 'Unity'
@@ -313,7 +317,7 @@ def load_carrier_bytes(raw):
 
 
 def readable(text):
-    if not isinstance(text, str) or not text.strip() or any(ord(char) < 32 and char not in '\r\n\t' or 0xD800 <= ord(char) <= 0xDFFF for char in text):
+    if not valid_text(text):
         return False
     plain = re.sub(r'<[^>]+>|\{[^{}]*\}', '', text).strip()
     if not plain or re.fullmatch(r'[\d\W_]+', plain):
@@ -328,21 +332,21 @@ def json_entries(value, localized=False, path=(), allowed=False):
     yield from entries
 
 
-def text_asset_entries(name, text, source_language=None):
+def text_asset_entries(name, text, source_language=None, *, indexed=False):
     if not isinstance(text, str):
         return None, [], 'script_or_binary_textasset'
     try:
         decoded, encoding, bom = formats.decode_source(text.encode('utf-8', 'surrogateescape'))
     except (UnicodeError, ValueError):
         return None, [], 'script_or_binary_textasset'
-    binding, entries, issue = decoded_text_entries(name, decoded, source_language=source_language)
+    binding, entries, issue = decoded_text_entries(name, decoded, source_language=source_language, indexed=indexed)
     if binding:
         binding.update(encoding=encoding, bom=bom)
     return binding, entries, issue
 
 
-def decoded_text_entries(name, text, source_language=None):
-    if not isinstance(text, str) or not text.strip() or any(ord(char) < 32 and char not in '\r\n\t' or 0xD800 <= ord(char) <= 0xDFFF for char in text) or CODE_NAME.search(name):
+def decoded_text_entries(name, text, source_language=None, *, indexed=False):
+    if not valid_text(text) or not text.strip() or CODE_NAME.search(name):
         return None, [], 'script_or_binary_textasset'
     localized = bool(LOCALIZATION_NAME.search(name))
     suffix = Path(name).suffix.lower()
@@ -353,22 +357,12 @@ def decoded_text_entries(name, text, source_language=None):
             return None, [], 'unparsed_json_textasset'
         entries, issue = unity_textasset_policy.json_entries(value, DISPLAY_KEYS, RESOURCE_KEYS, readable, source_language)
         return {'format': 'json'}, entries, issue or (None if entries else 'json_display_schema_required')
-    first_line = text.splitlines()[0] if text.splitlines() else ''
+    first_line = re.match(r'[^\r\n]*', text)[0]
+    detected = unity_textasset_policy.table_delimiter(first_line, DISPLAY_KEYS) if indexed and not suffix else None
     table_without_extension = not suffix and localized and any(delimiter in first_line for delimiter in (',', '\t'))
-    if suffix in ('.csv', '.tsv') or table_without_extension:
-        delimiter = '\t' if suffix == '.tsv' or table_without_extension and '\t' in first_line else ','
-        if delimiter == ',':
-            return unity_textasset_policy.csv_entries(text, delimiter, DISPLAY_KEYS, readable, source_language)
-        rows = list(csv.reader(io.StringIO(text, newline=''), delimiter=delimiter, strict=True))
-        if not rows or len(set(rows[0])) != len(rows[0]):
-            return None, [], 'csv_unique_display_headers_required'
-        languages, language_issue = unity_textasset_policy.language_columns(rows[0], source_language) if sum(key.lower() in ('key', 'id') for key in rows[0]) == 1 else ([], None)
-        named_display = any(key.lower() in DISPLAY_KEYS - {'name'} for key in rows[0])
-        columns = [index for index, key in enumerate(rows[0]) if key.lower() in DISPLAY_KEYS - {'name'} or key.lower() == 'name' and named_display or key in languages]
-        if any(len(row) != len(rows[0]) for row in rows[1:]):
-            return None, [], 'csv_row_width_mismatch'
-        entries = [{'path': [r, c], 'source': rows[r][c], 'kind': 'table_cell'} for r in range(1, len(rows)) for c in columns if readable(rows[r][c])]
-        return {'format': 'csv', 'delimiter': delimiter, 'newline': '\r\n' if '\r\n' in text else '\n', 'finalNewline': text.endswith(('\r', '\n'))}, entries, ('csv_' + language_issue if language_issue else None) or (None if entries else 'csv_display_headers_required')
+    if suffix in ('.csv', '.tsv') or table_without_extension or detected:
+        delimiter = detected or ('\t' if suffix == '.tsv' or table_without_extension and '\t' in first_line else ',')
+        return unity_textasset_policy.csv_entries(text, delimiter, DISPLAY_KEYS, readable, source_language)
     if not (suffix in ('.txt', '.text') or not suffix and localized) or CODE_LINE.search(text) or re.search(r'[{};]|(?:==|=>|:=)', re.sub(r'\{[^{}]*\}|<[^>]*>', '', text)):
         return None, [], 'textasset_format_requires_adapter'
     entries = []
@@ -403,14 +397,18 @@ def render_text_asset(original, binding, updates):
 def render_decoded_text(original, binding, updates):
     kind = binding['format']
     if kind == 'csv-spans':
-        result = original
-        for entry, text in sorted(updates, key=lambda pair: pair[0]['span'][0], reverse=True):
-            stream = io.StringIO(newline='')
-            csv.writer(stream, delimiter=binding['delimiter'], lineterminator='\r\n').writerow([text])
+        chunks, cursor = [], 0
+        for entry, text in sorted(updates, key=lambda pair: pair[0]['span'][0]):
             start, end = entry['span']
-            replacement = stream.getvalue()[:-2]
-            result = result[:start] + replacement + result[end:]
-        return result
+            if not cursor <= start <= end <= len(original):
+                raise ValueError('Overlapping or invalid Unity spreadsheet cell')
+            stream = io.StringIO(newline='')
+            quoting = csv.QUOTE_ALL if original[start:end].startswith('"') else csv.QUOTE_MINIMAL
+            csv.writer(stream, delimiter=binding['delimiter'], quoting=quoting, lineterminator='\r\n').writerow([text])
+            chunks.extend((original[cursor:start], stream.getvalue()[:-2]))
+            cursor = end
+        chunks.append(original[cursor:])
+        return ''.join(chunks)
     if kind == 'json':
         value = core.parse_json(original.encode('utf-8'))
         for entry, text in updates:
@@ -465,7 +463,7 @@ def standard_ui_script(script):
 
 def input_field_body(obj, tree, carrier, loaded, identity):
     text = tree.get('m_Text')
-    if not readable(text) or tree.get('m_ReadOnly') == 0 or tree.get('m_InputType') == 2:
+    if not visible_text(text) or tree.get('m_ReadOnly') == 0 or tree.get('m_InputType') == 2:
         return [], None
     if tree.get('m_ContentType') in (7, 8):  # Password and PIN in both input widgets.
         return [], None
@@ -548,7 +546,7 @@ def automatic_display_entries(tree, report):
     return entries
 
 
-def native_entries(obj, carrier, loaded, game=None, schema_context=None):
+def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, location=None):
     # A base MonoBehaviour projection cannot prove that its custom fields contain no text.
     if obj.type.name == 'MonoBehaviour' and game:
         tree, _ = typed_tree(obj, carrier, loaded, game, schema_context=schema_context)
@@ -558,24 +556,30 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None):
     if kind == 'TextAsset':
         context = schema_context or {}
         contracts = context.get('textAssetContracts', {})
-        contract = None
-        if contracts:
-            member = next(member for member, serialized in serialized_files(loaded[carrier][1]) if serialized is obj.assets_file)
-            contract = contracts.get((carrier, object_key(member, obj)))
+        published_tables = context.get('publishedTextAssets', ())
+        contract = contracts.get(location)
         if contract:
-            binding, entries, issue = unity_textasset_delimited.entries(tree.get('m_Script', ''), contract, readable)
+            binding, entries, issue = unity_textasset_delimited.entries(tree.get('m_Script', ''), contract, visible_text)
         else:
             binding, entries, issue = text_asset_entries(tree.get('m_Name', ''), tree.get('m_Script', ''),
-                                                       source_language=context.get('sourceLanguage'))
-    elif kind == 'TextMesh' and readable(tree.get('m_Text')):
+                                                       source_language=context.get('sourceLanguage'), indexed=location in published_tables)
+    elif kind == 'TextMesh' and visible_text(tree.get('m_Text')):
         entries = [{'path': ['m_Text'], 'source': tree['m_Text'], 'kind': 'ui_text'}]
     elif kind == 'MonoBehaviour':
         script = resolve_script(obj, tree, carrier, loaded)
         identity = (script.get('m_Namespace'), script.get('m_ClassName')) if script else None
         standard_ui = standard_ui_script(script)
-        if standard_ui and identity in UI_CLASSES:
+        if unity_uitoolkit.builtin(script, 'VisualTreeAsset'):
+            context = schema_context if schema_context is not None else {}
+            if 'uiDocumentSources' not in context:
+                context['uiDocumentSources'] = unity_uitoolkit.document_sources(loaded, game, context)
+            if id(obj) in context['uiDocumentSources']:
+                entries, issue = unity_uitoolkit.text_entries(tree, visible_text)
+            else:
+                issue = 'custom_monobehaviour_display_schema_required'
+        elif standard_ui and identity in UI_CLASSES:
             for field in ('m_Text', 'm_text'):
-                if readable(tree.get(field)):
+                if visible_text(tree.get(field)):
                     entries.append({'path': [field], 'source': tree[field], 'kind': 'ui_text'})
             if identity[0] == 'TMPro':
                 issue = 'tmp_font_atlas_requires_separate_font_adapter'
@@ -592,16 +596,18 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None):
                     label = option.get('m_Text') if isinstance(option, dict) else None
                     if not isinstance(label, str):
                         issue = 'custom_monobehaviour_display_schema_required'
-                    elif readable(label):
+                    elif visible_text(label):
                         entries.append({'path': ['m_Options', 'm_Options', index, 'm_Text'], 'source': label, 'kind': 'ui_text'})
                 covered = {tuple(entry['path']) for entry in entries}
                 if any(path not in covered for path, _ in prefilter_string_leaves(tree)):
                     issue = 'custom_monobehaviour_display_schema_required'
-        elif identity == ('UnityEngine.Localization.Tables', 'StringTable'):
-            rows = tree.get('m_TableData', [])
-            if isinstance(rows, list):
-                entries = [{'path': ['m_TableData', index, 'm_Localized'], 'source': row['m_Localized'], 'kind': 'localized_string'}
-                           for index, row in enumerate(rows) if isinstance(row, dict) and readable(row.get('m_Localized'))]
+        elif (identity == ('UnityEngine.Localization.Tables', 'StringTable')
+              and script.get('m_AssemblyName', '').removesuffix('.dll') == 'Unity.Localization'):
+            binding = {'format': 'unity-string-table'}
+            unresolved = []
+            entries, issue = unity_localization.entries(tree, visible_text, unresolved=unresolved)
+            if unresolved:
+                binding['unresolvedSmartEntries'] = unresolved
         else:
             metadata_fields = []
             if game and script and any(path[-1] == 'm_TypeName' for path, _ in prefilter_string_leaves(tree)):
@@ -789,6 +795,24 @@ def review_entries(group, fields):
     return selected
 
 
+def collect_display_entry(collector, file, index, entry, context, syntax, issues, *, sync_sites=None):
+    try:
+        ident = collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'], context, syntax)
+    except formats.SourceControlError as error:
+        issues.append({'file': context['carrier'], 'object': context['object'], 'field': entry['path'],
+                       'kind': 'unity_display_controls_require_review', 'category': 'extraction-failure',
+                       'detail': '此条显示文字的控制符无法安全写回，已保留原文。' + str(error),
+                       **{key: entry[key] for key in ('language', 'key', 'branch') if key in entry}})
+        return
+    display = entry.get('displayBinding')
+    if ident and display:
+        sites = display['sites'] if sync_sites is None else sync_sites
+        if not sites:
+            return
+        collector.units[ident]['sync_group'] = 'unity-display-' + core.sha(core.serialized([
+            display['assemblyFile'], sorted(sites), entry['source']]))[:24]
+
+
 def collect_code_display_entries(collector, metadata, groups, helpers):
     import native_review
     for group in groups:
@@ -818,14 +842,11 @@ def collect_code_display_entries(collector, metadata, groups, helpers):
                                          'binding': {'format': 'unity-display-site'}, 'reviewGroup': group['groupId']}
             for index, item in enumerate(items):
                 entry = item['entry']
-                collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'],
+                collect_display_entry(collector, file, index, entry,
                               {'carrier': group['file'], 'object': obj_key, 'asset': item['name'],
                                'field': entry['path'], 'type': 'ManagedMethod', 'reviewGroup': group['groupId'],
                                'scene': item['name'], 'method': item['name'], 'arrayField': group['arrayField'],
-                               'elementIndex': entry['path'][-1], **entry['codeOrigin']}, 'formatted')
-                display = entry['displayBinding']
-                collector.units[collector.rows[-1]['id']]['sync_group'] = 'unity-display-' + core.sha(core.serialized([
-                    display['assemblyFile'], sorted(display['sites']), entry['source']]))[:24]
+                               'elementIndex': entry['path'][-1], **entry['codeOrigin']}, 'unity_display', metadata['issues'])
 
 
 def extract(game, work, info, helpers, args):
@@ -877,9 +898,11 @@ def _extract(game, work, info, helpers, args, attempt):
     records, fonts, prefiltered_groups = {}, [], {}
     # The source snapshot is immutable during this extract; new operations get a new scope.
     reader_report = unity_textasset_consumers.discover(source, assemblies)
-    reader_bindings = unity_textasset_delimited.resource_bindings(loaded, reader_report, info.get('dataRoots', []), game)
-    schema_context = {'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
-                      'textAssetContracts': reader_bindings}
+    published_tables = set()
+    reader_bindings = unity_textasset_delimited.resource_bindings(loaded, reader_report, info.get('dataRoots', []), game,
+                                                                  published_tables=published_tables)
+    schema_context = {'playerSourceRoot': game, 'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
+                      'textAssetContracts': reader_bindings, 'publishedTextAssets': published_tables}
     objectless = []
     for rel, (_, top) in sorted(loaded.items()):
         indexed = objects(top)
@@ -899,7 +922,8 @@ def _extract(game, work, info, helpers, args, attempt):
             if obj.type.name not in ('TextAsset', 'TextMesh', 'MonoBehaviour'):
                 continue
             try:
-                tree, binding, entries, issue = native_entries(obj, rel, loaded, source, schema_context=schema_context)
+                tree, binding, entries, issue = native_entries(obj, rel, loaded, source, schema_context=schema_context,
+                                                              location=(rel, key))
             except MissingMonoScript as error:
                 issues.append({'file': rel, 'object': key, 'kind': 'unity_missing_script_reference', 'category': 'info',
                                'detail': str(error), 'originalBytesRetained': True, 'textContentsVerified': False})
@@ -926,6 +950,15 @@ def _extract(game, work, info, helpers, args, attempt):
                 continue
             if issue:
                 item = {'file': rel, 'object': key, 'name': tree.get('m_Name', ''), 'kind': issue}
+                if issue in unity_textasset_review.KINDS:
+                    if next(unity_textasset_review.language_fields(tree), None):
+                        item.update(category='native-schema', detail=unity_textasset_review.REVIEW_GUIDANCE)
+                    else:
+                        item.update(kind='unity_language_table_values_unresolved', category='extraction-failure',
+                                    detail='表中有语言列，未找到可供原生语言选择提交的正文。')
+                if binding and binding.get('unresolvedSmartEntries'):
+                    item.update(category='extraction-failure', entries=binding['unresolvedSmartEntries'],
+                                detail='Check the original StringTable entry and its SmartFormat formatter.')
                 if obj.type.name == 'TextAsset' and reader_report['contracts']:
                     item['readerEvidence'] = {'metadataKey': 'textAssetReaderEvidence',
                                               'contracts': len(reader_report['contracts']),
@@ -944,13 +977,11 @@ def _extract(game, work, info, helpers, args, attempt):
             file, _ = collector.document(target)
             records[file] = {'carrier': rel, 'object': key, 'type': obj.type.name, 'binding': binding}
             for index, entry in enumerate(entries):
-                collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'],
+                display = entry.get('displayBinding') or entry['kind'] in ('ui_text', 'dialogue', 'localized_string')
+                syntax = entry.get('syntax') or ('unity_display' if display else 'formatted')
+                collect_display_entry(collector, file, index, entry,
                               {'carrier': rel, 'object': key, 'asset': tree.get('m_Name', ''), 'field': entry['path'], 'type': obj.type.name,
-                               **{name: entry[name] for name in ('language', 'key') if name in entry}}, 'formatted')
-                if entry.get('displayBinding'):
-                    display = entry['displayBinding']
-                    collector.units[collector.rows[-1]['id']]['sync_group'] = 'unity-display-' + core.sha(core.serialized([
-                        display['assemblyFile'], sorted(display['sites']), entry['source']]))[:24]
+                               **{name: entry[name] for name in ('language', 'key', 'branch') if name in entry}}, syntax, issues)
     issues.extend(sorted(prefiltered_groups.values(), key=lambda item: (item['file'], item['script']['className'])))
     if len(objectless) == len(loaded):
         raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', 'Unity resources contain no readable serialized object records')
@@ -964,8 +995,8 @@ def _extract(game, work, info, helpers, args, attempt):
     metadata['textAssetReaderEvidence'] = reader_report
     managed = unity_semantics.code_groups(source, metadata, helpers)
     metadata['issues'] = unity_semantics.code_issues(metadata, managed)
-    metadata['nativeReviewCatalog'] = copy.deepcopy(metadata['issues'])
     collect_code_display_entries(collector, metadata, managed, helpers)
+    metadata['nativeReviewCatalog'] = copy.deepcopy(metadata['issues'])
     import native_review
     metadata['issues'] = native_review.coverage_issues(metadata, managed)
     issues = metadata['issues']
@@ -1031,6 +1062,8 @@ def build(work, editable, output, helpers):
             updated = copy.deepcopy(tree)
             if record['type'] == 'TextAsset':
                 updated['m_Script'] = render_text_asset(tree['m_Script'], record['binding'], updates)
+            elif record['binding']['format'] == 'unity-string-table':
+                unity_localization.apply(updated, updates)
             else:
                 for entry, text in updates:
                     put(updated, entry['path'], text)

@@ -218,6 +218,7 @@ def decision_for(group, value, helpers):
 
 def extend_rows(work, manifest, metadata, plans, helpers):
     collector = formats.Collector(work / 'baseline', metadata['engine'], 'json', 120)
+    issues = metadata.setdefault('issues', [])
     existing_paths, counts = {}, {}
     for ident, unit in manifest['units'].items():
         counts[unit['file']] = max(counts.get(unit['file'], 0), int(ident.rsplit(':', 1)[1]))
@@ -263,17 +264,15 @@ def extend_rows(work, manifest, metadata, plans, helpers):
             if previous and previous != record:
                 raise ValueError('Native review object binding changed')
             metadata['recordMap'][virtual] = record
-            collector.add(virtual, ['entries', index, 'source'], entry['source'], entry['kind'],
+            managed = group.get('candidateType') == 'managed-code'
+            sites = [use['siteId'] for usage in group['fieldUses']['fields'] for use in usage['uses']
+                     if use.get('displayOnly') is True] if managed else []
+            unity_native.collect_display_entry(collector, virtual, index, entry,
                           {'carrier': group['file'], 'object': obj_key, 'asset': item['name'],
                            'field': entry['path'], 'type': record['type'], 'reviewGroup': group['groupId'],
                            **({'scene': item['name'], 'method': item['name'], 'arrayField': group['arrayField'],
                                'elementIndex': entry['path'][-1], **entry.get('codeOrigin', {})}
-                              if group.get('candidateType') == 'managed-code' else {})}, 'formatted')
-            if group.get('candidateType') == 'managed-code':
-                sites = sorted(use['siteId'] for usage in group['fieldUses']['fields']
-                               for use in usage['uses'] if use.get('displayOnly') is True)
-                collector.units[collector.rows[-1]['id']]['sync_group'] = 'unity-display-' + core.sha(core.serialized([
-                    entry['displayBinding']['assemblyFile'], sites, entry['source']]))[:24]
+                              if managed else {})}, 'unity_display', issues, sync_sites=sites)
     collector.files.update({file: core.serialized(value) for file, value in updated_files.items()})
     return collector
 

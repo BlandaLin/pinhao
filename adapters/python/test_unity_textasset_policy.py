@@ -10,6 +10,31 @@ import unity_native as unity
 
 
 class TextAssetPolicyTests(unittest.TestCase):
+    def test_indexed_extensionless_table_only_edits_the_selected_encoded_cell(self):
+        import csv
+        import io
+        for delimiter in (',', '\t'):
+            with self.subTest(delimiter=delimiter):
+                rows = [['id', 'text', 'target'], ['start', 'The bell, "twice".\nStay here.', 'dock'],
+                        ['dock', 'The last ferry.', 'end']]
+                stream = io.StringIO(newline='')
+                csv.writer(stream, delimiter=delimiter, quoting=csv.QUOTE_ALL, lineterminator='\r\n').writerows(rows)
+                original = stream.getvalue()
+                text = (b'\xfe\xff' + original.encode('utf-16-be')).decode('utf-8', 'surrogateescape')
+                self.assertFalse(unity.text_asset_entries('Harbour02', text)[1])
+                binding, found, issue = unity.text_asset_entries('Harbour02', text, indexed=True)
+                self.assertIsNone(issue)
+                self.assertEqual([r['source'] for r in found], [rows[1][1], rows[2][1]])
+                translation = '船长说"出发"。\n听到铃声。'
+                rebuilt = unity.render_text_asset(text, binding, [(found[0], translation)]).encode('utf-8', 'surrogateescape')
+                expected = original.replace('The bell, ""twice"".\nStay here.', '船长说""出发""。\n听到铃声。')
+                self.assertEqual(rebuilt, b'\xfe\xff' + expected.encode('utf-16-be'))
+                self.assertEqual(list(csv.reader(io.StringIO(expected, newline=''), delimiter=delimiter)),
+                                 [rows[0], ['start', translation, 'dock'], rows[2]])
+        for bad in ('id,target\nenter,DOCK_STATE\n', 'id,name\nenter,InternalName\n',
+                    'text,secret\nTitle,key\n', 'id,text,text\nenter,Draft,Draft\n'):
+            self.assertFalse(unity.decoded_text_entries('RouteSeals', bad, indexed=True)[1])
+
     def test_filename_does_not_authorize_logic_strings_or_arrays(self):
         text = json.dumps({'mode': 'BATTLE_MODE_A', 'saveSlot': 'slot_01', 'states': ['state_pending']})
         for name in ('Localization.json', 'settings.json'):
@@ -56,6 +81,18 @@ class TextAssetPolicyTests(unittest.TestCase):
             self.assertEqual(entries, [])
             self.assertEqual(issue, 'csv_source_language_missing')
 
+    def test_selected_locale_can_hold_a_slash_label_while_its_neighbor_remains_a_reference(self):
+        for name, text in [('Menu.csv', 'id,en,ja\nsave,Save/Load,保存／読込\n'),
+                           ('Menu.json', '{"id":"save","en":"Save/Load","ja":"保存／読込"}')]:
+            with self.subTest(name=name):
+                binding, entries, issue = unity.decoded_text_entries(name, text, source_language='en')
+                self.assertIsNone(issue)
+                selected, = entries
+                self.assertEqual((selected['source'], selected['language'], selected['key']), ('Save/Load', 'en', 'save'))
+                localized = unity.render_decoded_text(text, binding, [(selected, '存档／读档')])
+                self.assertIn('存档／读档', localized)
+                self.assertIn('保存／読込', localized)
+
     def test_existing_name_with_display_description_is_retained_without_filename_authority(self):
         _, entries, issue = unity.decoded_text_entries('items.csv', 'id,name,description\nx,Quiet stone,A warm stone.\n')
         self.assertIsNone(issue)
@@ -81,15 +118,42 @@ class TextAssetPolicyTests(unittest.TestCase):
 
 @unittest.skipUnless(unity.available(), 'UnityPy is required')
 class TextAssetNativePolicyTests(unittest.TestCase):
+    def test_bundle_source_table_path_is_bound_to_its_published_object(self):
+        from test_unity_native import unity_bundle, unity_game, unity_serialized
+        with tempfile.TemporaryDirectory(prefix='unity-published-sheet-') as temporary:
+            root = Path(temporary)
+            game = unity_game(root, bundle=True)
+            carrier = game / 'Fixture_Data/text.bundle'
+            _, top = unity.load_carrier_bytes(unity_bundle(unity_serialized(container=True)))
+            indexed = {obj.path_id: obj for obj in unity.objects(top).values()}
+            for path_id, words in ((1, 'A published chapter.'), (2, 'An unlisted draft.')):
+                obj = indexed[path_id]
+                tree = obj.parse_as_dict()
+                tree.update(m_Name='Ferry02', m_Script='key,text\nx,' + words + '\n')
+                obj.save_typetree(tree)
+            directory = indexed[17]
+            tree = directory.parse_as_dict()
+            tree['m_Container'] = [('Assets/Chapters/Ferry02.csv', tree['m_Container'][0][1])]
+            directory.save_typetree(tree)
+            carrier.write_bytes(top.save(packer='original'))
+            result = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'work')})
+            sources = [row['source'] for row in result['units']]
+            self.assertEqual(sources.count('A published chapter.'), 1)
+            self.assertNotIn('An unlisted draft.', sources)
+
     def test_language_choice_uses_native_review_and_keeps_reference_column(self):
         from test_unity_native import unity_game
+        from test_unity_textasset_delimited import player_manager
         for name, text, language, source_value in (
                 ('Localization.csv', 'key,ja,en\r\nx,Japanese source,English reference\r\n', 'ja', 'Japanese source'),
+                ('Harbour02', 'key\tja\ten\r\nx\t"Japanese source"\tEnglish reference\r\n', 'ja', 'Japanese source'),
                 ('Localization.json', '{"rows":[{"key":"x","ja":"Japanese source","en":"English reference"}]}', 'en', 'English reference')):
             with self.subTest(name=name), tempfile.TemporaryDirectory(prefix='unity-language-review-') as temporary:
                 root = Path(temporary)
                 game = unity_game(root)
                 path = game / 'Fixture_Data/resources.assets'
+                if name == 'Harbour02':
+                    (path.parent / 'globalgamemanagers').write_bytes(player_manager([1]))
                 _, before = unity.load_carrier(path)
                 obj = unity.objects(before)['@:1']
                 tree = obj.parse_as_dict()
@@ -100,6 +164,10 @@ class TextAssetNativePolicyTests(unittest.TestCase):
                 work = root / 'work'
                 extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
                 self.assertNotIn(source_value, [row['source'] for row in extracted['units']])
+                diagnostic, = [item for item in extracted['reviewItems'] if item.get('name') == name]
+                self.assertEqual(diagnostic['category'], 'native-schema')
+                self.assertIn('native_review', diagnostic['detail'])
+                self.assertIn('语言设置', diagnostic['detail'])
                 inspected = native_review.inspect({'workspaceDir': str(work)}, worker)
                 group = next(group for group in inspected['groups'] if group.get('candidateType') == 'textasset-language')
                 self.assertEqual({tuple(field['path']) for field in group['fields']}, {('language', 'ja'), ('language', 'en')})
@@ -118,7 +186,7 @@ class TextAssetNativePolicyTests(unittest.TestCase):
                 worker.build({'workspaceDir': str(adapted), 'outputDir': str(output),
                               'translations': [{'id': row['id'], 'translation': 'Changed complete sentence'}]})
                 _, actual = unity.load_carrier(output / 'Fixture_Data/resources.assets')
-                self.assertEqual(unity.objects(actual)['@:1'].parse_as_dict()['m_Script'], text.replace(source_value, 'Changed complete sentence') if name.endswith('.csv') else
+                self.assertEqual(unity.objects(actual)['@:1'].parse_as_dict()['m_Script'], text.replace(source_value, 'Changed complete sentence') if not name.endswith('.json') else
                                  json.dumps({'rows': [{'key': 'x', 'ja': 'Japanese source', 'en': 'Changed complete sentence'}]}, ensure_ascii=False, indent=2))
                 repeated = native_review.adapt({'workspaceDir': str(adapted), 'outputDir': str(root / 'repeated'), 'decisions': [decision]}, worker)
                 self.assertEqual(repeated['addedUnits'], 0)
@@ -126,6 +194,25 @@ class TextAssetNativePolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'conflicts'):
                     native_review.adapt({'workspaceDir': str(adapted), 'outputDir': str(root / 'conflicting'), 'decisions': [conflicting]}, worker)
                 self.assertEqual(path.read_bytes(), original)
+
+    def test_empty_locale_columns_do_not_dispatch_an_unavailable_native_review(self):
+        from test_unity_native import unity_game
+        with tempfile.TemporaryDirectory(prefix='unity-empty-language-review-') as temporary:
+            root = Path(temporary)
+            path = unity_game(root) / 'Fixture_Data/resources.assets'
+            _, before = unity.load_carrier(path)
+            obj = unity.objects(before)['@:1']
+            tree = obj.parse_as_dict()
+            tree.update(m_Name='Empty.csv', m_Script='key,ja,en\r\nx,,\r\n')
+            obj.save_typetree(tree)
+            path.write_bytes(before.save(packer='original'))
+            work = root / 'work'
+            extracted = worker.extract({'gameDir': str(path.parent.parent), 'workspaceDir': str(work)})
+            diagnostic, = [item for item in extracted['reviewItems'] if item.get('name') == 'Empty.csv']
+            self.assertEqual((diagnostic['kind'], diagnostic['category']),
+                             ('unity_language_table_values_unresolved', 'extraction-failure'))
+            inspected = native_review.inspect({'workspaceDir': str(work)}, worker)
+            self.assertFalse(any(group.get('candidateType') == 'textasset-language' for group in inspected['groups']))
 
     def test_normal_worker_extract_and_native_csv_write_preserve_other_objects(self):
         from test_unity_native import unity_game

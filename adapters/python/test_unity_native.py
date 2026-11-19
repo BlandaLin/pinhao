@@ -459,6 +459,30 @@ class UnityNativeTests(unittest.TestCase):
     def test_serialized_native_pipeline(self):
         self.pipeline(False)
 
+    def test_menu_text_uses_the_ui_field_and_protects_the_actual_link(self):
+        game = unity_game(self.root, dropdowns=True)
+        carrier = game / 'Fixture_Data' / 'resources.assets'
+        _, asset = adapter.load_carrier(carrier)
+        menu, options = asset.objects[7], asset.objects[21]
+        heading, contents = menu.parse_as_dict(), options.parse_as_dict()
+        link = 'https://harbour.example/help?a=1&b=2'
+        heading['m_Text'] = 'Save/Load — ' + link + '。Help'
+        heading['internalTarget'] = 'Scenes/Harbour'
+        contents['m_Options']['m_Options'][0]['m_Text'] = 'Audio/Subtitles'
+        menu.save_typetree(heading)
+        options.save_typetree(contents)
+        carrier.write_bytes(asset.save())
+        work, build = self.root / 'work', self.root / 'built'
+        rows = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})['units']
+        selected, = [r for r in rows if r['source'] == 'Save/Load — {{CTRL0001}}。Help']
+        self.assertTrue(any(r['source'] == 'Audio/Subtitles' for r in rows))
+        self.assertFalse(any('Scenes/Harbour' in r['source'] for r in rows))
+        worker.build({'workspaceDir': str(work), 'outputDir': str(build), 'translations': [
+            {'id': selected['id'], 'translation': '存档／读档 — {{CTRL0001}}。帮助'}]})
+        _, result = adapter.load_carrier(build / carrier.relative_to(game))
+        self.assertEqual(result.objects[7].parse_as_dict(), {**heading, 'm_Text': '存档／读档 — ' + link + '。帮助'})
+        self.assertEqual(result.objects[21].parse_as_dict(), contents)
+
     def test_standard_dropdown_options_enter_and_rebuild_without_touching_actions(self):
         changes = {'Sail at dawn': '黎明出航', 'Wait until sunset': '等到日落',
                    'Take the ferry': '乘渡船', 'Walk home': '步行回家'}
@@ -569,7 +593,7 @@ class UnityNativeTests(unittest.TestCase):
         original = 'id,text\n1,"Hello, world!"\n'
         binding, entries, _ = adapter.text_asset_entries('dialogue.csv', original)
         rewritten = adapter.render_text_asset(original, binding, [(entries[0], '你好，世界！')])
-        self.assertIn('1,你好，世界！', rewritten)
+        self.assertEqual(rewritten, 'id,text\n1,"你好，世界！"\n')
         for name, text in [('dialogue', 'id,text\n1,Hello!\n'), ('dialogue', 'A new morning.\n'), ('dialogue.json', '\ufeff{"text":"Hello!"}')]:
             self.assertTrue(adapter.text_asset_entries(name, text)[1])
         self.assertFalse(adapter.text_asset_entries('settings.json', '{"name":"MAIN_SCENE","path":"a/b"}')[1])

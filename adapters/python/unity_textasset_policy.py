@@ -1,11 +1,23 @@
 """Structural language-column identity; filenames never authorize arbitrary strings."""
 from collections import Counter
+import csv
 
 import text_formats as formats
 
 
 LANGUAGES = {'ja': 'ja', 'jp': 'ja', 'japanese': 'ja', 'en': 'en', 'english': 'en',
              'zh': 'zh', 'zh-cn': 'zh-hans', 'zh-hans': 'zh-hans'}
+DISPLAY_CONTROLS = formats.control_pattern('unity_display')
+
+
+def valid_text(text):
+    return isinstance(text, str) and not any(ord(char) < 32 and char not in '\r\n\t' or
+                                             0xD800 <= ord(char) <= 0xDFFF for char in text)
+
+
+def visible_text(text):
+    """A confirmed display field can contain labels like Save/Load as well as protected syntax."""
+    return valid_text(text) and any(c.isalpha() for c in DISPLAY_CONTROLS.sub('', text))
 
 
 def language_columns(keys, source_language=None):
@@ -39,7 +51,7 @@ def json_entries(value, display_keys, resource_keys, readable, source_language=N
                 if normalized in resource_keys:
                     continue
                 if key in languages and isinstance(child, str):
-                    if readable(child):
+                    if visible_text(child):
                         entries.append({'path': list(path + (key,)), 'source': child,
                                         'kind': 'localized_string', 'language': LANGUAGES[normalized],
                                         'key': next(val for name, val in item.items() if name.lower() in ('key', 'id'))})
@@ -56,12 +68,24 @@ def json_entries(value, display_keys, resource_keys, readable, source_language=N
     return entries, next(iter(issues), None)
 
 
+def table_delimiter(first_line, display_keys):
+    """Recognize a complete ID/display header in an indexed resource whose source suffix is unavailable."""
+    candidates = []
+    for delimiter in (',', '\t'):
+        if delimiter not in first_line:
+            continue
+        try:
+            header = [key.lower() for key in next(csv.reader([first_line], delimiter=delimiter, strict=True))]
+        except csv.Error:
+            continue
+        if (all(header) and len(set(header)) == len(header) and sum(key in ('key', 'id') for key in header) == 1
+                and any(key in display_keys - {'name'} or key in LANGUAGES for key in header)):
+            candidates.append(delimiter)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 def csv_entries(text, delimiter, display_keys, readable, source_language=None):
-    # csv_cells retains exact source ranges. TSV gets its own scan rather than replacing tabs
-    # before parsing, which would corrupt quoted field contents and their offsets.
-    if delimiter != ',':
-        return None
-    rows = formats.csv_cells(text)
+    rows = formats.csv_cells(text, delimiter=delimiter)
     if not rows:
         return None
     headers = [cell[0] for cell in rows[0]]
@@ -80,13 +104,15 @@ def csv_entries(text, delimiter, display_keys, readable, source_language=None):
     for row_index, row in enumerate(rows[1:], 1):
         for index in columns:
             value, start, end = row[index]
-            if not readable(value):
+            language_cell = headers[index] in languages
+            if not (visible_text(value) if language_cell else readable(value)):
                 continue
             entry = {'path': [row_index, index], 'span': [start, end], 'source': value, 'kind': 'table_cell'}
             if len(keys) == 1:
                 entry['key'] = row[keys[0]][0]
-            if headers[index] in languages:
+            if language_cell:
                 entry['language'] = LANGUAGES[headers[index].lower()]
+                entry['syntax'] = 'unity_display'
             entries.append(entry)
     counts = Counter(row[keys[0]][0] for row in rows[1:]) if len(keys) == 1 else {}
     binding = {'format': 'csv-spans', 'delimiter': delimiter,
