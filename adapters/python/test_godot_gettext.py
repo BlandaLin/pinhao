@@ -1,11 +1,15 @@
+import gettext
+import io
 import json
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 
 import worker
 import godot_gettext
 import godot_native
+from test_godot_mo import HEADER, fixture
 
 
 class RegisteredPoTests(unittest.TestCase):
@@ -60,7 +64,35 @@ class RegisteredPoTests(unittest.TestCase):
         self.assertEqual(set(self.collector.files), {'base.po', 'patch.po'})
         self.assertTrue(all(r['category'] == 'extraction-failure' for r in self.collector.review))
         self.assertCountEqual([(r['kind'], r['file']) for r in self.collector.review],
-                              [('godot_po_locale_collision', 'base.po'), ('godot_po_locale_collision', 'patch.po'),
+                              [('godot_gettext_locale_collision', 'base.po'), ('godot_gettext_locale_collision', 'patch.po'),
                                ('godot_po_unresolved', 'broken.po'), ('godot_po_unresolved', 'absent.po'),
-                               ('godot_binary_gettext_requires_reader', 'compiled.mo'),
+                               ('godot_mo_unresolved', 'compiled.mo'),
                                ('godot_translation_registration_unresolved', 'project.godot')])
+
+    def test_compiled_and_text_catalogs_keep_fallback_and_edit_physical_resources(self):
+        original = fixture('<', messages={b'': HEADER, b'gate\x04OPEN': b'Open %s',
+                                         b'NOTE': b'', b'BELL\0BELLS': b'One bell\0',
+                                         b'DUP': b'First copy'})
+        (self.root / 'main.mo').write_bytes(original)
+        (self.root / 'big.mo').write_bytes(fixture('>'))
+        self.catalog('second.po', 'en', 'msgid "NOTE"\nmsgstr "Read this note"\nmsgid "DUP"\nmsgstr "Second copy"\n')
+        bound = self.register('main.mo', 'second.po', 'big.mo')
+        self.assertEqual(bound, {('OPEN', 'gate'), ('NOTE', ''), ('BELL', ''), ('DUP', '')})
+        self.assertCountEqual([u['source'] for u in self.collector.rows],
+                              ['Open {{CTRL0001}}', 'One bell', 'Read this note'])
+        self.assertCountEqual([(i['kind'], i['file']) for i in self.collector.review],
+                              [('godot_mo_unresolved', 'big.mo'), ('godot_plural_fallback_unresolved', 'main.mo'),
+                               ('godot_gettext_locale_collision', 'main.mo'), ('godot_gettext_locale_collision', 'second.po')])
+        work = self.root.parent / (self.root.name + '-work')
+        self.addCleanup(shutil.rmtree, work, True)
+        self.collector.finish(work)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        unit = next(u for u in self.collector.rows if u['source'].startswith('Open '))
+        output = self.root / 'built'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                      'translations': [{'id': unit['id'], 'translation': '打开{{CTRL0001}}'}]})
+        reader = gettext.GNUTranslations(io.BytesIO((output / 'main.mo').read_bytes()))
+        self.assertEqual(reader.pgettext('gate', 'OPEN'), '打开%s')
+        self.assertEqual(reader.gettext('DUP'), 'First copy')
+        self.assertEqual((output / 'second.po').read_bytes(), (self.root / 'second.po').read_bytes())
+        self.assertEqual((self.root / 'main.mo').read_bytes(), original)

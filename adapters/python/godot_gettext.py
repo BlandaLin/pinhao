@@ -1,10 +1,11 @@
-"""Godot 4 registered PO resources. Keep the engine's locale and plural selection intact."""
+"""Godot 4 registered gettext resources. Preserve the engine's locale and plural selection."""
 import collections
 import json
 import re
 
 from rgss_archive import destination
 import text_formats as formats
+import godot_mo
 
 
 def translations_setting(config):
@@ -103,36 +104,53 @@ def collect(config, collector, helpers):
             continue
         if helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
             continue
-        if rel.lower().endswith('.mo'):
-            collector.review.append({'file': rel, 'kind': 'godot_binary_gettext_requires_reader',
-                                     'category': 'extraction-failure'})
-            continue
+        binary = rel.lower().endswith('.mo')
         try:
             path = destination(collector.root, rel)
-            file, text = collector.document(path, 'utf-8')
-            if collector.meta[file]['encoding'] != 'utf-8':
-                raise ValueError('PO resource is not UTF-8')
-            locale, entries = catalog_entries(text)
-        except (ValueError, KeyError, OSError):
+            if binary:
+                raw = path.read_bytes()
+                if raw.startswith(godot_mo.BIG_ENDIAN_MAGIC):
+                    raise ValueError('Godot 4 gettext loader requires a little-endian MO')
+                locale, entries = godot_mo.catalog_entries(raw)
+                collector.files[rel] = raw
+                collector.meta[rel] = {'format': 'gettext_mo'}
+            else:
+                _, text = collector.document(path, 'utf-8')
+                if collector.meta[rel]['encoding'] != 'utf-8':
+                    raise ValueError('PO resource is not UTF-8')
+                locale, entries = catalog_entries(text)
+        except (ValueError, KeyError, OSError) as error:
             collector.files.pop(rel, None)
             collector.meta.pop(rel, None)
-            collector.review.append({'file': rel, 'kind': 'godot_po_unresolved', 'category': 'extraction-failure'})
+            collector.review.append({'file': rel, 'kind': 'godot_mo_unresolved' if binary else 'godot_po_unresolved',
+                                     'category': 'extraction-failure',
+                                     'detail': error.strerror if isinstance(error, OSError) else str(error)[:240]})
             continue
         for (key, context), slots in entries.items():
-            by_locale[locale.replace('-', '_'), key, context].append((file, slots))
+            by_locale[locale.replace('-', '_'), key, context].append((rel, slots))
     bound = set()
     for (locale, key, context), bindings in by_locale.items():
+        # A blank singular translation falls through to the next registered resource.
+        if all(slots[0][0] == 'msgstr' for _, slots in bindings):
+            bindings = [(file, slots) for file, slots in bindings if slots[0][1] != '']
         if not any(value.strip() for _, slots in bindings for _, value, _, _ in slots):
             continue
         bound.add((key, context))
         if len(bindings) > 1:
             for file, _ in bindings:
-                collector.review.append({'kind': 'godot_po_locale_collision', 'file': file, 'category': 'extraction-failure',
+                collector.review.append({'kind': 'godot_gettext_locale_collision', 'file': file, 'category': 'extraction-failure',
                                          'locale': locale, 'key': key, 'context': context})
             continue
         file, slots = bindings[0]
-        for field, value, start, end in slots:
-            collector.add(file, formats.span(start, end, 'quoted'), value, 'translation_message',
+        for field, value, first, second in slots:
+            if not value and field != 'msgstr':
+                collector.review.append({'file': file, 'kind': 'godot_plural_fallback_unresolved',
+                                         'category': 'extraction-failure', 'locale': locale,
+                                         'key': key, 'context': context, 'field': field})
+                continue
+            # Compiled catalogs bind the original message row and plural form. PO binds a quoted text span.
+            target = [first, second] if collector.meta[file].get('format') == 'gettext_mo' else formats.span(first, second, 'quoted')
+            collector.add(file, target, value, 'translation_message',
                           {'locale': locale, 'field': field, 'key': key, 'message_context': context,
                            'label': ' · '.join(filter(None, (locale, context, field)))}, 'formatted')
     return bound

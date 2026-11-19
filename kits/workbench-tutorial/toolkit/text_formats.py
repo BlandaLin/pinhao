@@ -517,6 +517,11 @@ def build_spans(work, manifest, values, *, baseline_files=None):
         parts = values[ident]
         if parts == core.restore(unit.get('initial_value', unit['source']), unit): continue
         if len(parts) != 1 or len(unit['targets']) != 1: raise ValueError('Span profile requires one whole text target')
+        file = unit['file']
+        if manifest['files'][file].get('format') == 'gettext_mo':
+            row, form = unit['targets'][0]
+            patches[file].append((row, form, parts[0]))
+            continue
         target = dict(unit['targets'][0])
         if unit['syntax'] == 'ks' and target['render'] == 'plain': target['ks_guard'] = True
         replacement = render(parts[0], target)
@@ -526,6 +531,10 @@ def build_spans(work, manifest, values, *, baseline_files=None):
         raw = (baseline_files[file] if baseline_files is not None else
                destination(Path(work) / 'baseline', file).read_bytes())
         if not patches[file]: result[file] = raw; continue
+        if meta.get('format') == 'gettext_mo':
+            from godot_mo import patch
+            result[file] = patch(raw, {(row, form): value for row, form, value in patches[file]})
+            continue
         text, codec, bom = decode_source(raw, meta['encoding'])
         cursor, chunks = 0, []
         for start, end, replacement in sorted(patches[file]):
