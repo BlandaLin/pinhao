@@ -900,7 +900,7 @@ def _extract(game, work, info, helpers, args, attempt):
     reader_report = unity_textasset_consumers.discover(source, assemblies)
     published_tables = set()
     reader_bindings = unity_textasset_delimited.resource_bindings(loaded, reader_report, info.get('dataRoots', []), game,
-                                                                  published_tables=published_tables)
+                                                                  published_tables=published_tables, issues=issues)
     schema_context = {'playerSourceRoot': game, 'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
                       'textAssetContracts': reader_bindings, 'publishedTextAssets': published_tables}
     objectless = []

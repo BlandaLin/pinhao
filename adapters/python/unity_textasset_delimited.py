@@ -43,12 +43,13 @@ def entries(original, contract, readable):
     return {'format': 'txt', 'encoding': encoding, 'bom': bom, 'readerEvidence': evidence}, result, None
 
 
-def resource_paths(loaded, *, table_files_only=False):
+def resource_paths(loaded, *, table_files_only=False, issues=None):
     """Use dereferenced member identity, never a bare pathID or TextAsset name."""
     result = {}
     for carrier, (environment, top) in loaded.items():
         from unity_native import objects
         by_identity = None
+        exports = {}
         for path, pointer in getattr(environment, 'container', {}).items():
             if table_files_only and Path(path).suffix.lower() not in ('.csv', '.tsv'):
                 continue
@@ -56,12 +57,19 @@ def resource_paths(loaded, *, table_files_only=False):
                 by_identity = {(id(obj.assets_file), obj.path_id): key for key, obj in objects(top).items()
                                if obj.type.name == 'TextAsset'}
             try:
-                obj = pointer.deref()
-            except (ValueError, FileNotFoundError, AttributeError):
-                continue
-            key = by_identity.get((id(obj.assets_file), obj.path_id))
-            if key:
-                result.setdefault((carrier, key), []).append(path)
+                obj = pointer.deref() if pointer.m_FileID >= 0 else None
+                key = by_identity.get((id(obj.assets_file), obj.path_id)) if obj else None
+            except (ValueError, FileNotFoundError, AttributeError, KeyError, IndexError):
+                key = None
+            _, targets = exports.setdefault(path.replace('\\', '/').casefold(), (path, {}))
+            targets[key] = key or f'fileID={pointer.m_FileID}, pathID={pointer.m_PathID}'
+        for path, targets in exports.values():
+            if len(targets) == 1 and None not in targets:
+                result.setdefault((carrier, next(iter(targets))), []).append(path)
+            elif issues is not None and Path(path).suffix.lower() in ('.csv', '.tsv'):
+                reason = '目录项含无法定位到本包文字对象的引用' if None in targets else '同一目录项指向多个文字对象'
+                issues.append({'file': carrier, 'name': path, 'kind': 'bundle_table_reference_requires_review',
+                               'category': 'extraction-failure', 'detail': reason + '：' + ' / '.join(sorted(targets.values())[:4])})
     return result
 
 
@@ -102,7 +110,7 @@ def player_resource_targets(loaded, root, wanted, game):
     return targets
 
 
-def resource_bindings(loaded, report, data_roots, game, *, published_tables=None):
+def resource_bindings(loaded, report, data_roots, game, *, published_tables=None, issues=None):
     matches = defaultdict(list)
     for root in data_roots:
         contracts = [item for item in report['contracts'] if item['assemblyFile'].split('/', 1)[0] == root
@@ -117,7 +125,7 @@ def resource_bindings(loaded, report, data_roots, game, *, published_tables=None
         if targets is None:
             targets = defaultdict(set)
             readers = {}
-            for location, names in resource_paths(scope, table_files_only=not contracts).items():
+            for location, names in resource_paths(scope, table_files_only=not contracts, issues=issues).items():
                 if published_tables is not None and any(Path(name).suffix.lower() in ('.csv', '.tsv') for name in names):
                     published_tables.add(location)
                 for name in names if contracts else ():
@@ -128,6 +136,13 @@ def resource_bindings(loaded, report, data_roots, game, *, published_tables=None
                         targets[key].add(location)
         else:
             if published_tables is not None:
+                from UnityPy.files.BundleFile import BundleFile
+                # A chapter bundle publishes its own LoadAsset paths even when the Player
+                # also has a Resources.Load directory. Neither directory replaces the other.
+                player_archive = (root + '/data.unity3d').casefold()
+                bundles = {name: item for name, item in scope.items()
+                           if isinstance(item[1], BundleFile) and name.casefold() != player_archive}
+                published_tables.update(resource_paths(bundles, table_files_only=True, issues=issues))
                 published_tables.update(next(iter(locations)) for locations in targets.values()
                                         if len(locations) == 1 and None not in locations)
             readers = {key: unity_textasset_consumers.match_resource(scoped_report, key, logical_key=True)

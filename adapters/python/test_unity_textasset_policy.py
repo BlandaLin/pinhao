@@ -120,26 +120,50 @@ class TextAssetPolicyTests(unittest.TestCase):
 class TextAssetNativePolicyTests(unittest.TestCase):
     def test_bundle_source_table_path_is_bound_to_its_published_object(self):
         from test_unity_native import unity_bundle, unity_game, unity_serialized
+        from test_unity_textasset_delimited import player_manager
         with tempfile.TemporaryDirectory(prefix='unity-published-sheet-') as temporary:
             root = Path(temporary)
             game = unity_game(root, bundle=True)
             carrier = game / 'Fixture_Data/text.bundle'
             _, top = unity.load_carrier_bytes(unity_bundle(unity_serialized(container=True)))
             indexed = {obj.path_id: obj for obj in unity.objects(top).values()}
-            for path_id, words in ((1, 'A published chapter.'), (2, 'An unlisted draft.')):
+            texts = {1: 'A published chapter.', 2: 'An unlisted draft.', 3: 'A second published notice.',
+                     4: 'Uncertain first version.', 5: 'Uncertain other version.'}
+            for path_id, words in texts.items():
                 obj = indexed[path_id]
                 tree = obj.parse_as_dict()
-                tree.update(m_Name='Ferry02', m_Script='key,text\nx,' + words + '\n')
+                separator = '\t' if path_id == 3 else ','
+                tree.update(m_Name='Ferry02', m_Script=f'key{separator}text\nx{separator}{words}\n')
                 obj.save_typetree(tree)
             directory = indexed[17]
             tree = directory.parse_as_dict()
-            tree['m_Container'] = [('Assets/Chapters/Ferry02.csv', tree['m_Container'][0][1])]
+            exports = [('Ferry02.csv', 1), ('Station.TSV', 3), ('Sign.csv', 4), ('SIGN.CSV', 5),
+                       ('Missing.csv', 4), ('Missing.csv', 999)]
+            tree['m_Container'] = [('Assets/Chapters/' + name, {'preloadIndex': 0, 'preloadSize': 0,
+                                    'asset': {'m_FileID': 0, 'm_PathID': ident}}) for name, ident in exports]
             directory.save_typetree(tree)
             carrier.write_bytes(top.save(packer='original'))
-            result = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'work')})
-            sources = [row['source'] for row in result['units']]
-            self.assertEqual(sources.count('A published chapter.'), 1)
-            self.assertNotIn('An unlisted draft.', sources)
+            for layout in ('bundle-only', 'player-with-chapter'):
+                with self.subTest(layout=layout):
+                    if layout == 'player-with-chapter':
+                        # Player resource keys refer only to its loose files. The chapter
+                        # is loaded through the standalone bundle's own export directory.
+                        (game / 'Fixture_Data/globalgamemanagers').write_bytes(player_manager([1]))
+                        (game / 'Fixture_Data/resources.assets').write_bytes(unity_serialized())
+                        chapter = game / 'AssetBundles/StandaloneWindows/chapter02'
+                        chapter.parent.mkdir(parents=True)
+                        carrier.rename(chapter)
+                        carrier = chapter
+                    result = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / layout)})
+                    chapter_file = carrier.relative_to(game).as_posix()
+                    published = [row['source'] for row in result['units'] if row['source'] in texts.values()
+                                 and row['context']['carrier'] == chapter_file]
+                    self.assertCountEqual(published, [texts[1], texts[3]])
+                    failures = {item['name']: item['detail'] for item in result['reviewItems']
+                                if item.get('kind') == 'bundle_table_reference_requires_review' and item['file'] == chapter_file}
+                    self.assertEqual(set(failures), {'Assets/Chapters/Sign.csv', 'Assets/Chapters/Missing.csv'})
+                    self.assertIn('CAB-fixture:5', failures['Assets/Chapters/Sign.csv'])
+                    self.assertIn('pathID=999', failures['Assets/Chapters/Missing.csv'])
 
     def test_language_choice_uses_native_review_and_keeps_reference_column(self):
         from test_unity_native import unity_game
