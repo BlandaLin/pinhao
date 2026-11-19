@@ -19,6 +19,7 @@ import text_formats as formats
 from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
+import godot_gettext
 import godot_source_trace
 from native_attempt import NativeAttempt
 
@@ -939,7 +940,7 @@ def message_catalog(source, collector, messages, current=None):
                       {'locations': locations, 'message_context': context, 'plural': field == 'plural'}, 'renpy')
 
 
-def translation_tables(source, messages, collector):
+def translation_tables(source, messages, collector, native_messages=()):
     values = {}
     for path in sorted(source.rglob('*.csv')):
         rel = path.relative_to(source).as_posix()
@@ -959,6 +960,8 @@ def translation_tables(source, messages, collector):
             if len(row) != len(locales) or not row[0] or not row[preferred].strip():
                 continue
             key, current = row[0], row[preferred]
+            if (key, '') in native_messages:
+                continue
             if key in values and values[key] != current:
                 raise ValueError('Conflicting Godot translation key requires its locale priority recipe: ' + key)
             values[key] = current
@@ -1078,7 +1081,10 @@ def _extract(game, work, info, helpers, args, attempt):
                 collector.review.append({'file': file, 'kind': 'godot_json_resource', 'message': str(error)[:300]})
         else:
             scene_entries(text, collector, file, index['version'][0])
-    current = translation_tables(source, messages, collector)
+    native_messages = godot_gettext.collect(config_text, collector, helpers) if index['version'][0] == 4 else set()
+    current = translation_tables(source, messages, collector, native_messages)
+    # A generated Translation would mask the PO's language, context and plural selectors.
+    messages = {k: locations for k, locations in messages.items() if k[:2] not in native_messages}
     message_catalog(source, collector, messages, current)
     recovery_summary = {name: int(match[1]) for name, pattern in (
         ('failedConversions', r'Failed conversions:\s+(\d+)'),
@@ -1116,6 +1122,7 @@ def _extract(game, work, info, helpers, args, attempt):
                   'legacyRemaps': remaps,
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
+                  'hasNativeMessages': bool(native_messages),
                   'recoverySummaryCounts': recovery_summary,
                   'recoveryWarnings': len(re.findall(r'Failed conversions:\s+[1-9]|Scripts not decompiled:\s+[1-9]', detail))}})
     rows = [{**row, 'legacyId': row['id'], 'file': manifest['units'][row['id']]['file']}
@@ -1177,7 +1184,7 @@ def config_setting(text, section, key, value, first=False):
     return text[:header.end()] + body + text[finish:]
 
 
-def runtime_script(major, catalog, font_name):
+def runtime_script(major, catalog, font_name, keep_locale=False):
     script = ['extends Node', '', 'var chinese_font', '', 'func _enter_tree():']
     if catalog:
         if major >= 4:
@@ -1188,14 +1195,17 @@ def runtime_script(major, catalog, font_name):
         else:
             script.extend(['\tvar file = File.new()', '\tfile.open("res://.pinhao/messages.json", File.READ)',
                            '\tvar rows = str2var(file.get_as_text())', '\tfile.close()'])
-        script.extend(['\tvar translated = Translation.new()', '\ttranslated.set_locale("zh_CN")', '\tfor row in rows:'])
+        locale = 'TranslationServer.get_locale()' if keep_locale else '"zh_CN"'
+        script.extend(['\tvar translated = Translation.new()', '\ttranslated.set_locale(' + locale + ')', '\tfor row in rows:'])
         if major >= 4:
             script.extend(['\t\tif row.has("plural"):',
                            '\t\t\ttranslated.add_plural_message(row.source, PackedStringArray([row.translation, row.plural]), row.context)',
                            '\t\telse:', '\t\t\ttranslated.add_message(row.source, row.translation, row.context)'])
         else:
             script.append('\t\ttranslated.add_message(row.source, row.translation)')
-        script.extend(['\tTranslationServer.add_translation(translated)', '\tTranslationServer.set_locale("zh_CN")'])
+        script.append('\tTranslationServer.add_translation(translated)')
+        if not keep_locale:
+            script.append('\tTranslationServer.set_locale("zh_CN")')
     if font_name:
         if major >= 4:
             script.extend(['\tchinese_font = FontFile.new()',
@@ -1375,7 +1385,8 @@ def assemble(args, helpers):
                 shutil.copyfile(font, support / font_name)
                 inventory['font'] = {'family': helpers.font_family(font), 'file': '.pinhao/' + font_name,
                                      'sha256': helpers.digest_file(font)}
-            (support / 'startup.gd').write_text(runtime_script(godot['version'][0], catalog, font_name), encoding='utf-8')
+            (support / 'startup.gd').write_text(runtime_script(godot['version'][0], catalog, font_name,
+                                                               godot.get('hasNativeMessages', False)), encoding='utf-8')
             configuration = config_setting(configuration, 'autoload', 'PinHaoLocalization', '"*res://.pinhao/startup.gd"', first=True)
             inventory['runtime'] = '.pinhao/startup.gd'
         overlays = asset_overlay.entries(args, helpers)
