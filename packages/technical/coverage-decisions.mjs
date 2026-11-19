@@ -27,6 +27,8 @@ function matchesReceiptHash(actual, receipt) {
 
 export function displayCandidatePosition(item) {
   const pointer = item.locator?.pointer ?? (Array.isArray(item.path) ? '/' + item.path.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/') : undefined);
+  if (item.container && typeof pointer === 'string') return ['container-json', normalize(item.container.file), item.container.format,
+    item.carrierHash, normalize(item.locator?.file), pointer];
   if (typeof pointer === 'string') return ['json', pointer];
   if (item.target?.render === 'quoted') return ['quoted', item.target.start, item.target.end];
   if (Number.isSafeInteger(item.locator?.byteStart) && Number.isSafeInteger(item.locator?.byteEnd)) return ['utf8', item.locator.byteStart, item.locator.byteEnd];

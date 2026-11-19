@@ -86,7 +86,7 @@ const rootSchema = { type: 'string', enum: ['source', 'work'] };
 const readTools = new Set(['inspect_context', 'inspect_coverage', 'inspect_units', 'list_files', 'search_files', 'read_resource', 'read_adapter', 'read_evidence', 'read_failure', 'list_recipes', 'search_public', 'read_public', 'read_run', 'wait_run']);
 const cachedTools = new Set(['list_files', 'search_files', 'read_resource', 'read_adapter', 'list_recipes', 'search_public', 'read_public']);
 const relativeFile = value => String(value ?? '').replace(/^res:\/\//, '').replaceAll('\\', '/').replace(/^\.\//, '');
-const candidateFile = item => item.locator?.file ?? item.context?.adaptationLocator?.file ?? item.context?.file ?? item.file;
+const candidateFile = item => item.container?.file ?? item.locator?.file ?? item.context?.adaptationLocator?.file ?? item.context?.file ?? item.file;
 const displayCandidateView = item => ({ ...item, file: relativeFile(candidateFile(item)),
   id: displayCandidateIdentity(item) });
 const remainingWork = coverage => (coverage?.summary?.unresolvedCandidates ?? coverage?.dynamicCandidates?.length ?? 0)
@@ -98,7 +98,7 @@ const inputFingerprint = ({ coverage, failure, inventory, planKey }) => hash({ p
   sourceContextHash: coverage?.sourceContextHash,
   failure: failure ? { code: failure.code, triggers: failure.triggers, repair: failure.repairBundle ? hash(failure.repairBundle) : undefined } : null,
   resources: coverage?.resources?.filter(item => item.kind === 'display-text-candidate').map(item => [relativeFile(item.file ?? item.context?.file), item.kind]),
-  candidates: coverage?.dynamicCandidates?.map(item => [relativeFile(item.file ?? item.context?.file), item.source, item.target ?? item.locator ?? item.path, item.classification]),
+  candidates: coverage?.dynamicCandidates?.map(item => [relativeFile(item.file ?? item.context?.file), item.source, item.target ?? item.locator ?? item.path, item.classification, ...(item.container ? [item.carrierHash, item.sourceIndex] : [])]),
   issues: coverage?.extractionIssues, nativeReviewIssues: coverage?.nativeReviewIssues, structuralRecoveryWarnings: coverage?.structuralRecoveryWarnings,
   existingUnits: inventory.existingUnits?.map(item => [item.id ?? item.legacyId, item.locator ?? item.context?.adaptationLocator]),
 });
@@ -899,7 +899,8 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       const invalidInput = (field, message) => Object.assign(new Error(`${field} ${message}`), { code: 'COVERAGE_DECISION_INPUT',
         nextAction: `只修正${field}后重试；每项使用id、evidenceHash、disposition、reason。id/evidenceHash逐字取自inspect_coverage，不新增文件调查来代替参数修正。` });
       if (!Array.isArray(decisions) || decisions.length < 1 || decisions.length > 200) throw invalidInput('decisions', '需要1至200项的结构化数组，不能编码成字符串');
-      const exact = displayCandidates();
+      // Loose-file disposition receipts cannot prove the use of a member inside an archive.
+      const exact = displayCandidates().filter(item => !item.container);
       const available = new Map([...(coverage?.unknownClusters ?? []).filter(item => inScope(item.file)), ...expressionCandidates(), ...exact,
         ...(coverage?.resources ?? []).filter(item => item.reviewKind === 'resource-file' && inScope(item.file))].map(item => [item.id, item]));
       const updated = new Map(state.coverageDecisions.map(item => [item.id, item]));
@@ -1104,7 +1105,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       if (typeof requestScopeChange === 'function') return { ...await requestScopeChange({ ...state.scopeRequest, assignment, signal }), dependencyCalls };
       return { accepted: false, status: 'coordination-required', request: state.scopeRequest, dependencyCalls, nextAction: '已保存关联资源申请，协调器继续处理。' };
     }),
-    write_text_adapter: define('write_text_adapter', '只选择inspect_coverage.dynamicCandidates中的显示文字id（display-开头），不是资源文件名、expression id或已保存适配器的candidateId。主机生成精确文本适配代码；保存后将返回的candidateId用于validate_adapter，再submit_recipe。consumerHints是可选的消费者导航。', schema({ candidateIds: { type: 'array', items: string, minItems: 1, maxItems: 2000, uniqueItems: true }, id: string, consumerHints: consumerHintsSchema }, ['candidateIds']), async ({ candidateIds, id, consumerHints }) => {
+    write_text_adapter: define('write_text_adapter', '从 inspect_coverage.dynamicCandidates 选择已确认显示用途的 display-* 候选 ID。ZIP 内的 JSON 也走此入口；按 container.file 将同一包的目标字段一起选择，locator.file 是包内成员。保存后用返回的 candidateId 调用 validate_adapter，再 submit_recipe。consumerHints 可提供消费者导航。', schema({ candidateIds: { type: 'array', items: string, minItems: 1, maxItems: 2000, uniqueItems: true }, id: string, consumerHints: consumerHintsSchema }, ['candidateIds']), async ({ candidateIds, id, consumerHints }) => {
       if (!Array.isArray(candidateIds) || !candidateIds.length || candidateIds.length > 2000 || new Set(candidateIds).size !== candidateIds.length) throw new Error('请选择本任务中各不重复的显示候选 id');
       const available = new Map(displayCandidates().map(candidate => [candidate.id, candidate]));
       const candidates = candidateIds.map(candidateId => {
@@ -1112,8 +1113,18 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         if (!candidate || (candidate.classification && candidate.classification !== 'display_unresolved')) throw new Error('显示候选 id 已改变或属于其他资源任务，请重新查看 inspect_coverage');
         return candidate;
       });
-      const adapter = await createTextAdapter({ candidates, gameDir, engine: project.engine, existingUnits: currentUnits(), assignment, id });
-      const candidate = await saveAdapter({ ...adapter, consumerHints });
+      const { container, carrierHash, sourceIndex } = candidates[0];
+      if (candidates.some(item => item.container?.file !== container?.file || container &&
+          (item.carrierHash !== carrierHash || item.sourceIndex !== sourceIndex))) {
+        throw new Error('同一份归档配方只能选择同一个包、同一来源的成员；散文件请另行提交。');
+      }
+      let sourceDir = gameDir;
+      if (container) {
+        const files = [...new Set(candidates.map(item => item.locator.file))];
+        sourceDir = await lab.resolveTextArchive({ gameDir, container, files, expectedHash: carrierHash, signal });
+      }
+      const adapter = await createTextAdapter({ candidates, gameDir: sourceDir, engine: project.engine, existingUnits: currentUnits(), assignment, container, id });
+      const candidate = await saveAdapter({ ...adapter, consumerHints, ...(container && { expectedArchiveHash: carrierHash }) });
       return { ...candidate, selectedCandidates: candidates.length, nextAction: 'validate_adapter' };
     }),
     write_literal_adapter: define('write_literal_adapter', '调查源码后，为尚无候选的普通脚本文字生成文本适配器。selections只写file、原文字句text和实际显示用途reason；例如text:"Buy"，不搬源码外层引号和转义包装。宿主解析源字符串并生成定位；不选注释、资源/逻辑参数。occurrence是同文件相同text在真实普通字符串中的0基序号，不计注释，不是selections下标；唯一匹配省略。JSON使用已有display-id或精确pointer，不用本工具。仍须validate_adapter、submit_recipe；复杂语法/动态表达式仍可用write_adapter及脚本。', schema({

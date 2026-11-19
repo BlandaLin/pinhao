@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { detectZipFile, isZipCandidate } from './archive-discovery.mjs';
+import { displayCandidateIdentity } from './coverage-decisions.mjs';
 
 const digest = source => createHash('sha256').update(source).digest('hex');
 const fieldKey = (file, pointer, sourceHash) => JSON.stringify([file, pointer, sourceHash]);
@@ -18,7 +19,7 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
     owned.set(key, fields);
   }
   let opened = 0, remainingBytes = 128 * 1024 * 1024;
-  return async ({ gameDir, file, target, info }) => {
+  return async ({ gameDir, file, target, info, sourceIndex }) => {
     if (info.size < 4 || !isZipCandidate(file)) return;
     let facts = index.zip(target, info);
     if (facts === false) return;
@@ -44,14 +45,20 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
         if (result.truncated) facts.truncated = true;
         for (const candidate of result.candidates) {
           if (facts.fields.length >= 2000) { facts.truncated = true; break; }
-          facts.fields.push([member.file, candidate.locator.pointer, digest(candidate.source)]);
+          facts.fields.push([member.file, candidate.locator.pointer, candidate.source]);
         }
       }
       index.want(target, info, { h: facts.hash, zip: facts });
     }
     const owner = owned.get(JSON.stringify([file, facts.hash]));
-    const pending = facts.fields.filter(field => !owner?.has(fieldKey(...field)));
-    return { hint, pending: pending.length, truncated: facts.truncated,
-      members: [...new Set(pending.map(([member]) => member))].slice(0, 16) };
+    const candidates = [];
+    for (const [member, pointer, source] of facts.fields) {
+      if (owner?.has(fieldKey(member, pointer, digest(source)))) continue;
+      const candidate = { file, sourceIndex, container: { file, format: 'zip' }, carrierHash: facts.hash,
+        kind: 'json_display_pointer_candidate', classification: 'display_unresolved', source, locator: { file: member, pointer } };
+      candidates.push({ ...candidate, id: displayCandidateIdentity(candidate) });
+    }
+    return { hint, candidates, hash: facts.hash, truncated: facts.truncated,
+      members: [...new Set(candidates.map(candidate => candidate.locator.file))].slice(0, 16) };
   };
 }

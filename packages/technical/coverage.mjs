@@ -167,7 +167,7 @@ function createScanIndex(file) {
   };
 }
 
-const SCAN_INDEX_VERSION = `pinhao-coverage-index-4:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
+const SCAN_INDEX_VERSION = `pinhao-coverage-index-5:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
 const SCAN_INDEX_LIMIT = 64 * 1024 * 1024;
 const scanIndexMemory = new Map();
 // mtime alone can be replayed (archive extraction, `touch -d`, copy tools); the inode change
@@ -604,6 +604,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         candidates: result.candidates.filter(item => !contextualIdentity(item, document, '.json')) };
     } });
   const jsonCandidates = [];
+  // The member resolver proves archive ownership. Loose-file display decisions cannot close these fields.
+  const archiveCandidates = [];
   const callCandidates = [], displaySites = [], unknownClusters = [];
   const clusterDocuments = new Map();
   const proposedDecisions = (Array.isArray(decisions) ? decisions : []).filter(item => item && ['display', 'non-display', ...EXPRESSION_DISPOSITIONS].includes(item.disposition));
@@ -692,7 +694,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         const extension = path.extname(entry.name).toLowerCase();
         let route = resourceRoute(file), archive;
         if (inspectZip) {
-          try { archive = await inspectZip({ gameDir: canonical, file, target, info }); }
+          try { archive = await inspectZip({ gameDir: canonical, file, target, info, sourceIndex: seenRoots.size - 1 }); }
           catch (error) {
             abort(signal);
             issues.push({ file, kind: 'archive-inspection-failed', message: error.code ?? 'read_failed' });
@@ -836,13 +838,15 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             id: `resource-file:${coverageDigest([file, sourceIndex]).slice(0, 24)}`,
             evidenceHash: coverageDigest(['resource-file', file, sourceIndex, sourceHash, info.size, bindingHash]) };
         }
-        if (archive?.pending) {
+        const pendingFields = archive?.candidates?.length ?? 0;
+        if (pendingFields) {
           kind = 'display-text-candidate';
-          candidateCount += archive.pending;
+          candidateCount += pendingFields;
+          archiveCandidates.push(...archive.candidates);
           evidence = 'ZIP 成员中的 JSON 显示字段尚未接入，需核对实际显示用途';
         }
         resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount,
-          ...(archive && { archiveHint: archive.hint, archiveMembers: archive.members ?? [], archivePendingFields: archive.pending ?? 0, archiveInspectionTruncated: archive.truncated, sourceIndex: context.sourceIndex }),
+          ...(archive && { archiveHint: archive.hint, carrierHash: archive.hash, archiveMembers: archive.members ?? [], archivePendingFields: pendingFields, archiveInspectionTruncated: archive.truncated, sourceIndex: context.sourceIndex }),
           ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
       }
     }
@@ -859,7 +863,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     listed.add(file);
   }
   // Reuse scanned text bytes; large assets contribute names and sizes, not another full read.
-  const contextEntries = resources.map(item => [item.file, item.bytes]);
+  const contextEntries = resources.map(item => item.carrierHash ? [item.file, item.bytes, item.carrierHash] : [item.file, item.bytes]);
   const hashOf = async (target, info) => {
     const cached = index.hit(target, info);
     if (cached) return cached.h;
@@ -1023,7 +1027,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   summary.extracted = resources.filter(item => item.hasExtractedText).length;
   summary.archivePendingFields = resources.reduce((count, item) => count + (item.archivePendingFields ?? 0), 0);
   summary.archiveInspectionIncomplete = resources.filter(item => item.archiveInspectionTruncated).length + issues.filter(item => item.kind === 'archive-inspection-failed').length;
-  summary.unresolvedCandidates = dynamicCandidates.length + jsonCandidates.length + callCandidates.length + summary.archivePendingFields;
+  const remainingCandidates = [...dynamicCandidates, ...jsonCandidates, ...callCandidates, ...archiveCandidates];
+  summary.unresolvedCandidates = remainingCandidates.length;
   summary.resolvedCandidates = exactMatches.size;
   summary.adapterCandidates = classifiedCandidates.filter(item => item.classification === 'adapter_required').length;
   summary.nonDisplayCandidates = classifiedCandidates.filter(item => item.classification && !['display_unresolved', 'adapter_required', 'display-reference', 'non-linguistic-display'].includes(item.classification)).length;
@@ -1039,7 +1044,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const triggers = [...(!unitCount ? ['zero-text'] : []), ...(unresolved.length || dynamicCandidates.length ? ['suspected-omission'] : []), ...(summary.unresolvedExpressions ? ['unresolved-display-expressions'] : []), ...(summary.unreviewedClusters ? ['unknown-text-clusters'] : []), ...(nativeReviewIssues.length ? ['native-schema-review'] : []), ...(extractionIssues.length || structuralRecoveryWarnings ? ['partial-extraction'] : [])];
   return {
     format: 'pinhao-extraction-coverage-1', reviewDiagnosticsVersion: REVIEW_DIAGNOSTICS_VERSION, resourceRoutingVersion: RESOURCE_ROUTING_VERSION, scannedAt: new Date().toISOString(), resources, summary, unitCount,
-    reviewItems, issues, extractionIssues, nativeReviewIssues, presentationItems, informationalItems, dynamicCandidates: [...dynamicCandidates, ...jsonCandidates, ...callCandidates], classifiedCandidates, displaySites, unknownClusters, sourceContextHash, coverageDecisions: [...coverageDecisions.values()], resolvedCandidates: [...exactMatches.values()], nonTextReviewItems, structuralRecoveryWarnings,
+    reviewItems, issues, extractionIssues, nativeReviewIssues, presentationItems, informationalItems, dynamicCandidates: remainingCandidates, classifiedCandidates, displaySites, unknownClusters, sourceContextHash, coverageDecisions: [...coverageDecisions.values()], resolvedCandidates: [...exactMatches.values()], nonTextReviewItems, structuralRecoveryWarnings,
     imageCandidates: inventory.images ?? [], sampledResources: sampled + sampledUnknown, sampledUnknownResources: sampledUnknown, truncated,
     scanCache: { status: index.status, files: index.size },
     needsAdaptation: triggers.length > 0, triggers,

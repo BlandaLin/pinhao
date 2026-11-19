@@ -83,7 +83,7 @@ export function scopeAdaptationCoverage(coverage, files) {
   return { ...coverage, resources, dynamicCandidates, classifiedCandidates, extractionIssues, unknownClusters, nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems,
     displaySites: (coverage?.displaySites ?? []).filter(item => owned.has(fileOf(item))),
     reviewItems: (coverage?.reviewItems ?? []).filter(item => owned.has(fileOf(item))),
-    summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, archivePendingFields, unresolvedCandidates: dynamicCandidates.length + archivePendingFields, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
+    summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, archivePendingFields, unresolvedCandidates: dynamicCandidates.length, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
       ...summarizeReviewDiagnostics({ nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems }),
       ...prefilteredSummary({ informationalItems, nonTextReviewItems }) },
     needsAdaptation: triggers.length > 0, triggers };

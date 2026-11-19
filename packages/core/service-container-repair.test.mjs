@@ -16,17 +16,8 @@ import { sha256 } from '../exchange/index.mjs';
 const member = 'data/story.json';
 const carriers = ['a.pak', 'b.dat'];
 const originalCaption = 'A complete hidden caption.';
-const translations = { 'a:caption': '第一份档案的完整译文。', 'b:caption': '第二份档案的不同译文。' };
+const translations = { 'a.pak': '第一份档案的完整译文。', 'b.dat': '第二份档案的不同译文。' };
 const nativeTranslation = '保留已有人工校对的原生译文。';
-
-function adapter(carrier) {
-  const id = `${carrier[0]}:caption`;
-  return {
-    manifest: { schemaVersion: 1, id: `service-container-${carrier[0]}`, version: '1.0.0',
-      engine: 'Neutral Native', license: 'MIT', scope: { files: [member] }, container: { file: carrier, format: 'zip' } },
-    code: `({detect(){return true},extract(h){const d=JSON.parse(h.readText('${member}'));return {units:[{id:'${id}',source:d.text,kind:'message',context:{file:'${member}'},locator:{file:'${member}',pointer:'/text'}}]}},validate(){return {valid:true}},roundtrip(h){h.writeBytes('${member}',h.readBytes('${member}'));return {}},build(h,i){const d=JSON.parse(h.readText('${member}'));d.text=i.translations['${id}']??d.text;h.writeText('${member}',JSON.stringify(d));return {}},assemble(){return {}}})`,
-  };
-}
 
 async function fixture(t) {
   const base = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? path.join(os.tmpdir(), 'pinhao-service-container'));
@@ -108,13 +99,14 @@ async function fixture(t) {
     }
     throw new Error(`Unexpected neutral service command ${command}`);
   };
-  service = await createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
+  const openService = () => createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
     technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native route', selectedCandidateIds: [] }),
     provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => {
       const current = withStore(store => store.unit(project.id, unit.id));
-      calls.translated.push(current.legacyId);
-      assert.ok(Object.hasOwn(translations, current.legacyId), 'Existing manual native translation must not be repurchased');
-      return { id: unit.id, translation: translations[current.legacyId], notes: '' };
+      const carrier = current.context.carrier;
+      calls.translated.push(carrier);
+      assert.ok(Object.hasOwn(translations, carrier), 'Existing manual native translation must not be repurchased');
+      return { id: unit.id, translation: translations[carrier], notes: '' };
     }) }),
     adaptationProvider: async args => {
       const outcome = await runAdaptation({ ...args,
@@ -126,7 +118,10 @@ async function fixture(t) {
         const coverage = await tools.inspect_coverage.execute({ kind: 'display-text-candidate' });
         assert.deepEqual(coverage.records.map(item => item.file), [carrier]);
         assert.deepEqual(coverage.records[0].archiveMembers, [member]);
-        const saved = await tools.write_adapter.execute(adapter(carrier)); assert.ok(saved.candidateId, JSON.stringify(saved.error));
+        const candidates = coverage.dynamicCandidates.filter(candidate => candidate.source === originalCaption);
+        assert.equal(candidates.length, 1, `Expected one selectable caption in ${carrier}, got ${JSON.stringify(coverage.dynamicCandidates)}`);
+        const saved = await tools.write_text_adapter.execute({ candidateIds: candidates.map(candidate => candidate.id) });
+        assert.ok(saved.candidateId, JSON.stringify(saved.error));
         const validated = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
         assert.equal(validated.passed, true, JSON.stringify(validated.error));
         const accepted = await tools.submit_recipe.execute({ candidateId: saved.candidateId, validationId: validated.validationId, metadata: {} });
@@ -138,14 +133,21 @@ async function fixture(t) {
       return outcome;
     },
   });
+  service = await openService();
   await service.saveSettings({ ...defaultSettings(), concurrency: 1, proofreading: false, processImages: false,
     connection: { baseUrl: 'http://127.0.0.1:1/v1', model: 'neutral-container-fixture' } });
-  const project = await service.createProject({ gameDir });
+  let project = await service.beginProject({ gameDir });
+  const deadline = Date.now() + 30000;
+  while (project.status === 'preparing' && Date.now() < deadline) {
+    await delay(15);
+    project = await service.getProject({ projectId: project.id });
+  }
   assert.equal(project.status, 'ready'); assert.equal(project.total, 1); assert.equal(project.coverage.needsAdaptation, true);
   const existing = (await service.listText({ projectId: project.id })).units[0];
   await service.saveText({ projectId: project.id, unitId: existing.id, expectedRevision: existing.revision,
     translation: nativeTranslation, notes: 'Preserved independent native edit.', action: 'confirm' });
-  return { service, project, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
+  const reopen = async () => { await service.close(); service = await openService(); return service; };
+  return { service, reopen, project, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
 }
 
 test('default service coverage finds two renamed ZIPs and publishes independent member translations without touching originals', { timeout: 90000 }, async t => {
@@ -192,16 +194,16 @@ test('default service coverage finds two renamed ZIPs and publishes independent 
   assert.deepEqual(JSON.parse(await readFile(path.join(product.path, 'data/native.json'), 'utf8')),
     { text: nativeTranslation, logic: { switch: 9 } });
   for (const carrier of carriers) {
-    const id = `${carrier[0]}:caption`, unit = units.find(unit => unit.legacyId === id);
+    const unit = units.find(unit => unit.context.carrier === carrier);
     assert.ok(unit, `The ${carrier} location must become a formal workbench unit`);
     assert.equal(unit.context.carrier, carrier); assert.equal(unit.context.file, member);
     assert.equal(unit.context.carrierHash, f.originalHashes.get(carrier));
-    assert.equal(unit.translation, translations[id]); assert.equal(unit.status, 'translated');
+    assert.equal(unit.translation, translations[carrier]); assert.equal(unit.status, 'translated');
     const checked = path.join(f.root, `checked-${carrier[0]}`);
     const unpacked = await f.codec('native_unpack', { archive: path.join(product.path, carrier), outputDir: checked, format: 'zip' });
     assert.equal(unpacked.files, 2, JSON.stringify(unpacked.error));
     assert.deepEqual(JSON.parse(await readFile(path.join(checked, member), 'utf8')),
-      { ...f.memberDocuments.get(carrier), text: translations[id] });
+      { ...f.memberDocuments.get(carrier), text: translations[carrier] });
     assert.equal(sha256(await readFile(path.join(checked, 'untouched.bin'))), sha256(f.binaryMembers.get(carrier)));
     assert.notEqual(sha256(await readFile(path.join(product.path, carrier))), f.originalHashes.get(carrier));
     assert.ok(f.codecCalls.some(call => call.command === 'native_repack' && call.outputFile?.endsWith(carrier)));
@@ -209,4 +211,10 @@ test('default service coverage finds two renamed ZIPs and publishes independent 
   await assert.rejects(access(path.join(product.path, member)), { code: 'ENOENT' }, 'Members remain packed, not emitted as loose substitutes');
   for (const [file, hash] of f.originalHashes) assert.equal(sha256(await readFile(path.join(f.gameDir, file))), hash, `Original ${file} changed`);
   assert.equal(sha256(await readFile(path.join(product.path, 'save/private.sav'))), f.originalHashes.get('save/private.sav'));
+  const reopened = await f.reopen();
+  const detail = await reopened.getProject({ projectId: f.project.id });
+  assert.equal(detail.id, f.project.id);
+  assert.equal(detail.publication.integrated, 2);
+  const restored = (await reopened.listText({ projectId: detail.id, limit: 20 })).units;
+  assert.deepEqual(new Map(restored.map(row => [row.id, row.translation])), new Map(units.map(row => [row.id, row.translation])));
 });

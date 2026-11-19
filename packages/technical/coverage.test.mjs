@@ -8,6 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { scanCoverage, resolveNativeLocations } from './coverage.mjs';
 import { planAdaptationJobs, scopeAdaptationCoverage } from './adaptation-pool.mjs';
+import { displayCandidateIdentity } from './coverage-decisions.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const quoted = (file, text, literal, source, last = false) => {
@@ -44,12 +45,21 @@ test('cached ZIP fields are owned only by matching carrier, baseline, member, po
   const bound = (pointer, context = {}) => ({ source, locator: { file: member, pointer }, context: { carrier, carrierHash: hash(header), ...context } });
   const result = await scan([]);
   assert.equal(result.summary.archivePendingFields, 2);
+  assert.equal(result.summary.unresolvedCandidates, 2);
+  assert.deepEqual(result.dynamicCandidates.map(row => [row.file, row.container, row.carrierHash, row.sourceIndex,
+    row.locator.file, row.locator.pointer, row.source, row.classification]), ['/caption', '/text'].map(pointer =>
+    [carrier, { file: carrier, format: 'zip' }, hash(header), 0, member, pointer, source, 'display_unresolved']));
+  assert.deepEqual((await scan([])).dynamicCandidates, result.dynamicCandidates);
+  assert.equal(scopeAdaptationCoverage(result, [carrier]).summary.unresolvedCandidates, 2);
   assert.deepEqual(result.resources.find(row => row.file === carrier).archiveMembers, [member]);
   assert.deepEqual(planAdaptationJobs(result, { partition: true }).map(job => job.files), [[carrier]]);
   const partial = await scan([bound('/caption'), bound('/text', { carrier: 'another.zip' }), bound('/text', { carrierHash: hash('older') }),
     { ...bound('/text'), source: 'Wrong caption' }, { ...bound('/text'), locator: { file: 'other.json', pointer: '/text' } }]);
   assert.equal(partial.summary.archivePendingFields, 1);
-  assert.equal((await scan([bound('/caption'), bound('/text')])).summary.archivePendingFields, 0);
+  assert.deepEqual(partial.dynamicCandidates.map(item => item.locator.pointer), ['/text']);
+  const accepted = await scan([bound('/caption'), bound('/text')]);
+  assert.equal(accepted.summary.archivePendingFields, 0);
+  assert.deepEqual(accepted.dynamicCandidates, []);
   assert.equal(reads, 1);
   await mkdir(path.join(root, 'scenes'));
   await writeFile(path.join(root, member), JSON.stringify({ text: source }));
@@ -57,8 +67,33 @@ test('cached ZIP fields are owned only by matching carrier, baseline, member, po
   assert.equal(loose.resources.find(row => row.file === member).hasExtractedText, false);
   assert.ok(loose.dynamicCandidates.some(candidate => candidate.file === member && candidate.locator.pointer === '/text'));
   await writeFile(file, Buffer.concat([header, Buffer.from([8])]));
-  assert.equal((await scan([bound('/caption'), bound('/text')])).summary.archivePendingFields, 2);
+  const updated = await scan([bound('/caption'), bound('/text')]);
+  assert.equal(updated.summary.archivePendingFields, 2);
+  const updatedIds = updated.dynamicCandidates.filter(item => item.container).map(displayCandidateIdentity);
+  assert.ok(updatedIds.every(id => !result.dynamicCandidates.some(item => item.id === id)));
   assert.equal(reads, 2);
+});
+
+test('identical ZIP members in two carriers and a loose file receive separate writer targets', async t => {
+  const { root, known } = await fixture(t);
+  const carriers = ['one.zip', 'two.zip'], member = 'scene.json', source = 'Still hidden in the tower.';
+  const document = JSON.stringify({ text: source, id: 'do-not-translate' }), bytes = Buffer.from(document);
+  const sameArchive = Buffer.from([0x50, 0x4b, 3, 4, 9]);
+  for (const file of carriers) await writeFile(path.join(root, file), sameArchive);
+  await writeFile(path.join(root, member), bytes);
+  const scan = extra => scanCoverage({ rootDir: root, units: [known, ...extra], scanCache: false,
+    readZipJsonMembers: async () => ({ archiveHash: hash(sameArchive), truncated: false, members: [{ file: member, bytes }] }) });
+  const result = await scan([]);
+  assert.equal(result.summary.unresolvedCandidates, 3);
+  assert.equal(new Set(result.dynamicCandidates.map(displayCandidateIdentity)).size, 3);
+  for (const file of [...carriers, member]) {
+    const scoped = scopeAdaptationCoverage(result, [file]);
+    assert.equal(scoped.summary.unresolvedCandidates, 1);
+    assert.deepEqual(scoped.dynamicCandidates.map(candidate => candidate.file), [file]);
+  }
+  const partial = await scan([{ source, locator: { file: member, pointer: '/text' },
+    context: { carrier: carriers[0], carrierHash: hash(sameArchive) } }]);
+  assert.deepEqual(partial.dynamicCandidates.map(item => item.file).sort(), [member, carriers[1]].sort());
 });
 
 test('unreadable and partly inspected ZIPs keep coverage pending without inventing dialogue', async t => {

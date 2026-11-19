@@ -1,12 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createNativeTools } from './native-tools.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
 import { adaptationTools } from '../technical/adaptation.mjs';
+import { scanCoverage } from '../technical/coverage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function fixture(t) {
@@ -98,6 +99,45 @@ test('ZIP discovery selects only bounded game JSON and returns bytes bound to th
     return f.realWorker(command, input, options);
   } });
   await assert.rejects(inspect('story.pak', changing));
+});
+
+test('the text writer refuses a stale ZIP baseline even when the selected line is unchanged', { timeout: 60000 }, async t => {
+  const f = await fixture(t), file = 'scene.dat', member = 'scene.json', source = 'Come to the tower.';
+  const members = path.join(f.root, 'story'), working = path.join(f.root, 'working');
+  await mkdir(members); await mkdir(working);
+  const pack = async (archive, flag) => {
+    await writeFile(path.join(members, member), JSON.stringify({ text: source, flag }));
+    const result = await f.realWorker('native_repack', { inputDir: members, outputFile: archive, format: 'zip' });
+    assert.equal(result.memberReadback, true);
+  };
+  const original = path.join(f.gameDir, file), copy = path.join(working, file);
+  await pack(original, 1);
+  await copyFile(original, copy);
+  await writeFile(path.join(f.gameDir, member), JSON.stringify({ text: source }));
+  const coverage = await scanCoverage({ rootDir: f.gameDir, scanCache: false,
+    readZipJsonMembers: input => f.native.readZipJsonMembers({ ...input, workDir: f.workDir }) });
+  const lab = await createAdapterLab({ dataDir: path.join(f.root, 'lab'), archiveResolver: f.native, trustedTools: f.native.trustedTools });
+  const session = adaptationTools({ project: { id: 'stale-zip', engine: 'unknown' }, inventory: {}, lab, coverage,
+    gameDir: working, readDir: f.gameDir, workspaceDir: f.workDir, state: { status: 'running', failures: {}, events: [] } });
+  try {
+    const tools = session.tools, { dynamicCandidates } = await tools.inspect_coverage.execute({});
+    const archived = dynamicCandidates.find(item => item.container?.file === file);
+    const loose = dynamicCandidates.find(item => item.file === member);
+    assert.equal(archived.source, loose.source);
+    const mixed = await tools.write_text_adapter.execute({ candidateIds: [archived.id, loose.id] });
+    assert.match(mixed.error.message, /同一个包/);
+    const select = () => tools.write_text_adapter.execute({ candidateIds: [archived.id] });
+    const saved = await select();
+    assert.match(saved.candidateId, /^candidate-/);
+    await pack(path.join(f.root, 'changed.zip'), 2);
+    await copyFile(path.join(f.root, 'changed.zip'), copy);
+    assert.notEqual(digest(await readFile(copy)), archived.carrierHash);
+    const validation = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
+    assert.equal(validation.error?.code, 'ARCHIVE_SOURCE_CHANGED');
+    assert.equal(validation.validationId, undefined);
+    assert.equal((await select()).error?.code, 'ARCHIVE_SOURCE_CHANGED');
+    assert.equal(digest(await readFile(original)), archived.carrierHash);
+  } finally { await session.close(); await session.flush(); }
 });
 
 test('overlapping ZIP discoveries share the same version and a cancelled reader leaves the other reader running', async t => {
@@ -268,7 +308,6 @@ test('unchecked dialogue members and empty game JSON keep ZIP inspection open wi
     await f.realWorker('native_repack', { inputDir: source, outputFile: packed, format: 'zip' });
     await writeFile(path.join(f.gameDir, name + '.zip'), await readFile(packed));
   }
-  const { scanCoverage } = await import('../technical/coverage.mjs');
   const coverage = await scanCoverage({ rootDir: f.gameDir, inventory: { unitCount: 1 },
     readZipJsonMembers: input => f.native.readZipJsonMembers({ ...input, workDir: f.workDir }) });
   assert.deepEqual(coverage.resources.map(row => [row.file, row.archiveInspectionTruncated]),

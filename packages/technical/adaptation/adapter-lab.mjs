@@ -24,6 +24,8 @@ import { launchManagedProcess, processEnvironment } from '../../core/managed-pro
 import { PYTHON_ADAPTER_DRIVER, PYTHON_ADAPTER_PROTOCOL } from './python-adapter-driver.mjs';
 
 const hash = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(value)).digest('hex');
+const candidateIdFor = ({ manifest, codeHash, expectedArchiveHash }) =>
+  `candidate-${hash({ manifest, codeHash, expectedArchiveHash }).slice(0, 40)}`;
 const timestamp = () => new Date().toISOString();
 const guestContracts = contracts => Object.fromEntries(Object.entries(contracts ?? {}).map(([id, contract]) => [id, { format: contract.format, target: contract.target, contractHash: contract.contractHash }]));
 const actions = ['detect', 'extract', 'validate', 'roundtrip', 'build', 'assemble'];
@@ -340,7 +342,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       candidate = await readJson(fileFor('recipe-candidates', candidateId, true));
     }
     candidate.manifest = manifestRecord(candidate.manifest);
-    if (hash(candidate.code) !== candidate.codeHash || `candidate-${hash({ manifest: candidate.manifest, codeHash: candidate.codeHash }).slice(0, 40)}` !== candidate.candidateId) throw new Error('适配候选校验失败');
+    if (hash(candidate.code) !== candidate.codeHash || candidateIdFor(candidate) !== candidate.candidateId) throw new Error('适配候选校验失败');
     return candidate;
   };
   const workspaceExecution = createWorkspaceExecution(execution);
@@ -352,10 +354,10 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     for await (const bytes of createReadStream(await checkedPath(gameDir, file),{signal})) digest.update(bytes);
     return digest.digest('hex');
   };
-  const sourceView = async (candidate, gameDir, signal) => {
+  const sourceView = async (candidate, gameDir, signal, files) => {
     if (!candidate.manifest.container) return { gameDir };
     if (!archiveResolver?.resolveArchive || !archiveResolver?.repackArchive) throw Object.assign(new Error('归档配方需要登记解封包与成员回读能力'), { code: 'CAPABILITY_MISSING' });
-    const artifact = await archiveResolver.resolveArchive({ gameDir, container: candidate.manifest.container, workDir: path.join(storageRoot(), 'archives', hash(path.resolve(gameDir)).slice(0, 24)), signal });
+    const artifact = await archiveResolver.resolveArchive({ gameDir, container: candidate.manifest.container, workDir: path.join(storageRoot(), 'archives', hash(path.resolve(gameDir)).slice(0, 24)), files, signal });
     return { gameDir: artifact.sourceDir, sourceView: { originalGameDir: path.resolve(gameDir), container: artifact.container, archiveHash: artifact.archiveHash, artifactId: artifact.artifactId } };
   };
   const run = async (candidate, action, { gameDir, outputDir, input, signal, auxiliarySourceDir = gameDir }) => {
@@ -772,6 +774,11 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     prepareDependencies(input) { return workspaceExecution.prepareDependencies(input); },
     settleWorkspaceRuns(input) { return workspaceExecution.settle(input); },
     closeExecution() { return workspaceExecution.close(); },
+    async resolveTextArchive({ gameDir, container, files, expectedHash, signal }) {
+      const view = await sourceView({ manifest: { container } }, gameDir, signal, files);
+      if (view.sourceView.archiveHash !== expectedHash) throw Object.assign(new Error('资源包与扫描时的内容不同，请重新检查覆盖范围。'), { code: 'ARCHIVE_SOURCE_CHANGED' });
+      return view.gameDir;
+    },
     async resolveNativeResult(input) {
       if (typeof nativeResultResolver !== 'function') throw new Error('主机尚未登记原生提取结果接入');
       input.signal?.throwIfAborted();
@@ -825,7 +832,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       if (excludePrivate && isPrivateGamePath(file)) throw new Error('存档与私人配置不属于游戏文字资源');
       return readSourceSlice(gameDir, file, { sourceRoots: readRoots, sourceIndex, offset, length, encoding });
     },
-    async writeAdapter({ manifest, code, workDir, producerHints = [] }) {
+    async writeAdapter({ manifest, code, workDir, producerHints = [], expectedArchiveHash }) {
       const normalized = manifestRecord(manifest);
       if (typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 512 * 1024) throw new Error('请提交适配代码正文');
       if (!normalized.execution) {
@@ -847,12 +854,12 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         }
       }
       const codeHash = hash(code);
-      const candidateId = `candidate-${hash({ manifest: normalized, codeHash }).slice(0, 40)}`;
+      const candidateId = candidateIdFor({ manifest: normalized, codeHash, expectedArchiveHash });
       if (!Array.isArray(producerHints) || producerHints.length>2000 || JSON.stringify(producerHints).length>256000) throw new Error('消费者导航侧车需要有限结构化列表');
       let previousHints=[];
       try {previousHints=(await readCandidate(candidateId)).producerHints??[];} catch(error){if(error.code!=='ENOENT')throw error;}
       const mergedHints=[...new Map([...previousHints,...producerHints].map(item=>[hash(item),item])).values()];
-      const record = { candidateId, codeHash, manifest: normalized, code, ...(mergedHints.length?{producerHints:mergedHints}:{}), createdAt: timestamp() };
+      const record = { candidateId, codeHash, manifest: normalized, code, expectedArchiveHash, ...(mergedHints.length?{producerHints:mergedHints}:{}), createdAt: timestamp() };
       await appendRecord(fileFor('candidates', candidateId), record);
       return { candidateId, codeHash, manifest: normalized };
     },
@@ -860,6 +867,9 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       const candidate = await readCandidate(candidateId);
       await authorizeCandidate(candidate);
       const prepared = await sourceView(candidate, gameDir, signal);
+      if (candidate.expectedArchiveHash && candidate.expectedArchiveHash !== prepared.sourceView?.archiveHash) {
+        throw Object.assign(new Error('资源包在选择对白后发生变化，请重新扫描并选择当前候选。'), { code: 'ARCHIVE_SOURCE_CHANGED' });
+      }
       gameDir = prepared.gameDir;
       const previous = await proofFor(candidate, gameDir, signal);
       if (previous) return { ...previous, reused: true };

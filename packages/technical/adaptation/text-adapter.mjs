@@ -116,19 +116,20 @@ function textAdapter(specifications, segmentText, utf16Files) {
 }
 
 /** Select exact host candidates; the ordinary lab still validates and promotes the result. */
-export async function createTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, id }) {
+export async function createTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, container, id }) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > 2000) throw new Error('请选择本任务的显示文字候选');
   const documents = new Map(), specifications = [], locations = new Set(), producerHints = [];
-  const owned = new Set(existingUnits.map(unit => locationKey(fileOf(unit), unit.locator ?? unit.context?.adaptationLocator ??
+  const sameCarrier = existingUnits.filter(unit => unit.context?.carrier === container?.file);
+  const owned = new Set(sameCarrier.map(unit => locationKey(fileOf(unit), unit.locator ?? unit.context?.adaptationLocator ??
     (Array.isArray(unit.context?.path) ? { pointer: pointerFor(unit.context.path) } : undefined))).filter(Boolean));
-  const ownedContainers = new Set(existingUnits.flatMap(unit => {
+  const ownedContainers = new Set(sameCarrier.flatMap(unit => {
     const locator = unit.locator ?? unit.context?.adaptationLocator;
     return typeof locator?.pointer === 'string' ? [JSON.stringify([fileOf(unit), locator.pointer])] : [];
   }));
   for (const candidate of candidates) {
     if (candidate.classification && candidate.classification !== 'display_unresolved') throw new Error('已分类为逻辑或调试输出的候选继续保留原值');
-    const file = relativeFile(fileOf(candidate));
-    if (assignment && !assignment.files.includes(file)) throw new Error('文字候选超出本次资源分工');
+    const file = relativeFile(container ? candidate.locator?.file : fileOf(candidate));
+    if (assignment && !assignment.files.includes(container?.file ?? file)) throw new Error('文字候选超出本次资源分工');
     let document = documents.get(file);
     if (!document) {
       const source = await checkedPath(gameDir, file);
@@ -169,7 +170,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     if (locations.has(identity)) throw new Error('显示候选包含重复定位');
     if (owned.has(identity)) throw new Error('该文字定位已经由现有提取器处理');
     if (locator.pointer && ownedContainers.has(JSON.stringify([file, locator.pointer]))) throw new Error('该 JSON 容器已有文字写入定位，请联合修正而非新增重叠片段');
-    const unitId=`text:${hash(locator)}`;
+    const unitId = `text:${hash(container ? [container.file, locator] : locator)}`;
     locations.add(identity); specifications.push({ ...specification, ...(candidate.reason ? { reason: candidate.reason } : {}), id: unitId });
     if (candidate.consumerHints) producerHints.push({unitId,selector:{file,...(pointer?{pointer}:{text:candidate.source})},hints:candidate.consumerHints});
   }
@@ -180,7 +181,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     return encoding && encoding !== 'utf-8' ? [[file, encoding]] : [];
   }));
   const recipeKey = Object.keys(utf16Files).length ? [specifications, utf16Files] : specifications;
-  return { manifest: { schemaVersion: 1, id: id ?? `text-${hash(recipeKey)}`, version: '1.0.0', engine: engine || 'unknown', scope: { files }, license: 'GPL-3.0-or-later', sources: [] },
+  return { manifest: { schemaVersion: 1, id: id ?? `text-${hash(recipeKey)}`, version: '1.0.0', engine: engine || 'unknown', scope: { files }, ...(container && { container }), license: 'GPL-3.0-or-later', sources: [] },
     code: `(${textAdapter.toString()})(${JSON.stringify(specifications)}, ${embeddedText.toString()}, ${JSON.stringify(utf16Files)})`, ...(producerHints.length?{producerHints}:{}) };
 }
 
