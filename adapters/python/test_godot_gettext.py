@@ -69,6 +69,56 @@ class RegisteredPoTests(unittest.TestCase):
                                ('godot_mo_unresolved', 'compiled.mo'),
                                ('godot_translation_registration_unresolved', 'project.godot')])
 
+    def test_only_direct_startup_calls_register_the_resource_once(self):
+        script = ('extends Node\nfunc _enter_tree() -> void:\n'
+                  '\t# TranslationServer.add_translation(load("res://comment.po"))\n'
+                  '\tTranslationServer.add_translation(ResourceLoader.load("res://main.po")) # used by the player\n'
+                  '\tvar example = \'TranslationServer.add_translation(load("res://description.po"))\'\n'
+                  'func _ready():\n'
+                  '\tif available:\n\t\tTranslationServer.add_translation(preload("res://conditional.po"))\n'
+                  '\tif paused: return\n\tTranslationServer.add_translation(load("res://after.po"))\n'
+                  'func show_preview():\n\tTranslationServer.add_translation(load("res://preview.po"))\n')
+        docs = {'boot.gd': script, 'other.gd': script.replace('main.po', 'unused.po')}
+        lexed = {file: godot_native.script_literals(text) for file, text in docs.items()}
+        issues = []
+        paths, withdrawn, locales = godot_gettext.script_registrations({'boot.gd'}, lexed, docs, issues)
+        self.assertEqual(paths, {'main.po'})
+        self.assertFalse(withdrawn)
+        self.assertFalse(locales)
+        self.assertEqual([(i['file'], i['line']) for i in issues], [('boot.gd', 8), ('boot.gd', 10), ('boot.gd', 12)])
+        self.catalog('main.po', 'fr', 'msgid "DOCK"\nmsgstr "Le quai"\n')
+        config = '[internationalization]\nlocale/translations=PackedStringArray("res://main.po")\n'
+        self.assertEqual(godot_gettext.collect(config, self.collector, worker, paths), {('DOCK', '')})
+        self.assertEqual([r['source'] for r in self.collector.rows], ['Le quai'])
+        self.assertEqual(self.collector.review, [])
+
+    def test_temporary_catalog_does_not_hide_the_fallback_shown_in_game(self):
+        script = ('extends Node\nfunc _ready():\n'
+                  '\tTranslationServer.add_translation(preload("res://signals.po"))\n'
+                  '\tTranslationServer.remove_translation(load("res://signals.po"))\n')
+        self.catalog('signals.po', 'en', 'msgid "SIGNAL_X"\nmsgstr "Blue lantern"\n')
+        registered, withdrawn, _ = godot_gettext.script_registrations(
+            {'boot.gd'}, {'boot.gd': godot_native.script_literals(script)}, {'boot.gd': script}, self.collector.review)
+        config = '[internationalization]\nlocale/translations=PackedStringArray("res://signals.po")\n'
+        self.assertEqual(godot_gettext.collect(config, self.collector, worker, registered, withdrawn), set())
+        self.assertEqual(self.collector.rows, [])
+        self.assertEqual(self.collector.review[0]['resource'], 'signals.po')
+        script += ('\tTranslationServer.add_translation(load("res://signals.po"))\n'
+                   'func close_preview():\n\tTranslationServer.remove_translation(load("res://signals.po"))\n')
+        active, withdrawn, _ = godot_gettext.script_registrations(
+            {'boot.gd'}, {'boot.gd': godot_native.script_literals(script)}, {'boot.gd': script}, [])
+        self.assertEqual((active, withdrawn), ({'signals.po'}, set()))
+
+    def test_locale_targets_follow_the_mounted_script_startup(self):
+        script = ('extends Node\nfunc _ready():\n\tTranslationServer.set_locale("fr_CA")\n'
+                  '\tif false:\n\t\tTranslationServer.set_locale("pt")\n'
+                  '\tTranslationServer.set_locale(read_preference())\n'
+                  'func unused():\n\tTranslationServer.set_locale("ja")\n')
+        docs = {'active.gd': script, 'draft.gd': script.replace('fr_CA', 'de')}
+        lexed = {file: godot_native.script_literals(text) for file, text in docs.items()}
+        self.assertEqual(godot_gettext.script_registrations({'active.gd'}, lexed, docs, []),
+                         (set(), set(), {'fr_CA'}))
+
     def test_compiled_and_text_catalogs_keep_fallback_and_edit_physical_resources(self):
         original = fixture('<', messages={b'': HEADER, b'gate\x04OPEN': b'Open %s',
                                          b'NOTE': b'', b'BELL\0BELLS': b'One bell\0',

@@ -20,6 +20,7 @@ from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
 import godot_gettext
+from godot_scene_bindings import startup_scripts
 import godot_source_trace
 from native_attempt import NativeAttempt
 
@@ -1003,7 +1004,8 @@ def extract(game, work, info, helpers, args):
     attempt = NativeAttempt(work, 'Godot', helpers, {'name': 'GDRETools', 'expectedVersion': '2.7.4'})
     try:
         result = _extract(game, work, info, helpers, args, attempt)
-        partial = any(row.get('kind') in ('godot_recovery_partial', 'godot_additional_packs')
+        partial = any(row.get('category') == 'extraction-failure'
+                      or row.get('kind') in ('godot_recovery_partial', 'godot_additional_packs')
                       for row in result['reviewItems'])
         return {**result, 'nativeAttempt': attempt.finish('partial' if partial else 'complete')}
     except Exception as error:
@@ -1081,9 +1083,21 @@ def _extract(game, work, info, helpers, args, attempt):
                 collector.review.append({'file': file, 'kind': 'godot_json_resource', 'message': str(error)[:300]})
         else:
             scene_entries(text, collector, file, index['version'][0])
-    native_messages = godot_gettext.collect(config_text, collector, helpers) if index['version'][0] == 4 else set()
+    native_messages, fallback_locales = set(), set()
+    if index['version'][0] == 4:
+        registered, withdrawn = set(), set()
+        if any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values()):
+            bindings = dict(provenance.documents)
+            for file in provenance.lexed:
+                uid_file = helpers.clean_path(source / (file + '.uid'))
+                if uid_file.is_file() and uid_file.stat().st_size <= 128:
+                    bindings[file + '.uid'] = uid_file.read_bytes().decode('ascii', errors='replace')
+            scripts = startup_scripts(config_text, bindings)
+            registered, withdrawn, fallback_locales = godot_gettext.script_registrations(
+                scripts, provenance.lexed, provenance.documents, collector.review)
+        native_messages = godot_gettext.collect(config_text, collector, helpers, registered, withdrawn)
     current = translation_tables(source, messages, collector, native_messages)
-    # A generated Translation would mask the PO's language, context and plural selectors.
+    # A generated Translation would mask the native resource's locale, context and plural selectors.
     messages = {k: locations for k, locations in messages.items() if k[:2] not in native_messages}
     message_catalog(source, collector, messages, current)
     recovery_summary = {name: int(match[1]) for name, pattern in (
@@ -1123,6 +1137,7 @@ def _extract(game, work, info, helpers, args, attempt):
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
                   'hasNativeMessages': bool(native_messages),
+                  'fallbackLocales': sorted(fallback_locales),
                   'recoverySummaryCounts': recovery_summary,
                   'recoveryWarnings': len(re.findall(r'Failed conversions:\s+[1-9]|Scripts not decompiled:\s+[1-9]', detail))}})
     rows = [{**row, 'legacyId': row['id'], 'file': manifest['units'][row['id']]['file']}
@@ -1184,9 +1199,62 @@ def config_setting(text, section, key, value, first=False):
     return text[:header.end()] + body + text[finish:]
 
 
-def runtime_script(major, catalog, font_name, keep_locale=False):
+def stage_fallback_messages(baseline, catalog):
+    original = {(r['source'], r['context'], r.get('pluralSource')): r for r in core.read(baseline)}
+    raw = catalog.read_bytes()
+    try:
+        prepared = json.loads(raw)  # The verified adapter overlay may also be UTF-16.
+    except UnicodeDecodeError:
+        prepared = json.loads(raw.decode('cp932'))
+    changed = []
+    for row in prepared:
+        key = row['source'], row['context'], row.get('pluralSource')
+        before = original.get(key, {'translation': row['source'], 'plural': row.get('pluralSource')})
+        fields = {field: row[field] for field in ('translation', 'plural')
+                  if field in row and before.get(field) != row[field]}
+        if fields:
+            changed.append({field: row[field] for field in ('source', 'context', 'pluralSource')
+                            if field in row} | fields)
+    if changed:
+        catalog.with_name('fallback-messages.json').write_text(json.dumps(changed, ensure_ascii=False), encoding='utf-8')
+    return bool(changed)
+
+
+def runtime_script(major, catalog, font_name, keep_locale=False, fallback_locales=()):
     script = ['extends Node', '', 'var chinese_font', '', 'func _enter_tree():']
-    if catalog:
+    if major == 4 and fallback_locales and catalog:
+        # Godot's base Translation drops context and plural forms. Empty virtual results
+        # let the engine keep looking in the game's own translation resources.
+        script[2:2] = [
+            'class FallbackMessages extends Translation:',
+            '\tvar singles: Dictionary', '\tvar plurals: Dictionary', '',
+            '\tfunc _get_message(src_message: StringName, context: StringName) -> StringName:',
+            '\t\tif locale != TranslationServer.get_locale():',
+            '\t\t\treturn &""',
+            '\t\treturn singles.get([String(src_message), String(context)], &"")', '',
+            '\tfunc _get_plural_message(src_message: StringName, src_plural_message: StringName, n: int, context: StringName) -> StringName:',
+            '\t\tif locale != TranslationServer.get_locale():',
+            '\t\t\treturn &""',
+            '\t\tvar row: Dictionary = plurals.get([String(src_message), String(src_plural_message), String(context)], {})',
+            '\t\treturn row.get("translation" if n == 1 else "plural", &"")', '',
+            'var fallback_resources: Array[Translation] = []', '',
+            'func _exit_tree():', '\tfor resource in fallback_resources:',
+            '\t\tTranslationServer.remove_translation(resource)', '']
+        script.extend([
+            '\tvar rows = JSON.parse_string(FileAccess.get_file_as_string("res://.pinhao/fallback-messages.json"))',
+            '\tvar singles := {}', '\tvar plurals := {}',
+            '\tfor row in rows:',
+            '\t\tif row.has("pluralSource"):',
+            '\t\t\tplurals[[row.source, row.pluralSource, row.context]] = row',
+            '\t\telse:',
+            '\t\t\tsingles[[row.source, row.context]] = row.translation',
+            '\tfor language in ' + json.dumps(sorted({'zh_CN', *fallback_locales})) + ':',
+            '\t\tvar translated := FallbackMessages.new()',
+            '\t\ttranslated.locale = language',
+            '\t\ttranslated.singles = singles', '\t\ttranslated.plurals = plurals',
+            '\t\tfallback_resources.append(translated)',
+            '\t\tTranslationServer.add_translation(translated)'])
+    elif catalog:
         if major >= 4:
             script.extend(['\tvar rows = JSON.parse_string(FileAccess.get_file_as_string("res://.pinhao/messages.json"))'])
         elif major == 3:
@@ -1368,6 +1436,10 @@ def assemble(args, helpers):
         chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
                                            main_index, metadata, manifest, helpers)
         catalog = godot['messageCatalog']
+        fallback_locales = godot.get('fallbackLocales', ())
+        if godot['version'][0] == 4 and fallback_locales and catalog:
+            if not stage_fallback_messages(destination(work / 'baseline', catalog), destination(stage, catalog)):
+                catalog = None
         needs_runtime = bool(catalog or font)
         configuration_file = (stage / config.name if config.name in adapted
                               else built / config.name if (built / config.name).is_file() else config)
@@ -1386,7 +1458,8 @@ def assemble(args, helpers):
                 inventory['font'] = {'family': helpers.font_family(font), 'file': '.pinhao/' + font_name,
                                      'sha256': helpers.digest_file(font)}
             (support / 'startup.gd').write_text(runtime_script(godot['version'][0], catalog, font_name,
-                                                               godot.get('hasNativeMessages', False)), encoding='utf-8')
+                                                               godot.get('hasNativeMessages', False),
+                                                               fallback_locales), encoding='utf-8')
             configuration = config_setting(configuration, 'autoload', 'PinHaoLocalization', '"*res://.pinhao/startup.gd"', first=True)
             inventory['runtime'] = '.pinhao/startup.gd'
         overlays = asset_overlay.entries(args, helpers)

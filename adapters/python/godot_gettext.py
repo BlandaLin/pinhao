@@ -8,6 +8,74 @@ import text_formats as formats
 import godot_mo
 
 
+SERVER = r'(?<![\w.])TranslationServer\s*\.\s*'
+TRANSLATION_CALL = re.compile(SERVER + r'(?:(?:add|remove)_translation|set_locale)\s*\(')
+LITERAL_CALL = re.compile(SERVER + r'(?P<action>add|remove)_translation\s*\(\s*'
+                          r'(?:preload|load|ResourceLoader\s*\.\s*load)\s*\(\s*(?P<url>\x00)\s*\)\s*\)')
+SET_LOCALE = re.compile(SERVER + r'set_locale\s*\(\s*(?P<locale>\x00)\s*\)')
+STARTUP_CALLBACK = re.compile(r'func\s+(?:_init|_enter_tree|_ready)\s*\(\s*\)\s*(?:->\s*void\s*)?:')
+
+
+def script_registrations(script_names, lexed, documents, review):
+    callbacks = collections.defaultdict(dict)
+    locales = set()
+    for script in sorted(script_names & lexed.keys()):
+        literals, masked = lexed[script]
+        if not TRANSLATION_CALL.search(masked):
+            continue
+        at = {start: value for start, _, value in literals}
+        # String and comment contents are masked, but line boundaries and source positions are needed.
+        code = ''.join(char if char in '\r\n' else mask for char, mask in zip(documents[script], masked))
+        shadows = re.search(r'\b(?:var|const|class|func)\s+(?:TranslationServer|ResourceLoader|load)\b', code)
+        callback, body_indent = False, None
+        for number, line in enumerate(re.finditer(r'[^\n]*\n|[^\n]+$', code), 1):
+            statement = line[0].strip()
+            if not statement:
+                continue
+            indent = len(line[0]) - len(line[0].lstrip(' \t'))
+            if indent == 0:
+                callback = number if STARTUP_CALLBACK.fullmatch(statement) else None
+                body_indent = None
+            elif callback and body_indent is None:
+                body_indent = indent
+            if callback and indent and re.search(r'\b(?:return|await)\b', statement):
+                callback = False
+            if not TRANSLATION_CALL.search(statement):
+                continue
+            if callback and indent == body_indent and not shadows:
+                start = line.start() + indent
+                locale_call = SET_LOCALE.fullmatch(statement)
+                if locale_call:
+                    locale = at.get(start + locale_call.start('locale'), '')
+                    if re.fullmatch(r'[a-zA-Z]{2,3}(?:[_-][a-zA-Z0-9]{2,8}){0,3}', locale):
+                        locales.add(locale)
+                    continue
+                match = LITERAL_CALL.fullmatch(statement)
+                if match:
+                    url = at.get(start + match.start('url'), '')
+                    if url.startswith('res://') and url.lower().endswith(('.mo', '.po')):
+                        callbacks[script, callback][url[6:]] = match['action'], number
+                        continue
+            if re.search(SERVER + r'set_locale\s*\(', statement):
+                # A user preference or an optional branch does not prove the startup locale.
+                continue
+            review.append({'file': script, 'line': number, 'kind': 'godot_script_translation_unresolved',
+                           'category': 'extraction-failure',
+                           'message': 'Verify which translation resource this call loads or removes during play.'})
+    paths, withdrawn = set(), set()
+    for (script, _), resources in callbacks.items():
+        for path, (action, number) in resources.items():
+            if action == 'add':
+                paths.add(path)
+            else:
+                # Independent callbacks can run in a different order across scene instances.
+                withdrawn.add(path)
+                review.append({'file': script, 'line': number, 'resource': path,
+                               'kind': 'godot_translation_lifetime_unresolved', 'category': 'extraction-failure',
+                               'message': 'The startup script removes this translation resource. Check which scenes still use it.'})
+    return paths, withdrawn, locales
+
+
 def translations_setting(config):
     section = re.search(r'^\[internationalization\][ \t]*\r?$(.*?)(?=^\[|\Z)', config, re.M | re.S)
     if not section:
@@ -87,22 +155,22 @@ def catalog_entries(text):
     return locale, entries
 
 
-def collect(config, collector, helpers):
+def collect(config, collector, helpers, script_paths=(), withdrawn=()):
     by_locale = collections.defaultdict(list)
     try:
         paths = translations_setting(config)
     except ValueError:
         collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                  'category': 'extraction-failure'})
-        return set()
-    for rel in paths:
+        paths = []
+    for rel in dict.fromkeys([*paths, *sorted(script_paths)]):
         try:
             rel = helpers.safe_member(rel)
         except ValueError:
             collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                      'category': 'extraction-failure'})
             continue
-        if helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
+        if rel in withdrawn or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
             continue
         binary = rel.lower().endswith('.mo')
         try:
