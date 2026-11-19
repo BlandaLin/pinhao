@@ -21,6 +21,9 @@ EXTRA = {
     'ks': KS_TAG,
     'twine': r'<<script\b[\s\S]*?<</script>>|<script\b[\s\S]*?</script\s*>|<style\b[\s\S]*?</style\s*>|<<(?:(?!>>)[^"\x27]|"(?:\\.|[^"\\])*"|\x27(?:\\.|[^\x27\\])*\x27)*>>|\[\[[\s\S]*?\]\]|\([^\r\n]*?:[^\r\n]*?\)|<[^>\r\n]*>|\$[A-Za-z_]\w*(?:\.\w+)*|\b_[A-Za-z]\w*',
     'formatted': FORMATTED,
+    # Built-in Godot buttons and labels display square brackets literally.
+    # Keep String.format fields and escaped braces intact when editing captions.
+    'godot_plain': r'\{\{|\}\}|\{[^{}\r\n]*\}|[{}]',
     'unity_display': UNITY_DISPLAY,
     'unity_smart': UNITY_DISPLAY + r'|[{}|\\]',
     'wolf': r'\\font\[3\][\s\S]*?\\font\[0\]|@\d+',

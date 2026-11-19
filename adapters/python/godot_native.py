@@ -29,11 +29,15 @@ READY = 'native_godot_pack_roundtrip'
 ROOT = Path(__file__).resolve().parents[2]
 MAGIC = b'GDPC'
 DISPLAY = r'text|title|placeholder_text|tooltip_text|hint_tooltip|dialog_text|item_\d+/text|tab_\d+/title'
+PLAIN_TEXT_NODES = {'Label', 'Button', 'CheckBox', 'CheckButton', 'MenuButton',
+                    'OptionButton', 'ColorPickerButton', 'ToolButton', 'LinkButton'}
 # These property names are display bindings on specific engine controls.
 SCENE_CONTROL_TEXT = {
     3: {'bbcode_text': {'RichTextLabel'}},
     4: {'ok_button_text': {'AcceptDialog', 'ConfirmationDialog'},
-        'cancel_button_text': {'ConfirmationDialog'}},
+        'cancel_button_text': {'ConfirmationDialog'},
+        ('popup/item', 'text'): {'OptionButton', 'MenuButton'},
+        ('tab', 'tooltip'): {'TabBar'}},
 }
 DISPLAY_FIELDS = {'text', 'title', 'body', 'description', 'desc', 'caption', 'label',
                   'tooltip', 'hint', 'dialogue', 'dialog', 'message', 'prompt',
@@ -372,9 +376,58 @@ def value_at(text, start):
     return None
 
 
+GODOT3_ITEM_FIELDS = {
+    'OptionButton': ('caption', 'icon', 'bool', 'int', 'metadata'),
+    'ItemList': ('caption', 'icon', 'bool'),
+    'PopupMenu': ('caption', 'icon', 'checkable', 'bool', 'bool', 'int', 'int', 'metadata', 'submenu', 'bool'),
+}
+GODOT3_ITEM_FIELDS['MenuButton'] = GODOT3_ITEM_FIELDS['PopupMenu']
+GODOT3_ITEM_SCALARS = {
+    'icon': r'null|(?:Ext|Sub)Resource\(\s*\d+\s*\)',
+    'int': r'-?\d+',
+    'checkable': r'true|false|[012]',
+    'bool': r'true|false',
+}
+
+
+def menu_captions(text, arguments, node_type, number):
+    """Godot 3 serializes these controls as a flat array of fixed-width records."""
+    fields = GODOT3_ITEM_FIELDS[node_type]
+    if len(arguments) == 1 and not text[arguments[0][0]:arguments[0][1]].strip():
+        return []
+    if len(arguments) % len(fields):
+        return None
+    rows, previous = [], arguments[0][0]
+    for index, (left, right) in enumerate(arguments):
+        field = fields[index % len(fields)]
+        if field == 'metadata':
+            # An arbitrary Godot Variant, including nested arrays or dictionaries.
+            continue
+        slot = text[left:right]
+        literal = slot.strip()
+        if field in ('caption', 'submenu'):
+            start = left + len(slot) - len(slot.lstrip())
+            value = value_at(text, start)
+            if value is None or value[1] != start + len(literal):
+                return None
+            if field == 'caption':
+                number += text.count('\n', previous, start)
+                previous = start
+                rows.append((f'items/{index // len(fields)}/text', value[0], start, value[1], number))
+        elif not re.fullmatch(GODOT3_ITEM_SCALARS[field], literal):
+            return None
+    return rows
+
+
+def scene_field_key(field):
+    indexed = re.fullmatch(r'(popup/item|tab)_[0-9]+/(text|tooltip)', field)
+    return indexed.groups() if indexed else field
+
+
 def scene_entries(text, collector, file, major=None):
     control_fields = SCENE_CONTROL_TEXT.get(major, {})
     node, node_type = '', None
+    option_count, option_selected, caption_reset = 0, -1, -1
     fields = []
 
     def collect_node():
@@ -386,9 +439,14 @@ def scene_entries(text, collector, file, major=None):
         for field, source, start, end, number in fields:
             if field == 'text' and bbcode and (bbcode[1] or start < bbcode[2]):
                 continue
+            if field == 'text' and start < caption_reset:
+                continue
             context = {'node': node, 'property': field, 'line': number}
-            if field not in control_fields or node_type in control_fields[field]:
-                collector.add(file, formats.span(start, end, 'quoted'), source, 'ui_text', context, 'renpy')
+            field_key = scene_field_key(field)
+            if field_key not in control_fields or node_type in control_fields[field_key]:
+                plain_caption = isinstance(field_key, tuple) or field == 'text' and node_type in PLAIN_TEXT_NODES
+                markup = 'godot_plain' if plain_caption or field.startswith('items/') else 'renpy'
+                collector.add(file, formats.span(start, end, 'quoted'), source, 'ui_text', context, markup)
             elif node and node_type is None and source.strip():
                 collector.review.append({'file': file, 'kind': 'godot_control_type_required', **context})
         fields.clear()
@@ -399,19 +457,59 @@ def scene_entries(text, collector, file, major=None):
             continue
         if line[0].startswith('['):
             collect_node()
+            option_count, option_selected, caption_reset = 0, -1, -1
             node = line[0].strip() if line[0].startswith('[node ') else ''
             type_match = re.search(r'\stype="(\w+)"', node)
             node_type = type_match[1] if type_match else None
             continue
-        assignment = re.match(r'''\s*([^\s=]+)\s*=\s*(?=["'])''', line[0])
+        assignment = re.match(r'''\s*([^\s=]+)\s*=\s*''', line[0])
         if not assignment:
             continue
         offset = line.start() + assignment.end()
+        field = assignment[1]
+        if major == 3 and node_type == 'OptionButton' and field == 'selected':
+            value = line[0][assignment.end():].partition(';')[0].strip()
+            if re.fullmatch(r'-?[0-9]{1,19}', value) and option_count is not None:
+                index = int(value)
+                if -1 <= index < option_count:
+                    # Setting the current index again keeps a custom button caption.
+                    if option_selected is not None and index != option_selected:
+                        caption_reset = offset
+                    option_selected = index
+            else:
+                option_selected = None
+        if major == 3 and field == 'items':
+            arguments = call_arguments(text, offset + 1, ']') if text.startswith('[', offset) else None
+            if arguments is not None:
+                string_end = arguments[-1][1] + 1
+            else:
+                string_value = value_at(text, offset)
+                if string_value:
+                    string_end = string_value[1]
+            if node_type in GODOT3_ITEM_FIELDS:
+                rows = menu_captions(text, arguments, node_type, number) if arguments is not None else None
+                if rows is not None:
+                    fields.extend(rows)
+                    if node_type == 'OptionButton':
+                        # The engine clears the button even when the new item array is empty.
+                        option_count = len(rows)
+                        option_selected = 0 if rows else -1
+                        caption_reset = offset
+                else:
+                    if node_type == 'OptionButton':
+                        option_count, option_selected = None, None
+                    collector.review.append({'file': file, 'kind': 'godot_menu_items_layout',
+                                             'category': 'extraction-failure', 'node': node, 'property': field,
+                                             'line': number, 'message': '菜单项目的存储格式待核对，已保留原数据。'})
+            elif node and node_type is None:
+                collector.review.append({'file': file, 'kind': 'godot_control_type_required',
+                                         'category': 'extraction-failure', 'node': node, 'property': field,
+                                         'line': number, 'message': '该实例的控件类型待确认，选项文字的位置需要核对。'})
+            continue
         value = value_at(text, offset)
         if value:
             source, string_end = value
-            field = assignment[1]
-            if field in control_fields or re.fullmatch(DISPLAY, field):
+            if scene_field_key(field) in control_fields or re.fullmatch(DISPLAY, field):
                 fields.append((field, source, offset, string_end, number))
     collect_node()
 
@@ -431,7 +529,7 @@ def configuration_entries(text, collector, file):
                               {'section': section, 'property': 'name', 'line': text.count('\n', 0, start) + 1})
 
 
-def call_arguments(text, start):
+def call_arguments(text, start, closing=')'):
     result, cursor, beginning, nesting = [], start, start, []
     while cursor < len(text):
         if text[cursor] in ('"', "'"):
@@ -441,7 +539,7 @@ def call_arguments(text, start):
             cursor = value[1]
             continue
         char = text[cursor]
-        if char == ')' and not nesting:
+        if char == closing and not nesting:
             result.append((beginning, cursor))
             return result
         if char == ',' and not nesting:

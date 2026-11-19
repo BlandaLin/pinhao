@@ -343,6 +343,55 @@ ProjectSettings.load_resource_pack("other/episode.pck")
                     unit = collector.units[collector.rows[0]['id']]
                     self.assertEqual(list(unit['controls'].values()), ['[b]', '[/b]'])
 
+    def test_godot3_option_button_keeps_only_captions_that_survive_loading(self):
+        items = 'items = [ "First", null, false, 10, null, "Second", null, true, 12, null ]\n'
+        title = 'text = "Choose a route"\n'
+        cases = [
+            (title, ['Choose a route']),
+            (title + 'items = []\n', []),
+            ('items = []\n' + title + 'selected = -1\n', ['Choose a route']),
+            (title + items, ['First', 'Second']),
+            (items + title, ['First', 'Second', 'Choose a route']),
+            (items + title + 'selected = 1\n', ['First', 'Second']),
+            (items + title + 'selected = -1\n', ['First', 'Second']),
+            (items + title + 'selected = 0\n', ['First', 'Second', 'Choose a route']),
+            (items + title + 'selected = 3\n', ['First', 'Second', 'Choose a route']),
+            (items + title + 'selected = -2\n', ['First', 'Second', 'Choose a route']),
+            (items + 'selected = 1\n' + title, ['First', 'Second', 'Choose a route']),
+        ]
+        path = self.root / 'choices.tscn'
+        for properties, expected in cases:
+            with self.subTest(properties=properties):
+                path.write_text('[node name="Routes" type="OptionButton"]\n' + properties, encoding='utf-8')
+                collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+                file, document = collector.document(path)
+                godot.scene_entries(document, collector, file, 3)
+                self.assertEqual([row['source_preview'] for row in collector.rows], expected)
+
+    def test_godot4_popup_and_tab_strings_require_their_own_controls(self):
+        scene = ('[node name="Routes" type="OptionButton"]\npopup/item_11/text = "[Secret] Ferry"\n'
+                 'popup/item_11/id = 91\n'
+                 '[node name="Orders" type="MenuButton"]\npopup/item_0/text = "Signal the keeper"\n'
+                 '[node name="Log" type="TabBar"]\ntab_0/tooltip = "Read the entries"\n'
+                 '[node name="WrongType" type="Label"]\npopup/item_2/text = "reserved"\n'
+                 'tab_1/tooltip = "custom"\n'
+                 '[node name="Instance" parent="." instance=ExtResource("1")]\n'
+                 'popup/item_2/text = "Unknown owner"\n'
+                 '[sub_resource type="Resource" id="spec"]\npopup/item_0/text = "resource key"\n')
+        path = self.root / 'route.tscn'
+        path.write_text(scene, encoding='utf-8')
+        for major in (3, 4):
+            with self.subTest(major=major):
+                collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+                file, document = collector.document(path)
+                godot.scene_entries(document, collector, file, major)
+                expected = ['[Secret] Ferry', 'Signal the keeper', 'Read the entries'] if major == 4 else []
+                self.assertEqual([row['source_preview'] for row in collector.rows], expected)
+                self.assertEqual([row['property'] for row in collector.review],
+                                 ['popup/item_2/text'] if major == 4 else [])
+                if major == 4:
+                    self.assertFalse(collector.rows[0]['tokens'])
+
     def test_rich_text_empty_override_and_untyped_instance(self):
         path = self.root / 'inherited.tscn'
         path.write_text('[node name="Cleared" type="RichTextLabel"]\ntext = "Hidden"\nbbcode_text = ""\n'
@@ -355,6 +404,84 @@ ProjectSettings.load_resource_pack("other/episode.pck")
         self.assertEqual([row['source_preview'] for row in collector.rows], ['Visible'])
         self.assertEqual([(row['file'], row['line'], row['property'], row['kind']) for row in collector.review],
                          [(file, 8, 'bbcode_text', 'godot_control_type_required')])
+
+    def test_literal_brackets_in_buttons_and_labels_remain_editable(self):
+        scene = ('[node name="Board" type="Button"]\ntext = "[Board the ferry]"\n'
+                 '[node name="Caption" type="Label"]\ntext = "[Fare: {amount}] %s"\n'
+                 '[node name="Notice" type="RichTextLabel"]\nbbcode_enabled = true\n'
+                 'text = "[b]Boarding[/b]"\n')
+        for major in (3, 4):
+            with self.subTest(major=major):
+                collector = godot.formats.Collector(self.root, 'Godot', 'spans', 120)
+                godot.scene_entries(scene, collector, 'quay.tscn', major)
+                self.assertEqual([row['source'] for row in collector.rows],
+                                 ['[Board the ferry]', '[Fare: {{CTRL0001}}] {{CTRL0002}}',
+                                  '{{CTRL0001}}Boarding{{CTRL0002}}'])
+                fare = collector.units[collector.rows[1]['id']]
+                self.assertEqual(godot.core.restore('[票价：{{CTRL0001}}] {{CTRL0002}}', fare),
+                                 ['[票价：{amount}] %s'])
+                with self.assertRaises(ValueError):
+                    godot.core.restore('[票价：{wrong}] {{CTRL0001}} {{CTRL0002}}', fare)
+
+    def test_godot3_menu_captions_write_back_to_their_own_slots(self):
+        source = self.root / 'source'
+        source.mkdir()
+        path = source / 'orchard.tscn'
+        scene = ('[gd_scene format=2]\n[node name="Paths" type="OptionButton"]\n'
+                 'text = "Follow the creek"\n'
+                 'items = [ "[Climb the ridge]", null, false, 15, {\n'
+                 '"extra": [1, "Follow the creek"], "route": "ridge"\n'
+                 '}, "Follow the creek", SubResource( 1 ), false, 96, null ]\nselected = 1\n'
+                 '[node name="Gifts" type="ItemList" parent="."]\n'
+                 'items = [ "Lantern seeds", null, false, "A brass key", null, true ]\n'
+                 '[node name="Map" type="MenuButton" parent="."]\n'
+                 'text = "Map"\nitems = [ "Garden gate", null, 0, false, false, 19, 0, "door-id", "", false, '
+                 '"Valley", null, 0, false, false, 12, 0, null, "ValleyPopup", false ]\n'
+                 '[node name="Signs" type="PopupMenu" parent="."]\n'
+                 'items = [ "Light the lamps", ExtResource( 2 ), true, false, false, 52, 76, '
+                 '[ "Internal", 134 ], "", false, "Late harvest", null, false, false, false, -1, 0, null, "", true ]\n')
+        path.write_text(scene, encoding='utf-8', newline='')
+        collector = worker.source_native.formats.Collector(source, 'Godot', 'spans', 120)
+        file, document = collector.document(path)
+        godot.scene_entries(document, collector, file, 3)
+        expected = ['[Climb the ridge]', 'Follow the creek', 'Lantern seeds', 'A brass key', 'Map',
+                    'Garden gate', 'Valley', 'Light the lamps', 'Late harvest']
+        self.assertEqual([row['source'] for row in collector.rows], expected)
+        self.assertEqual([row['context']['line'] for row in collector.rows[:2]], [4, 6])
+        work = self.root / 'work'
+        collector.finish(work)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        output = self.root / 'built'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                      'translations': [{'id': collector.rows[0]['id'], 'translation': '[登上山脊]'},
+                                       {'id': collector.rows[1]['id'], 'translation': '沿溪前行'}]})
+        self.assertEqual((output / path.name).read_text(encoding='utf-8'),
+                         scene.replace('[Climb the ridge]', '[登上山脊]')
+                         .replace('}, "Follow the creek"', '}, "沿溪前行"'))
+
+    def test_uncertain_godot3_item_layouts_do_not_expose_metadata_as_captions(self):
+        path = self.root / 'items.tscn'
+        scene = ('[node name="Odd" type="OptionButton"]\ntext = "Visible caption"\n'
+                 'items = [ "Looks valid", null, false, 2, "metadata", "wrong", null, "bad flag", 3, null ]\n'
+                 '[node name="Short" type="ItemList"]\nitems = [ "Partial", null ]\n'
+                 '[node name="Instance" instance=ExtResource( 1 )]\nitems = [ "Unknown type", null, false ]\n'
+                 '[node name="InventoryData" type="Node"]\nitems = [ "Internal code", null, false ]\n'
+                 '[node name="Plain" type="OptionButton"]\nitems = [ ]\ntext = "Keep me"\n'
+                 '[node name="Custom" type="OptionButton"]\nitems = [ "A route", null, false, 10, null ]\n'
+                 'text = "Choose a route"\n')
+        path.write_text(scene, encoding='utf-8')
+        for major in (3, 4):
+            with self.subTest(major=major):
+                collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+                file, document = collector.document(path)
+                godot.scene_entries(document, collector, file, major)
+                expected = ['Visible caption', 'Keep me']
+                if major == 3:
+                    expected.append('A route')
+                self.assertEqual([row['source'] for row in collector.rows], [*expected, 'Choose a route'])
+                self.assertEqual([row['kind'] for row in collector.review],
+                                 ['godot_menu_items_layout', 'godot_menu_items_layout',
+                                  'godot_control_type_required'] if major == 3 else [])
 
     def test_script_display_data_helpers_and_unresolved_coverage(self):
         source = self.root / 'source'
