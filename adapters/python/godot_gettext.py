@@ -6,6 +6,7 @@ import re
 from rgss_archive import destination
 import text_formats as formats
 import godot_mo
+import godot_spreadsheet
 
 
 SERVER = r'(?<![\w.])TranslationServer\s*\.\s*'
@@ -59,7 +60,7 @@ def _script_effects(script_names, lexed, documents, review, include_exit):
             if callback and not shadows and (direct or include_exit):
                 for match in LITERAL_CALL.finditer(statement):
                     url = at.get(start + match.start('url'), '')
-                    if url.startswith('res://') and url.lower().endswith(('.mo', '.po')):
+                    if url.startswith('res://') and url.lower().endswith(('.mo', '.po', '.translation')):
                         path, action = url[6:], match['action']
                         if direct and match.span() == (0, len(statement)):
                             callbacks[callback][path] = {action}, number
@@ -110,7 +111,7 @@ def translations_setting(config):
         raise ValueError('Unsupported translation registration')
     paths = json.loads('[' + setting[1] + ']')
     return list(dict.fromkeys(p[6:] for p in paths if isinstance(p, str) and p.startswith('res://')
-                              and p.lower().endswith(('.po', '.mo'))))
+                              and p.lower().endswith(('.po', '.mo', '.translation'))))
 
 
 def records(text):
@@ -184,8 +185,8 @@ def _configured(config, collector):
         return []
 
 
-def _read_catalogs(paths, collector, helpers, prepare_catalog=None):
-    catalogs = {}
+def _read_catalogs(paths, collector, helpers, prepare_catalog=None, identities=()):
+    catalogs, optimized = {}, {}
     for rel in paths:
         try:
             rel = helpers.safe_member(rel)
@@ -193,14 +194,23 @@ def _read_catalogs(paths, collector, helpers, prepare_catalog=None):
             collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                      'category': 'extraction-failure'})
             continue
-        if rel in catalogs or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
+        if rel in catalogs or rel in optimized or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
             continue
         binary = rel.lower().endswith('.mo')
         try:
             if prepare_catalog:
                 prepare_catalog(rel)
             path = destination(collector.root, rel)
-            if binary:
+            if rel.lower().endswith('.translation'):
+                raw = path.read_bytes()
+                if b'OptimizedTranslation\0' in raw[:96]:
+                    optimized[rel] = godot_spreadsheet.Catalog(raw)
+                else:
+                    # Uncompressed CSV imports retain the existing keyed spreadsheet route.
+                    if b'Translation\0' not in raw[:96]:
+                        raise ValueError('Unsupported compiled Godot translation resource')
+                continue
+            elif binary:
                 raw = path.read_bytes()
                 if raw.startswith(godot_mo.BIG_ENDIAN_MAGIC):
                     raise ValueError('Godot 4 gettext loader requires a little-endian MO')
@@ -215,26 +225,39 @@ def _read_catalogs(paths, collector, helpers, prepare_catalog=None):
         except (ValueError, KeyError, OSError) as error:
             collector.files.pop(rel, None)
             collector.meta.pop(rel, None)
-            collector.review.append({'file': rel, 'kind': 'godot_mo_unresolved' if binary else 'godot_po_unresolved',
+            kind = ('godot_optimized_unresolved' if rel.lower().endswith('.translation') else
+                    'godot_mo_unresolved' if binary else 'godot_po_unresolved')
+            collector.review.append({'file': rel, 'kind': kind,
                                      'category': 'extraction-failure',
                                      'detail': error.strerror if isinstance(error, OSError) else str(error)[:240]})
             continue
         catalogs[rel] = locale.replace('-', '_'), entries
+    godot_spreadsheet.add_catalogs(optimized, catalogs, collector, identities)
     return catalogs
 
 
 def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
     by_locale = collections.defaultdict(list)
+    optimized_by_locale = collections.defaultdict(set)
     for rel, (locale, entries) in catalogs.items():
         if rel in active:
+            if collector.meta[rel].get('format') == 'godot_optimized':
+                optimized_by_locale[locale].add(rel)
             for (key, context), slots in entries.items():
+                if slots[0][0] in ('msgstr', 'cell') and not slots[0][1]:
+                    continue  # A blank singular lookup falls through to the next resource.
                 by_locale[locale, key, context].append((rel, slots))
+    # Godot's optimized resource ignores context. An uncontested alias must not unlock a
+    # physical cell whose other alias collides with another active catalog.
+    contested_cells = {(file, slots[0][2]) for bindings in by_locale.values() if len(bindings) > 1
+                       for file, slots in bindings if slots[0][0] == 'cell'}
     location = {'scene': scene} if scene else {}
     bound, certain_keys = set(), set()
     for (locale, key, context), bindings in by_locale.items():
-        # A blank singular translation falls through to the next registered resource.
-        if all(slots[0][0] == 'msgstr' for _, slots in bindings):
-            bindings = [(file, slots) for file, slots in bindings if slots[0][1] != '']
+        if isinstance(key, tuple) and len(optimized_by_locale[locale]) > 1:
+            collector.review.append({'kind': 'godot_optimized_key_unresolved', 'file': key[0], 'slot': key[1],
+                                     'category': 'extraction-failure', 'locale': locale, **location})
+            continue
         if not any(value.strip() for _, slots in bindings for _, value, _, _ in slots):
             continue
         bound.add((key, context))
@@ -246,9 +269,11 @@ def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
                                          'locale': locale, 'key': key, 'context': context, **location})
             continue
         file, slots = bindings[0]
-        if file not in certain or (file, key, context) in emitted:
+        optimized = collector.meta[file].get('format') == 'godot_optimized'
+        identity = (file, slots[0][2]) if optimized else (file, key, context)
+        if file not in certain or identity in emitted or identity in contested_cells:
             continue
-        emitted.add((file, key, context))
+        emitted.add(identity)
         for field, value, first, second in slots:
             if not value and field != 'msgstr':
                 collector.review.append({'file': file, 'kind': 'godot_plural_fallback_unresolved',
@@ -256,16 +281,18 @@ def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
                                          'key': key, 'context': context, 'field': field, **location})
                 continue
             # Compiled catalogs bind the original message row and plural form. PO binds a quoted text span.
-            target = [first, second] if collector.meta[file].get('format') == 'gettext_mo' else formats.span(first, second, 'quoted')
+            target = ([first] if optimized else [first, second] if collector.meta[file].get('format') == 'gettext_mo'
+                      else formats.span(first, second, 'quoted'))
             collector.add(file, target, value, 'translation_message',
-                          {'locale': locale, 'field': field, 'key': key, 'message_context': context,
+                          {'locale': locale, 'field': field, **({'key': key} if isinstance(key, str) else {}),
+                           'message_context': context,
                            'label': ' · '.join(filter(None, (locale, context, field))), **location}, 'formatted')
     return bound, certain_keys
 
 
-def collect(config, collector, helpers, script_paths=(), withdrawn=(), *, prepare_catalog=None):
+def collect(config, collector, helpers, script_paths=(), withdrawn=(), *, prepare_catalog=None, identities=()):
     paths = [path for path in dict.fromkeys([*_configured(config, collector), *sorted(script_paths)]) if path not in withdrawn]
-    catalogs = _read_catalogs(paths, collector, helpers, prepare_catalog)
+    catalogs = _read_catalogs(paths, collector, helpers, prepare_catalog, identities)
     return _collect_scope(catalogs, catalogs, catalogs, collector, set())[0]
 
 
@@ -294,10 +321,11 @@ def _apply(state, changes):
 
 
 def collect_scenes(config, collector, helpers, lexed, documents, startup, main, scenes, edges, messages=None,
-                   *, prepare_catalog=None):
+                   *, prepare_catalog=None, identities=()):
     if not main or not edges.get(main):
         added, removed, locales = script_registrations(startup, lexed, documents, collector.review)
-        return collect(config, collector, helpers, added, removed, prepare_catalog=prepare_catalog), locales
+        return collect(config, collector, helpers, added, removed,
+                       prepare_catalog=prepare_catalog, identities=identities), locales
 
     reachable, pending = {main}, [main]
     while pending:
@@ -332,7 +360,7 @@ def collect_scenes(config, collector, helpers, lexed, documents, startup, main, 
                                   if scene != main or state != initial)]
     active = set().union(*(state[0] for _, state in visits))
     catalogs = _read_catalogs([p for p in configured if p in active] + sorted(active - set(configured)),
-                              collector, helpers, prepare_catalog)
+                              collector, helpers, prepare_catalog, identities)
     references = collections.defaultdict(list)
     for (key, context, _), locations in (messages or {}).items():
         for loc in locations:

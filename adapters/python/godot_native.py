@@ -20,6 +20,7 @@ from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
 import godot_gettext
+import godot_spreadsheet
 from godot_scene_bindings import CHAPTER_CALL, nested_pack_name, translation_scenes
 import godot_source_trace
 from native_attempt import NativeAttempt
@@ -697,7 +698,7 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
             if helpers.excluded(name) or extension in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf',
                                                        '.woff', '.woff2', '.gdshader', '.shader', '.glsl', '.uid'):
                 continue
-            if index['version'][0] == 4 and extension in ('.mo', '.po') and eligible(name):
+            if index['version'][0] == 4 and extension in ('.mo', '.po', '.translation') and eligible(name):
                 # The scene that registers the language table may itself live in this chapter.
                 catalogs[name] = (archive, entry)
             elif extension in ('.tscn', '.tres', '.gd', '.json') and eligible(name):
@@ -1013,16 +1014,17 @@ def message_catalog(source, collector, messages, current=None):
                       {'locations': locations, 'message_context': context, 'plural': field == 'plural'}, 'renpy')
 
 
-def translation_tables(source, messages, collector, native_messages=()):
+def translation_tables(source, messages, collector, native_messages=(), compiled_csv=(), *, excluded=None):
     values = {}
     for path in sorted(source.rglob('*.csv')):
         rel = path.relative_to(source).as_posix()
-        if rel.startswith(('.godot/', '.import/', '.autoconverted/')):
+        if (rel in compiled_csv or excluded and excluded(rel)
+                or rel.startswith(('.godot/', '.import/', '.autoconverted/'))):
             continue
         try:
             with path.open(encoding='utf-8-sig', newline='') as stream:
                 rows = list(csv.reader(stream))
-        except (UnicodeError, csv.Error):
+        except (OSError, UnicodeError, csv.Error):
             continue
         if not rows or len(rows[0]) < 2 or not all(re.fullmatch(r'[a-z]{2,3}(?:[_-][A-Za-z0-9]+)*', locale) for locale in rows[0][1:]):
             continue
@@ -1033,7 +1035,7 @@ def translation_tables(source, messages, collector, native_messages=()):
             if len(row) != len(locales) or not row[0] or not row[preferred].strip():
                 continue
             key, current = row[0], row[preferred]
-            if (key, '') in native_messages:
+            if (key, '') in native_messages or godot_spreadsheet.GENERATED_KEY.fullmatch(key):
                 continue
             if key in values and values[key] != current:
                 raise ValueError('Conflicting Godot translation key requires its locale priority recipe: ' + key)
@@ -1157,7 +1159,10 @@ def _extract(game, work, info, helpers, args, attempt):
         else:
             scene_entries(text, collector, file, index['version'][0])
     native_messages, fallback_locales = set(), set()
+    compiled_csv = set()
     if index['version'][0] == 4:
+        compiled_csv, recovered_keys = godot_spreadsheet.spreadsheet_sources(source, helpers)
+        identities = {(key, '') for key in recovered_keys} | {identity[:2] for identity in messages}
         def prepare_catalog(rel):
             if rel not in chapter_catalogs:
                 return
@@ -1182,10 +1187,11 @@ def _extract(game, work, info, helpers, args, attempt):
                                                               chapter_owners=chapter_by_member)
             native_messages, fallback_locales = godot_gettext.collect_scenes(
                 config_text, collector, helpers, provenance.lexed, provenance.documents, startup, main, scenes, edges,
-                messages, prepare_catalog=prepare_catalog)
+                messages, prepare_catalog=prepare_catalog, identities=identities)
         else:
-            native_messages = godot_gettext.collect(config_text, collector, helpers, prepare_catalog=prepare_catalog)
-    current = translation_tables(source, messages, collector, native_messages)
+            native_messages = godot_gettext.collect(config_text, collector, helpers,
+                                                    prepare_catalog=prepare_catalog, identities=identities)
+    current = translation_tables(source, messages, collector, native_messages, compiled_csv, excluded=helpers.excluded)
     # A generated Translation would mask the native resource's locale, context and plural selectors.
     messages = {k: locations for k, locations in messages.items() if k[:2] not in native_messages}
     message_catalog(source, collector, messages, current)
@@ -1206,7 +1212,8 @@ def _extract(game, work, info, helpers, args, attempt):
     collector.review.extend(chapter_issues)
     for item in collector.review:
         member = item.get('file')
-        if member in chapter_catalogs and item.get('kind') in ('godot_mo_unresolved', 'godot_po_unresolved'):
+        if member in chapter_catalogs and item.get('kind') in (
+                'godot_mo_unresolved', 'godot_po_unresolved', 'godot_optimized_unresolved'):
             # Give the investigation the original physical PCK, even if recovery produced no usable file.
             item.update(file=chapter_catalogs[member][0], members=[member], memberCount=1,
                         reasonKind=item['kind'], kind='godot_additional_packs',
@@ -1232,7 +1239,8 @@ def _extract(game, work, info, helpers, args, attempt):
                   'legacyRemaps': remaps,
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
-                  'hasNativeMessages': bool(native_messages),
+                  'hasNativeMessages': bool(native_messages) or
+                                       any(meta.get('format') == 'godot_optimized' for meta in collector.meta.values()),
                   'fallbackLocales': sorted(fallback_locales),
                   'recoverySummaryCounts': recovery_summary,
                   'recoveryWarnings': len(re.findall(r'Failed conversions:\s+[1-9]|Scripts not decompiled:\s+[1-9]', detail))}})

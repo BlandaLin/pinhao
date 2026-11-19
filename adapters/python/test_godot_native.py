@@ -727,21 +727,25 @@ class Godot4ChapterAcceptance(GodotRuntimeFixture, unittest.TestCase):
         hall = ('[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://hall.gd" id="1"]\n'
                 '[node name="Hall" type="Label"]\nscript = ExtResource("1")\n')
         action = ('extends Label\nfunc _ready():\n\tTranslationServer.add_translation(load("res://i18n/hall.po"))\n'
-                  '\tTranslationServer.add_translation(load("res://i18n/damaged.mo"))\n\ttext = tr("BOARD")\n')
+                  '\tTranslationServer.add_translation(load("res://i18n/damaged.mo"))\n'
+                  '\tTranslationServer.add_translation(load("res://i18n/damaged.translation"))\n\ttext = tr("BOARD")\n')
         table = b'msgid ""\nmsgstr ""\n"Language: fr\\n"\nmsgid "BOARD"\nmsgstr "La derniere rame"\n'
         (self.game / 'chapters').mkdir()
         simple_pack(self.game / archive, {'hall.tscn': hall.encode(), 'hall.gd': action.encode(),
-                    'i18n/hall.po': table, 'i18n/damaged.mo': b'unknown', 'i18n/unused.mo': b'also unknown'})
+                    'i18n/hall.po': table, 'i18n/damaged.mo': b'unknown', 'i18n/unused.mo': b'also unknown',
+                    'i18n/damaged.translation': b'damaged', 'i18n/unused.translation': b'unloaded'})
         work = self.root / 'work'
         result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
         row, = [u for u in result['units'] if u['source'] == 'La derniere rame']
         self.assertEqual((row['file'], row['context']['carrier']), ('i18n/hall.po', archive))
-        issue, = [i for i in result['reviewItems'] if i.get('file') == archive]
-        self.assertEqual((issue['members'], issue['reasonKind']), (['i18n/damaged.mo'], 'godot_mo_unresolved'))
+        issues = [(i['members'], i['reasonKind']) for i in result['reviewItems'] if i.get('file') == archive]
+        self.assertCountEqual(issues, [(['i18n/damaged.mo'], 'godot_mo_unresolved'),
+                                      (['i18n/damaged.translation'], 'godot_optimized_unresolved')])
         native = Path(worker.native.read(work / 'technical/product-source.json')['nativeSource'])
-        self.assertFalse((native / 'i18n/unused.mo').exists())
-        entry, = [r for r in result['coverage']['resources'] if r['file'] == 'i18n/unused.mo']
-        self.assertEqual((entry['archive'], entry['units']), (archive, 0))
+        for name in ('i18n/unused.mo', 'i18n/unused.translation'):
+            self.assertFalse((native / name).exists())
+            entry, = [r for r in result['coverage']['resources'] if r['file'] == name]
+            self.assertEqual((entry['archive'], entry['units']), (archive, 0))
 
     def test_nested_player_pack_rebuilds_in_original_folder_and_preserves_an_unloaded_namesake(self):
         archive = 'chapters/part2.pck'
