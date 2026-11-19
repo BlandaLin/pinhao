@@ -21,7 +21,7 @@ import { createSessionControl } from './adaptation/session-control.mjs';
 import { normalizeScopeRequest } from './adaptation/work-items.mjs';
 import { normalizeConsumerHints } from './adaptation/display-facts.mjs';
 import { inheritAdaptationStates } from './adaptation/transfer-state.mjs';
-import { checkedPath, relativeFile as checkedResourceFile, describeReadSources } from './adaptation/paths.mjs';
+import { checkedPath, relativeFile as checkedResourceFile, describeReadSources, readSlice } from './adaptation/paths.mjs';
 import { createResourceDiscovery } from './adaptation/resource-discovery.mjs';
 import { RESOURCE_ROUTES, resourceRoute } from './resource-routing.mjs';
 import { isPrivateGamePath } from '../core/private-paths.mjs';
@@ -602,22 +602,32 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
   const diagnosticMembers = issue => (Array.isArray(issue.members) ? issue.members.slice(0, 8) : []).filter(member => {
     try { return !isPrivateGamePath(checkedResourceFile(member)); } catch { return false; }
   });
+  const godotPackIssue = issue => typeof issue.file === 'string' && issue.file && !isPrivateGamePath(issue.file)
+    && (issue.kind === 'godot_additional_packs' || (issue.kind === 'godot_direct_scene_unresolved'
+      && issue.archiveFormat === 'pck' && /\.(?:pck|exe)$/i.test(issue.file) && diagnosticMembers(issue).length > 0));
   const extractionIssuePage = async (offset, limit) => {
     const issues = (coverage?.extractionIssues ?? []).filter(item => inScope(reviewResourcePath(item)));
     const page = issues.slice(offset, offset + limit);
     let extractionIssues = page;
-    if (project.gameDir && page.some(item => item.kind === 'godot_additional_packs' && item.file)
+    if (project.gameDir && page.some(godotPackIssue)
         && (await getCatalog()).some(tool => tool.name === 'native_archive_index')) {
       // Native diagnostics refer to the original game. The Agent may start in a recovered member view.
       const original = path.resolve(project.gameDir, project.resourceRoot ?? '.');
       const sources = await describeReadSources(readDir, readRoots).catch(() => []);
       const source = sources.find(item => !path.relative(original, item.directory));
-      if (source) extractionIssues = page.map(item => {
-        if (item.kind !== 'godot_additional_packs' || !item.file) return item;
+      if (source) extractionIssues = await Promise.all(page.map(async item => {
+        if (!godotPackIssue(item)) return item;
+        if (item.kind === 'godot_direct_scene_unresolved') {
+          // The import identified the PCK, including embedded executables. Check that the original still opens.
+          const prefix = await readSlice(source.directory, item.file, { length: 4, encoding: 'base64' }).catch(() => null);
+          if (!prefix) return item;
+          const signature = Buffer.from(prefix.content, 'base64').toString('latin1');
+          if (/\.pck$/i.test(item.file) ? signature !== 'GDPC' : !signature.startsWith('MZ')) return item;
+        }
         const calls = diagnosticMembers(item).map(member => archiveIndexCall(item.file, source.sourceIndex, 'pck', member));
         return { ...item, indexCall: calls[0] ?? archiveIndexCall(item.file, source.sourceIndex, 'pck'),
           ...(calls.length > 1 ? { memberIndexCalls: calls } : {}) };
-      });
+      }));
     }
     return { extractionIssueTotal: issues.length, extractionIssues };
   };
@@ -1222,7 +1232,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         if (input.sourceIndex !== undefined && ['native_archive_index', 'native_unpack'].includes(input.tool)) {
           const sourceIndex = input.sourceIndex, file = prepared.args[0];
           const issues = output.format === 'pck' && inScope(file) ? (coverage?.extractionIssues ?? []).filter(
-            issue => issue.kind === 'godot_additional_packs' && issue.file === file) : [];
+            issue => godotPackIssue(issue) && issue.file === file) : [];
           const named = issues.some(issue => Array.isArray(issue.members) && issue.members.length);
           const original = project.gameDir && path.resolve(project.gameDir, project.resourceRoot ?? '.');
           const targets = new Set(original && !path.relative(original, toolRoot) ? issues.flatMap(diagnosticMembers) : []);

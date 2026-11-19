@@ -81,7 +81,7 @@ def _check_other_packs(folder, archives, names, helpers, read_index):
     for archive in archives:
         other = helpers.clean_path(destination(folder, helpers.safe_member(archive)))
         if read_index is None or _occupied(read_index(other, helpers.safe_member), names):
-            raise ValueError('其他资源包可能覆盖启动场景或它的编辑副本。')
+            raise ValueError(f'资源包 {archive} 可能覆盖启动场景或它的编辑副本。')
 
 
 def _remap(target):
@@ -198,7 +198,7 @@ def recover_main(pack, index, source, config_text, collector, helpers, codec, ru
         return binding
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         collector.review.append({'kind': 'godot_direct_scene_unresolved', 'category': 'extraction-failure',
-                                 'file': pack.name, 'members': members, 'memberCount': len(members),
+                                 'file': pack.name, 'archiveFormat': 'pck', 'members': members, 'memberCount': len(members),
                                  'message': '二进制启动场景的文字仍需检查。', 'detail': str(error)[:400]})
         return None
 

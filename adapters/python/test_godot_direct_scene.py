@@ -91,6 +91,8 @@ class GodotDirectMainScene(unittest.TestCase):
                 simple_pack(chapter, {member: b'x'}, 1, 3)
                 self.assertIsNone(self.recover(additional_archives=[chapter.name]))
                 self.assertEqual(self.collector.review[-1]['members'], [self.original])
+                self.assertIn(chapter.name, self.collector.review[-1]['detail'])
+                self.assertEqual(self.collector.review[-1]['archiveFormat'], 'pck')
         self.assertEqual(list(self.source.iterdir()), [])
 
     def test_unsuccessful_conversion_and_existing_files_stay_out_of_workbench(self):

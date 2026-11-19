@@ -167,19 +167,24 @@ test('Godot final readback distinguishes retained compiled chapters from edited 
   await assert.rejects(resolve(), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
 });
 
-test('an incomplete Godot import hands the specific chapter and failure reason to the assigned Agent', { timeout: 30000 }, async t => {
+for (const kind of ['godot_additional_packs', 'godot_direct_scene_unresolved']) test(
+  `a Godot ${kind} diagnostic hands the exact original member to the assigned Agent`, { timeout: 30000 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-pck-agent-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const original = path.join(root, 'original'), prepared = path.join(root, 'prepared'), work = path.join(root, 'work');
   for (const dir of [original, prepared, work]) await mkdir(dir);
-  const file = 'chapters/story.pck', member = 'i18n/north/damaged.mo', bytes = Buffer.from([0xde, 0x12, 0x04, 0x95, 0, 0xff]);
+  const direct = kind === 'godot_direct_scene_unresolved';
+  const file = direct ? 'Cabin.pck' : 'chapters/story.pck';
+  const member = direct ? 'maps/main.scn' : 'i18n/north/damaged.mo';
+  const bytes = direct ? Buffer.from('RSRC\0scene in the original pack') : Buffer.from([0xde, 0x12, 0x04, 0x95, 0, 0xff]);
   await mkdir(path.join(original, 'chapters'));
   const similarlyNamed = Array.from({ length: 50 }, (_, i) => [`backup${i}/${member}`, Buffer.alloc(0)]);
   await writeFile(path.join(original, file), pck([['hall.gd', Buffer.from('extends Node')], ...similarlyNamed,
     [member + '.bak', Buffer.from('wrong member')], [member, bytes], ['i18n/missing.mo.bak', Buffer.from('another draft')]]));
   await writeFile(path.join(original, 'extra.pck'), pck([['episode.gd', Buffer.from('extends Node')]]));
   const issues = [
-    { kind: 'godot_additional_packs', file, message: 'Damaged chapter catalogs', members: [member, 'i18n/missing.mo'], memberCount: 2 },
+    { kind, file, category: 'extraction-failure', ...(direct ? { archiveFormat: 'pck' } : {}),
+      message: direct ? 'Scene ownership requires review' : 'Damaged chapter catalogs', members: [member, 'i18n/missing.mo'], memberCount: 2 },
     { kind: 'godot_additional_packs', file: 'extra.pck', message: 'Chapter loading has not been verified' },
   ];
   const inventory = { unitCount: 1, reviewItems: issues };
@@ -247,6 +252,49 @@ test('an incomplete Godot import hands the specific chapter and failure reason t
   } finally {
     await browsing.close();
     await browsing.flush();
+  }
+});
+
+test('a direct scene offers archive inspection only for a diagnosed PCK in the readable original source', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-scene-carrier-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const prepared = path.join(root, 'prepared'), original = path.join(root, 'original'), work = path.join(root, 'work');
+  for (const dir of [prepared, original, work]) await mkdir(dir);
+  const member = 'maps/main.scn';
+  const stored = pck([[member, Buffer.from('RSRC')]]);
+  const embedded = Buffer.from(stored);
+  embedded.writeUInt32LE(2, 20); // PCK payload offsets relative to the start of the embedded pack.
+  const trailer = Buffer.alloc(12);
+  trailer.writeBigUInt64LE(BigInt(embedded.length));
+  trailer.write('GDPC', 8);
+  await writeFile(path.join(original, 'Embedded.exe'), Buffer.concat([Buffer.from('MZ fixture'), embedded, trailer]));
+  await writeFile(path.join(original, 'Launcher.exe'), 'MZ ordinary executable');
+  await writeFile(path.join(original, 'Changed.pck'), 'renamed after import');
+  await writeFile(path.join(prepared, 'OnlyInCopy.pck'), stored);
+  const targets = [['Embedded.exe', 'pck'], ['Launcher.exe', undefined], ['Changed.pck', 'pck'],
+    ['OnlyInCopy.pck', 'pck'], ['main.scn', undefined]];
+  const coverage = { extractionIssues: targets.map(([file, archiveFormat]) => ({
+    file, kind: 'godot_direct_scene_unresolved', archiveFormat, members: [member], category: 'extraction-failure' })) };
+  const bundled = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? await access(bundled).then(() => bundled, () => process.platform === 'win32' ? 'python' : 'python3');
+  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), timeoutMs: 30000 });
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab'), trustedTools: createNativeTools({ worker }).trustedTools });
+  const session = adaptationTools({ project: { id: 'direct-location', engine: 'Godot', gameDir: original },
+    inventory: {}, coverage, gameDir: prepared, readDir: prepared, readRoots: [original], workspaceDir: work,
+    state: { status: 'running', events: [], failures: {} }, lab });
+  try {
+    const page = await session.tools.inspect_coverage.execute({});
+    assert.deepEqual(page.extractionIssues.filter(issue => issue.indexCall).map(issue => issue.file), ['Embedded.exe']);
+    assert.deepEqual(page.extractionIssues[0].indexCall.input, { tool: 'native_archive_index', sourceIndex: 1,
+      args: ['Embedded.exe', 'pck', '--contains', member] });
+    const run = call => session.tools[call.tool].execute(call.input);
+    const index = await run(page.extractionIssues[0].indexCall);
+    const selected = await run(index.unpackCall);
+    const readback = await run(selected.readCall);
+    assert.deepEqual(Buffer.from(readback.content, 'base64'), Buffer.from('RSRC'));
+  } finally {
+    await session.close();
+    await session.flush();
   }
 });
 
