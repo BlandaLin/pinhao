@@ -1213,7 +1213,7 @@ def _extract(game, work, info, helpers, args, attempt):
     for item in collector.review:
         member = item.get('file')
         if member in chapter_catalogs and item.get('kind') in (
-                'godot_mo_unresolved', 'godot_po_unresolved', 'godot_optimized_unresolved'):
+                'godot_mo_unresolved', 'godot_po_unresolved', 'godot_compiled_translation_unresolved'):
             # Give the investigation the original physical PCK, even if recovery produced no usable file.
             item.update(file=chapter_catalogs[member][0], members=[member], memberCount=1,
                         reasonKind=item['kind'], kind='godot_additional_packs',
@@ -1240,7 +1240,8 @@ def _extract(game, work, info, helpers, args, attempt):
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
                   'hasNativeMessages': bool(native_messages) or
-                                       any(meta.get('format') == 'godot_optimized' for meta in collector.meta.values()),
+                                       any(meta.get('format') in ('godot_optimized', 'godot_translation')
+                                           for meta in collector.meta.values()),
                   'fallbackLocales': sorted(fallback_locales),
                   'recoverySummaryCounts': recovery_summary,
                   'recoveryWarnings': len(re.findall(r'Failed conversions:\s+[1-9]|Scripts not decompiled:\s+[1-9]', detail))}})

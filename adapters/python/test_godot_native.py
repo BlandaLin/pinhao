@@ -740,7 +740,7 @@ class Godot4ChapterAcceptance(GodotRuntimeFixture, unittest.TestCase):
         self.assertEqual((row['file'], row['context']['carrier']), ('i18n/hall.po', archive))
         issues = [(i['members'], i['reasonKind']) for i in result['reviewItems'] if i.get('file') == archive]
         self.assertCountEqual(issues, [(['i18n/damaged.mo'], 'godot_mo_unresolved'),
-                                      (['i18n/damaged.translation'], 'godot_optimized_unresolved')])
+                                      (['i18n/damaged.translation'], 'godot_compiled_translation_unresolved')])
         native = Path(worker.native.read(work / 'technical/product-source.json')['nativeSource'])
         for name in ('i18n/unused.mo', 'i18n/unused.translation'):
             self.assertFalse((native / name).exists())

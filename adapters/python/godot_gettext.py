@@ -1,4 +1,4 @@
-"""Godot 4 registered gettext resources. Preserve the engine's locale and plural selection."""
+"""Bind registered Godot 4 translations while preserving locale, context and plural selection."""
 import collections
 import json
 import re
@@ -7,6 +7,7 @@ from rgss_archive import destination
 import text_formats as formats
 import godot_mo
 import godot_spreadsheet
+from godot_translation import load_catalog
 
 
 SERVER = r'(?<![\w.])TranslationServer\s*\.\s*'
@@ -186,7 +187,7 @@ def _configured(config, collector):
 
 
 def _read_catalogs(paths, collector, helpers, prepare_catalog=None, identities=()):
-    catalogs, optimized = {}, {}
+    catalogs, compiled = {}, {}
     for rel in paths:
         try:
             rel = helpers.safe_member(rel)
@@ -194,7 +195,7 @@ def _read_catalogs(paths, collector, helpers, prepare_catalog=None, identities=(
             collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                      'category': 'extraction-failure'})
             continue
-        if rel in catalogs or rel in optimized or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
+        if rel in catalogs or rel in compiled or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
             continue
         binary = rel.lower().endswith('.mo')
         try:
@@ -202,13 +203,7 @@ def _read_catalogs(paths, collector, helpers, prepare_catalog=None, identities=(
                 prepare_catalog(rel)
             path = destination(collector.root, rel)
             if rel.lower().endswith('.translation'):
-                raw = path.read_bytes()
-                if b'OptimizedTranslation\0' in raw[:96]:
-                    optimized[rel] = godot_spreadsheet.Catalog(raw)
-                else:
-                    # Uncompressed CSV imports retain the existing keyed spreadsheet route.
-                    if b'Translation\0' not in raw[:96]:
-                        raise ValueError('Unsupported compiled Godot translation resource')
+                compiled[rel] = load_catalog(path.read_bytes())
                 continue
             elif binary:
                 raw = path.read_bytes()
@@ -225,14 +220,14 @@ def _read_catalogs(paths, collector, helpers, prepare_catalog=None, identities=(
         except (ValueError, KeyError, OSError) as error:
             collector.files.pop(rel, None)
             collector.meta.pop(rel, None)
-            kind = ('godot_optimized_unresolved' if rel.lower().endswith('.translation') else
+            kind = ('godot_compiled_translation_unresolved' if rel.lower().endswith('.translation') else
                     'godot_mo_unresolved' if binary else 'godot_po_unresolved')
             collector.review.append({'file': rel, 'kind': kind,
                                      'category': 'extraction-failure',
                                      'detail': error.strerror if isinstance(error, OSError) else str(error)[:240]})
             continue
         catalogs[rel] = locale.replace('-', '_'), entries
-    godot_spreadsheet.add_catalogs(optimized, catalogs, collector, identities)
+    godot_spreadsheet.add_catalogs(compiled, catalogs, collector, identities)
     return catalogs
 
 
@@ -247,8 +242,7 @@ def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
                 if slots[0][0] in ('msgstr', 'cell') and not slots[0][1]:
                     continue  # A blank singular lookup falls through to the next resource.
                 by_locale[locale, key, context].append((rel, slots))
-    # Godot's optimized resource ignores context. An uncontested alias must not unlock a
-    # physical cell whose other alias collides with another active catalog.
+    # Both built-in CSV resources ignore context. A second alias cannot unlock a contested cell.
     contested_cells = {(file, slots[0][2]) for bindings in by_locale.values() if len(bindings) > 1
                        for file, slots in bindings if slots[0][0] == 'cell'}
     location = {'scene': scene} if scene else {}
@@ -269,8 +263,8 @@ def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
                                          'locale': locale, 'key': key, 'context': context, **location})
             continue
         file, slots = bindings[0]
-        optimized = collector.meta[file].get('format') == 'godot_optimized'
-        identity = (file, slots[0][2]) if optimized else (file, key, context)
+        cell = slots[0][0] == 'cell'
+        identity = (file, slots[0][2]) if cell else (file, key, context)
         if file not in certain or identity in emitted or identity in contested_cells:
             continue
         emitted.add(identity)
@@ -281,7 +275,7 @@ def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
                                          'key': key, 'context': context, 'field': field, **location})
                 continue
             # Compiled catalogs bind the original message row and plural form. PO binds a quoted text span.
-            target = ([first] if optimized else [first, second] if collector.meta[file].get('format') == 'gettext_mo'
+            target = ([first] if cell else [first, second] if collector.meta[file].get('format') == 'gettext_mo'
                       else formats.span(first, second, 'quoted'))
             collector.add(file, target, value, 'translation_message',
                           {'locale': locale, 'field': field, **({'key': key} if isinstance(key, str) else {}),

@@ -1,9 +1,9 @@
-"""Bind Godot's compiled spreadsheet cells to the files and hash slots used by TranslationServer."""
+"""Bind imported spreadsheet cells to the keys or hash slots used by Godot's TranslationServer."""
 import csv
 import json
 import re
 
-from godot_optimized import Catalog, decode_string
+from godot_translation import Catalog as KeyedCatalog
 from rgss_archive import destination
 
 
@@ -34,10 +34,6 @@ def spreadsheet_sources(root, helpers):
                 continue
         except (OSError, ValueError):
             continue
-        # Godot's default compression creates OptimizedTranslation; the uncompressed importer
-        # preserves all original message keys and retains its existing CSV route.
-        if re.search(r'^compress=false\s*$', content, re.M):
-            continue
         for candidate in (rel, '.assets/' + rel):
             if helpers.excluded(candidate):
                 continue
@@ -54,12 +50,16 @@ def spreadsheet_sources(root, helpers):
     return skipped, known
 
 
-def add_catalogs(optimized, catalogs, collector, identities):
+def add_catalogs(compiled, catalogs, collector, identities):
     candidates = {(key, '') for key, _ in identities} | set(identities)
     for _, entries in catalogs.values():
         for key, context in entries:
             candidates.update(((key, context), (key, '')))
-    for rel, catalog in optimized.items():
+    for catalog in compiled.values():
+        if isinstance(catalog, KeyedCatalog):
+            candidates.update((key, '') for key in catalog.messages)
+    for rel, catalog in compiled.items():
+        keyed = isinstance(catalog, KeyedCatalog)
         aliases = {}
         for key, context in sorted(candidates):
             slot = catalog.lookup(key)
@@ -67,15 +67,14 @@ def add_catalogs(optimized, catalogs, collector, identities):
                 aliases.setdefault(slot, []).append((key, context))
         rows = {}
         try:
-            for slot, (offset, stored, size) in catalog.slots.items():
-                value = decode_string(catalog.pool[offset:offset + stored], size)
+            for slot, value in catalog.cells():
                 # An opaque identity is only meaningful in this physical file; never synthesize a message key.
                 for identity in aliases.get(slot, [((rel, slot), '')]):
                     rows[identity] = [('cell', value, slot, 0)]
         except (ValueError, UnicodeError) as error:
-            collector.review.append({'file': rel, 'kind': 'godot_optimized_unresolved',
+            collector.review.append({'file': rel, 'kind': 'godot_compiled_translation_unresolved',
                                      'category': 'extraction-failure', 'detail': str(error)[:240]})
             continue
         collector.files[rel] = catalog.raw
-        collector.meta[rel] = {'format': 'godot_optimized'}
+        collector.meta[rel] = {'format': 'godot_translation' if keyed else 'godot_optimized'}
         catalogs[rel] = catalog.locale.replace('-', '_'), rows

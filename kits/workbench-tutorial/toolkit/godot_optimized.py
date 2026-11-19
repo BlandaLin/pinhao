@@ -1,6 +1,8 @@
 """Godot 4 format-6 OptimizedTranslation. Keep the original hash table and resource identity."""
 import struct
 
+from godot_translation import ResourceReader
+
 
 # SMAZ wire dictionary obtained from Godot 4.4.1 OptimizedTranslation.
 # Copyright (c) 2006-2009, Salvatore Sanfilippo. All rights reserved.
@@ -84,63 +86,34 @@ def require(ok):
 
 class Catalog:
     def __init__(self, raw):
-        self.raw = raw
-        pos = 0
-
-        def take(size):
-            nonlocal pos
-            require(0 <= size <= len(raw) - pos)
-            start, pos = pos, pos + size
-            return raw[start:pos]
-
-        def number(size=4):
-            return int.from_bytes(take(size), 'little')
-
-        def string():
-            value = take(number())
-            require(value.endswith(b'\0') and b'\0' not in value[:-1])
-            return value[:-1].decode('utf-8')
+        reader = ResourceReader(raw)
+        reader.header('OptimizedTranslation')
+        self.raw = reader.raw
 
         def integers():
-            count = number()
-            require(count <= (len(raw) - pos) // 4)
-            return struct.unpack(f'<{count}I', take(count * 4))
+            count = reader.number()
+            data = reader.take(count * 4)
+            return struct.unpack(f'<{count}I', data)
 
-        require(take(4) == b'RSRC' and take(8) == bytes(8) and number() == 4)
-        number()  # Minor version; binary format version determines the layout.
-        require(number() == 6 and string() == 'OptimizedTranslation' and number(8) == 0)
-        require(number() == 3)
-        take(8)  # Resource UID.
-        require(take(44) == bytes(44))
-        count = number()
-        require(count <= 32)
-        names = [string() for _ in range(count)]
-        require(number() == 0 and number() == 1 and string().startswith('local://'))
-        offset = number(8)
-        require(offset == pos and string() == 'OptimizedTranslation')
         self.locale = 'en'
         seen = set()
-        for _ in range(number()):
-            idx, kind = number(), number()
-            require(idx < len(names) and names[idx] not in seen)
-            name = names[idx]
+        for name, kind in reader.properties():
             seen.add(name)
             if (name, kind) == ('locale', 5):
-                self.locale = string()
+                self.locale = reader.string()
             elif (name, kind) == ('hash_table', 32):
                 self.hashes = integers()
             elif (name, kind) == ('bucket_table', 32):
-                self.bucket_start = pos + 4
+                self.bucket_start = reader.pos + 4
                 self.buckets = integers()
             elif (name, kind) == ('strings', 31):
-                self.pool_start = pos
-                length = number()
-                self.pool = take(length)
-                require(take(-length % 4) == bytes(-length % 4))
-                self.pool_end = pos
+                self.pool_start = reader.pos
+                length = reader.number()
+                self.pool = reader.take(length)
+                require(reader.take(-length % 4) == bytes(-length % 4))
+                self.pool_end = reader.pos
             else:
                 require((name, kind) == ('script', 1))  # NIL only.
-        require(take(4) == b'RSRC' and pos == len(raw))
         require({'hash_table', 'bucket_table', 'strings'} <= seen and self.hashes)
         self.slots = {}
         ranges = []
@@ -162,6 +135,10 @@ class Catalog:
             require(start == cursor)
             cursor = end
         require(cursor == len(self.buckets))
+
+    def cells(self):
+        for slot, (start, stored, size) in self.slots.items():
+            yield slot, decode_string(self.pool[start:start + stored], size)
 
     def lookup(self, key):
         def hash_key(seed):

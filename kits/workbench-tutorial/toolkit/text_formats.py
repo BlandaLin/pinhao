@@ -535,7 +535,7 @@ def build_spans(work, manifest, values, *, baseline_files=None):
         if parts == core.restore(unit.get('initial_value', unit['source']), unit): continue
         if len(parts) != 1 or len(unit['targets']) != 1: raise ValueError('Span profile requires one whole text target')
         file = unit['file']
-        if manifest['files'][file].get('format') == 'godot_optimized':
+        if manifest['files'][file].get('format') in ('godot_optimized', 'godot_translation'):
             slot, = unit['targets'][0]
             patches[file].append((slot, parts[0]))
             continue
@@ -552,9 +552,9 @@ def build_spans(work, manifest, values, *, baseline_files=None):
         raw = (baseline_files[file] if baseline_files is not None else
                destination(Path(work) / 'baseline', file).read_bytes())
         if not patches[file]: result[file] = raw; continue
-        if meta.get('format') == 'godot_optimized':
-            from godot_optimized import Catalog
-            result[file] = Catalog(raw).patch(dict(patches[file]))
+        if meta.get('format') in ('godot_optimized', 'godot_translation'):
+            from godot_translation import load_catalog
+            result[file] = load_catalog(raw).patch(dict(patches[file]))
             continue
         if meta.get('format') == 'gettext_mo':
             from godot_mo import patch
