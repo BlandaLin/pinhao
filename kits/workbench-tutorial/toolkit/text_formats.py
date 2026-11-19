@@ -127,6 +127,40 @@ def span(start, end, render='plain', **extra):
     return {'start': start, 'end': end, 'render': render, **extra}
 
 
+TYRANO_ATTRIBUTE = re.compile(r''' +(\w+) *= *("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\x60(?:\\.|[^\x60\\])*\x60|[^ \t\r\n"'\x60]+)''')
+TYRANO_DISPLAY = re.compile(r' *(glink|ptext|mtext)(?= |$)')
+
+
+def tyrano_display_tag(command, offset, collector, file, label, line):
+    """Select the literal caption of a built-in text button or layer text tag."""
+    tag = TYRANO_DISPLAY.match(command)
+    if not tag:
+        return False
+    position, caption = tag.end(), None
+    end = len(command.rstrip(' '))
+    while position < end:
+        attr = TYRANO_ATTRIBUTE.match(command, position)
+        if not attr:
+            caption = None
+            break
+        if attr[1] == 'text':
+            caption = attr  # The runtime retains the last value for a repeated parameter.
+        position = attr.end()
+    if caption:
+        raw = caption[2]
+        quote = raw[0] if raw[0] in ('"', "'", chr(96)) else ''
+        value = raw[1:-1] if quote else raw
+        if value.strip() and value.strip() != 'undefined' and not value.lstrip().startswith(('&', '%')) and '\\' not in value:
+            begin = offset + caption.start(2) + len(quote)
+            target = span(begin, begin + len(value), 'tyrano_caption', quote=quote)
+            collector.add(file, target, value, 'display_attribute',
+                          {'attribute': 'text', 'tag': tag[1], 'label': label, 'line': line}, 'formatted')
+            return True
+    if caption or position < end:
+        collector.review.append({'file': file, 'line': line, 'kind': 'dynamic_display_attribute', 'tag': tag[1]})
+    return True
+
+
 def ks_entries(text, collector, file, speaker_names=True):
     pending, start, speaker, label, blocked = [], None, 'unknown', '', None
     def flush():
@@ -135,7 +169,7 @@ def ks_entries(text, collector, file, speaker_names=True):
             raw = ''.join(pending); end = start + len(raw.rstrip('\r\n'))
             if raw.strip(): collector.add(file, span(start, end), text[start:end], 'paragraph', {'speaker': speaker, 'label': label, 'line': text.count('\n', 0, start) + 1}, 'ks')
         pending, start = [], None
-    for match in re.finditer(r'[^\n]*\n|[^\n]+$', text):
+    for line, match in enumerate(re.finditer(r'[^\n]*\n|[^\n]+$', text), 1):
         raw, stripped = match[0], match[0].strip()
         offset = match.start() + len(raw) - len(raw.lstrip())
         if blocked:
@@ -158,7 +192,34 @@ def ks_entries(text, collector, file, speaker_names=True):
             flush(); blocked = 'script' if directive[1].lower() == 'iscript' else 'html'
             collector.review.append({'file': file, 'line': text.count('\n', 0, offset) + 1, 'kind': 'opaque_' + blocked})
             continue
-        # Only whole-line commands are parsed for explicit display attributes.
+        if collector.engine in ('TyranoScript', 'tyrano'):
+            if stripped.startswith('@') and TYRANO_DISPLAY.match(stripped[1:]):
+                flush()
+                tyrano_display_tag(stripped[1:], offset + 1, collector, file, label, line)
+                continue
+            # A command line can contain both a choice and the stop tag that shows it.
+            # Match complete tags so an expression inside another tag cannot become a caption.
+            if stripped.startswith('['):
+                tags = list(re.finditer(KS_TAG, stripped))
+                relevant = any(TYRANO_DISPLAY.match(tag[0][1:-1]) or re.match(r'\[ *(?:iscript|html)\b', tag[0], re.I)
+                               for tag in tags)
+                if relevant and not re.sub(KS_TAG, '', stripped).strip():
+                    flush()
+                    for tag in tags:
+                        inner = tag[0][1:-1]
+                        if blocked:
+                            if inner.strip().lower() == 'end' + blocked:
+                                blocked = None
+                            continue
+                        opaque = re.match(r' *(iscript|html)\b', inner, re.I)
+                        if opaque:
+                            blocked = 'script' if opaque[1].lower() == 'iscript' else 'html'
+                            collector.review.append({'file': file, 'line': line, 'kind': 'opaque_' + blocked})
+                            continue
+                        if not tyrano_display_tag(inner, offset + tag.start() + 1, collector, file, label, line) and '=' in inner:
+                            collector.review.append({'file': file, 'line': line, 'kind': 'command_attributes_not_exhaustively_supported'})
+                    continue
+        # Other whole-line commands use the shared KS display attributes.
         command = stripped.startswith('@') or bool(re.fullmatch(KS_TAG, stripped))
         if command:
             flush()
@@ -422,6 +483,19 @@ def render(text, target):
     mode = target['render']
     if mode == 'quoted': return __import__('json').dumps(text, ensure_ascii=False)
     if mode == 'html_body': return html.escape(text, quote=False)
+    if mode == 'tyrano_caption':
+        quote = target['quote']
+        if (not text.strip() or text.strip() == 'undefined' or text.lstrip().startswith(('&', '%'))
+                or any(char in text for char in '[]\r\n\\') or quote and quote in text):
+            raise ValueError('Unsafe TyranoScript display caption')
+        if not quote:
+            # Supply a delimiter when needed so a multiword translation is still one parameter.
+            if any(char.isspace() or char in ('"', "'", chr(96)) for char in text):
+                delimiter = next((item for item in ('"', "'") if item not in text), None)
+                if not delimiter:
+                    raise ValueError('TyranoScript display caption needs an available quote delimiter')
+                return delimiter + text + delimiter
+        return text
     if mode == 'csv':
         stream = io.StringIO(); csv.writer(stream, quoting=csv.QUOTE_ALL).writerow([text]); return stream.getvalue().rstrip('\r\n')
     if mode in ('ks_attr', 'ks_name'):

@@ -217,6 +217,24 @@ class SourceNativeTests(unittest.TestCase):
         self.assertIn('font', assembled)
         self.assertIn('pinhao-font.css', (self.output / 'index.html').read_text(encoding='utf-8'))
 
+    def test_tyrano_choice_captions_keep_their_branch_targets(self):
+        (self.game / 'tyrano').mkdir()
+        scenario = self.game / 'data/scenario/first.ks'
+        scenario.parent.mkdir(parents=True)
+        script = ('*start\nThe fog lifted.[p]\n'
+                  '[glink text=Harbor target=*dock]\n@glink target=*woods text=Forest\n'
+                  '[glink text="Stay home" target=*home][s]\n'
+                  '@ptext layer=0 text=Voyage x=0 y=0\n'
+                  '[glink exp="f.note = \'text=Decoy\'" text=%caption target=*macro]\n'
+                  '[iscript]\n[glink text=Hidden target=*never]\n[endscript]\n')
+        scenario.write_bytes(script.encode('utf-8'))
+        result, _ = self.pipeline('TyranoScript', ('Harbor', '前往 港口'))
+        captions = [row['source'] for row in result['units'] if row['kind'] == 'display_attribute']
+        self.assertEqual(captions, ['Harbor', 'Forest', 'Stay home', 'Voyage'])
+        self.assertTrue(any(row['kind'] == 'dynamic_display_attribute' for row in result['reviewItems']))
+        actual = (self.output / 'data/scenario/first.ks').read_bytes().decode('utf-8')
+        self.assertEqual(actual, script.replace('text=Harbor', 'text="前往 港口"'))
+
     def test_kag_cp932_changes_become_unicode_bom(self):
         (self.game / 'first.ks').write_bytes('*start\r\n#\u6797\r\n\u3088\u3046\u3053\u305d[p]\r\n'.encode('cp932'))
         _, assembled = self.pipeline('KiriKiri/KAG', ('\u3088\u3046\u3053\u305d{{CTRL0001}}', '\u6b22\u8fce{{CTRL0001}}'))
