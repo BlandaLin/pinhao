@@ -130,6 +130,60 @@ class SourceNativeTests(unittest.TestCase):
         self.assertEqual(result['engine'], 'KiriKiri/KAG')
         self.assertTrue(result['units'][0]['source'].startswith('_Literal blank.'))
 
+    def test_kag_macro_call_edits_only_the_argument_consumed_by_emb(self):
+        script = ('[macro name=crossing][playse storage=%cue][emb exp="mp.body"][endmacro]\n'
+                  'Boarding.\n@crossing text="resource-id" cue="bell.ogg" body="Tickets please."\n'
+                  '[crossing body="Last crossing." cue="silent.ogg"][p]\n')
+        (self.game / 'first.ks').write_text(script, encoding='utf-8')
+        work = self.root / 'kag-work'
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
+        self.assertEqual([row['source'] for row in result['units']], ['Boarding.', 'Tickets please.', 'Last crossing.'])
+        row = result['units'][1]
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        output = self.root / 'kag-built'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                      'translations': [{'legacyId': row['id'], 'translation': '请出示船票。'}]})
+        self.assertEqual((output / 'first.ks').read_text(encoding='utf-16'), script.replace('Tickets please.', '请出示船票。'))
+
+    def test_kag_ch_forwards_its_message_argument_but_keeps_shared_sound_keys_in_review(self):
+        script = ('@macro name=ticket\n@ch text=%notice\n@endmacro\n'
+                  '[ticket notice="Fold your ticket." cue="paper.ogg"]\n'
+                  '@macro name=bell\n@ch text=%sound\n@playse storage=%sound\n@endmacro\n'
+                  '[bell sound="Arrival bell"]\n')
+        (self.game / 'first.ks').write_text(script, encoding='utf-8')
+        work = self.root / 'ch-messages'
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
+        self.assertEqual([row['source'] for row in result['units']], ['Fold your ticket.'])
+        self.assertTrue(any(item.get('macro') == 'bell' and item.get('attribute') == 'sound'
+                            for item in result['reviewItems']))
+        output = self.root / 'ch-output'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output), 'translations': [
+            {'id': result['units'][0]['id'], 'translation': '请折好船票。'}]})
+        self.assertEqual((output / 'first.ks').read_text(encoding='utf-16'),
+                         script.replace('Fold your ticket.', '请折好船票。'))
+
+    def test_kag_macro_shared_dynamic_and_redefined_fields_are_reviewed_at_the_call(self):
+        script = ('Public page.\n@macro name=keyed\n@emb exp=mp.body\n@jump target=%body\n@endmacro\n'
+                  '@keyed body="dock-key" title="secret-id"\n'
+                  '[macro name=notice][emb exp="mp.payload"][endmacro]\n[notice payload="&f.clerk"]\n'
+                  '[macro name=changing][emb exp="mp.body"][endmacro]\n[changing body="old" text="audio-id"]\n')
+        (self.game / 'first.ks').write_text(script, encoding='utf-8')
+        (self.game / 'other.ks').write_text("[macro NAME='Changing'][playse storage=%body][endmacro]\n", encoding='utf-8')
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.root / 'kag-review')})
+        self.assertEqual([row['source'] for row in result['units']], ['Public page.'])
+        issues = [row for row in result['reviewItems'] if row.get('kind') == 'kag_macro_display']
+        self.assertEqual({(i['macro'], i['attribute'], i['line']) for i in issues},
+                         {('keyed', 'body', 6), ('notice', 'payload', 8), ('changing', 'body', 10)})
+        for issue in issues:
+            self.assertEqual(issue['category'], 'extraction-failure')
+            for detail in (issue['macro'], issue['attribute'], str(issue['line'])):
+                self.assertIn(detail, issue['message'])
+
+    def test_kag_bare_flag_preserves_existing_caption_and_gives_no_writable_span_itself(self):
+        (self.game / 'first.ks').write_text('[ptext vertical text="Leaving port"]\n[ptext text]\n', encoding='utf-8')
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.root / 'kag-flag')})
+        self.assertEqual([row['source'] for row in result['units']], ['Leaving port'])
+
     def test_renpy_inline_display_calls_preserve_script_arguments(self):
         script = self.game / 'game/script.rpy'
         script.parent.mkdir()

@@ -103,8 +103,9 @@ class Adapters(unittest.TestCase):
     def test_ks_script_is_opaque_and_multiline_not_sliced(self):
         _, work = self.work('tyrano', '*a\n#Clerk\nFirst.[l]\nSecond.[p]\n[ISCRIPT]\nlet x="never translate";\n[ENDSCRIPT]\n_hidden\n', 'demo.ks')
         rows = self.rows(work)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 3)
         self.assertIn('Second.', rows[1]['source_preview'])
+        self.assertEqual(rows[2]['source_preview'], 'hidden')
         self.assertNotIn('never translate', json.dumps(rows))
         with self.assertRaises(ValueError):
             changed = self.patched(work, [(rows[1], '@jump target="*a" ' + rows[1]['translation'])])
@@ -115,6 +116,26 @@ class Adapters(unittest.TestCase):
         row = next(r for r in self.rows(work) if r['kind'] == 'display_attribute')
         changed = self.patched(work, [(row, 'Bad" target="*evil')])
         with self.assertRaises(ValueError): core.build(work, changed, self.root / 'built')
+
+    def test_kag_quoted_caption_keeps_escapes_and_adjacent_attributes(self):
+        original = '[edit cue="ticket text=`"duplicate`"" text="Say `"hi`", marker ``." target="*boat"]\n'
+        source, work = self.work('kirikiri', original, 'demo.ks', 'utf-16-le', b'\xff\xfe')
+        (row,) = self.rows(work)
+        self.assertEqual(row['source'], 'Say "hi", marker `.')
+        core.build(work, work / 'editable', self.root / 'unchanged')
+        self.assertEqual((self.root / 'unchanged/demo.ks').read_bytes(), (source / 'demo.ks').read_bytes())
+        changed = self.patched(work, [(row, '请出示[夜航]票，暗号为`"。')])
+        core.build(work, changed, self.root / 'translated')
+        translated = (self.root / 'translated/demo.ks').read_bytes().decode('utf-16')
+        self.assertEqual(translated, original.replace('Say `"hi`", marker ``.', '请出示[夜航]票，暗号为```"。'))
+        formats.extract(self.root / 'translated', self.root / 'reimport', 'kirikiri')
+        self.assertEqual([r['source'] for r in self.rows(self.root / 'reimport')], ['请出示[夜航]票，暗号为`"。'])
+
+    def test_kag_dynamic_and_multiline_captions_are_rejected(self):
+        target = {'render': 'kag_literal', 'quote': '"'}
+        for text in ('&title', '%caption', ' %caption', '两行\n标题', '两行\r标题', '空\x00格', '两段\u2029标题'):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                formats.render(text, target)
 
     def test_ks_utf16_bom_preserved(self):
         source, work = self.work('kirikiri')

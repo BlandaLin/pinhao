@@ -301,8 +301,7 @@ def _extract(game, work, info, helpers, args, attempt=None, cache_dir=None):
             scenario = root / 'data' / 'scenario' if (root / 'data' / 'scenario').is_dir() else root
             documents = (script_document(path) for path in sorted(scenario.rglob('*.ks'))
                          if not helpers.excluded(path.relative_to(root).as_posix()))
-        for file, text in documents:
-            formats.ks_entries(text, collector, file, speaker_names=False)
+        formats.ks_documents(documents, collector, speaker_names=False)
     elif info['engine'] == "Ren'Py":
         scripts = sorted((root / 'game').rglob('*.rpy'))
         for path in scripts:
@@ -338,7 +337,7 @@ def _extract(game, work, info, helpers, args, attempt=None, cache_dir=None):
     if not collector.units and args.get('allowEmpty') is not True:
         raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', info['engine'] + ': no supported source display statements; inspect compiled resources')
     for row in collector.rows:
-        if row['kind'] == 'display_attribute' and row['context'].get('attribute') == 'jname':
+        if row['kind'] == 'display_attribute' and row['context'].get('attribute') == 'jname' and 'macro' not in row['context']:
             row['kind'] = 'display_name'
             collector.units[row['id']]['kind'] = 'display_name'
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)

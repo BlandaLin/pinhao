@@ -7,11 +7,13 @@ import io
 import re
 from pathlib import Path
 
+import kag_macros
 import rpgmaker as core
 from rgss_archive import destination
 
 LITERAL = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')'''
 KS_TAG = r'''\[(?:[^\[\]\r\n"']|"[^"\r\n]*"|'[^'\r\n]*'|\[[^\]\r\n]*\])*\]'''
+KAG_CONTROL = re.compile(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]')
 FORMATTED = r'\{[^{}\r\n]*\}|<[^>\r\n]*>'
 # Match escaped delimiters before single format arguments, e.g. the three pieces in {{{0}}}.
 UNITY_BRACES = r'\{\{(?:CTRL|LINE)\d{4}\}\}|\{\{|\}\}'
@@ -180,7 +182,18 @@ def tyrano_display_tag(command, offset, collector, file, label, line):
     return True
 
 
-def ks_entries(text, collector, file, speaker_names=True):
+def ks_documents(documents, collector, speaker_names=True):
+    index = None
+    if collector.engine in ('KiriKiri/KAG', 'kirikiri'):
+        index = kag_macros.definitions(documents)
+        # Reuse the registered source bytes after checking definitions across chapters.
+        documents = ((file, decode_source(raw, collector.meta[file]['encoding'])[0])
+                     for file, raw in collector.files.items())
+    for file, text in documents:
+        ks_entries(text, collector, file, speaker_names=speaker_names, kag_definitions=index)
+
+
+def ks_entries(text, collector, file, speaker_names=True, kag_definitions=None):
     pending, start, speaker, label, blocked = [], None, 'unknown', '', None
     def flush():
         nonlocal pending, start
@@ -211,6 +224,9 @@ def ks_entries(text, collector, file, speaker_names=True):
             flush(); blocked = 'script' if directive[1].lower() == 'iscript' else 'html'
             collector.review.append({'file': file, 'line': text.count('\n', 0, offset) + 1, 'kind': 'opaque_' + blocked})
             continue
+        if kag_definitions and kag_macros.collect_line(kag_definitions, collector, file, line, label, stripped,
+                                                       offset, decode_kag_literal, flush):
+            continue
         if collector.engine in ('TyranoScript', 'tyrano'):
             if stripped.startswith('@') and TYRANO_DISPLAY.match(stripped[1:]):
                 flush()
@@ -238,24 +254,44 @@ def ks_entries(text, collector, file, speaker_names=True):
                         if not tyrano_display_tag(inner, offset + tag.start() + 1, collector, file, label, line) and '=' in inner:
                             collector.review.append({'file': file, 'line': line, 'kind': 'command_attributes_not_exhaustively_supported'})
                     continue
-        # Other whole-line commands use the shared KS display attributes.
+        # KAG's backtick escape must be honored when locating every attribute,
+        # including those unrelated to display. A quoted value can contain tag-like text.
+        kag = collector.engine in ('KiriKiri/KAG', 'kirikiri')
+        parsed = None
+        if kag and (stripped.startswith('@') or stripped.startswith('[') and stripped.endswith(']')):
+            inner = stripped[1:-1] if stripped.startswith('[') else stripped[1:]
+            _, parsed = kag_macros.command_parts(inner)
         command = stripped.startswith('@') or bool(re.fullmatch(KS_TAG, stripped))
-        if command:
+        if command or parsed is not None:
             flush()
             inner = stripped[1:-1] if stripped.startswith('[') else stripped[1:]
-            attrs = re.finditer(r'(\w+)\s*=\s*("(?:[^"\r\n]*)"|\x27(?:[^\x27\r\n]*)\x27)', inner)
-            for attr in attrs:
-                if attr[1] not in ('text', 'jname', 'placeholder', 'title'): continue
-                literal, name = attr[2], attr[1]
-                value = literal[1:-1]
+            if kag:
+                slots = ((name, attr['raw'], attr.start('raw')) for name, attr in (parsed or {}).items()
+                         if attr['raw'] is not None)
+            else:
+                attrs = re.finditer(r'(\w+)\s*=\s*("(?:[^"\r\n]*)"|\x27(?:[^\x27\r\n]*)\x27)', inner)
+                slots = ((attr[1], attr[2], attr.start(2)) for attr in attrs)
+            for name, literal, position in slots:
+                if name not in ('text', 'jname', 'placeholder', 'title') or literal[0] not in ('"', "'"):
+                    continue
+                quoted_kag = kag and literal[0] == '"'
+                body = literal[1:-1]
+                if kag and not quoted_kag and '`' in body:
+                    continue
+                try:
+                    value = decode_kag_literal(body) if quoted_kag else body
+                except ValueError:
+                    collector.review.append({'file': file, 'line': line, 'kind': 'dynamic_display_attribute'})
+                    continue
                 if value.startswith(('&', '%')):
                     collector.review.append({'file': file, 'line': text.count('\n', 0, offset) + 1, 'kind': 'dynamic_display_attribute'})
                     continue
-                a = offset + 1 + attr.start(2) + 1
-                collector.add(file, span(a, a + len(value), 'ks_attr', quote=literal[0]), value, 'display_attribute', {'attribute': name, 'label': label}, 'plain')
+                a = offset + 1 + position + 1
+                target = span(a, a + len(body), 'kag_literal' if quoted_kag else 'ks_attr', quote=literal[0])
+                collector.add(file, target, value, 'display_attribute', {'attribute': name, 'label': label}, 'plain')
             collector.review.append({'file': file, 'line': text.count('\n', 0, offset) + 1, 'kind': 'command_attributes_not_exhaustively_supported'})
             continue
-        if stripped.startswith('_') and collector.engine == 'TyranoScript':
+        if stripped.startswith('_') and collector.engine in ('TyranoScript', 'tyrano'):
             flush()
             # Tyrano consumes exactly one escape prefix before emitting prose.
             begin, end = offset + 1, match.start() + len(raw.rstrip('\r\n'))
@@ -452,8 +488,7 @@ def extract(game, output, profile, language='schinese', source_language='en', en
     collector = Collector(root, profile, backend, batch_size)
     if profile in ('tyrano', 'kirikiri'):
         scenario = root / 'data' / 'scenario' if (root / 'data' / 'scenario').is_dir() else root
-        for path in sorted(scenario.rglob('*.ks')):
-            file, text = collector.document(path, encoding); ks_entries(text, collector, file)
+        ks_documents((collector.document(path, encoding) for path in sorted(scenario.rglob('*.ks'))), collector)
     elif profile == 'renpy-template':
         tl = root / 'game' / 'tl' / language if (root / 'game').is_dir() else root / 'tl' / language
         destination(tl.parent, language)
@@ -503,6 +538,13 @@ def extract(game, output, profile, language='schinese', source_language='en', en
     return collector.finish(output)
 
 
+def decode_kag_literal(body):
+    """Read the body of one quoted KAG3 attribute, where a backtick quotes the next character."""
+    if KAG_CONTROL.search(body) or not re.fullmatch(r'(?:[^`"]|`.)*', body):
+        raise ValueError('KAG 属性的引号或转义不完整。')
+    return re.sub(r'`(.)', r'\1', body)
+
+
 def render(text, target):
     mode = target['render']
     if mode == 'quoted': return __import__('json').dumps(text, ensure_ascii=False)
@@ -524,6 +566,10 @@ def render(text, target):
         body = re.sub(r' +|[\\\x00-\x1f' + re.escape(quote) + ']', escape, text)
         return '"' + body + '"' if mode == 'renpy_raw_say' else body
     if mode == 'html_body': return html.escape(text, quote=False)
+    if mode == 'kag_literal':
+        if target.get('quote') != '"' or text.lstrip().startswith(('&', '%')) or KAG_CONTROL.search(text):
+            raise ValueError('KAG 显示文字不能包含控制字符或以动态参数标记开头。')
+        return text.replace('`', '``').replace('"', '`"')
     if mode == 'tyrano_caption':
         quote = target['quote']
         if (not text.strip() or text.strip() == 'undefined' or text.lstrip().startswith(('&', '%'))
