@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ast
 import json
-import ast
 from pathlib import Path
 import re
 import shutil
@@ -24,7 +23,8 @@ from rgss_archive import destination
 ENGINES = ('TyranoScript', 'KiriKiri/KAG', "Ren'Py", 'Godot', 'Pixel Game Maker MV')
 READY = 'native_source_roundtrip'
 LITERAL = re.compile(r'''(?P<quote>"""|''' + "'''" + r'''|"|')''')
-NEXT_SAY_LITERAL = re.compile(r'[ \t]+(?=["\x27])')
+SAY_LITERAL = r'''(?=["']|r?(?:"{3}|'{3}|\x60{3}))'''
+NEXT_SAY_LITERAL = re.compile(r'[ \t]+' + SAY_LITERAL)
 
 
 def probe(game):
@@ -75,34 +75,34 @@ def probe(game):
 
 
 def quoted(text, start):
-    match = LITERAL.match(text, start)
-    if not match:
+    if not LITERAL.match(text, start):
         return None
-    quote = match['quote']
-    cursor = match.end()
-    while cursor < len(text):
-        if text[cursor] == '\\':
-            cursor += 2
-        elif text.startswith(quote, cursor):
-            literal = text[start:cursor + len(quote)]
-            # Ren'Py allows physical newlines inside ordinary quoted strings.
-            normalized = re.sub(r'[ \t]*\r?\n[ \t]*', ' ', literal)
-            try:
-                value = ast.literal_eval(normalized)
-            except (SyntaxError, ValueError):
-                return None
-            return value, cursor + len(quote)
-        else:
-            cursor += 1
-    return None
+    end = renpy_native.string_end(text, start)
+    if end is None:
+        return None
+    # Ren'Py allows physical newlines inside ordinary quoted strings.
+    normalized = re.sub(r'[ \t]*\r?\n[ \t]*', ' ', text[start:end])
+    try:
+        return ast.literal_eval(normalized), end
+    except (SyntaxError, ValueError):
+        return None
+
+
+def say_literal(text, offset):
+    triple = renpy_native.TRIPLE.match(text, offset)
+    if triple:
+        end = renpy_native.string_end(text, triple.start(1))
+        return (None, end) if end is not None else None
+    return quoted(text, offset)
 
 
 def renpy_entries(text, collector, file):
     blocked = None
     ui_block = None
     label = ''
+    modes = [(-1, 'double')]
     consumed = 0
-    for match in re.finditer(r'[^\n]*\n|[^\n]+$', text):
+    for line, match in renpy_native.statement_lines(text):
         if match.start() < consumed:
             continue
         raw = match[0]
@@ -116,9 +116,17 @@ def renpy_entries(text, collector, file):
             if indent > blocked:
                 continue
             blocked = None
+        while indent < modes[-1][0]:
+            modes.pop()
+        setting = re.fullmatch(r'rpy\s+monologue\s+(double|single|none)\s*(?:#[^\n]*)?\s*', stripped)
+        if setting:
+            if modes[-1][0] == indent:
+                modes.pop()
+            modes.append((indent, setting[1]))
+            continue
         if re.match(r'(?:(?:init\s+(?:-?\d+\s+)?)?python(?:\s+\w+)*|translate\s+\w+\s+\w+)\s*:', stripped):
             blocked = indent
-            collector.review.append({'file': file, 'line': text.count('\n', 0, match.start()) + 1,
+            collector.review.append({'file': file, 'line': line,
                                      'kind': 'python_or_existing_translation_block'})
             continue
         if re.match(r'(?:image|transform|show|scene|camera)\b[^\n]*:\s*(?:#.*)?$', stripped):
@@ -148,13 +156,12 @@ def renpy_entries(text, collector, file):
                     if value is not None and value[0] == argument.value:
                         collector.add(file, formats.span(offset, value[1], 'quoted'), value[0],
                                       'dialogue' if call.func.attr == 'say' else 'ui_text',
-                                      {'label': label, 'line': text.count('\n', 0, match.start()) + 1,
+                                      {'label': label, 'line': line,
                                        'call': 'renpy.' + call.func.attr}, 'renpy')
-                        consumed = value[1]
             continue
         if stripped.startswith('#'):
             continue
-        context = {'label': label, 'line': text.count('\n', 0, match.start()) + 1}
+        context = {'label': label, 'line': line}
         prefix = re.match(r'(?:(?:define|default)\s+)?[\w.]+\s*=\s*(?:Character|DynamicCharacter)\s*\(\s*(?:_\(\s*)?', stripped)
         title = re.match(r'define\s+(?:config\.name|gui\.about)\s*=\s*(?:_\(\s*)?', stripped)
         display = re.match(r'(?:show\s+text|text|textbutton|label)\s+(?:_\(\s*)?', stripped)
@@ -165,7 +172,7 @@ def renpy_entries(text, collector, file):
         else:
             if ui_block is not None:
                 continue
-            say = re.match(r'(?:(?P<speaker>[A-Za-z_]\w*)(?:\s+[A-Za-z_]\w*|\s+@\s*[A-Za-z_]\w*)*\s+)?(?=["\x27])', stripped)
+            say = re.match(r'(?:(?P<speaker>[A-Za-z_]\w*)(?:\s+[A-Za-z_]\w*|\s+@\s*[A-Za-z_]\w*)*\s+)?' + SAY_LITERAL, stripped)
             if not say:
                 continue
             speaker = say['speaker']
@@ -173,40 +180,41 @@ def renpy_entries(text, collector, file):
                 continue
             offset = match.start() + indent + say.end()
             kind = 'dialogue'
-        value = quoted(text, offset)
+        value = say_literal(text, offset) if kind == 'dialogue' else quoted(text, offset)
         if value is None:
             collector.review.append({**context, 'file': file, 'kind': 'unsupported_source_statement'})
             continue
         source, end = value
         literal_speaker = None
         if kind == 'dialogue':
-            if speaker is None:
+            if speaker is None and source is not None:
                 gap = NEXT_SAY_LITERAL.match(text, end)
                 if gap:
                     literal_speaker = (offset, end)
                     speaker, offset = source, gap.end()
-                    dialogue = quoted(text, offset)
+                    dialogue = say_literal(text, offset)
                     if dialogue is None:
                         collector.review.append({**context, 'file': file, 'kind': 'unsupported_source_statement'})
                         continue
                     source, end = dialogue
-                    consumed = end
-                    # Physical line breaks in a triple-quoted monologue can create separate interactions.
-                    if len(LITERAL.match(text, offset)['quote']) == 3 and '\n' in text[offset:end]:
-                        collector.review.append({**context, 'file': file, 'kind': 'renpy_monologue'})
-                        continue
             newline = text.find('\n', end)
             tail = text[end:newline if newline >= 0 else len(text)].split('#', 1)[0].strip()
             if not literal_speaker and (tail.startswith(':') or tail.startswith('if ') and tail.endswith(':')):
                 kind = 'choice'
-            elif not re.fullmatch(r'(?:(?:with\s+\w+|nointeract|interact|id\s+[A-Za-z_]\w*)\s*)*', tail):
-                collector.review.append({**context, 'file': file, 'kind': 'unsupported_say_suffix'})
-                continue
+            else:
+                finish = renpy_native.say_end(text, end)
+                if finish is None:
+                    collector.review.append({**context, 'file': file, 'kind': 'unsupported_say_suffix'})
+                    continue
+                consumed = finish
         context['speaker'] = speaker or 'narrator'
         if literal_speaker:
             collector.add(file, formats.span(*literal_speaker, 'quoted'), speaker, 'speaker_name', context, 'renpy')
-        collector.add(file, formats.span(offset, end, 'quoted'), source, kind, context, 'renpy')
-        consumed = end
+        if source is None and kind == 'dialogue':
+            context = dict(context, line=line + text.count('\n', match.start(), offset))
+            renpy_native.add_monologue(text, offset, end, modes[-1][1], collector, file, context)
+        else:
+            collector.add(file, formats.span(offset, end, 'quoted'), source, kind, context, 'renpy')
 
 
 def godot_entries(text, collector, file):

@@ -179,9 +179,79 @@ class RenPyNativeTests(unittest.TestCase):
         file, text = collector.document(path)
         source_native.renpy_entries(text, collector, file)
         self.assertEqual([(r['kind'], r['source_preview']) for r in collector.rows],
-                         [('dialogue', 'One literal.'), ('dialogue', 'Other literal.'), ('choice', 'Open it')])
+                         [('dialogue', 'One literal.'), ('dialogue', 'Other literal.'), ('choice', 'Open it'),
+                          ('speaker_name', 'Reader'), ('dialogue', 'Two paragraphs.'), ('dialogue', 'Separate lines.')])
         self.assertEqual([r['line'] for r in collector.review if r['kind'] == 'unsupported_say_suffix'], [6, 7])
-        self.assertTrue(any(r['kind'] == 'renpy_monologue' for r in collector.review))
+
+    def test_data_continuations_stay_private_and_transition_calls_keep_their_dialogue(self):
+        original = ('define chapter_key = (  # ignored closer )\n'
+                    '    r"""harbor_entry"""\n'
+                    ')\n'
+                    'define chapter_data = [\n'
+                    '    {"code": (\n'
+                    '        "internal )]#"\n'
+                    '    ), "title": _("Harbor journal")},\n'
+                    ']\n'
+                    'define journal_key = \\\n'
+                    '    r"""another_key"""\n'
+                    'label start:\n'
+                    '    if chapter_key == "harbor_entry":\n'
+                    '        captain """Open the journal.\n\nThe ferry departs at dawn.""" '
+                    '(what_color="#fff") with Dissolve(0.1) # original transition\n'
+                    '    "Goodbye."\n')
+        game = self.root / 'original'
+        (game / 'game').mkdir(parents=True)
+        script = game / 'game/story.rpy'
+        script.write_bytes(original.encode())
+        work, built = self.root / 'work', self.root / 'built'
+        rows = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})['units']
+        self.assertCountEqual([r['source_preview'] for r in rows],
+                              ['Harbor journal', 'Open the journal.', 'The ferry departs at dawn.', 'Goodbye.'])
+        ferry = next(row for row in rows if row['source_preview'] == 'The ferry departs at dawn.')
+        self.assertEqual(ferry['context']['line'], 15)
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': [
+            {'id': ferry['id'], 'translation': '渡船在天亮时出发。'}]})
+        self.assertEqual((built / 'game/story.rpy').read_bytes(),
+                         original.replace('The ferry departs at dawn.', '渡船在天亮时出发。').encode())
+
+    def test_monologue_pages_follow_file_mode_and_preserve_independent_write_targets(self):
+        original = ('define notes = """\nrpy monologue single\n"Private notes"\n"""\n'
+                    'label start:\n    captain happy """\n        The last  boat\n        leaves at dawn.\n'
+                    '       \n        Wait for [name] at the quay.\n\n        {clear}\n\n        Safe travels.\n'
+                    '    """ (what_color="#ffc", # stage cue\n        what_suffix=(".")) with dissolve\n'
+                    '    return\n').replace('\n', '\r\n')
+        game = self.root / 'original'
+        (game / 'game').mkdir(parents=True)
+        script = game / 'game/story.rpy'
+        script.write_bytes(original.encode())
+        work, built = self.root / 'work', self.root / 'built'
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        rows = result['units']
+        self.assertEqual([r['source_preview'] for r in rows],
+                         ['The last boat leaves at dawn.', 'Wait for [name] at the quay.', 'Safe travels.'])
+        self.assertEqual([r['context']['line'] for r in rows], [7, 10, 14])
+        self.assertTrue(all(r['context']['speaker'] == 'captain' for r in rows))
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': [
+            {'id': rows[1]['id'], 'translation': '等{{CTRL0001}}说"开船"。'}]})
+        self.assertEqual((built / 'game/story.rpy').read_bytes(),
+                         original.replace('Wait for [name] at the quay.', r'等[name]说\"开船\"。').encode())
+        self.assertEqual(script.read_bytes(), original.encode())
+
+    def test_monologue_single_none_raw_and_scoped_directives(self):
+        script = ('rpy monologue single # one interaction per line\nlabel one:\n'
+                  '    """A bell.\n Second bell.\\nStill here.\n {clear}\n Last bell."""\n'
+                  '    rpy monologue none\n    """ One  page.\n   Two lines. """\n'
+                  'label two:\n    """One.\nTwo."""\n    r"""Raw\n  string \\n!"""\n'
+                  'rpy monologue double\nlabel three:\n    """One\nwrapped paragraph."""\n')
+        collector = text_formats.Collector(self.root, "Ren'Py", 'spans', 120)
+        source_native.renpy_entries(script, collector, 'game/story.rpy')
+        expected = ['A bell.', 'Second bell.\nStill here.', 'Last bell.', 'One page.\nTwo lines.',
+                    'One.', 'Two.', 'Raw\n  string \\n!', 'One wrapped paragraph.']
+        self.assertEqual([r['source_preview'] for r in collector.rows], expected)
+        raw = collector.units[collector.rows[-2]['id']]['targets'][0]
+        self.assertEqual(raw['render'], 'renpy_raw_say')
+        self.assertEqual(text_formats.render('a\n b\\n', raw), r'"a\n b\\n"')
 
     def test_rpyc_only_rpa2_and_rpa3_full_worker_roundtrip(self):
         for version in (2, 3):

@@ -486,6 +486,23 @@ def extract(game, output, profile, language='schinese', source_language='en', en
 def render(text, target):
     mode = target['render']
     if mode == 'quoted': return __import__('json').dumps(text, ensure_ascii=False)
+    if mode in ('renpy_paragraph', 'renpy_raw_say'):
+        # Keep even an embedded newline in this one interaction. A literal blank
+        # line in the script would create another Say in monologue mode.
+        quote = target.get('quote', '"')
+        def escape(match):
+            value = match[0]
+            if value.startswith(' '):
+                if len(value) == 1 and match.start() and match.end() < len(text):
+                    return value
+                return r'\u0020' * len(value)
+            if value == '\n':
+                return r'\n'
+            if ord(value) < 32:
+                return '\\u%04x' % ord(value)
+            return '\\' + value
+        body = re.sub(r' +|[\\\x00-\x1f' + re.escape(quote) + ']', escape, text)
+        return '"' + body + '"' if mode == 'renpy_raw_say' else body
     if mode == 'html_body': return html.escape(text, quote=False)
     if mode == 'tyrano_caption':
         quote = target['quote']

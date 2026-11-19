@@ -24,6 +24,145 @@ MAX_SCRIPT = 128 * 1024 * 1024
 UPSTREAM_COMMIT = '3ae8334ed71a05535927dcc559663d3aca51215b'
 _DECOMPILER = None
 
+TRIPLE = re.compile(r'''r?("{3}|'{3}|\x60{3})''')
+_LINE_TOKEN = re.compile(r'''["'\x60#()\[\]{}\n]|\\\r?\n''')
+_PHYSICAL_LINE = re.compile(r'[^\n]*\n|[^\n]+$')
+_PARAGRAPH_BREAK = {'single': re.compile(r'\r?\n'), 'double': re.compile(r'\r?\n(?: *\r?\n)+')}
+_DISPLAY_MARKER = re.compile(r'(?<![\w.])(?P<call>_|_p|__|Character|DynamicCharacter)\s*\(\s*(?:_\s*\(\s*)?')
+_SAY_CLAUSE = re.compile(r'(?:nointeract|interact|id[ \t]+[A-Za-z_]\w*|(?P<transition>with)[ \t]+[A-Za-z_][\w.]*)\b')
+_CALL_OPEN = re.compile(r'[ \t]*\(')
+
+
+def string_end(text, start):
+    quote = text[start]
+    delimiter = quote * 3 if text.startswith(quote * 3, start) else quote
+    pos = start + len(delimiter)
+    while pos < len(text):
+        if text[pos] == '\\':
+            pos += 2
+        elif text.startswith(delimiter, pos):
+            return pos + len(delimiter)
+        else:
+            pos += 1
+    return None
+
+
+def statement_lines(text):
+    """Yield the first physical line of each Ren'Py logical statement."""
+    pos, number = 0, 1
+    while pos < len(text):
+        first = _PHYSICAL_LINE.match(text, pos)
+        yield number, first
+        cursor, depth = pos, 0
+        while match := _LINE_TOKEN.search(text, cursor):
+            token = match[0]
+            cursor = match.end()
+            if token in ('"', "'", chr(96)):
+                cursor = string_end(text, match.start())
+                if cursor is None:
+                    return
+            elif token == '#':
+                cursor = text.find('\n', cursor)
+                if cursor < 0:
+                    return
+            elif token in '([{':
+                depth += 1
+            elif token in ')]}' and depth:
+                depth -= 1
+            elif token == '\n' and not depth:
+                break
+        else:
+            return
+        number += text.count('\n', pos, cursor)
+        pos = cursor
+
+
+def say_end(text, pos):
+    """Read the syntax after the dialogue without evaluating or editing its presentation arguments."""
+    arguments = False
+    while pos < len(text):
+        char = text[pos]
+        if char in '#\r\n':
+            break
+        if char in ' \t':
+            pos += 1
+            continue
+        clause = _SAY_CLAUSE.match(text, pos)
+        if clause:
+            pos = clause.end()
+            # A call in the transition expression belongs to 'with', even if
+            # this Say already supplied separate presentation arguments.
+            transition_call = _CALL_OPEN.match(text, pos) if clause['transition'] else None
+            if not transition_call:
+                continue
+            pos = transition_call.end() - 1
+        elif char != '(' or arguments:
+            return None
+        else:
+            arguments = True
+        start, depth = pos, 1
+        pos += 1
+        while depth and pos < len(text):
+            char = text[pos]
+            if char in ('"', "'"):
+                pos = string_end(text, pos)
+                if pos is None:
+                    return None
+            elif char == '#':
+                pos = text.find('\n', pos)
+                if pos < 0:
+                    return None
+            else:
+                depth += (char == '(') - (char == ')')
+                pos += 1
+        try:
+            ast.parse('say' + text[start:pos], mode='eval')
+        except (ValueError, SyntaxError, RecursionError):
+            return None
+    return pos
+
+
+def add_monologue(text, start, end, mode, collector, file, context):
+    """Bind each Ren'Py say interaction to just its physical paragraph in the source."""
+    import text_formats as formats
+    literal = TRIPLE.match(text, start)
+    body_start, body_end = literal.end(), end - 3
+    if text[start] == 'r':
+        # Raw triple strings produce one ordinary Say with literal whitespace and backslashes.
+        collector.add(file, formats.span(start, end, 'renpy_raw_say'), text[body_start:body_end].replace('\r', ''),
+                      'dialogue', context, 'renpy')
+        return
+
+    def unescape(match):
+        value = match[1]
+        if match[2]:
+            return chr(int(match[2], 16))
+        return {'{': '{{', '[': '[[', '%': '%%', 'n': '\n', 'u': ''}.get(value, value)
+
+    first = body_start
+    separator = _PARAGRAPH_BREAK.get(mode)
+    breaks = separator.finditer(text, first, body_end) if separator else ()
+    spans = []
+    for match in breaks:
+        spans.append((first, match.start()))
+        first = match.end()
+    spans.append((first, body_end))
+    line, cursor = context['line'] + text.count('\n', start, body_start), body_start
+    for first, last in spans:
+        raw = text[first:last]
+        if not raw.strip():
+            continue
+        first += len(raw) - len(raw.lstrip())
+        last -= len(raw) - len(raw.rstrip())
+        line += text.count('\n', cursor, first)
+        cursor = first
+        value = re.sub(r' *\n *', '\n', text[first:last].replace('\r', ''))
+        value = re.sub(' +' if mode == 'none' else '[ \n]+', ' ', value)
+        value = re.sub(r'\\(u([0-9a-fA-F]{1,4})|.)', unescape, value)
+        if value != '{clear}':
+            collector.add(file, formats.span(first, last, 'renpy_paragraph', quote=literal[1][0]), value,
+                          'dialogue', dict(context, line=line), 'renpy')
+
 
 def _decompiler():
     global _DECOMPILER
@@ -213,14 +352,12 @@ def collect_extra_entries(text, collector, file):
             newline = text.find('\n', cursor)
             cursor = len(text) if newline < 0 else newline + 1
             continue
-        literal = _literal(text, cursor)
-        if literal:
-            cursor = literal[1]
+        if text[cursor] in ('"', "'", chr(96)):
+            cursor = string_end(text, cursor) or len(text)
             continue
-        marker = None if cursor and (text[cursor - 1].isalnum() or text[cursor - 1] in '_.') else re.match(
-            r'(?P<call>_|_p|__|Character|DynamicCharacter)\s*\(\s*(?:_\s*\(\s*)?', text[cursor:])
+        marker = _DISPLAY_MARKER.match(text, cursor)
         if marker:
-            begin = cursor + marker.end()
+            begin = marker.end()
             value = _literal(text, begin)
             if value:
                 source, end = value
