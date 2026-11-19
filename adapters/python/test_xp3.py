@@ -61,6 +61,63 @@ class Xp3Tests(unittest.TestCase):
         xp3.repack(original, output, {})
         self.assertEqual(original.read_bytes(), output.read_bytes())
 
+    def test_kag_follows_project_storage_across_scenario_directories(self):
+        game = self.root / 'game'
+        game.mkdir()
+        scripts = {'scenario/first.ks': 'The ferry is here.\n@jump storage="data/scenario/pier.ks"\n',
+                   'data/scenario/pier.ks': 'At the pier.\n[link storage="chapters/reef.ks"]Go[endlink]\n',
+                   'chapters/reef.ks': ('Beyond the reef.\n@call storage=chapters/beacon.ks\n'
+                                        '@jump storage="missing.ks"\n@jump storage="&f.next"\n'
+                                        '[iscript]\nvar demo = "[jump storage=backup/reef.ks]";\n[endscript]\n'),
+                   'chapters/beacon.ks': 'Follow the light.\n@jump storage="chapters/reef.ks"\n',
+                   'backup/reef.ks': 'Old draft.\n'}
+        members = []
+        for number, (name, content) in enumerate(scripts.items()):
+            payload = self.root / str(number)
+            payload.write_bytes(content.encode('utf-16'))
+            members.append((name, payload))
+        archive = game / 'data.xp3'
+        xp3.pack(archive, members)
+        before = worker.digest_file(archive)
+        work, built, output = [self.root / name for name in ('work', 'built', 'output')]
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertEqual({u['file'] for u in result['units']}, set(scripts) - {'backup/reef.ks'})
+        issues = [row for row in result['reviewItems'] if row['kind'] == 'kag_scenario_storage']
+        self.assertTrue(all(row['category'] == 'extraction-failure' for row in issues))
+        self.assertEqual({(row['file'], row['storage']) for row in issues},
+                         {('chapters/reef.ks', name) for name in ('missing.ks', '&f.next')})
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        row = next(u for u in result['units'] if u['source'] == 'Beyond the reef.')
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': row['id'], 'translation': '越过暗礁。'}]})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+        checked = self.root / 'checked'
+        xp3.unpack(output / 'data.xp3', checked, worker)
+        for name, original in scripts.items():
+            self.assertEqual((checked / name).read_bytes(), original.replace('Beyond the reef.', '越过暗礁。').encode('utf-16'))
+        self.assertEqual(worker.digest_file(archive), before)
+
+    def test_disputed_chapter_storage_keeps_each_archive_payload(self):
+        game = self.root / 'game'
+        game.mkdir()
+        menu, base, patch_scene = [self.root / item for item in ('menu', 'base', 'patch-scene')]
+        menu.write_bytes('Board the ferry.\n@jump storage="extra/reef.ks"\n'.encode('utf-16'))
+        base.write_bytes('Original reef.\n'.encode('utf-16'))
+        patch_scene.write_bytes('Alternate reef.\n'.encode('utf-16'))
+        xp3.pack(game / 'data.xp3', [('data/scenario/pier.ks', menu), ('extra/reef.ks', base)])
+        xp3.pack(game / 'patch.xp3', [('extra/reef.ks', patch_scene)])
+        work, built, output = [self.root / item for item in ('work', 'built', 'output')]
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertEqual([u['source'] for u in result['units']], ['Board the ferry.'])
+        self.assertTrue(any(row.get('storage') == 'extra/reef.ks' for row in result['reviewItems']))
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': [
+            {'id': result['units'][0]['id'], 'translation': '渡船到了。'}]})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+        for name, source in [('data.xp3', base), ('patch.xp3', patch_scene)]:
+            checked = self.root / (name + '-checked')
+            xp3.unpack(output / name, checked, worker, names=['extra/reef.ks'])
+            self.assertEqual((checked / 'extra/reef.ks').read_bytes(), source.read_bytes())
+
     def test_pack_compressed_raw_unicode_empty_multisegment_and_exe(self):
         resources = {'scenario/first.ks': '你好世界'.encode('utf-16'), 'image/raw.bin': bytes(range(256)) * 9000,
                      'empty': b'', '人物/\U0001f600.txt': b'readable'}

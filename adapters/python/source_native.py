@@ -269,21 +269,31 @@ def _extract(game, work, info, helpers, args, attempt=None, cache_dir=None):
                                          'kind': 'archive_operating_system_metadata' if Path(name).name.casefold() in kirikiri_native.ARCHIVE_METADATA else 'archive_member_not_filesystem_representable',
                                          'disposition': 'preserved-original-bytes'})
     if info['engine'] in ('TyranoScript', 'KiriKiri/KAG'):
-        scenario = root / 'data' / 'scenario' if (root / 'data' / 'scenario').is_dir() else root
-        for path in sorted(scenario.rglob('*.ks')):
-            if helpers.excluded(path.relative_to(root).as_posix()):
-                continue
+        def script_document(path):
             encoding = args.get('sourceEncoding')
             if not encoding:
                 try:
                     formats.decode_source(path.read_bytes())
                 except UnicodeDecodeError:
                     encoding = 'cp932'
-            file, text = collector.document(path, encoding)
+            try:
+                file, text = collector.document(path, encoding)
+            except UnicodeError:
+                collector.files.pop(path.relative_to(root).as_posix(), None)
+                raise
             if info['engine'] == 'KiriKiri/KAG':
                 collector.meta[file].update(target_encoding='utf-16-le', target_bom='fffe')
             elif encoding == 'cp932':
                 collector.meta[file].update(target_encoding='utf-8', target_bom='')
+            return file, text
+
+        if info['engine'] == 'KiriKiri/KAG':
+            documents = kirikiri_native.scenario_documents(game, root, archive_layouts, helpers, script_document, collector.review)
+        else:
+            scenario = root / 'data' / 'scenario' if (root / 'data' / 'scenario').is_dir() else root
+            documents = (script_document(path) for path in sorted(scenario.rglob('*.ks'))
+                         if not helpers.excluded(path.relative_to(root).as_posix()))
+        for file, text in documents:
             formats.ks_entries(text, collector, file, speaker_names=False)
     elif info['engine'] == "Ren'Py":
         scripts = sorted((root / 'game').rglob('*.rpy'))

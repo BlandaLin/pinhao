@@ -1,5 +1,6 @@
 """KAG archive reconstruction and private-font bootstrap for independent games."""
 from pathlib import Path
+from collections import Counter, deque
 import json
 import os
 import re
@@ -152,6 +153,86 @@ def text_read(path):
         return path.read_bytes().decode('cp932')
 
 
+def chapter_references(text):
+    """Read literal KAG scenario transfers, ignoring tag-shaped text inside TJS and comments."""
+    embedded = False
+    for line in text.splitlines():
+        line = line.strip()
+        if embedded:
+            embedded = line.lower() not in ('[endscript]', '@endscript')
+            continue
+        if line.lower() in ('[iscript]', '@iscript'):
+            embedded = True
+            continue
+        if not line or line.startswith((';', '*', '#')):
+            continue
+        commands = [line[1:]] if line.startswith('@') else (
+            match[0][1:-1] for match in re.finditer(formats.KS_TAG, line))
+        for command in commands:
+            tag = re.match(r'(?:jump|call|link|button)(?=\s|$)', command, re.I)
+            if not tag:
+                continue
+            # Consume complete parameters, including expressions, so a string inside exp cannot be a storage reference.
+            attrs = re.finditer(r'''(?:^|\s)(\w+)\s*=\s*("[^"]*"|'[^']*'|[^\s"']+)''', command[tag.end():])
+            values = [attr[2] for attr in attrs if attr[1].lower() == 'storage']
+            if len(values) == 1:
+                raw = values[0]
+                yield raw[1:-1] if raw.startswith('"') else raw
+            elif values:
+                yield ''  # Repeated storage parameters cannot identify a single destination.
+
+
+def scenario_documents(game, root, layouts, helpers, document, review):
+    """The KAG project's relative storage paths can lead beyond either conventional scenario directory."""
+    paths = {path.relative_to(root).as_posix().casefold(): path
+             for path in root.rglob('*.[kK][sS]') if path.is_file() and not helpers.excluded(path.relative_to(root).as_posix())}
+    restricted = (root / 'data/scenario').is_dir()
+    seeds = sorted(key for key in paths if not restricted or key.startswith(('data/scenario/', 'scenario/')) or key == 'first.ks')
+    queue, scheduled = deque(seeds), set(seeds)
+    copies = Counter(name.casefold() for layout in layouts or () if layout.get('active', True)
+                     for name in layout['sourceHashes'] if name.lower().endswith('.ks'))
+    seen_issues = set()
+
+    def issue(file, storage, reason):
+        if (file, storage, reason) not in seen_issues:
+            seen_issues.add((file, storage, reason))
+            review.append({'kind': 'kag_scenario_storage', 'category': 'extraction-failure',
+                           'file': file, 'storage': storage, 'message': reason})
+
+    while queue:
+        key = queue.popleft()
+        path = paths[key]
+        file = path.relative_to(root).as_posix()
+        if restricted and not key.startswith('data/scenario/') and copies[key] and (
+                copies[key] > 1 or (game / file).is_file()):
+            issue(file, file, '该场景有多个物理来源，需核对实际装载顺序。')
+            continue
+        try:
+            file, text = document(path)
+        except UnicodeError:
+            issue(file, file, '章节脚本编码未能确认。')
+            continue
+        yield file, text
+        if not restricted:
+            continue  # The existing unrestricted view already includes every local scenario.
+        for storage in chapter_references(text):
+            name = storage.removeprefix('./').replace('\\', '/')
+            if not name or name.startswith(('%', '&')) or any(c in name for c in ':>') or '..' in name.split('/'):
+                issue(file, storage, '场景目标不唯一、需要运行时求值或独立的存储路径。')
+                continue
+            key = name.casefold()
+            if '/' not in key:
+                # A bare filename can be resolved by KAG's auto-search paths in a different order.
+                if not any(candidate in scheduled for candidate in (key, 'scenario/' + key, 'data/scenario/' + key)):
+                    issue(file, storage, '需核对游戏的自动搜索目录后才能确定场景来源。')
+                continue
+            if key not in paths:
+                issue(file, storage, '工作区未找到跳转所指的章节。')
+            elif key not in scheduled:
+                scheduled.add(key)
+                queue.append(key)
+
+
 def install_font(root, font, inventory, helpers, runtime_root=None):
     if not font:
         return
@@ -205,7 +286,11 @@ def assemble(game, source, built, metadata, manifest, output, font, inventory, h
         adapter_overlay.apply(staged, args or {}, helpers, inventory, baseline_root=built)
         install_font(staged, font, inventory, helpers, runtime_root=game)
         packed = set()
-        for layout_index, layout in enumerate(metadata['archiveLayouts']):
+        # prepare() materializes the last active archive, then overlays loose files.
+        # Only that physical owner may receive an edited member; retain shadowed originals.
+        owners = {name.casefold(): layout['file'] for layout in metadata['archiveLayouts'] if layout.get('active', True)
+                  for name in layout['sourceHashes']}
+        for layout in metadata['archiveLayouts']:
             rel = layout['file']
             target = destination(output, rel)
             if not layout.get('active', True):
@@ -213,7 +298,8 @@ def assemble(game, source, built, metadata, manifest, output, font, inventory, h
                 xp3_archive.repack(game / rel, target, {}, members=layout['members'])
             else:
                 replacements = {name: destination(staged, name) for name in layout['members']
-                                if name not in layout.get('opaqueMembers', []) and destination(staged, name).is_file()
+                                if owners.get(name.casefold()) == rel and not (game / name).is_file()
+                                and destination(staged, name).is_file()
                                 and helpers.digest_file(destination(staged, name)) != layout.get('sourceHashes', {}).get(name)}
                 xp3_archive.repack(game / rel, target, replacements, members=layout['members'])
             _, indexed = xp3_archive.index(target)
