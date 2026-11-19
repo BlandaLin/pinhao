@@ -24,6 +24,7 @@ from rgss_archive import destination
 ENGINES = ('TyranoScript', 'KiriKiri/KAG', "Ren'Py", 'Godot', 'Pixel Game Maker MV')
 READY = 'native_source_roundtrip'
 LITERAL = re.compile(r'''(?P<quote>"""|''' + "'''" + r'''|"|')''')
+NEXT_SAY_LITERAL = re.compile(r'[ \t]+(?=["\x27])')
 
 
 def probe(game):
@@ -177,14 +178,33 @@ def renpy_entries(text, collector, file):
             collector.review.append({**context, 'file': file, 'kind': 'unsupported_source_statement'})
             continue
         source, end = value
+        literal_speaker = None
         if kind == 'dialogue':
-            tail = text[end:text.find('\n', end) if '\n' in text[end:] else len(text)].split('#', 1)[0].strip()
-            if tail.startswith(':') or tail.startswith('if ') and tail.endswith(':'):
+            if speaker is None:
+                gap = NEXT_SAY_LITERAL.match(text, end)
+                if gap:
+                    literal_speaker = (offset, end)
+                    speaker, offset = source, gap.end()
+                    dialogue = quoted(text, offset)
+                    if dialogue is None:
+                        collector.review.append({**context, 'file': file, 'kind': 'unsupported_source_statement'})
+                        continue
+                    source, end = dialogue
+                    consumed = end
+                    # Physical line breaks in a triple-quoted monologue can create separate interactions.
+                    if len(LITERAL.match(text, offset)['quote']) == 3 and '\n' in text[offset:end]:
+                        collector.review.append({**context, 'file': file, 'kind': 'renpy_monologue'})
+                        continue
+            newline = text.find('\n', end)
+            tail = text[end:newline if newline >= 0 else len(text)].split('#', 1)[0].strip()
+            if not literal_speaker and (tail.startswith(':') or tail.startswith('if ') and tail.endswith(':')):
                 kind = 'choice'
             elif not re.fullmatch(r'(?:(?:with\s+\w+|nointeract|interact|id\s+[A-Za-z_]\w*)\s*)*', tail):
                 collector.review.append({**context, 'file': file, 'kind': 'unsupported_say_suffix'})
                 continue
         context['speaker'] = speaker or 'narrator'
+        if literal_speaker:
+            collector.add(file, formats.span(*literal_speaker, 'quoted'), speaker, 'speaker_name', context, 'renpy')
         collector.add(file, formats.span(offset, end, 'quoted'), source, kind, context, 'renpy')
         consumed = end
 

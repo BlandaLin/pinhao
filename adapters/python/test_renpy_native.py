@@ -133,6 +133,56 @@ class RenPyNativeTests(unittest.TestCase):
         for file, expected in provenance['files'].items():
             self.assertEqual(hashlib.sha256((root / file).read_bytes()).hexdigest(), expected, file)
 
+    def test_literal_named_dialogue_from_archived_script_to_separate_product_spans(self):
+        game = self.root / 'original'
+        scripts = game / 'game'
+        scripts.mkdir(parents=True)
+        (game / 'Harbor.exe').write_bytes(b'neutral fixture')
+        script = ('label pier:\r\n'
+                  '    "The bell rings."\r\n'
+                  '    \'Harbor #7\' "Wait, [player]! {i}Listen{/i}." with dissolve # keep\r\n'
+                  '    voice "internal/clip.ogg"\r\n'
+                  '    return\r\n')
+        archive = scripts / 'story.rpa'
+        rpa(archive, {'story.rpy': script.encode()})
+        original = archive.read_bytes()
+        work, built, output = [self.root / name for name in ('work', 'built', 'product')]
+        report = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        rows = {row['kind']: row for row in report['units'] if row['source_preview'] != 'The bell rings.'}
+        self.assertEqual({key: row['source_preview'] for key, row in rows.items()},
+                         {'speaker_name': 'Harbor #7', 'dialogue': 'Wait, [player]! {i}Listen{/i}.'})
+        for row in rows.values():
+            self.assertEqual((row['context']['label'], row['context']['line'], row['context']['speaker']),
+                             ('pier', 3, 'Harbor #7'))
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        a, b, c = rows['dialogue']['tokens']
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': [
+            {'id': rows['speaker_name']['id'], 'translation': '港口七号'},
+            {'id': rows['dialogue']['id'], 'translation': f'等等，{a}！{b}听。{c}'}]})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                         'outputDir': str(output)})
+        delivered = (output / 'game/story.rpy').read_bytes().decode()
+        self.assertEqual(delivered, script.replace("'Harbor #7'", '"港口七号"').replace(
+            'Wait, [player]! {i}Listen{/i}.', '等等，[player]！{i}听。{/i}'))
+        self.assertEqual(archive.read_bytes(), original)
+
+    def test_named_dialogue_leaves_ambiguous_suffixes_and_python_strings_for_review(self):
+        script = ('init python:\n    example = "Identifier" "not shown"\n'
+                  'label start:\n    "One literal."\n    "Other literal."\n'
+                  '    "Unknown" "Do not assume." custom_argument\n'
+                  '    "Two" "menu expressions are ambiguous":\n'
+                  '    menu:\n        "Open it" if available:\n            pass\n'
+                  '    "Reader" """Two paragraphs.\n\nSeparate lines."""\n')
+        path = self.root / 'game.rpy'
+        path.write_text(script, encoding='utf-8')
+        collector = text_formats.Collector(self.root, "Ren'Py", 'spans', 120)
+        file, text = collector.document(path)
+        source_native.renpy_entries(text, collector, file)
+        self.assertEqual([(r['kind'], r['source_preview']) for r in collector.rows],
+                         [('dialogue', 'One literal.'), ('dialogue', 'Other literal.'), ('choice', 'Open it')])
+        self.assertEqual([r['line'] for r in collector.review if r['kind'] == 'unsupported_say_suffix'], [6, 7])
+        self.assertTrue(any(r['kind'] == 'renpy_monologue' for r in collector.review))
+
     def test_rpyc_only_rpa2_and_rpa3_full_worker_roundtrip(self):
         for version in (2, 3):
             case = self.root / str(version)
