@@ -31,7 +31,7 @@ def node_default(node):
     return False if node.m_Type == 'bool' else 0
 
 
-def fixture_nodes(extra=False, container=False):
+def fixture_nodes(extra=False, container=False, dropdowns=False):
     from UnityPy.helpers.Tpk import get_typetree_node
     from UnityPy.helpers.TypeTreeNode import TypeTreeNode
     def clone(node):
@@ -45,12 +45,17 @@ def fixture_nodes(extra=False, container=False):
     text.m_Name = 'm_Text'
     result[114].m_Children.append(text)
     result[114].m_Children.append(TypeTreeNode(1, 'string', 'internalTarget', -1, 1, [], m_TypeFlags=0, m_Index=20, m_MetaFlag=0))
+    def node(level, kind, name, size=-1, children=None):
+        return TypeTreeNode(level, kind, name, size, 1, children or [], m_TypeFlags=0, m_Index=0, m_MetaFlag=0)
     if extra:
-        def node(level, kind, name, size=-1, children=None):
-            return TypeTreeNode(level, kind, name, size, 1, children or [], m_TypeFlags=0, m_Index=0, m_MetaFlag=0)
         result[114].m_Children.append(node(1, 'string', 'm_text'))
         row = node(3, 'StringTableEntry', 'data', children=[node(4, 'UInt64', 'm_Id', 8), node(4, 'string', 'm_Localized')])
         result[114].m_Children.append(node(1, 'vector', 'm_TableData', children=[node(2, 'Array', 'Array', children=[node(3, 'int', 'size', 4), row])]))
+    if dropdowns:
+        image = node(5, 'PPtr<Sprite>', 'm_Image', children=[node(6, 'int', 'm_FileID', 4), node(6, 'SInt64', 'm_PathID', 8)])
+        row = node(4, 'OptionData', 'data', children=[node(5, 'string', 'm_Text'), image])
+        options = node(2, 'vector', 'm_Options', children=[node(3, 'Array', 'Array', children=[node(4, 'int', 'size', 4), row])])
+        result[114].m_Children.extend([node(1, 'OptionDataList', 'm_Options', children=[options]), node(1, 'int', 'm_Value', 4)])
     for tree in result.values():
         for index, node in enumerate(tree.traverse()):
             node.m_Index = index
@@ -58,11 +63,11 @@ def fixture_nodes(extra=False, container=False):
     return result
 
 
-def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False):
+def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False, dropdowns=False):
     adapter.unitypy()
     from UnityPy.helpers.TypeTreeHelper import write_typetree
     from UnityPy.streams import EndianBinaryWriter
-    nodes = fixture_nodes(extra, container=container)
+    nodes = fixture_nodes(extra, container=container, dropdowns=dropdowns)
     records = []
     def add(ident, kind, **fields):
         if zero_display:
@@ -95,6 +100,15 @@ def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<'
         add(14, 114, m_Name='TMPLabel', m_Script={'m_FileID': 0, 'm_PathID': 13}, m_text='TMP panel label', internalTarget='TMP_INTERNAL')
         add(15, 115, m_Name='StringTable', m_ClassName='StringTable', m_Namespace='UnityEngine.Localization.Tables', m_AssemblyName='Unity.Localization.dll')
         add(16, 114, m_Name='LocalizationTable', m_Script={'m_FileID': 0, 'm_PathID': 15}, m_TableData=[{'m_Id': 9007199254740993, 'm_Localized': 'A localized phrase.'}])
+    if dropdowns:
+        for script_id, namespace, cls, assembly, labels in (
+                (20, 'UnityEngine.UI', 'Dropdown', 'UnityEngine.UI.dll', ['Sail at dawn', 'Wait until sunset', '']),
+                (22, 'TMPro', 'TMP_Dropdown', 'Unity.TextMeshPro.dll', ['Take the ferry', 'Walk home']),
+                (24, 'UnityEngine.UI', 'Dropdown', 'Game.Logic.dll', ['INTERNAL ROUTING KEY'])):
+            add(script_id, 115, m_Name=cls, m_ClassName=cls, m_Namespace=namespace, m_AssemblyName=assembly)
+            options = [{'m_Text': text, 'm_Image': {'m_FileID': 1, 'm_PathID': 105 + i}} for i, text in enumerate(labels)]
+            add(script_id + 1, 114, m_Name='Travel', m_Script={'m_FileID': 0, 'm_PathID': script_id},
+                m_Value=1, m_Options={'m_Options': options}, internalTarget='SceneTransition')
     meta, data = EndianBinaryWriter(endian=endian), EndianBinaryWriter(endian=endian)
     meta.write_string_to_null('2019.4.40f1')
     meta.write_int(5)
@@ -140,12 +154,12 @@ def unity_bundle(raw):
     return head + struct.pack('>qIII', size, len(directory), len(directory), 64) + directory + b''.join(data for _, data in members)
 
 
-def unity_game(root, bundle=False, extra=False, zero_display=False):
+def unity_game(root, bundle=False, extra=False, zero_display=False, dropdowns=False):
     game = Path(root) / 'game'
     (game / 'Fixture_Data').mkdir(parents=True)
     (game / 'Fixture.exe').write_bytes(b'MZ-neutral-launcher')
     (game / 'UnityPlayer.dll').write_bytes(b'neutral-not-executable')
-    raw = unity_serialized(extra, zero_display)
+    raw = unity_serialized(extra, zero_display, dropdowns=dropdowns)
     (game / 'Fixture_Data' / ('text.bundle' if bundle else 'resources.assets')).write_bytes(unity_bundle(raw) if bundle else raw)
     (game / 'save01.sav').write_bytes(b'private save')
     return game
@@ -382,6 +396,39 @@ class UnityNativeTests(unittest.TestCase):
 
     def test_serialized_native_pipeline(self):
         self.pipeline(False)
+
+    def test_standard_dropdown_options_enter_and_rebuild_without_touching_actions(self):
+        changes = {'Sail at dawn': '黎明出航', 'Wait until sunset': '等到日落',
+                   'Take the ferry': '乘渡船', 'Walk home': '步行回家'}
+        for bundle in (False, True):
+            with self.subTest(bundle=bundle):
+                parent = self.root / ('bundle' if bundle else 'assets')
+                game = unity_game(parent, bundle=bundle, dropdowns=True)
+                work, built, output = [parent / name for name in ('work', 'built', 'output')]
+                carrier = worker.probe({'gameDir': str(game)})['carriers'][0]
+                original = (game / carrier).read_bytes()
+                extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+                rows = extracted['units']
+                self.assertCountEqual([row['source'] for row in rows if row['source'] in changes], changes)
+                self.assertFalse({'INTERNAL ROUTING KEY', 'SceneTransition'} & {row['source'] for row in rows})
+                self.assertTrue(any(item.get('name') == 'Travel' and item.get('script', {}).get('className') == 'TMP_Dropdown'
+                                    for item in extracted['reviewItems']), 'Other unresolved fields must remain reviewable')
+                self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+                translations = [{'id': row['id'], 'translation': changes[row['source']]} for row in rows if row['source'] in changes]
+                worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': translations})
+                worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+                _, before = adapter.load_carrier_bytes(original)
+                _, after = adapter.load_carrier(output / carrier)
+                expected = {}
+                for key, obj in adapter.objects(before).items():
+                    if obj.path_id in (21, 23):
+                        tree = obj.parse_as_dict()
+                        for option in tree['m_Options']['m_Options']:
+                            if option['m_Text']:
+                                option['m_Text'] = changes[option['m_Text']]
+                        expected[key] = tree
+                adapter.verify_carrier(before, after, expected)
+                self.assertEqual((game / carrier).read_bytes(), original)
 
     def test_unityfs_native_pipeline(self):
         self.pipeline(True)

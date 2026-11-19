@@ -50,6 +50,7 @@ LOCALIZATION_NAME = re.compile(r'locali[sz]|dialog|scenario|story|strings|messag
 CODE_NAME = re.compile(r'\.(?:cs|js|lua|nani|yarn|ink|shader|cginc|hlsl|sql|xml|html|uss|uxml)$', re.I)
 CODE_LINE = re.compile(r'^\s*(?:[@#;]|//|/\*|(?:using|import|class|function|return|if|else|var|let|const)\b)', re.M)
 UI_CLASSES = {('UnityEngine.UI', 'Text'), ('TMPro', 'TMP_Text'), ('TMPro', 'TextMeshPro'), ('TMPro', 'TextMeshProUGUI')}
+DROPDOWN_ASSEMBLIES = {('UnityEngine.UI', 'Dropdown'): 'UnityEngine.UI', ('TMPro', 'TMP_Dropdown'): 'Unity.TextMeshPro'}
 REVIEW_KINDS = {'custom_monobehaviour_display_schema_required', 'unity_typetree_adapter_required'}
 REVIEW_BASE_FIELDS = {'m_Name', 'm_EditorClassIdentifier'}
 REVIEW_ENGINE_LOGIC_FIELDS = {'m_PersistentCalls', 'm_MethodName', 'm_TargetAssemblyTypeName',
@@ -540,6 +541,22 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None):
                     entries.append({'path': [field], 'source': tree[field], 'kind': 'ui_text'})
             if identity[0] == 'TMPro':
                 issue = 'tmp_font_atlas_requires_separate_font_adapter'
+        elif identity in DROPDOWN_ASSEMBLIES and script.get('m_AssemblyName', '').removesuffix('.dll') == DROPDOWN_ASSEMBLIES[identity]:
+            # Both built-in dropdowns serialize OptionDataList -> List<OptionData>.
+            wrapper = tree.get('m_Options')
+            options = wrapper.get('m_Options') if isinstance(wrapper, dict) else None
+            if not isinstance(options, list):
+                issue = 'custom_monobehaviour_display_schema_required'
+            else:
+                for index, option in enumerate(options):
+                    label = option.get('m_Text') if isinstance(option, dict) else None
+                    if not isinstance(label, str):
+                        issue = 'custom_monobehaviour_display_schema_required'
+                    elif readable(label):
+                        entries.append({'path': ['m_Options', 'm_Options', index, 'm_Text'], 'source': label, 'kind': 'ui_text'})
+                covered = {tuple(entry['path']) for entry in entries}
+                if any(path not in covered for path, _ in prefilter_string_leaves(tree)):
+                    issue = 'custom_monobehaviour_display_schema_required'
         elif identity == ('UnityEngine.Localization.Tables', 'StringTable'):
             rows = tree.get('m_TableData', [])
             if isinstance(rows, list):
