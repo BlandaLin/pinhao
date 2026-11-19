@@ -20,6 +20,54 @@ FIELDS = {'Actors': ('name', 'nickname', 'profile', 'description'), 'Classes': (
           'Skills': ('name', 'description', 'message1', 'message2'), 'Items': ('name', 'description'),
           'Weapons': ('name', 'description'), 'Armors': ('name', 'description'),
           'Enemies': ('name',), 'States': ('name', 'message1', 'message2', 'message3', 'message4')}
+EVENT_MESSAGE = re.compile(r"""[ \t]*\$gameMessage[ \t]*\.[ \t]*add[ \t]*\([ \t]*"""
+                           r"""(?P<literal>"(?:\\.|[^"\\\r\n\u2028\u2029])*"|'(?:\\.|[^'\\\r\n\u2028\u2029])*')"""
+                           r"""[ \t]*\)[ \t]*;?[ \t]*""")
+MESSAGE_WAIT = re.compile(r"""[ \t]*this\.setWaitMode\([ \t]*(?:"message"|'message')[ \t]*\)[ \t]*;?[ \t]*""")
+
+
+def event_message(line):
+    match = EVENT_MESSAGE.fullmatch(line)
+    if not match: return None
+    literal = match['literal']
+    # Convert the string delimiters to JSON, preserving escaped backslash pairs.
+    body = re.sub(r"""\\.|["]""", lambda token: {"\\'": "'", '"': '\\"'}.get(token[0], token[0]), literal[1:-1])
+    try:
+        value = json.loads('"' + body + '"')
+        value.encode('utf-8')
+    except ValueError:
+        return None
+    return match, value
+
+
+def event_message_block(entries, start):
+    # The interpreter joins all following 655 commands. A matching line on its own
+    # could be inside a comment, a string, or a conditional in a larger program.
+    end = start + 1
+    while end < len(entries) and entries[end].get('code') == 655: end += 1
+    lines = []
+    for index in range(start, end):
+        args = entries[index].get('parameters')
+        if not isinstance(args, list) or len(args) != 1 or not isinstance(args[0], str): return None
+        line = args[0]
+        if not line.strip(' \t') or MESSAGE_WAIT.fullmatch(line): continue
+        parsed = event_message(line)
+        if parsed is None: return None
+        lines.append((index, parsed[1]))
+    try: protect([text for _, text in lines])
+    except ValueError: return None  # The sheet reserves its placeholder syntax.
+    return end, lines
+
+
+def replace_event_message(line, text):
+    parsed = event_message(line)
+    if parsed is None: raise ValueError('Expected a literal RPG Maker message call')
+    match, previous = parsed
+    if text == previous: return line
+    start, end = match.span('literal')
+    body = json.dumps(text, ensure_ascii=False)[1:-1].replace('\u2028', '\\u2028').replace('\u2029', '\\u2029')
+    if line[start] == "'": body = body.replace("'", "\\'")
+    return line[:start + 1] + body + line[end - 1:]
 
 
 def sha(raw):
@@ -228,6 +276,16 @@ def extract(game, output, batch_size=120, embedded_text=None, rgss_startup=None)
             ctx = {**context, 'command': i, 'code': code, 'indent': indent,
                    'storyBlockRef': block_ref,
                    'branch_path': [v for k, v in sorted(branches.items()) if k < indent]}
+            if code == 355 and not ruby:
+                block = event_message_block(entries, i)
+                if block:
+                    end, lines = block
+                    ident = add_values(file, [text for _, text in lines], [base + [n, 'parameters', 0] for n, _ in lines],
+                                       'dialogue', {**ctx, 'line_count': len(lines), 'displayConsumer': 'Game_Message.add'})
+                    if ident:
+                        units[ident]['event_script_message'] = True
+                        i = end
+                        continue
             if code == 101 or code == 105 and info['engine'] not in ('XP', 'VX'):
                 linecode, j, values, paths = 401 if code == 101 else 405, i + 1, [], []
                 if code == 101 and info['engine'] == 'XP':
@@ -605,11 +663,14 @@ def expected_files(work, manifest, values, *, baseline_files=None):
         script_files = rgss_scripts.build_native_files(raw_files, manifest, values,
                                                       lambda reader, changes: reader.patch_raw(changes))
     plans = collections.defaultdict(dict)
+    event_messages = collections.defaultdict(set)
     for ident, unit in manifest['units'].items():
         if unit.get('rgss_script'): continue
         parts = values[ident]
         if parts == restore(unit.get('initial_value', unit['source']), unit): continue
         targets = unit['targets']
+        if unit.get('event_script_message'):
+            event_messages[unit['file']].update(tuple(target) for target in targets)
         if unit.get('embedded'):
             binding = unit['embedded']
             if len(parts) != 1 or len(targets) != 1 or any(char in parts[0] for char in '\r\n\0'):
@@ -640,7 +701,9 @@ def expected_files(work, manifest, values, *, baseline_files=None):
         elif manifest['backend'] == 'json':
             doc = parse_json(raw)
             patched = copy.deepcopy(doc)
-            for path, text in plans[file].items(): put(patched, path, text)
+            for path, text in plans[file].items():
+                if path in event_messages[file]: text = replace_event_message(at(doc, path), text)
+                put(patched, path, text)
             encoded = serialized(patched)
             reloaded = parse_json(encoded)
             for path in plans[file]: put(reloaded, path, at(doc, path))

@@ -229,6 +229,50 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(tool.probe(nested)['root'], 'www')
         tool.extract(nested, self.root / 'mz-work')
 
+    def test_mv_mz_player_messages_inside_event_scripts(self):
+        first = r"""  $gameMessage . add ( 'It\'s time, \\N[1].' ); """
+        second = r'''$gameMessage.add("Go \u006eorth.");'''
+        wait = "this.setWaitMode('message');"
+        hidden = [cmd(355, ['/*']), cmd(655, ['$gameMessage.add("An editor note");']), cmd(655, ['*/']),
+                  cmd(355, ['$gameMessage.add("A prefix " + actor.name());']),
+                  cmd(355, ['$gameMessage.add("Reserved {{tag}}")']),
+                  cmd(355, ['if (enabled) {']), cmd(655, ['$gameMessage.add("Conditional");']), cmd(655, ['}'])]
+        for engine in ('MV', 'MZ'):
+            with self.subTest(engine=engine):
+                root = self.root / engine
+                game = json_game(root / 'game', engine)
+                commands = [cmd(355, [first]), cmd(655, [second]), cmd(655, ['']), cmd(655, [wait]),
+                            *hidden, cmd(0, [])]
+                map_file = game / 'data' / 'Map001.json'
+                doc = tool.read(map_file)
+                doc['events'][1]['pages'][0]['list'] = commands
+                save(map_file, doc)
+                save(game / 'data' / 'CommonEvents.json', [None, {'list': [cmd(355, [second])]}])
+                save(game / 'data' / 'Troops.json', [None, {'pages': [{'list': [cmd(355, [second])]}]}])
+                work = root / 'work'
+                tool.extract(game, work)
+                units = tool.read(work / 'manifest.json')['units']
+                selected = [u for u in units.values() if u.get('event_script_message')]
+                self.assertEqual({u['file'] for u in selected}, {'data/Map001.json', 'data/CommonEvents.json', 'data/Troops.json'})
+                self.assertEqual(len(selected), 3)
+                row = next(u for u in selected if u['file'] == 'data/Map001.json')
+                self.assertEqual(row['source'], "It's time, {{CTRL0001}}.{{LINE0001}}Go north.")
+                self.assertEqual(row['controls'], {'{{CTRL0001}}': r'\N[1]'})
+                self.assertTrue(any(x.get('context', {}).get('command') == 4 for x in tool.read(work / 'review-required.json')))
+                tool.build(work, work / 'editable', root / 'unchanged')
+                self.assertEqual((root / 'unchanged' / 'data/Map001.json').read_bytes(), map_file.read_bytes())
+                for sheet in (work / 'editable').glob('Map001_*.json'):
+                    data = tool.read(sheet)
+                    for item in data['units']:
+                        if item['id'] == row['id']:
+                            item['translation'] = """往"北"走，It's {{CTRL0001}}。{{LINE0001}}Go north."""
+                    save(sheet, data)
+                tool.build(work, work / 'editable', root / 'built')
+                tool.verify(work, work / 'editable', root / 'built')
+                out = tool.read(root / 'built/data/Map001.json')['events'][1]['pages'][0]['list']
+                self.assertEqual(out[0]['parameters'], [r"""  $gameMessage . add ( '往\"北\"走，It\'s \\N[1]。' ); """])
+                self.assertEqual(out[1:], commands[1:])
+
     def test_complete_messages_context_and_null_terms(self):
         rows = self.rows()
         message = next(r for r in rows if 'Hello' in r['source_preview'])
