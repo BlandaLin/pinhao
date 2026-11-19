@@ -4,6 +4,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createJsonCoverage } from './coverage-json.mjs';
 import { createZipCoverage } from './coverage-archive.mjs';
+import { tableCells } from './adaptation/table-format.mjs';
 import { decodeGameJson, gameJsonEncoding } from './game-json.mjs';
 import { inspectDisplayCalls } from './coverage-calls.mjs';
 import { COVERAGE_DECISION_VERSION, coverageContextIdentity, coverageDecisionFresh, coverageDigest, displayCandidateIdentity, displayCandidatePosition, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
@@ -334,6 +335,59 @@ function originalValueMatches(unit, value) {
 }
 
 const jsonPointer = parts => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
+
+async function bindGodotCsvExpressions(candidates, displaySites, inventory, units, contextFiles, documents, signal) {
+  const scripts = candidates.filter(item => item.file?.endsWith('.gd'));
+  if (!scripts.length) return;
+  const manifest = await readNativeTargetManifest({ manifestPath: inventory.nativeManifestPath ?? inventory.manifestPath, signal });
+  if (!manifest || !scripts.some(item => Array.isArray(manifest.files[item.file]?.godotCsvDisplaySites))) return;
+  const current = new Map(units.map(unit => [unit.legacyId ?? unit.id, unit]));
+  const key = (...parts) => JSON.stringify(parts);
+  const files = new Map(contextFiles.map(item => [key(item.sourceIndex, item.file), item]));
+  const calls = Map.groupBy(displaySites.filter(site => site.id), site => key(site.sourceIndex, site.file, site.line, site.source));
+  const tables = new Map();
+  for (const candidate of scripts) {
+    const line = candidate.context?.displaySite?.line;
+    const observed = calls.get(key(candidate.sourceIndex, candidate.file, line, candidate.source));
+    if (observed?.length !== 1 || observed[0].id !== candidate.id) continue;
+    const sites = manifest.files[candidate.file]?.godotCsvDisplaySites;
+    const evidence = Array.isArray(sites) && sites.filter(site => site?.line === line && site.expression === candidate.source);
+    if (evidence?.length !== 1) continue;
+    const { table, scene, delimiter, column, unitIds } = evidence[0];
+    if (!Number.isSafeInteger(column) || column < 0 || !Array.isArray(unitIds) || !unitIds.length || new Set(unitIds).size !== unitIds.length) continue;
+    const sources = [candidate.file, table, scene].map(file => files.get(key(candidate.sourceIndex, file)));
+    if (sources.some(item => !item)) continue;
+    const hashes = await Promise.all(sources.map(item => documents.hash(item.target)));
+    if (!sources.every((item, index) => manifest.files[item.file]?.sha256 === hashes[index])) continue;
+    const target = sources[1].target, tableKey = key(target, delimiter);
+    if (!tables.has(tableKey)) {
+      const { valid, text } = await documents.text(target);
+      let rows;
+      if (valid) {
+        // A game's reader may skip zero headers or ignore rows of a different width.
+        try { rows = tableCells(text, delimiter, { requireHeader: false }).rows; } catch { /* Unconfirmed dialect. */ }
+      }
+      tables.set(tableKey, rows && { rows, offsets: await documents.charOffsets(target) });
+    }
+    const parsed = tables.get(tableKey);
+    if (!parsed) continue;
+    const located = new Set();
+    if (!unitIds.every(id => {
+      const unit = Object.hasOwn(manifest.units, id) && manifest.units[id], live = current.get(id);
+      if (!live || unit?.file !== table || unit.kind !== 'dialogue' || live.source !== unit.source
+          || (live.context?.file ?? live.file) !== table || unit.targets?.length !== 1) return false;
+      const position = unit.targets[0], row = live.context?.row;
+      if (position?.render !== 'csv' || !Number.isSafeInteger(row) || live.context?.column !== column + 1 || located.has(row)) return false;
+      const cell = parsed.rows[row - 1]?.[column];
+      located.add(row);
+      return cell && cell.start === parsed.offsets[position.start] && cell.end === parsed.offsets[position.end]
+        && originalValueMatches(unit, cell.value.replaceAll('\r\n', '\n'));
+    })) continue;
+    const binding = { file: table, scene, unitIds, evidence: 'native-godot-csv-display', manifestSha256: manifest.manifestSha256 };
+    Object.assign(candidate, { status: 'resolved', classification: 'display-reference', requiresAdapter: false, binding });
+    Object.assign(observed[0], { status: 'bound-reference', requiresAdapter: false, binding });
+  }
+}
 
 async function nativeGeneratedViews(inventory, signal) {
   // Only sealed, registered native views own their engineering metadata; names alone never do.
@@ -872,6 +926,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     return hash;
   };
   const expressionCandidates = classifiedCandidates.filter(item => item.kind === 'script_display_expression_candidate' && item.id && item.evidenceHash);
+  await bindGodotCsvExpressions(expressionCandidates, displaySites, inventory, units, contextFiles, documents, signal);
   const resourceCandidates = resources.filter(resource => resource.reviewKind === 'resource-file');
   const exactCandidates = [...dynamicCandidates, ...jsonCandidates, ...callCandidates];
   if (unknownClusters.length || expressionCandidates.length || resourceCandidates.length || exactCandidates.length) for (const file of contextFiles) {
@@ -941,6 +996,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     }
   }
   for (const candidate of expressionCandidates) {
+    if (candidate.status === 'resolved') continue;
     for (const decision of proposedDecisions.filter(item => item.id === candidate.id && item.evidenceHash === candidate.evidenceHash).reverse()) {
       if (decision.kind !== 'display-expression' || !EXPRESSION_DISPOSITIONS.includes(decision.disposition)
           || !expressionReadProof(decision, candidate)

@@ -5,8 +5,9 @@ const size = text => Buffer.byteLength(text, 'utf8');
 
 // Port of toolkit/text_formats.py csv_cells: keep lexical field spans, not line numbers.
 // Pure functions are also serialized into generated QuickJS adapters.
-export function tableCells(text, delimiter) {
-  if (![',', '\t'].includes(delimiter)) throw new Error('Table delimiter must be comma or tab');
+export function tableCells(text, delimiter, { requireHeader = true } = {}) {
+  if (requireHeader && ![',', '\t'].includes(delimiter)) throw new Error('Table delimiter must be comma or tab');
+  if (typeof delimiter !== 'string' || [...delimiter].length !== 1 || /["\0\r\n]/.test(delimiter)) throw new Error('Invalid table delimiter');
   const rows = []; let row = [], pos = 0;
   while (pos < text.length) {
     const start = pos; let value = '';
@@ -18,17 +19,17 @@ export function tableCells(text, delimiter) {
         if (text[pos] === '"') { value += '"'; pos++; continue; }
         closed = true; break;
       }
-      if (!closed || pos < text.length && ![delimiter, '\r', '\n'].includes(text[pos])) throw new Error('Malformed quoted table field');
+      if (!closed || pos < text.length && !text.startsWith(delimiter, pos) && !['\r', '\n'].includes(text[pos])) throw new Error('Malformed quoted table field');
     } else {
-      while (pos < text.length && ![delimiter, '\r', '\n'].includes(text[pos])) {
+      while (pos < text.length && !text.startsWith(delimiter, pos) && !['\r', '\n'].includes(text[pos])) {
         if (text[pos] === '"') throw new Error('Quote inside unquoted table field');
         value += text[pos++];
       }
     }
     row.push({ value, start, end: pos });
     if (pos === text.length) { rows.push(row); break; }
-    if (text[pos] === delimiter) {
-      pos++;
+    if (text.startsWith(delimiter, pos)) {
+      pos += delimiter.length;
       if (pos === text.length) { row.push({ value: '', start: pos, end: pos }); rows.push(row); }
       continue;
     }
@@ -37,6 +38,7 @@ export function tableCells(text, delimiter) {
   }
   if (!rows.length || !rows[0].length) throw new Error('Empty table');
   const header = rows[0].map(cell => cell.value);
+  if (!requireHeader) return { rows };
   if (header.some(value => !value) || new Set(header).size !== header.length) throw new Error('Table headers must be nonempty and unique');
   if (rows.some(cells => cells.length !== header.length)) throw new Error('Table column count changed');
   return { header, rows };

@@ -101,6 +101,9 @@ ProjectSettings.load_resource_pack("other/episode.pck")
         load = 'ProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("chapters/two.pck"))'
         self.assertEqual(list(godot.chapter_loads('func _ready():\n\tif ' + load + ':\n\t\tpass', nested=True)),
                          ['chapters/two.pck'])
+        for guard in ('if not ', 'if !'):
+            self.assertEqual(list(godot.chapter_loads('func _ready():\n\t' + guard + load + ':\n\t\treturn', nested=True)),
+                             ['chapters/two.pck'])
         for script in ('func unused():\n\t' + load, 'func _ready():\n\tif false:\n\t\t' + load,
                        'func _ready():\n\treturn\n\t' + load, 'func _ready():\n\t# ' + load,
                        'var OS = something\nfunc _ready():\n\t' + load,

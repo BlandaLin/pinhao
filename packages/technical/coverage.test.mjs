@@ -30,6 +30,58 @@ async function fixture(t) {
   return { root, known: { id: 'known', source: 'Known scene.', context: { file: 'known.json' }, locator: { file: 'known.json', pointer: '/text' } } };
 }
 
+test('Godot CSV display proof binds only the exact live scene, script, table column and submitted cells', async t => {
+  const { root } = await fixture(t), game = path.join(root, 'game'), copy = path.join(root, 'copy');
+  const table = 'chapters/route.csv', script = 'ferry.gd', scene = 'Ferry.tscn';
+  const gd = '$Caption.text = fields[1]\n$Other.text = fields[1]\n', tscn = '[gd_scene format=3]\n';
+  const text = 'id|caption|flag\r\n🛶|"Come, ""quickly""!"|yes\r\nnext|Welcome aboard.|yes\r\n';
+  const sites = [{ table, scene, line: 1, expression: 'fields[1]', delimiter: '|', column: 1, unitIds: ['day', 'night'] }];
+  const manifest = { schema: 'rpgmaker-ai-work-v1', files: { [script]: { sha256: hash(gd), godotCsvDisplaySites: sites }, [scene]: { sha256: hash(tscn) },
+    [table]: { sha256: hash('\uFEFF' + text) } }, units: {} };
+  const units = [];
+  for (const [id, literal, value] of [['day', '"Come, ""quickly""!"', 'Come, "quickly"!'], ['night', 'Welcome aboard.', 'Welcome aboard.']]) {
+    const start = [...text.slice(0, text.indexOf(literal))].length, end = start + [...literal].length;
+    manifest.units[id] = { file: table, kind: 'dialogue', source: value, targets: [{ start, end, render: 'csv' }] };
+    units.push({ legacyId: id, source: value, context: { file: table, row: units.length + 2, column: 2 } });
+  }
+  const work = path.join(root, 'work'), nativeManifestPath = path.join(work, 'manifest.json');
+  await mkdir(path.join(work, 'technical'), { recursive: true });
+  const seal = path.join(work, 'technical', 'manifest.sha256');
+  async function saveManifest() {
+    const raw = JSON.stringify(manifest); await writeFile(nativeManifestPath, raw); await writeFile(seal, hash(raw));
+  }
+  await saveManifest();
+  for (const dir of [game, copy]) {
+    await mkdir(path.join(dir, 'chapters'), { recursive: true });
+    await writeFile(path.join(dir, script), gd); await writeFile(path.join(dir, scene), tscn);
+  }
+  await writeFile(path.join(game, table), '\uFEFF' + text);
+  await writeFile(path.join(copy, table), 'unused copy');
+  const scan = (submitted = units) => scanCoverage({ rootDir: game, sourceRoots: [copy], units: submitted,
+    inventory: { nativeManifestPath, units } });
+  const report = await scan(), bound = report.displaySites.filter(site => site.status === 'bound-reference');
+  assert.deepEqual(bound.map(site => [site.sourceIndex, site.line, site.binding.file, site.binding.unitIds]), [[0, 1, table, ['day', 'night']]]);
+  assert.equal(report.summary.unresolvedExpressions, 3);
+  assert.equal((await scan(units.slice(0, 1))).summary.resolvedExpressions, 0); // The inventory alone cannot submit the other row.
+  for (const alter of [{ source: 'Different source' }, { context: { ...units[1].context, file: 'drafts/route.csv' } },
+    { context: { ...units[1].context, column: 1 } }]) {
+    assert.equal((await scan([units[0], { ...units[1], ...alter }])).summary.resolvedExpressions, 0);
+  }
+  for (const [file, before] of [[script, gd], [scene, tscn], [table, '\uFEFF' + text]]) {
+    await writeFile(path.join(game, file), before + '\n');
+    assert.equal((await scan()).summary.resolvedExpressions, 0);
+    await writeFile(path.join(game, file), before);
+  }
+  const target = manifest.units.day.targets[0]; target.start++;
+  await saveManifest();
+  assert.equal((await scan()).summary.resolvedExpressions, 0);
+  target.start--; sites[0].expression = 'fields[0]'; await saveManifest();
+  assert.equal((await scan()).summary.resolvedExpressions, 0);
+  sites[0].expression = 'fields[1]'; await saveManifest();
+  await writeFile(seal, '0'.repeat(64));
+  assert.equal((await scan()).summary.resolvedExpressions, 0);
+});
+
 test('cached ZIP fields are owned only by matching carrier, baseline, member, pointer and source', async t => {
   const { root, known } = await fixture(t), carrier = 'content.dat', member = 'scenes/intro.json';
   const file = path.join(root, carrier), source = 'Welcome to the old inn.';

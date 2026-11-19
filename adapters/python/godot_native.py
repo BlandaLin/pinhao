@@ -20,11 +20,13 @@ from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
 import godot_chapter_scene_build
+import godot_csv_chapters
 import godot_direct_scene
 import godot_gettext
 import godot_spreadsheet
 from godot_scene_bindings import CHAPTER_CALL, nested_pack_name, translation_scenes
 import godot_source_trace
+import godot_csv_sources
 from native_attempt import NativeAttempt
 
 READY = 'native_godot_pack_roundtrip'
@@ -582,7 +584,7 @@ def script_literals(text):
     return literals, ''.join(masked)
 
 
-def chapter_loads(text, *, nested=False):
+def chapter_loads(text, *, nested=False, root_names=False):
     literals, code = script_literals(text)
     at = {start: value for start, _, value in literals}
     if nested:
@@ -613,9 +615,12 @@ def chapter_loads(text, *, nested=False):
             if not match or not match['join']:
                 continue
             before, after = line[0][:match.start()].strip(), line[0][match.end():].strip()
-            if (before, after) not in (('', ''), ('if', ':')):
+            if not ((not before and not after) or (after == ':' and re.fullmatch(r'if(?:\s+not|\s*!)?', before))):
                 continue
-            name = nested_pack_name(at[line.start() + match.start('name')])
+            value = at[line.start() + match.start('name')].removeprefix('./')
+            name = nested_pack_name(value)
+            if root_names and not name and re.fullmatch(r'[^/\\:\x00]+[.]pck', value, re.I):
+                name = value
             if name:
                 yield name
         return
@@ -697,7 +702,7 @@ def recover_chapter_scenes(pack, source, index, eligible, unresolved, helpers):
         return result
 
 
-def chapter_sources(game, source, main, archives, helpers, *, game_files=(), direct_members=None):
+def chapter_sources(game, source, main, archives, helpers, *, game_files=(), direct_members=None, csv_sources=None):
     """Mount directly readable, unambiguous chapter members at their original res:// paths."""
     occupied, directories = {}, {}
 
@@ -717,17 +722,26 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
     archives = sorted(set(archives) | direct_members.keys())
     loads, nested_scripts, scripts, button_packs = set(direct_members), {}, {}, {}
     button_candidates = False
+    csv_scripts, csv_loaders, csv_confirmed = {}, set(), set()
+    check_csv_mounts = bool(csv_sources and csv_sources.archives - {csv_sources.main})
     # The game fingerprint already contains physical paths. Only inspect packs named by the recovered script.
     nested_packs = {rel for rel in game_files if '/' in rel and rel.lower().endswith('.pck')
                     and not helpers.excluded(rel)} if main.get('entries') and main['version'][0] == 4 else set()
     source_paths = dict(helpers.files_in(source))
     for rel, path in source_paths.items():
-        if archives or nested_packs:
+        if archives or nested_packs or check_csv_mounts:
             register(rel)
             if path.suffix.lower() == '.gd' and not rel.startswith('.') and not helpers.excluded(rel):
                 script = formats.decode_source(path.read_bytes())[0]
                 if archives:
                     loads.update(chapter_loads(script))
+                if check_csv_mounts:
+                    scripts[rel] = script
+                    if 'load_resource_pack' in script:
+                        csv_loaders.add(rel)
+                    names = set(chapter_loads(script, nested=True, root_names=True)) & (nested_packs | set(archives))
+                    if names:
+                        csv_scripts[rel] = names
                 if nested_packs:
                     scripts[rel] = script
                     if 'load_resource_pack' in script and 'change_scene_to_file' in script:
@@ -735,7 +749,7 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
                     names = set(chapter_loads(script, nested=True)) & nested_packs
                     if names:
                         nested_scripts[rel] = names
-    if (nested_scripts or button_candidates) and 'project.godot' in source_paths:
+    if (nested_scripts or button_candidates or csv_loaders) and 'project.godot' in source_paths:
         documents = {rel: formats.decode_source(path.read_bytes())[0]
                      for rel, path in source_paths.items() if rel.endswith(('.tscn', '.gd.uid'))
                      and not rel.startswith('.') and not helpers.excluded(rel)}
@@ -749,6 +763,10 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
         confirmed = {archive for script in mounted & nested_scripts.keys() for archive in nested_scripts[script]}
         button_packs = {archive: scenes for archive, scenes in button_packs.items()
                         if archive in nested_packs and archive not in confirmed}
+        csv_confirmed = {archive for script in mounted & csv_scripts.keys() for archive in csv_scripts[script]}
+        csv_confirmed.update(button_packs)
+        for script in csv_loaders & mounted:
+            csv_sources.mount_hints(scripts[script], script_literals, CHAPTER_CALL)
         confirmed.update(button_packs)
         archives = sorted(set(archives) | confirmed)
         loads.update(confirmed)
@@ -779,6 +797,8 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
         except ValueError as error:
             pending(archive, '无法读取章节包目录：' + str(error))
             continue
+        if csv_sources is not None:
+            csv_sources.observe(archive, index)
         unmounted_godot3_pack = (direct_members and archive not in loads and main['version'][0] == index['version'][0] == 3
                                  and not index['offset'] and not index['removed'])
         for name in [row['file'] for row in index['entries']] + index['removed']:
@@ -799,6 +819,8 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
                        for scene in button_packs[archive]):
                 pending(archive, '按钮指定的场景未能唯一定位到这个章节包。', button_packs[archive])
                 continue
+        if csv_sources and archive in csv_confirmed:
+            csv_sources.mounted.add(archive)
         selected, unresolved = [], []
         for entry in index['entries']:
             name = entry['file']
@@ -855,6 +877,8 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
                 unresolved.discard(scene['target'])
         if unresolved:
             pending(archive, reason, unresolved)
+            if csv_sources and archive in csv_sources.mounted:
+                csv_sources.chapter_reviews.append((issues[-1], unresolved))
     return members, remapped, issues, archives, catalogs
 
 
@@ -1257,9 +1281,11 @@ def _extract(game, work, info, helpers, args, attempt):
     for scene in direct_scenes:
         if scene['archive'] not in info['archives']:
             direct_members.setdefault(scene['archive'], set()).add(scene['original'])
+    csv_sources = godot_csv_sources.TableSources(
+        game, source, pack, index, helpers, source_files, pack_index) if index['version'][0] == 4 else None
     chapters, chapter_remaps, chapter_issues, chapter_archives, chapter_catalogs = chapter_sources(
         game, source, index, info.get('additionalArchives', []), helpers,
-        game_files=source_files, direct_members=direct_members)
+        game_files=source_files, direct_members=direct_members, csv_sources=csv_sources)
     chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     messages, documents, candidates = {}, [], []
     for path in sorted(source.rglob('*')):
@@ -1286,6 +1312,8 @@ def _extract(game, work, info, helpers, args, attempt):
     compiled_csv = set()
     if index['version'][0] == 4:
         compiled_csv, recovered_keys = godot_spreadsheet.spreadsheet_sources(source, helpers)
+        def read_table(rel):
+            return csv_sources.read(rel, compiled_csv, chapters, chapter_by_member)
         identities = {(key, '') for key in recovered_keys} | {identity[:2] for identity in messages}
         def prepare_catalog(rel):
             if rel not in chapter_catalogs:
@@ -1301,7 +1329,9 @@ def _extract(game, work, info, helpers, args, attempt):
             chapters.setdefault(archive, []).append(rel)
             chapter_by_member[rel] = archive
 
-        if any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values()):
+        translation_calls = any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values())
+        chapter_reads = any(re.search(r'\.\s*get_csv_line\s*\(', code) for _, code in provenance.lexed.values())
+        if translation_calls or chapter_reads:
             bindings = dict(provenance.documents)
             for file in provenance.lexed:
                 uid_file = helpers.clean_path(source / (file + '.uid'))
@@ -1309,6 +1339,16 @@ def _extract(game, work, info, helpers, args, attempt):
                     bindings[file + '.uid'] = uid_file.read_bytes().decode('ascii', errors='replace')
             startup, main, scenes, edges = translation_scenes(config_text, bindings, provenance, collector.review,
                                                               chapter_owners=chapter_by_member)
+            if chapter_reads:
+                import godot_csv_readers
+                mounted = startup.union(*scenes.values())
+                readers = godot_csv_readers.contracts(provenance, mounted)
+                csv_sources.prepare(reader['relativePath'] for reader in readers if reader['displayQualified'])
+                found = godot_csv_chapters.collect(collector, readers, read_table)
+                csv_sources.resolve_reviews(found, chapter_by_member, chapter_issues)
+                candidates = [item for item in candidates if not
+                              (item['kind'] == 'godot_missing_resource' and item.get('resource') in found)]
+        if translation_calls:
             native_messages, fallback_locales = godot_gettext.collect_scenes(
                 config_text, collector, helpers, provenance.lexed, provenance.documents, startup, main, scenes, edges,
                 messages, prepare_catalog=prepare_catalog, identities=identities)
