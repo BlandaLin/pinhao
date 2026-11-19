@@ -60,6 +60,53 @@ for (const archive of ['game.pck', 'episode.pck']) test(`real Godot final member
   await assert.rejects(lab.withBuildPublication({builds:[item],commit:()=>committed++}),{code:'FORMAT_BUILD_PROOF_REQUIRED'});
 });
 
+test('Yukar final readback requires the registered engine, original archive and published chapter', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-final-yukar-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const gameDir = path.join(root, 'game'), outputDir = path.join(root, 'product'), nativeWorkspaceDir = path.join(root, 'work');
+  const source = path.join(root, 'chapter'), file = 'map/Island.sgr', archive = 'data.sgbpack';
+  for (const dir of [gameDir, outputDir, path.join(source, 'map'), path.join(nativeWorkspaceDir, 'technical')]) {
+    await mkdir(dir, { recursive: true });
+  }
+  const pythonPath = process.env.PINHAO_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py') });
+  const change = async (name, text) => {
+    await writeFile(path.join(source, file), JSON.stringify({ text, next: 3 }));
+    const zip = path.join(root, name + '.zip');
+    await worker('native_repack', { inputDir: source, outputFile: zip, format: 'zip' });
+    const bytes = await readFile(zip);
+    bytes.write('YUKARPKG');
+    return bytes;
+  };
+  const before = await change('original', 'North pier'), after = await change('final', '北码头');
+  await writeFile(path.join(gameDir, archive), before);
+  await writeFile(path.join(outputDir, archive), after);
+  const metadata = { schema: 'pinhao-native-yukar-v1', root: '.', packed: true, engine: 'SMILE GAME BUILDER',
+    nativeSource: source, archiveMembers: [file], archives: [archive], sourceFiles: { [archive]: digest(before) } };
+  const setMetadata = info => writeFile(path.join(nativeWorkspaceDir, 'technical/product-source.json'), JSON.stringify(info));
+  await setMetadata(metadata);
+  let tamper = false;
+  const native = createNativeTools({ worker: async (cmd, args, options) => {
+    assert.equal(cmd, 'native_yukar_members');
+    const result = await worker(cmd, args, options);
+    if (tamper) await writeFile(path.join(outputDir, archive), before);
+    return result;
+  } });
+  const resolve = (target = file) => native.resolveFinalView({ gameDir, outputDir, nativeWorkspaceDir, files: [target], workDir: path.join(root, 'readback') });
+  const view = await resolve();
+  assert.deepEqual(JSON.parse(await readFile(path.join(view.sourceDir, file))), { text: '北码头', next: 3 });
+  assert.deepEqual(view.artifactHashes, { [archive]: digest(after) });
+  await view.release();
+  await assert.rejects(resolve('map/Unused.sgr'), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
+  await setMetadata({ ...metadata, engine: 'RPG Developer Bakin' });
+  await assert.rejects(resolve(), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
+  await setMetadata(metadata);
+  tamper = true;
+  await assert.rejects(resolve(), { code: 'FORMAT_SOURCE_STALE' });
+  await writeFile(path.join(gameDir, archive), after);
+  await assert.rejects(resolve(), { code: 'SOURCE_CHANGED' });
+});
+
 test('Godot final readback distinguishes retained compiled chapters from edited scenes and rejects stale evidence', { timeout: 60000 }, async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-final-compiled-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));

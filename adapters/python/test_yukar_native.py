@@ -233,6 +233,47 @@ class CatalogTests(unittest.TestCase):
     def test_bakin_unreadable_chapter_keeps_other_native_dialogue(self):
         self.check_partial_edition(adapter.ENGINES[1], '.rbr')
 
+    def test_only_sealed_unreadable_json_chapters_accept_qualified_overlays(self):
+        engine = adapter.ENGINES[1]
+        archive_name, entries = self.make_game(engine)
+        pack = self.game / archive_name
+        layout, _ = adapter.read_archive(pack.read_bytes(), engine)
+        original = b'{"panel":{"label":"The island."},"next":3}'
+        translated = '{"panel":{"label":"岛上。"},"next":3}'.encode()
+        chapter, binary, other_engine = 'map/Island.rbr', 'map/Missing.rbr', 'map/Island.sgr'
+        entries += [(chapter, original, None), (binary, b'YUKAR\x06\xff', None), (other_engine, original, None)]
+        pack.write_bytes(adapter.write_archive(layout, entries, engine))
+        original_pack = pack.read_bytes()
+        work, built = self.root / 'work', self.root / 'built'
+        worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': []})
+
+        def assemble(case, name, data=translated, baseline=original):
+            overlay = self.root / 'edits' / name
+            overlay.parent.mkdir(parents=True, exist_ok=True)
+            overlay.write_bytes(data)
+            out = self.root / case
+            worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(work), 'buildDir': str(built),
+                             'outputDir': str(out), 'adapterOverlayDir': str(self.root / 'edits'),
+                             'adapterOverlayFiles': [{'file': name, 'sha256': worker.digest_file(overlay),
+                                                     'sourceHash': hashlib.sha256(baseline).hexdigest()}]})
+            return out
+
+        output = assemble('good', chapter)
+        _, delivered = adapter.read_archive((output / archive_name).read_bytes(), engine)
+        self.assertEqual({n: data for n, data, _ in delivered},
+                         {n: translated if n == chapter else data for n, data, _ in entries})
+        for case, args in {
+                'other-engine': (other_engine,), 'unregistered': ('map/Unused.rbr',),
+                'native-binary': (binary, translated, b'YUKAR\x06\xff'), 'stale-original': (chapter, translated, b'old'),
+                'bad-json': (chapter, b'NOT JSON'), 'changed-id': (chapter, translated.replace(b':3', b':4')),
+                'duplicate-key': (chapter, b'{"panel":{},"panel":{"label":"Island"},"next":3}'),
+        }.items():
+            with self.subTest(case=case), self.assertRaises(worker.WorkerError) as caught:
+                assemble(case, *args)
+            self.assertEqual(caught.exception.code, 'ADAPTER_OVERLAY')
+        self.assertEqual(pack.read_bytes(), original_pack)
+
     def test_authored_layout_uses_lossless_loader_and_preserves_geometry(self):
         self.make_game(adapter.ENGINES[1])
         work, built = self.root / 'work', self.root / 'built'

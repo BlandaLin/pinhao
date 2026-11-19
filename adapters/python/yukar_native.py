@@ -100,6 +100,28 @@ def write_archive(layout, entries, engine):
     return containers.sgb_write(layout, entries) if engine == ENGINES[0] else containers.bakin_write(layout, entries)
 
 
+def final_members(args, helpers):
+    archive = helpers.path_arg(args, 'archive')
+    engine = {'data.sgbpack': ENGINES[0], 'data.rbpack': ENGINES[1]}.get(archive.name.lower())
+    files = args.get('files')
+    if not engine or not isinstance(files, list) or not files:
+        raise helpers.WorkerError('INVALID_ARGUMENT', 'Choose a native Yukar edition and its requested members')
+    selected = {helpers.safe_member(name) for name in files}
+    if len(selected) != len(files) or any(helpers.excluded(name) for name in selected):
+        raise helpers.WorkerError('INVALID_ARGUMENT', 'Final chapter members must be unique public resources')
+    output = helpers.fresh(helpers.path_arg(args, 'outputDir'), (archive,))
+    raw = archive.read_bytes()
+    _, members = read_archive(raw, engine)
+    picked = {name: data for name, data, _ in members if name in selected}
+    if selected != picked.keys():
+        raise helpers.WorkerError('ARCHIVE_MEMBER_MISSING', 'Final native archive has no such member')
+    for name, data in picked.items():
+        path = destination(output, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return {'outputDir': str(output), 'archiveHash': hashlib.sha256(raw).hexdigest(), 'files': len(picked)}
+
+
 def extract(game, work, info, helpers, args):
     source = helpers.fresh(work.parent / (work.name + '-native-source'), (game, work))
     source.mkdir(parents=True)
@@ -236,7 +258,16 @@ def assemble(args, helpers):
         helpers.font_family(font)
     overlays = dict(asset_overlay.entries(args, helpers))
     applied_images = set()
-    text_overlays = dict(adapter_overlay.entries(args, helpers))
+    # An unreadable catalog can be an edition's own JSON chapter. Bind the
+    # exception to the original native resource, never to the extension alone.
+    suffix = '.sgr' if metadata['engine'] == ENGINES[0] else '.rbr'
+    sealed = metadata['nativeFilesSha256']
+    members = set(metadata['archiveMembers'])
+    json_chapters = {name: (destination(Path(metadata['nativeSource']), name), sealed[name])
+                     for item in metadata.get('reviewItems', []) if item.get('kind') == 'native_catalog_unreadable'
+                     and item.get('originalPreserved') and (name := item['file']) in sealed
+                     and Path(name).suffix.lower() == suffix and (not metadata['packed'] or name in members)}
+    text_overlays = dict(adapter_overlay.entries(args, helpers, json_sources=json_chapters))
     applied_text = set()
     for archive in metadata['archives']:
         raw = (game / archive).read_bytes()
@@ -291,7 +322,8 @@ def assemble(args, helpers):
     remaining_text = [row for row in args.get('adapterOverlayFiles', [])
                       if helpers.safe_member(row['file']) not in applied_text]
     if remaining_text:
-        adapter_overlay.apply(output, {**args, 'adapterOverlayFiles': remaining_text}, helpers, inventory, baseline_root=built)
+        adapter_overlay.apply(output, {**args, 'adapterOverlayFiles': remaining_text}, helpers, inventory,
+                              baseline_root=built, json_sources=json_chapters)
     if text_overlays:
         inventory['adapterFiles'] = len(text_overlays)
     if font and 'font' not in inventory:

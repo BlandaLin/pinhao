@@ -369,11 +369,24 @@ export function createNativeTools({ worker }) {
     try{metadataBytes=await readFile(await checkedPath(nativeWorkspaceDir,'technical/product-source.json'));}
     catch(error){if(error.code==='ENOENT')throw pending('原生工作台没有可核对的容器来源记录');throw error;}
     const metadata=JSON.parse(metadataBytes),metadataHash=hash(metadataBytes);
-    if(metadata.schema!=='pinhao-native-source-v1'||metadata.packed!==true||!metadata.nativeSource||!Array.isArray(metadata.archives)||!metadata.archives.length||!metadata.sourceFiles)throw pending('原生容器来源记录不完整，不能猜测最终成员位置');
+    const yukar = metadata.schema === 'pinhao-native-yukar-v1';
+    if (!metadata.nativeSource || !Array.isArray(metadata.archives) || !metadata.sourceFiles
+        || !yukar && (metadata.schema !== 'pinhao-native-source-v1' || metadata.packed !== true || !metadata.archives.length)) {
+      throw pending('原生容器来源记录不完整，不能猜测最终成员位置');
+    }
     const relative = value => {if(typeof value!=='string'||!value||path.isAbsolute(value)||value.includes(':')||value.split(/[\\/]/).some(part=>!part||part==='.'||part==='..'))throw pending('原生成员或容器定位无效');return value.replaceAll('\\','/');};
     const archives=metadata.archives.map(relative),root=metadata.root==='.'||!metadata.root?'':relative(metadata.root),requested=[...new Set(files.map(relative))].sort();
     const kindOf=file=>({godot:'pck','nwjs-zip':'zip',rgssad:'rgss',rgss2a:'rgss',rgss3a:'rgss'}[metadata.archiveFormat]??metadata.archiveFormat??(metadata.engine==='Godot'&&metadata.godot?'pck':({rgssad:'rgss',rgss2a:'rgss',rgss3a:'rgss'}[path.extname(file).slice(1).toLowerCase()]??path.extname(file).slice(1).toLowerCase())));
-    if(archives.some(file=>!['pck','zip','xp3','rgss','asar'].includes(kindOf(file))))throw pending('该原生容器还没有已登记的最终成员读取器');
+    let yukarMembers, yukarPrefix;
+    if (yukar) {
+      const names = { 'SMILE GAME BUILDER': ['data.sgbpack'], 'RPG Developer Bakin': ['data.rbpack','data/data.rbpack'] }[metadata.engine];
+      if (!names || root || !Array.isArray(metadata.archiveMembers) || typeof metadata.packed !== 'boolean'
+          || (metadata.packed ? archives.length !== 1 || !names.includes(archives[0]) : archives.length !== 0 || metadata.archiveMembers.length)) {
+        throw pending('该章节缺少与引擎匹配的资源包来源');
+      }
+      yukarMembers = new Set(metadata.archiveMembers);
+      yukarPrefix = archives[0]?.slice(0, archives[0].lastIndexOf('/') + 1) ?? '';
+    } else if(archives.some(file=>!['pck','zip','xp3','rgss','asar'].includes(kindOf(file))))throw pending('该原生容器还没有已登记的最终成员读取器');
     const chapterOwners = new Map();
     if (metadata.engine === 'Godot' && metadata.godot?.chapterPacks) {
       for (const [archive, members] of Object.entries(metadata.godot.chapterPacks)) {
@@ -392,11 +405,19 @@ export function createNativeTools({ worker }) {
     for(const archive of archives) await verifyArchive(archive);
     const grouped=new Map(),loose=[],artifactFiles=new Set(archives);
     for(const file of requested){
+      if (yukarMembers?.has(file)) {
+        if (!file.startsWith(yukarPrefix)) throw pending('章节成员不属于已登记的原生包');
+        const archive = archives[0], group = grouped.get(archive) ?? [];
+        group.push({ file, member: relative(file.slice(yukarPrefix.length)) });
+        grouped.set(archive, group);
+        continue;
+      }
       const member=root?(file.startsWith(`${root}/`)?file.slice(root.length+1):null):file;
       const chapter = chapterOwners.get(member);
       if(!chapter&&Object.hasOwn(metadata.sourceFiles,file)&&!archives.includes(file)){
         await verifySource(await checkedPath(gameDir,file),metadata.sourceFiles[file]);loose.push(file);artifactFiles.add(file);continue;
       }
+      if (yukar) throw pending('该章节文件未登记在原版资源清单中');
       if(!member)throw pending('待验证成员不在已登记的资源根目录中');
       let archive;
       if (chapter) {
@@ -449,7 +470,7 @@ export function createNativeTools({ worker }) {
           }
         }
       }
-      const result=await call('native_unpack',{archive:await checkedPath(outputDir,archive),outputDir:target,format:kindOf(archive),files:[...members]},signal);
+      const result=await call(yukar ? 'native_yukar_members' : 'native_unpack',{archive:await checkedPath(outputDir,archive),outputDir:target,format:kindOf(archive),files:[...members]},signal);
       if(result.archiveHash!==artifactHashes[archive]||result.files!==members.size)throw stale('最终容器成员回读与宿主范围不一致');
       const view = result.outputDir ?? target;
       for (const { file, member } of rows) {

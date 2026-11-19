@@ -1118,6 +1118,7 @@ COMMANDS = {'catalog': catalog, 'probe': probe, 'extract': extract, 'validate': 
             'fontCoverage': font_coverage,
             'assistUninstall': lambda args: assist_install_rgss.uninstall(args, sys.modules[__name__]),
             'native_unpack': lambda args: archive_tools.unpack(args, sys.modules[__name__]),
+            'native_yukar_members': lambda args: yukar_native.final_members(args, sys.modules[__name__]),
             'native_repack': lambda args: archive_tools.repack(args, sys.modules[__name__]),
             'native_review': lambda args: native_review.inspect(args, sys.modules[__name__]),
             'native_adapt': lambda args: native_review.adapt(args, sys.modules[__name__]),

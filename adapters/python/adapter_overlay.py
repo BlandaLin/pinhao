@@ -32,7 +32,29 @@ def text_bytes(data, name, helpers):
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay JSON is invalid: ' + name) from error
 
 
-def entries(args, helpers):
+def json_chapter(path, name, helpers):
+    raw = path.read_bytes()
+    try:
+        if raw.startswith((b'\xff\xfe', b'\xfe\xff')):
+            raw = raw.decode('utf-16').encode('utf-8')
+        doc = helpers.native.parse_json(raw)
+        if not isinstance(doc, (dict, list)):
+            raise ValueError('Expected a structured chapter')
+        return doc
+    except (ValueError, RecursionError) as error:
+        raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded chapter requires a JSON document: ' + name) from error
+
+
+def same_json_layout(before, after):
+    if type(before) != type(after): return False
+    if isinstance(before, dict):
+        return before.keys() == after.keys() and all(same_json_layout(v, after[k]) for k, v in before.items())
+    if isinstance(before, list):
+        return len(before) == len(after) and all(same_json_layout(a, b) for a, b in zip(before, after))
+    return isinstance(before, str) or before == after
+
+
+def entries(args, helpers, *, json_sources=None):
     rows = args.get('adapterOverlayFiles', [])
     if not isinstance(rows, list):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlays require resource records')
@@ -46,13 +68,21 @@ def entries(args, helpers):
                 or any(not isinstance(row[key], str) or not HASH.fullmatch(row[key]) for key in ('sha256', 'sourceHash'))):
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs file, sha256 and sourceHash')
         name = helpers.safe_member(row['file'])
-        if Path(name).suffix.lower() not in TEXT_EXTENSIONS or name.casefold() in seen:
+        json_source = (json_sources or {}).get(name)
+        if not (json_source or Path(name).suffix.lower() in TEXT_EXTENSIONS) or name.casefold() in seen:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs unique supported text resources')
         seen.add(name.casefold())
         path = helpers.clean_path(destination(root, name))
         if not path.is_file() or helpers.digest_file(path) != row['sha256']:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay changed: ' + name)
-        text_bytes(path.read_bytes(), name, helpers)
+        if json_source:
+            original_path, original_hash = json_source
+            if original_hash != row['sourceHash'] or helpers.digest_file(original_path) != original_hash:
+                raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded JSON chapter baseline changed: ' + name)
+            if not same_json_layout(json_chapter(original_path, name, helpers), json_chapter(path, name, helpers)):
+                raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded chapter structure changed: ' + name)
+        else:
+            text_bytes(path.read_bytes(), name, helpers)
         planned.append((name, path))
     return planned
 
@@ -64,9 +94,9 @@ def check_baseline(args, name, digest, helpers):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Current native resource differs from the adapter baseline: ' + name)
 
 
-def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_source=False):
+def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_source=False, json_sources=None):
     """sourceHash describes native-built logical bytes, then the current staged resource."""
-    planned = entries(args, helpers)
+    planned = entries(args, helpers, json_sources=json_sources)
     targets = []
     for name, source in planned:
         target = helpers.clean_path(destination(root, name))
