@@ -398,6 +398,17 @@ export function createNativeTools({ worker }) {
         }
       }
     }
+    const directScenes = new Map();
+    if (metadata.engine === 'Godot') {
+      for (const scene of metadata.godot?.directScenes ?? []) {
+        const file = relative(scene.editable), archive = relative(scene.archive);
+        if (directScenes.has(file) || chapterOwners.has(file)
+            || !archives.includes(archive) && !metadata.godot.additionalArchives?.includes(archive)) {
+          throw pending('二进制场景未能唯一对应到原版资源包');
+        }
+        directScenes.set(file, scene);
+      }
+    }
     const verifyArchive = async archive => {
       if(!/^[a-f0-9]{64}$/.test(metadata.sourceFiles[archive]??''))throw pending('原生容器缺少已验证的原版摘要');
       await verifySource(await checkedPath(gameDir,archive),metadata.sourceFiles[archive]);
@@ -413,7 +424,7 @@ export function createNativeTools({ worker }) {
         continue;
       }
       const member=root?(file.startsWith(`${root}/`)?file.slice(root.length+1):null):file;
-      const chapter = chapterOwners.get(member);
+      const chapter = directScenes.get(member)?.archive ?? chapterOwners.get(member);
       if(!chapter&&Object.hasOwn(metadata.sourceFiles,file)&&!archives.includes(file)){
         await verifySource(await checkedPath(gameDir,file),metadata.sourceFiles[file]);loose.push(file);artifactFiles.add(file);continue;
       }
@@ -447,9 +458,20 @@ export function createNativeTools({ worker }) {
     for(const file of loose)await publish(file,await checkedPath(outputDir,file));
     for(const [archive,rows] of grouped){
       signal?.throwIfAborted();const target=path.join(groupsDir,hash(archive).slice(0,24));
-      const members = new Set(rows.map(row => row.member)), retained = new Map();
+      for (const { file, member } of rows.filter(row => directScenes.has(row.member))) {
+        const directory = target + '-scene-' + hash(member).slice(0,24);
+        const result = await call('native_godot_direct_scene', {
+          archive: await checkedPath(outputDir, archive), originalArchive: await checkedPath(gameDir, archive),
+          outputDir: directory, binding: directScenes.get(member),
+        }, signal);
+        if (result.archiveHash !== artifactHashes[archive] || result.files !== 1) throw stale('成品场景核对期间资源包发生变化');
+        await publish(file, await checkedPath(directory, member));
+      }
+      const ordinaryRows = rows.filter(row => !directScenes.has(row.member));
+      if (!ordinaryRows.length) continue;
+      const members = new Set(ordinaryRows.map(row => row.member)), retained = new Map();
       const bindings = metadata.godot?.chapterRemaps?.[archive];
-      const scenes = rows.filter(({ member }) => chapterOwners.get(member) === archive && bindings && Object.hasOwn(bindings, member));
+      const scenes = ordinaryRows.filter(({ member }) => chapterOwners.get(member) === archive && bindings && Object.hasOwn(bindings, member));
       if (scenes.length) {
         const catalog = await indexArchive({ gameDir: outputDir, workDir, container: { file: archive, format: 'pck' }, signal });
         if (catalog.archiveHash !== artifactHashes[archive]) throw stale('章节包在读取最终目录时已变化');
@@ -473,7 +495,7 @@ export function createNativeTools({ worker }) {
       const result=await call(yukar ? 'native_yukar_members' : 'native_unpack',{archive:await checkedPath(outputDir,archive),outputDir:target,format:kindOf(archive),files:[...members]},signal);
       if(result.archiveHash!==artifactHashes[archive]||result.files!==members.size)throw stale('最终容器成员回读与宿主范围不一致');
       const view = result.outputDir ?? target;
-      for (const { file, member } of rows) {
+      for (const { file, member } of ordinaryRows) {
         const binding = retained.get(member);
         if (binding) {
           if (await fileHash(await checkedPath(view, member + '.remap')) !== binding.remapSha256

@@ -60,6 +60,46 @@ for (const archive of ['game.pck', 'episode.pck']) test(`real Godot final member
   await assert.rejects(lab.withBuildPublication({builds:[item],commit:()=>committed++}),{code:'FORMAT_BUILD_PROOF_REQUIRED'});
 });
 
+test('direct Godot scenes with the same member path are verified in their respective final packs', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'pinhao-day-night-'));
+  t.after(() => rm(dir, { recursive:true, force:true, maxRetries:3 }));
+  const gameDir = path.join(dir, 'game'), outputDir = path.join(dir, 'localized'), nativeWorkspaceDir = path.join(dir, 'workbench');
+  await mkdir(path.join(nativeWorkspaceDir, 'technical'), {recursive:true});
+  const archives = ['Cabin.pck','chapters/night.pck'], sourceFiles = {};
+  const bindings = archives.map((archive, i) => ({
+    archive, editable: `maps/scene_${i}.tscn`, original: 'maps/main.scn', binaryOverride:true,
+  }));
+  for (const archive of archives) {
+    for (const folder of [gameDir, outputDir]) await mkdir(path.dirname(path.join(folder,archive)), {recursive:true});
+    await writeFile(path.join(gameDir,archive), 'source ' + archive);
+    sourceFiles[archive] = digest('source ' + archive);
+    await writeFile(path.join(outputDir,archive), 'final ' + archive);
+  }
+  const metadata = {schema:'pinhao-native-source-v1',engine:'Godot',packed:true,root:'.',sourceFiles,
+    archives:[archives[0]],nativeSource:nativeWorkspaceDir+'-native-source',
+    godot:{directScenes:bindings,additionalArchives:[archives[1]]}};
+  await writeFile(path.join(nativeWorkspaceDir,'technical/product-source.json'),JSON.stringify(metadata));
+  const native = createNativeTools({worker:async (command, args) => {
+    assert.equal(command,'native_godot_direct_scene');
+    const {archive,editable} = args.binding;
+    assert.equal(args.originalArchive,path.join(gameDir,archive));
+    assert.equal(args.archive,path.join(outputDir,archive));
+    const bytes = await readFile(args.archive);
+    const target = path.join(args.outputDir,editable);
+    await mkdir(path.dirname(target),{recursive:true});
+    await writeFile(target,bytes);
+    return {files:1, archiveHash:digest(bytes)};
+  }});
+  const options = {gameDir, outputDir, nativeWorkspaceDir, workDir:path.join(dir,'verify'), files:bindings.map(s=>s.editable)};
+  const result = await native.resolveFinalView(options);
+  try {
+    for (const {archive,editable} of bindings) assert.equal(await readFile(path.join(result.sourceDir,editable),'utf8'),'final '+archive);
+    assert.deepEqual(result.artifactFiles,archives);
+  } finally {await result.release();}
+  await writeFile(path.join(gameDir,archives[1]),'another edition');
+  await assert.rejects(native.resolveFinalView(options),{code:'SOURCE_CHANGED'});
+});
+
 test('Yukar final readback requires the registered engine, original archive and published chapter', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-final-yukar-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));

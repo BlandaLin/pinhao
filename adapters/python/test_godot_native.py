@@ -181,6 +181,26 @@ ProjectSettings.load_resource_pack("other/episode.pck")
         self.assertEqual((source / 'unique2.tscn').read_bytes(), b'second chapter')
         self.assertEqual({f.name for f in source.iterdir()}, {'main.gd', 'menu.tscn', 'unique.tscn', 'unique2.tscn'})
 
+    def test_unmounted_backup_does_not_hide_plain_member_of_proven_scene_owner(self):
+        source = self.root / 'recovered'
+        source.mkdir()
+        main = {'version': [3, 6, 1], 'entries': [{'file': 'start.scn'}], 'removed': []}
+        night, dawn, backup = 'night.pck', 'dawn.pck', 'discarded.pck'
+        notice, shared, remapped = 'maps/night-only.tscn', 'shared.gd', 'mapped.tscn'
+        simple_pack(self.root / night, {'start.scn': b'night', notice: b'Ring twice', shared: b'night',
+                                       remapped: b'current'}, 1, 3)
+        simple_pack(self.root / dawn, {'start.scn': b'dawn', shared: b'dawn'}, 1, 3)
+        simple_pack(self.root / backup, {'start.scn': b'draft', notice: b'Unused notice', shared: b'unused',
+                                        remapped + '.remap': b'another target'}, 1, 3)
+        members, _, issues, _, _ = godot.chapter_sources(
+            self.root, source, main, [backup], worker, direct_members={night: {'start.scn'}, dawn: {'start.scn'}})
+        self.assertEqual(members, {night: [notice]})
+        self.assertEqual((source / notice).read_bytes(), b'Ring twice')
+        pending = {issue['file']: issue for issue in issues}
+        self.assertIn(backup, pending)
+        self.assertEqual(set(pending[night]['members']), {shared, remapped})
+        self.assertEqual(pending[dawn]['members'], [shared])
+
     def test_chapter_edits_check_each_original_and_leave_unchanged_packs_alone(self):
         game, stage = self.root / 'game', self.root / 'stage'
         game.mkdir()

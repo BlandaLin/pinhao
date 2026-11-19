@@ -19,6 +19,7 @@ import text_formats as formats
 from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
+import godot_chapter_scene_build
 import godot_direct_scene
 import godot_gettext
 import godot_spreadsheet
@@ -696,7 +697,7 @@ def recover_chapter_scenes(pack, source, index, eligible, unresolved, helpers):
         return result
 
 
-def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
+def chapter_sources(game, source, main, archives, helpers, *, game_files=(), direct_members=None):
     """Mount directly readable, unambiguous chapter members at their original res:// paths."""
     occupied, directories = {}, {}
 
@@ -712,7 +713,9 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
                 directories[folded] = None
 
     # Validate the recovered filesystem even for games that have no external chapters.
-    loads, nested_scripts, scripts, button_packs = set(), {}, {}, {}
+    direct_members = direct_members or {}
+    archives = sorted(set(archives) | direct_members.keys())
+    loads, nested_scripts, scripts, button_packs = set(direct_members), {}, {}, {}
     button_candidates = False
     # The game fingerprint already contains physical paths. Only inspect packs named by the recovered script.
     nested_packs = {rel for rel in game_files if '/' in rel and rel.lower().endswith('.pck')
@@ -754,15 +757,17 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
     for name in [row['file'] for row in main['entries']] + main['removed']:
         register(name)
 
-    def eligible(name, internal=False):
+    def eligible(name, internal=False, unmounted_copies=0):
         key = name.casefold()
         return ((not key.startswith('.') or internal and key.startswith('.godot/exported/'))
-                and not helpers.excluded(name) and occupied[key] == 1 and key not in directories
+                and not helpers.excluded(name) and occupied[key] == 1 + unmounted_copies and key not in directories
                 and all(parent.as_posix().casefold() not in occupied
                         and directories[parent.as_posix().casefold()] == parent.as_posix()
                         for parent in Path(name).parents))
 
     issues, indexes, members, remapped, catalogs = [], {}, {}, {}, {}
+    plain_extensions = ('.tscn', '.tres', '.gd', '.json')
+    unmounted_counts = {}
 
     def pending(archive, message, names=()):
         issues.append({'kind': 'godot_additional_packs', 'file': archive, 'message': message,
@@ -774,8 +779,12 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
         except ValueError as error:
             pending(archive, '无法读取章节包目录：' + str(error))
             continue
+        unmounted_godot3_pack = (direct_members and archive not in loads and main['version'][0] == index['version'][0] == 3
+                                 and not index['offset'] and not index['removed'])
         for name in [row['file'] for row in index['entries']] + index['removed']:
             register(name)
+            if unmounted_godot3_pack and name.lower().endswith(plain_extensions):
+                unmounted_counts[name] = 1 + unmounted_counts.get(name, 0)
         if archive not in loads:
             pending(archive, '未能从主包脚本确认这个附加包的加载路径，需要核对后再接入。')
         elif index['offset'] or index['removed'] or index['version'][0] != main['version'][0]:
@@ -794,13 +803,18 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
         for entry in index['entries']:
             name = entry['file']
             extension = Path(name).suffix.lower()
+            if name in direct_members.get(archive, ()):
+                continue
             if helpers.excluded(name) or extension in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf',
                                                        '.woff', '.woff2', '.gdshader', '.shader', '.glsl', '.uid'):
                 continue
             if index['version'][0] == 4 and extension in ('.mo', '.po', '.translation') and eligible(name):
                 # The scene that registers the language table may itself live in this chapter.
                 catalogs[name] = (archive, entry)
-            elif extension in ('.tscn', '.tres', '.gd', '.json') and eligible(name):
+            # An edit to an ordinary member stays in its proven physical chapter. An
+            # unmounted namesake still needs investigation but does not own that edit.
+            elif extension in plain_extensions and eligible(
+                    name, unmounted_copies=unmounted_counts.get(name, 0) if archive in direct_members else 0):
                 selected.append(name)
             else:
                 unresolved.append(name)
@@ -1229,17 +1243,24 @@ def _extract(game, work, info, helpers, args, attempt):
         major, minor = map(int, feature.groups()) if feature else (2, 1) if legacy else (4, 0) if 'config_version=5' in config else (3, 0)
         index = {'format': 2 if major == 4 else 1 if major == 3 else 0, 'version': [major, minor, 0]}
         detail = ''
-    chapters, chapter_remaps, chapter_issues, chapter_archives, chapter_catalogs = chapter_sources(
-        game, source, index, info.get('additionalArchives', []), helpers, game_files=source_files)
-    chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     collector = formats.Collector(source, 'Godot', 'spans', int(args.get('batchSize', 120)))
     configuration = source / ('engine.cfg' if index['version'][0] == 2 else 'project.godot')
     config_file, config_text = collector.document(configuration)
     configuration_entries(config_text, collector, config_file)
-    direct_scene = godot_direct_scene.recover_main(
+    direct_scenes = godot_direct_scene.recover_main(
         pack, index, source, config_text, collector, helpers, exe, run, unpack_entry,
         additional_archives=(rel for rel in source_files if rel.lower().endswith('.pck')
-                             and rel not in info.get('archives', ())), read_index=pack_index)
+                             and rel not in info.get('archives', ())),
+        read_index=pack_index, script_literals=script_literals)
+    scene_by_editable = {scene['editable']: scene for scene in direct_scenes}
+    direct_members = {}
+    for scene in direct_scenes:
+        if scene['archive'] not in info['archives']:
+            direct_members.setdefault(scene['archive'], set()).add(scene['original'])
+    chapters, chapter_remaps, chapter_issues, chapter_archives, chapter_catalogs = chapter_sources(
+        game, source, index, info.get('additionalArchives', []), helpers,
+        game_files=source_files, direct_members=direct_members)
+    chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     messages, documents, candidates = {}, [], []
     for path in sorted(source.rglob('*')):
         if not path.is_file() or path.suffix.lower() not in ('.tscn', '.tres', '.gd', '.json'):
@@ -1325,9 +1346,10 @@ def _extract(game, work, info, helpers, args, attempt):
         if unit['file'] in chapter_by_member:
             for context in unit['contexts']:
                 context['carrier'] = chapter_by_member[unit['file']]
-        elif direct_scene and unit['file'] == direct_scene['editable']:
+        elif unit['file'] in scene_by_editable:
+            scene = scene_by_editable[unit['file']]
             for context in unit['contexts']:
-                context.update(carrier=info['archives'][0], member=direct_scene['original'])
+                context.update(carrier=scene['archive'], member=scene['original'])
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)
     manifest, sheets = core.load_work(work)
     fingerprint = core.sha(core.serialized(source_files))
@@ -1342,7 +1364,7 @@ def _extract(game, work, info, helpers, args, attempt):
                   'additionalArchives': chapter_archives,
                   'chapterPacks': chapters,
                   'chapterRemaps': chapter_remaps,
-                  'directMainScene': direct_scene,
+                  'directScenes': direct_scenes,
                   'legacyRemaps': remaps,
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
@@ -1366,10 +1388,11 @@ def _extract(game, work, info, helpers, args, attempt):
     unresolved = [item for item in candidates if item.get('classification', 'display_unresolved') == 'display_unresolved']
     candidate_files = {item['file'] for item in unresolved}
     image_files = {item['file'] for item in images}
+    direct_files = set(scene_by_editable) | {scene['original'] for scene in direct_scenes}
     for rel, path in helpers.files_in(source):
         if rel.startswith(('.godot/', '.import/', '.autoconverted/', '.pinhao/')) or helpers.excluded(rel):
             continue
-        if direct_scene and rel in (direct_scene['original'], direct_scene['editable']):
+        if rel in direct_files:
             continue
         units = collector.counts[rel]
         preserved = path.suffix.lower() in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf', '.woff', '.woff2',
@@ -1379,12 +1402,13 @@ def _extract(game, work, info, helpers, args, attempt):
                   else 'asset_preserved' if preserved else 'format_unclassified')
         resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units,
                           **({'archive': chapter_by_member[rel]} if rel in chapter_by_member else {})})
-    if direct_scene:
-        original, editable = direct_scene['original'], direct_scene['editable']
+    for scene in direct_scenes:
+        original, editable, archive = scene['original'], scene['editable'], scene['archive']
         units = collector.counts[editable]
         status = 'text_extracted' if units else 'text_scanned'
-        attempt.resource(original, status=status, recoveredFile=editable, units=units)
-        resources.append({'file': original, 'archive': info['archives'][0], 'recoveredFile': editable,
+        key = original if archive in info['archives'] else archive + '::' + original
+        attempt.resource(key, file=original, archive=archive, status=status, recoveredFile=editable, units=units)
+        resources.append({'file': original, 'archive': archive, 'recoveredFile': editable,
                           'status': status, 'units': units, 'originalPreserved': True})
     recovered_paths = {row['file'] for row in resources}
     for member, (archive, entry) in chapter_catalogs.items():
@@ -1534,6 +1558,57 @@ def packed_sha256(stream, entry):
     return digest.hexdigest()
 
 
+def final_direct_scene(args, helpers):
+    """Read the editable scene from the published pack, including a compiled replacement."""
+    archive = helpers.clean_path(helpers.path_arg(args, 'archive'))
+    reference = helpers.clean_path(helpers.path_arg(args, 'originalArchive'))
+    output = helpers.fresh(helpers.path_arg(args, 'outputDir'), (archive, reference))
+    scene = args['binding']
+    owner = helpers.safe_member(scene['archive'])
+    original, editable = (helpers.safe_member(scene[key]) for key in ('original', 'editable'))
+    if (not original.lower().endswith('.scn') or archive.name != Path(owner).name
+            or reference.name != archive.name or editable != godot_direct_scene._editable_name(original, owner)
+            or helpers.excluded(original)):
+        raise helpers.WorkerError('GODOT_PACK_MISMATCH', '成品场景与提取记录的资源路径不一致。')
+    def entries(pack):
+        index = pack_index(pack, helpers.safe_member)
+        if index['version'][0] != 3 or index['removed']:
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', '资源包不符合提取时的 Godot 场景格式。')
+        return {row['file']: row for row in index['entries']}
+
+    source_entries, final_entries = entries(reference), entries(archive)
+    if original not in source_entries or original not in final_entries:
+        raise helpers.WorkerError('GODOT_PACK_MISMATCH', '原版或成品缺少对应的二进制场景。')
+    with reference.open('rb') as stream:
+        if packed_sha256(stream, source_entries[original]) != scene['originalSha256']:
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', '原版场景与这个翻译条目的来源不一致。')
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as scratch, archive.open('rb') as stream:
+        temp = Path(scratch)
+        remap = final_entries.get(original + '.remap')
+        if any(name in final_entries for name in (original + '.import', editable + '.remap', editable + '.import')):
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', '成品包含未经确认的场景重映射。')
+        if remap:
+            expected = godot_direct_scene._remap(editable).encode('utf-8')
+            stream.seek(remap['offset'])
+            if (scene.get('binaryOverride') or editable not in final_entries or remap['bytes'] > 65536
+                    or exact(stream, remap['bytes']).replace(b'\r\n', b'\n') != expected
+                    or packed_sha256(stream, final_entries[original]) != scene['originalSha256']):
+                raise helpers.WorkerError('GODOT_PACK_MISMATCH', '成品的实际场景映射与译入方式不符。')
+            visible = temp / 'final.tscn'
+            unpack_entry(stream, final_entries[editable], visible)
+        else:
+            if editable in final_entries:
+                raise helpers.WorkerError('GODOT_PACK_MISMATCH', '成品含有未绑定到游戏入口的译入场景。')
+            binary = temp / 'final.scn'
+            unpack_entry(stream, final_entries[original], binary)
+            visible = godot_chapter_scene_build.read_binary_scene(binary, original, editable, temp / 'readback', helpers)
+        target = destination(output, editable)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(visible, target)
+    return {'outputDir': str(output), 'archiveHash': helpers.digest_file(archive), 'files': 1}
+
+
 def check_chapter_remap(stream, rel, baseline_sha, binding, entries, original_names, helpers):
     remap = entries.get(rel + '.remap')
     target = entries.get(binding.get('target'))
@@ -1659,8 +1734,13 @@ def assemble(args, helpers):
             Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
             changed.add('res://' + rel)
         godot_direct_scene.stage_remap(stage, godot.get('directMainScene'), changed, manifest, helpers)
+        for scene in godot.get('directScenes', ()):
+            if not scene.get('binaryOverride'):
+                godot_direct_scene.stage_remap(stage, scene, changed, manifest, helpers)
         chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
                                            main_index, metadata, manifest, helpers)
+        godot_chapter_scene_build.stage_scene_edits(
+            game, stage, Path(temp) / 'chapters', changed, metadata, manifest, chapter_edits, helpers)
         catalog = godot['messageCatalog']
         fallback_locales = godot.get('fallbackLocales', ())
         if godot['version'][0] == 4 and fallback_locales and catalog:

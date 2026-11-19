@@ -56,6 +56,15 @@ const statusNames = {
   skipped: tr("待重试"),
 };
 
+function unitListDetail(unit: TextUnit) {
+  const { carrier, member } = unit.context;
+  if (typeof carrier === "string" && typeof member === "string") {
+    const location = `${carrier} · ${member}`;
+    return unit.translation && unit.translation !== unit.source ? `${unit.source} · ${location}` : location;
+  }
+  return unit.translation ? unit.source : unit.id;
+}
+
 export default function Workbench({
   project,
   onError,
@@ -392,7 +401,7 @@ export default function Workbench({
                   <strong>
                     {unit.translation || unit.source || tr("空文字条目")}
                   </strong>
-                  <p>{unit.translation ? unit.source : unit.id}</p>
+                  <p>{unitListDetail(unit)}</p>
                 </button>
               ))
             ) : (
@@ -621,7 +630,9 @@ function Context({ value }: { value: Record<string, unknown> }) {
       <p className="muted spaced">{tr("此条无额外上下文。")}</p>
     );
   const labels: Record<string, string> = {
-    file: tr("原文所在文件"),
+    file: value.member && value.carrier ? tr("工作文件") : tr("原文所在文件"),
+    carrier: tr("游戏资源包"),
+    member: tr("包内文件"),
     path: tr("位置"),
     map: tr("地图"),
     event: tr("事件"),
