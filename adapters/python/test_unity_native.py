@@ -31,7 +31,7 @@ def node_default(node):
     return False if node.m_Type == 'bool' else 0
 
 
-def fixture_nodes(extra=False, container=False, dropdowns=False):
+def fixture_nodes(extra=False, container=False, dropdowns=False, input_fields=False):
     from UnityPy.helpers.Tpk import get_typetree_node
     from UnityPy.helpers.TypeTreeNode import TypeTreeNode
     def clone(node):
@@ -56,6 +56,18 @@ def fixture_nodes(extra=False, container=False, dropdowns=False):
         row = node(4, 'OptionData', 'data', children=[node(5, 'string', 'm_Text'), image])
         options = node(2, 'vector', 'm_Options', children=[node(3, 'Array', 'Array', children=[node(4, 'int', 'size', 4), row])])
         result[114].m_Children.extend([node(1, 'OptionDataList', 'm_Options', children=[options]), node(1, 'int', 'm_Value', 4)])
+    if input_fields:
+        def pointer(level, kind, name):
+            return node(level, 'PPtr<' + kind + '>', name, children=[
+                node(level + 1, 'int', 'm_FileID', 4), node(level + 1, 'SInt64', 'm_PathID', 8)])
+        call = node(5, 'PersistentCall', 'data', children=[node(6, 'string', 'm_MethodName')])
+        calls = node(3, 'vector', 'm_Calls', children=[
+            node(4, 'Array', 'Array', children=[node(5, 'int', 'size', 4), call])])
+        result[114].m_Children.extend([
+            node(1, 'bool', 'm_ReadOnly', 1), node(1, 'int', 'm_InputType', 4), node(1, 'int', 'm_ContentType', 4),
+            pointer(1, 'MonoBehaviour', 'm_TextComponent'), node(1, 'FontData', 'm_FontData', children=[pointer(2, 'Font', 'm_Font')]),
+            pointer(1, 'MonoBehaviour', 'm_fontAsset'), node(1, 'OnChangeEvent', 'm_OnValueChanged', children=[
+                node(2, 'PersistentCallGroup', 'm_PersistentCalls', children=[calls])])])
     for tree in result.values():
         for index, node in enumerate(tree.traverse()):
             node.m_Index = index
@@ -63,11 +75,11 @@ def fixture_nodes(extra=False, container=False, dropdowns=False):
     return result
 
 
-def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False, dropdowns=False):
+def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False, dropdowns=False, input_fields=False):
     adapter.unitypy()
     from UnityPy.helpers.TypeTreeHelper import write_typetree
     from UnityPy.streams import EndianBinaryWriter
-    nodes = fixture_nodes(extra, container=container, dropdowns=dropdowns)
+    nodes = fixture_nodes(extra, container=container, dropdowns=dropdowns, input_fields=input_fields)
     records = []
     def add(ident, kind, **fields):
         if zero_display:
@@ -109,6 +121,42 @@ def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<'
             options = [{'m_Text': text, 'm_Image': {'m_FileID': 1, 'm_PathID': 105 + i}} for i, text in enumerate(labels)]
             add(script_id + 1, 114, m_Name='Travel', m_Script={'m_FileID': 0, 'm_PathID': script_id},
                 m_Value=1, m_Options={'m_Options': options}, internalTarget='SceneTransition')
+    if input_fields:
+        def ref(path_id, file_id=0):
+            return {'m_FileID': file_id, 'm_PathID': path_id}
+        def script(path_id, namespace, cls, assembly):
+            add(path_id, 115, m_Name=cls, m_ClassName=cls, m_Namespace=namespace, m_AssemblyName=assembly)
+        script(26, 'TMPro', 'TMP_FontAsset', 'Unity.TextMeshPro.dll')
+        add(27, 114, m_Name='Neutral atlas', m_Script=ref(26))
+        for first, ns, control, renderer, assembly, value in (
+                (30, 'UnityEngine.UI', 'InputField', 'Text', 'UnityEngine.UI.dll', 'Harbor notice'),
+                (60, 'TMPro', 'TMP_InputField', 'TextMeshProUGUI', 'Unity.TextMeshPro.dll', 'Ferry timetable')):
+            script(first, ns, control, assembly)
+            script(first + 1, ns, renderer, assembly)
+            script(first + 2, ns, control, 'Game.Logic.dll')
+            script(first + 3, ns, renderer, 'Game.Logic.dll')
+            body_field = 'm_Text' if ns == 'UnityEngine.UI' else 'm_text'
+            fonts = {'m_FontData': {'m_Font': ref(11)}} if ns == 'UnityEngine.UI' else {'m_fontAsset': ref(27)}
+            add(first + 4, 114, m_Name='Notice label', m_Script=ref(first + 1),
+                **fonts, **{body_field: renderer + ' label'})
+            add(first + 5, 114, m_Name='Other label', m_Script=ref(first + 3),
+                **fonts, **{body_field: renderer + ' private value'})
+            defaults = {'m_Script': ref(first), 'm_TextComponent': ref(first + 4), 'm_ReadOnly': True}
+            for offset, (label, fields) in enumerate((
+                    (value, {}),
+                    ('Editable', {'m_ReadOnly': False}),
+                    ('Password preset', {'m_ContentType': 7}), ('PIN preset', {'m_ContentType': 8}),
+                    ('Masked custom', {'m_ContentType': 9, 'm_InputType': 2}),
+                    ('Null renderer', {'m_TextComponent': ref(0)}),
+                    ('Missing renderer', {'m_TextComponent': ref(1000)}),
+                    ('External renderer', {'m_TextComponent': ref(first + 4, 1)}),
+                    ('Other renderer family', {'m_TextComponent': ref(64 if first == 30 else 34)}),
+                    ('Other renderer assembly', {'m_TextComponent': ref(first + 5)}),
+                    ('Other control assembly', {'m_Script': ref(first + 2)}),
+                    ('Callback', {'m_OnValueChanged': {'m_PersistentCalls': {'m_Calls': [{'m_MethodName': 'OpenRoute'}]}}}),
+                    ('', {})), start=6):
+                add(first + offset, 114, m_Name=control, m_Text=(control + ' ' + label if label else ''),
+                    **(defaults | fields))
     meta, data = EndianBinaryWriter(endian=endian), EndianBinaryWriter(endian=endian)
     meta.write_string_to_null('2019.4.40f1')
     meta.write_int(5)
@@ -154,12 +202,12 @@ def unity_bundle(raw):
     return head + struct.pack('>qIII', size, len(directory), len(directory), 64) + directory + b''.join(data for _, data in members)
 
 
-def unity_game(root, bundle=False, extra=False, zero_display=False, dropdowns=False):
+def unity_game(root, bundle=False, extra=False, zero_display=False, dropdowns=False, input_fields=False):
     game = Path(root) / 'game'
     (game / 'Fixture_Data').mkdir(parents=True)
     (game / 'Fixture.exe').write_bytes(b'MZ-neutral-launcher')
     (game / 'UnityPlayer.dll').write_bytes(b'neutral-not-executable')
-    raw = unity_serialized(extra, zero_display, dropdowns=dropdowns)
+    raw = unity_serialized(extra, zero_display, dropdowns=dropdowns, input_fields=input_fields)
     (game / 'Fixture_Data' / ('text.bundle' if bundle else 'resources.assets')).write_bytes(unity_bundle(raw) if bundle else raw)
     (game / 'save01.sav').write_bytes(b'private save')
     return game
@@ -432,6 +480,49 @@ class UnityNativeTests(unittest.TestCase):
 
     def test_unityfs_native_pipeline(self):
         self.pipeline(True)
+
+    def test_readonly_input_bodies_require_their_standard_bound_renderer(self):
+        game = unity_game(self.root, bundle=True, extra=True, input_fields=True)
+        work, built, output = [self.root / name for name in ('work', 'built', 'output')]
+        carrier = worker.probe({'gameDir': str(game)})['carriers'][0]
+        original = (game / carrier).read_bytes()
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        changes = {
+            34: ('m_Text', 'Text label', '港口'),
+            36: ('m_Text', 'InputField Harbor notice', '渡口今日开放。'),
+            64: ('m_text', 'TextMeshProUGUI label', '时刻表'),
+            66: ('m_Text', 'TMP_InputField Ferry timetable', '渡船每天上午出发。')}
+        translations = []
+        found = []
+        for row in result['units']:
+            context = row['context']
+            path_id = int(context['object'].rsplit(':', 1)[1])
+            if path_id < 30:
+                continue
+            self.assertIn(path_id, changes, f'Unexpected input or renderer text: {row["source"]}')
+            field, source, translated = changes[path_id]
+            self.assertEqual((context['field'], row['source']), ([field], source))
+            translations.append({'id': row['id'], 'translation': translated})
+            found.append(path_id)
+        self.assertCountEqual(found, changes)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': translations})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+        # Re-open the bundled objects and compare every field and untouched object.
+        _, before = adapter.load_carrier_bytes(original)
+        _, after = adapter.load_carrier(output / carrier)
+        newer = adapter.objects(after)
+        self.assertEqual(set(newer), set(adapter.objects(before)))
+        self.assertEqual(adapter.opaque_members(before), adapter.opaque_members(after))
+        for key, obj in adapter.objects(before).items():
+            if obj.path_id in changes:
+                field, _, translated = changes[obj.path_id]
+                expected = obj.parse_as_dict()
+                expected[field] = translated
+                self.assertEqual(newer[key].parse_as_dict(), expected)
+            else:
+                self.assertEqual(newer[key].get_raw_data(), obj.get_raw_data())
+        self.assertEqual((game / carrier).read_bytes(), original)
 
     def test_zero_display_carriers_keep_native_roundtrip_and_assembly(self):
         for bundle in (False, True):

@@ -50,7 +50,9 @@ LOCALIZATION_NAME = re.compile(r'locali[sz]|dialog|scenario|story|strings|messag
 CODE_NAME = re.compile(r'\.(?:cs|js|lua|nani|yarn|ink|shader|cginc|hlsl|sql|xml|html|uss|uxml)$', re.I)
 CODE_LINE = re.compile(r'^\s*(?:[@#;]|//|/\*|(?:using|import|class|function|return|if|else|var|let|const)\b)', re.M)
 UI_CLASSES = {('UnityEngine.UI', 'Text'), ('TMPro', 'TMP_Text'), ('TMPro', 'TextMeshPro'), ('TMPro', 'TextMeshProUGUI')}
-DROPDOWN_ASSEMBLIES = {('UnityEngine.UI', 'Dropdown'): 'UnityEngine.UI', ('TMPro', 'TMP_Dropdown'): 'Unity.TextMeshPro'}
+UI_ASSEMBLIES = {'UnityEngine.UI': 'UnityEngine.UI', 'TMPro': 'Unity.TextMeshPro'}
+DROPDOWN_CLASSES = {('UnityEngine.UI', 'Dropdown'), ('TMPro', 'TMP_Dropdown')}
+INPUT_FIELD_CLASSES = {('UnityEngine.UI', 'InputField'), ('TMPro', 'TMP_InputField')}
 REVIEW_KINDS = {'custom_monobehaviour_display_schema_required', 'unity_typetree_adapter_required'}
 REVIEW_BASE_FIELDS = {'m_Name', 'm_EditorClassIdentifier'}
 REVIEW_ENGINE_LOGIC_FIELDS = {'m_PersistentCalls', 'm_MethodName', 'm_TargetAssemblyTypeName',
@@ -230,6 +232,11 @@ def generated_nodes(obj, script, game, carrier, schema_context=None):
     return _GENERATED_NODES[key]
 
 
+def behaviour_header(obj):
+    from UnityPy.helpers.Tpk import get_typetree_node
+    return obj.read_typetree(get_typetree_node(114, obj.version), check_read=False)
+
+
 def typed_tree(obj, carrier, loaded, game, schema_context=None):
     tree = None
     try:
@@ -243,8 +250,7 @@ def typed_tree(obj, carrier, loaded, game, schema_context=None):
         return tree, None
     # The built-in base schema reads PPtr using the resource's byte order/version.
     # It avoids guessing m_Script offsets or dropping its external file identity.
-    from UnityPy.helpers.Tpk import get_typetree_node
-    base = tree if tree is not None and 'm_Script' in tree else obj.read_typetree(get_typetree_node(114, obj.version), check_read=False)
+    base = tree if tree is not None and 'm_Script' in tree else behaviour_header(obj)
     pointer, serialized = base.get('m_Script', {}), getattr(obj, 'serialized_type', None)
     if pointer.get('m_FileID') == pointer.get('m_PathID') == 0 and serialized is not None \
             and getattr(serialized, 'script_type_index', None) == -1 \
@@ -425,15 +431,14 @@ def render_decoded_text(original, binding, updates):
     return result
 
 
-def resolve_script(obj, tree, carrier, loaded):
-    pointer = tree.get('m_Script', {})
+def referenced_object(obj, pointer, carrier, loaded, kind):
     if not isinstance(pointer, dict) or not pointer.get('m_PathID'):
         return None
     file_index = pointer.get('m_FileID', 0)
     asset_file = obj.assets_file
     if file_index == 0:
         target = asset_file.objects.get(pointer['m_PathID'])
-        return target.parse_as_dict() if target and target.type.name == 'MonoScript' else None
+        return (carrier, target) if target and target.type.name == kind else None
     if not isinstance(file_index, int) or not 0 < file_index <= len(asset_file.externals):
         return None
     reference = asset_file.externals[file_index - 1].path.replace('\\', '/')
@@ -443,12 +448,44 @@ def resolve_script(obj, tree, carrier, loaded):
         for member, file in serialized_files(top):
             if (Path(other_carrier).parent == Path(carrier).parent and Path(other_carrier).name == basename) or member.rsplit('/', 1)[-1] == basename:
                 target = file.objects.get(pointer['m_PathID'])
-                if target and target.type.name == 'MonoScript':
-                    matches.append((other_carrier, member, target.parse_as_dict()))
-    same_carrier = [script for owner, _, script in matches if owner == carrier]
-    if same_carrier:
-        return same_carrier[0] if len(same_carrier) == 1 else None
-    return matches[0][2] if len(matches) == 1 else None
+                if target and target.type.name == kind:
+                    matches.append((other_carrier, target))
+    candidates = [match for match in matches if match[0] == carrier] or matches
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def resolve_script(obj, tree, carrier, loaded):
+    target = referenced_object(obj, tree.get('m_Script'), carrier, loaded, 'MonoScript')
+    return target[1].parse_as_dict() if target else None
+
+
+def standard_ui_script(script):
+    return bool(script and script.get('m_AssemblyName', '').removesuffix('.dll') == UI_ASSEMBLIES.get(script.get('m_Namespace')))
+
+
+def input_field_body(obj, tree, carrier, loaded, identity):
+    text = tree.get('m_Text')
+    if not readable(text) or tree.get('m_ReadOnly') == 0 or tree.get('m_InputType') == 2:
+        return [], None
+    if tree.get('m_ContentType') in (7, 8):  # Password and PIN in both input widgets.
+        return [], None
+    review = 'custom_monobehaviour_display_schema_required'
+    if tree.get('m_ReadOnly') != 1 or tree.get('m_InputType') not in (0, 1):
+        return [], review
+    for field in tree.values():
+        calls = field.get('m_PersistentCalls') if isinstance(field, dict) else None
+        if isinstance(calls, dict) and calls.get('m_Calls'):
+            return [], review
+    # UpdateLabel writes the input's own text into the referenced display component.
+    target = referenced_object(obj, tree.get('m_TextComponent'), carrier, loaded, 'MonoBehaviour')
+    if not target:
+        return [], review
+    owner, renderer = target
+    script = resolve_script(renderer, behaviour_header(renderer), owner, loaded) or {}
+    render_type = (script.get('m_Namespace'), script.get('m_ClassName'))
+    if render_type not in UI_CLASSES or render_type[0] != identity[0] or not standard_ui_script(script):
+        return [], review
+    return [{'path': ['m_Text'], 'source': text, 'kind': 'ui_text'}], None
 
 
 def metadata_path(path, fields):
@@ -535,13 +572,16 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None):
     elif kind == 'MonoBehaviour':
         script = resolve_script(obj, tree, carrier, loaded)
         identity = (script.get('m_Namespace'), script.get('m_ClassName')) if script else None
-        if identity in UI_CLASSES:
+        standard_ui = standard_ui_script(script)
+        if standard_ui and identity in UI_CLASSES:
             for field in ('m_Text', 'm_text'):
                 if readable(tree.get(field)):
                     entries.append({'path': [field], 'source': tree[field], 'kind': 'ui_text'})
             if identity[0] == 'TMPro':
                 issue = 'tmp_font_atlas_requires_separate_font_adapter'
-        elif identity in DROPDOWN_ASSEMBLIES and script.get('m_AssemblyName', '').removesuffix('.dll') == DROPDOWN_ASSEMBLIES[identity]:
+        elif standard_ui and identity in INPUT_FIELD_CLASSES:
+            entries, issue = input_field_body(obj, tree, carrier, loaded, identity)
+        elif standard_ui and identity in DROPDOWN_CLASSES:
             # Both built-in dropdowns serialize OptionDataList -> List<OptionData>.
             wrapper = tree.get('m_Options')
             options = wrapper.get('m_Options') if isinstance(wrapper, dict) else None
