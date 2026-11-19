@@ -97,6 +97,50 @@ ProjectSettings.load_resource_pack("other/episode.pck")
 '''
         self.assertEqual(list(godot.chapter_loads(script)), ['side.pck', 'episode.pck', 'zero.pck'])
 
+    def test_nested_chapter_requires_a_direct_executable_relative_startup_load(self):
+        load = 'ProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("chapters/two.pck"))'
+        self.assertEqual(list(godot.chapter_loads('func _ready():\n\tif ' + load + ':\n\t\tpass', nested=True)),
+                         ['chapters/two.pck'])
+        for script in ('func unused():\n\t' + load, 'func _ready():\n\tif false:\n\t\t' + load,
+                       'func _ready():\n\treturn\n\t' + load, 'func _ready():\n\t# ' + load,
+                       'var OS = something\nfunc _ready():\n\t' + load,
+                       'func _ready():\n\t' + load.replace('chapters/two.pck', '../chapters/two.pck'),
+                       'func _ready():\n\t' + load.replace('"chapters/two.pck"', '"chapters/two.pck" + suffix')):
+            self.assertEqual(list(godot.chapter_loads(script, nested=True)), [])
+
+    def test_pressed_button_pack_must_contain_its_unique_scene_before_mounting_members(self):
+        game = self.root / 'game'
+        for folder in ('chapters', 'draft'):
+            (game / folder).mkdir(parents=True)
+        scene, archive, draft = 'episode/hall.tscn', 'chapters/part2.pck', 'draft/part2.pck'
+        menu = ('[gd_scene format=3]\n[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+                '[node name="Root" type="Control"]\nscript = ExtResource("1")\n'
+                '[node name="Next" type="Button" parent="."]\n'
+                '[connection signal="pressed" from="Next" to="." method="go"]\n')
+        script = ('extends Control\nfunc go():\n\tif ProjectSettings.load_resource_pack('
+                  f'OS.get_executable_path().get_base_dir().path_join("{archive}")):\n'
+                  f'\t\tget_tree().change_scene_to_file("res://{scene}")\n')
+        payload = b'[gd_scene format=3]\n[node name="Board" type="Label"]\ntext = "Arrival"\n'
+        simple_pack(game / draft, {scene: payload.replace(b'Arrival', b'Draft')})
+        main = {'entries': [{'file': 'project.binary'}], 'version': [4, 4, 1], 'removed': []}
+        for mode in ('missing', 'shadowed', 'exact'):
+            with self.subTest(mode=mode):
+                source = self.root / mode
+                source.mkdir()
+                (source / 'project.godot').write_text('[application]\nrun/main_scene="res://main.tscn"\n', encoding='utf8')
+                (source / 'main.tscn').write_text(menu, encoding='utf8')
+                (source / 'main.gd').write_text(script, encoding='utf8')
+                (source / 'unused.gd').write_text(script.replace(archive, draft), encoding='utf8')
+                if mode == 'shadowed':
+                    (source / 'episode').mkdir()
+                    (source / scene).write_bytes(payload)
+                simple_pack(game / archive, {('other.tscn' if mode == 'missing' else scene): payload})
+                members, _, issues, selected, _ = godot.chapter_sources(
+                    game, source, main, [], worker, game_files=[archive, draft])
+                self.assertEqual(selected, [archive])
+                self.assertEqual(members, {archive: [scene]} if mode == 'exact' else {})
+                self.assertEqual([item['file'] for item in issues], [] if mode == 'exact' else [archive])
+
     def test_chapter_scene_requires_one_unconditional_same_scheme_mapping(self):
         single = b'[remap]\npath="res://.godot/exported/tower.scn"\n'
         self.assertEqual(godot.chapter_scene_target(single, worker), '.godot/exported/tower.scn')
@@ -123,7 +167,7 @@ ProjectSettings.load_resource_pack("other/episode.pck")
         broken = self.root / 'broken.pck'
         broken.write_bytes(broken.read_bytes()[:-1] + b'X')
         simple_pack(self.root / 'backup.pck', {'old.gd': b'backup', 'overridden.gd': b'unknown load order'})
-        members, remaps, issues = godot.chapter_sources(self.root, source, main_index,
+        members, remaps, issues, _, _ = godot.chapter_sources(self.root, source, main_index,
                          ['first.pck', 'second.pck', 'broken.pck', 'backup.pck'], worker)
         self.assertEqual(members, {'first.pck': ['unique.tscn'], 'second.pck': ['unique2.tscn']})
         self.assertEqual(remaps, {})
@@ -669,6 +713,72 @@ class GodotRuntimeAcceptance(GodotRuntimeFixture, unittest.TestCase):
 
 @unittest.skipUnless(RUNTIME and godot.executable(), 'Godot 4 and GDRETools enable compiled chapter acceptance')
 class Godot4ChapterAcceptance(GodotRuntimeFixture, unittest.TestCase):
+    def test_chapter_catalogs_open_on_use_and_report_the_original_member_on_failure(self):
+        archive = 'chapters/story.pck'
+        menu = ('[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+                '[node name="Menu" type="Control"]\nscript = ExtResource("1")\n'
+                '[node name="Board" type="Button" parent="."]\n'
+                '[connection signal="pressed" from="Board" to="." method="open_hall"]\n')
+        script = ('extends Control\nfunc _ready():\n'
+                  f'\tProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("{archive}"))\n'
+                  'func open_hall():\n\tget_tree().change_scene_to_file("res://hall.tscn")\n')
+        simple_pack(self.game / 'Neutral.pck', {'project.godot': (self.source / 'project.godot').read_bytes(),
+                                                'main.tscn': menu.encode(), 'main.gd': script.encode()})
+        hall = ('[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://hall.gd" id="1"]\n'
+                '[node name="Hall" type="Label"]\nscript = ExtResource("1")\n')
+        action = ('extends Label\nfunc _ready():\n\tTranslationServer.add_translation(load("res://i18n/hall.po"))\n'
+                  '\tTranslationServer.add_translation(load("res://i18n/damaged.mo"))\n\ttext = tr("BOARD")\n')
+        table = b'msgid ""\nmsgstr ""\n"Language: fr\\n"\nmsgid "BOARD"\nmsgstr "La derniere rame"\n'
+        (self.game / 'chapters').mkdir()
+        simple_pack(self.game / archive, {'hall.tscn': hall.encode(), 'hall.gd': action.encode(),
+                    'i18n/hall.po': table, 'i18n/damaged.mo': b'unknown', 'i18n/unused.mo': b'also unknown'})
+        work = self.root / 'work'
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
+        row, = [u for u in result['units'] if u['source'] == 'La derniere rame']
+        self.assertEqual((row['file'], row['context']['carrier']), ('i18n/hall.po', archive))
+        issue, = [i for i in result['reviewItems'] if i.get('file') == archive]
+        self.assertEqual((issue['members'], issue['reasonKind']), (['i18n/damaged.mo'], 'godot_mo_unresolved'))
+        native = Path(worker.native.read(work / 'technical/product-source.json')['nativeSource'])
+        self.assertFalse((native / 'i18n/unused.mo').exists())
+        entry, = [r for r in result['coverage']['resources'] if r['file'] == 'i18n/unused.mo']
+        self.assertEqual((entry['archive'], entry['units']), (archive, 0))
+
+    def test_nested_player_pack_rebuilds_in_original_folder_and_preserves_an_unloaded_namesake(self):
+        archive = 'chapters/part2.pck'
+        loader = ('extends Node\nfunc _ready():\n'
+                  f'\tif ProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("{archive}")):\n'
+                  '\t\tvar label = load("res://episode/rail.tscn").instantiate()\n'
+                  '\t\tadd_child(label)\n\t\tprint("PLAYER_LABEL ", label.text)\n\tget_tree().quit()\n')
+        menu = (b'[gd_scene load_steps=2 format=3]\n[ext_resource type="Script" path="res://main.gd" id="1"]\n'
+                b'[node name="Menu" type="Node"]\nscript = ExtResource("1")\n')
+        simple_pack(self.game / 'Neutral.pck', {'project.godot': (self.source / 'project.godot').read_bytes(),
+                    'main.tscn': menu, 'main.gd': loader.encode(),
+                    'unused.gd': loader.replace(archive, 'draft/part2.pck').encode()})
+        scene = '[gd_scene format=3]\n[node name="Station" type="Label"]\ntext = "%s"\n'
+        names = {'chapters': 'Wait for the last train.', 'draft': 'Unpublished scene.', 'saves': 'Private text.'}
+        for folder, text in names.items():
+            (self.game / folder).mkdir()
+            simple_pack(self.game / folder / 'part2.pck',
+                        {'episode/rail.tscn': (scene % text).encode(), 'episode/sound.ogg': b'opaque sound'})
+        work, built, out = [self.root / name for name in ('work', 'built', 'output')]
+        original = (self.game / archive).read_bytes()
+        rows = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})['units']
+        selected = [row for row in rows if row['source'] in names.values()]
+        self.assertEqual([(r['source'], r['context']['carrier']) for r in selected], [(names['chapters'], archive)])
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': selected[0]['id'], 'translation': '请等候末班列车。'}]})
+        result = worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(work),
+                                  'buildDir': str(built), 'outputDir': str(out), 'share': False})
+        self.assertEqual(result['localizedChapterPacks'], [archive])
+        self.assertEqual((self.game / archive).read_bytes(), original)
+        self.assertEqual((out / 'draft/part2.pck').read_bytes(), (self.game / 'draft/part2.pck').read_bytes())
+        self.assertFalse((out / 'saves/part2.pck').exists())
+        self.assertNotIn('episode/rail.tscn', [row['file'] for row in godot.pack_index(out / 'Neutral.pck')['entries']])
+        display = subprocess.run([str(out / 'Neutral.exe'), '--headless', '--main-pack', str(out / 'Neutral.pck'),
+                                  '--log-file', str(self.root / 'chapter.log')], cwd=out, capture_output=True, timeout=30)
+        self.assertEqual(display.returncode, 0, self.decode(display.stderr))
+        self.assertIn('PLAYER_LABEL 请等候末班列车。', self.decode(display.stdout))
+
     def test_extracts_dialogue_from_a_loaded_compiled_chapter(self):
         scene = 'chapter/tower.tscn'
         compiled = '.godot/exported/main.scn'

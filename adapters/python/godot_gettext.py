@@ -13,10 +13,10 @@ TRANSLATION_CALL = re.compile(SERVER + r'(?:(?:add|remove)_translation|set_local
 LITERAL_CALL = re.compile(SERVER + r'(?P<action>add|remove)_translation\s*\(\s*'
                           r'(?:preload|load|ResourceLoader\s*\.\s*load)\s*\(\s*(?P<url>\x00)\s*\)\s*\)')
 SET_LOCALE = re.compile(SERVER + r'set_locale\s*\(\s*(?P<locale>\x00)\s*\)')
-STARTUP_CALLBACK = re.compile(r'func\s+(?:_init|_enter_tree|_ready)\s*\(\s*\)\s*(?:->\s*void\s*)?:')
+LIFECYCLE = re.compile(r'func\s+(_init|_enter_tree|_ready|_exit_tree)\s*\(\s*\)\s*(?:->\s*void\s*)?:')
 
 
-def script_registrations(script_names, lexed, documents, review):
+def _script_effects(script_names, lexed, documents, review, include_exit):
     callbacks = collections.defaultdict(dict)
     locales = set()
     for script in sorted(script_names & lexed.keys()):
@@ -27,45 +27,65 @@ def script_registrations(script_names, lexed, documents, review):
         # String and comment contents are masked, but line boundaries and source positions are needed.
         code = ''.join(char if char in '\r\n' else mask for char, mask in zip(documents[script], masked))
         shadows = re.search(r'\b(?:var|const|class|func)\s+(?:TranslationServer|ResourceLoader|load)\b', code)
-        callback, body_indent = False, None
+        callback, certain, body_indent = None, False, None
         for number, line in enumerate(re.finditer(r'[^\n]*\n|[^\n]+$', code), 1):
             statement = line[0].strip()
             if not statement:
                 continue
             indent = len(line[0]) - len(line[0].lstrip(' \t'))
             if indent == 0:
-                callback = number if STARTUP_CALLBACK.fullmatch(statement) else None
+                method = LIFECYCLE.fullmatch(statement)
+                callback = None
+                if method and (include_exit or method[1] != '_exit_tree'):
+                    callback = script, ('exit' if method[1] == '_exit_tree' else 'enter'), number
+                certain = bool(callback)
                 body_indent = None
             elif callback and body_indent is None:
                 body_indent = indent
             if callback and indent and re.search(r'\b(?:return|await)\b', statement):
-                callback = False
+                certain = False
             if not TRANSLATION_CALL.search(statement):
                 continue
-            if callback and indent == body_indent and not shadows:
-                start = line.start() + indent
+            start = line.start() + indent
+            direct = certain and indent == body_indent and not shadows
+            if direct:
                 locale_call = SET_LOCALE.fullmatch(statement)
                 if locale_call:
                     locale = at.get(start + locale_call.start('locale'), '')
-                    if re.fullmatch(r'[a-zA-Z]{2,3}(?:[_-][a-zA-Z0-9]{2,8}){0,3}', locale):
+                    if callback[1] == 'enter' and re.fullmatch(r'[a-zA-Z]{2,3}(?:[_-][a-zA-Z0-9]{2,8}){0,3}', locale):
                         locales.add(locale)
                     continue
-                match = LITERAL_CALL.fullmatch(statement)
-                if match:
+            recorded = False
+            if callback and not shadows and (direct or include_exit):
+                for match in LITERAL_CALL.finditer(statement):
                     url = at.get(start + match.start('url'), '')
                     if url.startswith('res://') and url.lower().endswith(('.mo', '.po')):
-                        callbacks[script, callback][url[6:]] = match['action'], number
-                        continue
+                        path, action = url[6:], match['action']
+                        if direct and match.span() == (0, len(statement)):
+                            callbacks[callback][path] = {action}, number
+                            recorded = True
+                        elif include_exit:
+                            # A conditional call can shadow a later chapter without
+                            # establishing that its own catalog was ever displayed.
+                            prior, _ = callbacks[callback].get(path, ({'keep'}, number))
+                            callbacks[callback][path] = prior | {action}, number
+            if recorded:
+                continue
             if re.search(SERVER + r'set_locale\s*\(', statement):
                 # A user preference or an optional branch does not prove the startup locale.
                 continue
             review.append({'file': script, 'line': number, 'kind': 'godot_script_translation_unresolved',
                            'category': 'extraction-failure',
                            'message': 'Verify which translation resource this call loads or removes during play.'})
+    return callbacks, locales
+
+
+def script_registrations(script_names, lexed, documents, review):
+    callbacks, locales = _script_effects(script_names, lexed, documents, review, False)
     paths, withdrawn = set(), set()
-    for (script, _), resources in callbacks.items():
-        for path, (action, number) in resources.items():
-            if action == 'add':
+    for (script, _, _), resources in callbacks.items():
+        for path, (actions, number) in resources.items():
+            if actions == {'add'}:
                 paths.add(path)
             else:
                 # Independent callbacks can run in a different order across scene instances.
@@ -155,25 +175,30 @@ def catalog_entries(text):
     return locale, entries
 
 
-def collect(config, collector, helpers, script_paths=(), withdrawn=()):
-    by_locale = collections.defaultdict(list)
+def _configured(config, collector):
     try:
-        paths = translations_setting(config)
+        return translations_setting(config)
     except ValueError:
         collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                  'category': 'extraction-failure'})
-        paths = []
-    for rel in dict.fromkeys([*paths, *sorted(script_paths)]):
+        return []
+
+
+def _read_catalogs(paths, collector, helpers, prepare_catalog=None):
+    catalogs = {}
+    for rel in paths:
         try:
             rel = helpers.safe_member(rel)
         except ValueError:
             collector.review.append({'file': 'project.godot', 'kind': 'godot_translation_registration_unresolved',
                                      'category': 'extraction-failure'})
             continue
-        if rel in withdrawn or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
+        if rel in catalogs or helpers.excluded(rel) or rel.startswith(('.godot/', '.import/', '.pinhao/')):
             continue
         binary = rel.lower().endswith('.mo')
         try:
+            if prepare_catalog:
+                prepare_catalog(rel)
             path = destination(collector.root, rel)
             if binary:
                 raw = path.read_bytes()
@@ -194,9 +219,18 @@ def collect(config, collector, helpers, script_paths=(), withdrawn=()):
                                      'category': 'extraction-failure',
                                      'detail': error.strerror if isinstance(error, OSError) else str(error)[:240]})
             continue
-        for (key, context), slots in entries.items():
-            by_locale[locale.replace('-', '_'), key, context].append((rel, slots))
-    bound = set()
+        catalogs[rel] = locale.replace('-', '_'), entries
+    return catalogs
+
+
+def _collect_scope(catalogs, active, certain, collector, emitted, scene=None):
+    by_locale = collections.defaultdict(list)
+    for rel, (locale, entries) in catalogs.items():
+        if rel in active:
+            for (key, context), slots in entries.items():
+                by_locale[locale, key, context].append((rel, slots))
+    location = {'scene': scene} if scene else {}
+    bound, certain_keys = set(), set()
     for (locale, key, context), bindings in by_locale.items():
         # A blank singular translation falls through to the next registered resource.
         if all(slots[0][0] == 'msgstr' for _, slots in bindings):
@@ -204,21 +238,121 @@ def collect(config, collector, helpers, script_paths=(), withdrawn=()):
         if not any(value.strip() for _, slots in bindings for _, value, _, _ in slots):
             continue
         bound.add((key, context))
+        if any(file in certain for file, _ in bindings):
+            certain_keys.add((key, context))
         if len(bindings) > 1:
             for file, _ in bindings:
                 collector.review.append({'kind': 'godot_gettext_locale_collision', 'file': file, 'category': 'extraction-failure',
-                                         'locale': locale, 'key': key, 'context': context})
+                                         'locale': locale, 'key': key, 'context': context, **location})
             continue
         file, slots = bindings[0]
+        if file not in certain or (file, key, context) in emitted:
+            continue
+        emitted.add((file, key, context))
         for field, value, first, second in slots:
             if not value and field != 'msgstr':
                 collector.review.append({'file': file, 'kind': 'godot_plural_fallback_unresolved',
                                          'category': 'extraction-failure', 'locale': locale,
-                                         'key': key, 'context': context, 'field': field})
+                                         'key': key, 'context': context, 'field': field, **location})
                 continue
             # Compiled catalogs bind the original message row and plural form. PO binds a quoted text span.
             target = [first, second] if collector.meta[file].get('format') == 'gettext_mo' else formats.span(first, second, 'quoted')
             collector.add(file, target, value, 'translation_message',
                           {'locale': locale, 'field': field, 'key': key, 'message_context': context,
-                           'label': ' · '.join(filter(None, (locale, context, field)))}, 'formatted')
-    return bound
+                           'label': ' · '.join(filter(None, (locale, context, field))), **location}, 'formatted')
+    return bound, certain_keys
+
+
+def collect(config, collector, helpers, script_paths=(), withdrawn=(), *, prepare_catalog=None):
+    paths = [path for path in dict.fromkeys([*_configured(config, collector), *sorted(script_paths)]) if path not in withdrawn]
+    catalogs = _read_catalogs(paths, collector, helpers, prepare_catalog)
+    return _collect_scope(catalogs, catalogs, catalogs, collector, set())[0]
+
+
+def _changes(callbacks, scripts, phase):
+    possible_add, possible_remove, certain_add, certain_remove = set(), set(), set(), set()
+    for (script, when, _), resources in callbacks.items():
+        if when == phase and script in scripts:
+            for path, (actions, _) in resources.items():
+                if 'add' in actions:
+                    possible_add.add(path)
+                if 'remove' in actions:
+                    possible_remove.add(path)
+                if actions == {'add'}:
+                    certain_add.add(path)
+                elif actions == {'remove'}:
+                    certain_remove.add(path)
+    return possible_add, possible_remove, certain_add, certain_remove
+
+
+def _apply(state, changes):
+    possible, certain = state
+    possible_add, possible_remove, certain_add, certain_remove = changes
+    # Independent callbacks may run in either order. Conditional changes affect
+    # possible competitors without manufacturing a writable chapter binding.
+    return (possible - certain_remove) | possible_add, (certain | certain_add) - possible_remove
+
+
+def collect_scenes(config, collector, helpers, lexed, documents, startup, main, scenes, edges, messages=None,
+                   *, prepare_catalog=None):
+    if not main or not edges.get(main):
+        added, removed, locales = script_registrations(startup, lexed, documents, collector.review)
+        return collect(config, collector, helpers, added, removed, prepare_catalog=prepare_catalog), locales
+
+    reachable, pending = {main}, [main]
+    while pending:
+        for target in edges.get(pending.pop(), ()):
+            if target in scenes and target not in reachable:
+                reachable.add(target)
+                pending.append(target)
+    scripts = set(startup).union(*(scenes[scene] for scene in reachable))
+    callbacks, locales = _script_effects(scripts, lexed, documents, collector.review, True)
+    enter = {scene: _changes(callbacks, scenes[scene], 'enter') for scene in reachable}
+    leave = {scene: _changes(callbacks, scenes[scene], 'exit') for scene in reachable}
+    configured = _configured(config, collector)
+    initial = _apply((set(configured), set(configured)), _changes(callbacks, startup, 'enter'))
+    states, pending = {main: initial}, collections.deque([main])
+    while pending:
+        origin = pending.popleft()
+        after_exit = _apply(states[origin], leave[origin])
+        for target in sorted(edges.get(origin, ())):
+            if target not in enter:
+                continue
+            incoming = _apply(after_exit, enter[target])
+            if target in states:
+                possible, certain = states[target]
+                incoming = possible | incoming[0], certain & incoming[1]
+            if incoming != states.get(target):
+                states[target] = incoming
+                pending.append(target)
+
+    # Keep the independently established first visit to the menu even when a
+    # return trip to it can carry other catalogs. Each merge only widens bounds.
+    visits = [(main, initial), *((scene, state) for scene, state in states.items()
+                                  if scene != main or state != initial)]
+    active = set().union(*(state[0] for _, state in visits))
+    catalogs = _read_catalogs([p for p in configured if p in active] + sorted(active - set(configured)),
+                              collector, helpers, prepare_catalog)
+    references = collections.defaultdict(list)
+    for (key, context, _), locations in (messages or {}).items():
+        for loc in locations:
+            references[loc['file']].append(((key, context), loc.get('line')))
+    autoload = startup - scenes[main]
+    bound, emitted, gaps = set(), set(), set()
+    for scene, (possible, certain) in visits:
+        for path in sorted((possible - certain) & catalogs.keys()):
+            collector.review.append({'kind': 'godot_translation_lifetime_unresolved', 'category': 'extraction-failure',
+                                     'file': path, 'scene': scene,
+                                     'message': 'Check which route into this scene leaves the translation resource active.'})
+        found, covered = _collect_scope(catalogs, possible, certain, collector, emitted, scene)
+        bound.update(found)
+        for script in scenes[scene] | autoload:
+            for identity, line in references.get(script, ()):
+                if identity not in covered:
+                    gaps.add((identity, script, line, scene))
+    for (key, context), file, line, scene in sorted(gaps, key=str):
+        if (key, context) in bound:
+            collector.review.append({'kind': 'godot_scene_message_fallback_unresolved', 'category': 'extraction-failure',
+                                     'file': file, 'line': line, 'scene': scene, 'key': key, 'context': context,
+                                     'message': 'This call may display a fallback here and a native translation in another scene.'})
+    return bound, locales

@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 
 import worker
 import godot_gettext
@@ -118,6 +119,80 @@ class RegisteredPoTests(unittest.TestCase):
         lexed = {file: godot_native.script_literals(text) for file, text in docs.items()}
         self.assertEqual(godot_gettext.script_registrations({'active.gd'}, lexed, docs, []),
                          (set(), set(), {'fr_CA'}))
+
+    def chapter_catalogs(self, menu, chapter, *, return_to_menu=False, configured=True, messages=None, possible=False):
+        for name, text, key in [('menu', b'Wait beside the rope', b'HARBOR'), ('chapter', b'Pull the rope', b'FERRY'),
+                                ('draft', b'Preview the rope', b'DRAFT')]:
+            (self.root / (name + '.mo')).write_bytes(fixture('<', messages={b'': HEADER,
+                b'stern\x04ROPE': text, key: name.encode() + b' line'}))
+        (self.root / 'fog.mo').write_bytes(fixture('<', messages={b'': HEADER, b'stern\x04ROPE': b'Hidden by fog',
+                                                                  b'MIST': b'Unproved weather line'}))
+        docs = {'menu.gd': menu, 'chapter.gd': chapter,
+                'draft.gd': 'func _ready():\n\tTranslationServer.add_translation(load("res://draft.mo"))\n'}
+        lexed = {file: godot_native.script_literals(text) for file, text in docs.items()}
+        scenes = {'menu.tscn': {'menu.gd'}, 'chapter.tscn': {'chapter.gd'}, 'draft.tscn': {'draft.gd'}}
+        edges = {'menu.tscn': {'chapter.tscn'}}
+        if return_to_menu:
+            edges['chapter.tscn'] = {'menu.tscn'}
+        config = '[internationalization]\nlocale/translations=PackedStringArray("res://menu.mo")' if configured else ''
+        with mock.patch.object(godot_gettext.godot_mo, 'catalog_entries',
+                               wraps=godot_gettext.godot_mo.catalog_entries) as parse:
+            result = godot_gettext.collect_scenes(config, self.collector, worker, lexed, docs, {'menu.gd'},
+                                                  'menu.tscn', scenes, edges, messages)
+        self.assertEqual(parse.call_count, 1 + int(configured) + int(possible))
+        self.assertNotIn('draft.mo', self.collector.files)
+        return result
+
+    def test_chapter_handoff_accepts_both_physical_dialogues_with_the_same_key(self):
+        bound, locales = self.chapter_catalogs(
+            'func _exit_tree():\n\tTranslationServer.remove_translation(load("res://menu.mo"))\n',
+            'func _ready():\n\tTranslationServer.add_translation(load("res://chapter.mo"))\n'
+            '\tTranslationServer.set_locale("en")\n')
+        self.assertIn(('ROPE', 'stern'), bound)
+        self.assertEqual(locales, {'en'})
+        self.assertCountEqual([(r['source'], r['context']['scene']) for r in self.collector.rows],
+                              [('Wait beside the rope', 'menu.tscn'), ('menu line', 'menu.tscn'),
+                               ('Pull the rope', 'chapter.tscn'), ('chapter line', 'chapter.tscn')])
+        self.assertEqual(self.collector.review, [])
+
+    def test_optional_catalog_can_shadow_a_chapter_but_its_text_is_not_submitted(self):
+        self.chapter_catalogs(
+            'func _exit_tree():\n\tTranslationServer.remove_translation(load("res://menu.mo"))\n'
+            '\tif fog:\n\t\tTranslationServer.add_translation(load("res://fog.mo"))\n',
+            'func _ready():\n\tTranslationServer.add_translation(load("res://chapter.mo"))\n', possible=True)
+        self.assertCountEqual([r['source'] for r in self.collector.rows],
+                              ['Wait beside the rope', 'menu line', 'chapter line'])
+        conflicts = {(r['file'], r['scene']) for r in self.collector.review
+                     if r['kind'] == 'godot_gettext_locale_collision'}
+        self.assertEqual(conflicts, {('fog.mo', 'chapter.tscn'), ('chapter.mo', 'chapter.tscn')})
+
+    def test_unconditional_removal_cancels_an_earlier_conditional_registration(self):
+        self.chapter_catalogs(
+            'func _exit_tree():\n\tTranslationServer.remove_translation(load("res://menu.mo"))\n'
+            '\tif fog:\n\t\tTranslationServer.add_translation(load("res://fog.mo"))\n'
+            '\tTranslationServer.remove_translation(load("res://fog.mo"))\n',
+            'func _ready():\n\tTranslationServer.add_translation(load("res://chapter.mo"))\n')
+        self.assertCountEqual([r['source'] for r in self.collector.rows],
+                              ['Wait beside the rope', 'menu line', 'Pull the rope', 'chapter line'])
+
+    def test_coexisting_chapter_conflict_does_not_revoke_the_first_visit(self):
+        self.chapter_catalogs('', 'func _ready():\n\tTranslationServer.add_translation(load("res://chapter.mo"))\n',
+                              return_to_menu=True)
+        self.assertCountEqual([r['source'] for r in self.collector.rows],
+                              ['Wait beside the rope', 'menu line', 'chapter line'])
+        conflicts = {(r['file'], r['scene']) for r in self.collector.review
+                     if r['kind'] == 'godot_gettext_locale_collision'}
+        self.assertEqual(conflicts, {(file, scene) for file in ('menu.mo', 'chapter.mo')
+                                    for scene in ('menu.tscn', 'chapter.tscn')})
+
+    def test_chapter_native_message_and_earlier_literal_fallback_point_to_the_executed_script(self):
+        calls = {('ROPE', 'stern', None): [{'file': file, 'line': 7} for file in ('menu.gd', 'chapter.gd', 'draft.gd')]}
+        bound, _ = self.chapter_catalogs('',
+            'func _ready():\n\tTranslationServer.add_translation(load("res://chapter.mo"))\n',
+            configured=False, messages=calls)
+        self.assertIn(('ROPE', 'stern'), bound)
+        self.assertEqual([(r['kind'], r['file'], r['line'], r['scene']) for r in self.collector.review],
+                         [('godot_scene_message_fallback_unresolved', 'menu.gd', 7, 'menu.tscn')])
 
     def test_compiled_and_text_catalogs_keep_fallback_and_edit_physical_resources(self):
         original = fixture('<', messages={b'': HEADER, b'gate\x04OPEN': b'Open %s',

@@ -1,6 +1,9 @@
 import unittest
+from pathlib import Path
 
-from godot_scene_bindings import startup_scripts
+import worker
+import godot_native as godot
+from godot_scene_bindings import startup_scripts, translation_scenes
 
 
 MAIN = '''[gd_scene load_steps=4 format=3 uid="uid://main12"]
@@ -75,3 +78,71 @@ script = null
         self.assertEqual(startup_scripts(config, self.docs), {'boot.gd'})
         self.docs['draft.tscn'] = MAIN.replace(' uid="uid://main12"]', '] ; uid="uid://unused86"')
         self.assertEqual(startup_scripts(self.config('uid://unused86'), self.docs), set())
+
+    def test_reachable_button_selects_chapter_and_its_own_next_scene(self):
+        chapter = 'chapter/child.tscn'
+        self.docs['main.tscn'] = MAIN.split('[node name="Pier"')[0] + (
+            '[node name="Depart" type="Button" parent="."]\n'
+            '[connection signal="pressed" from="Depart" to="." method="go"]\n')
+        self.docs['main.gd'] = ('extends Node\nfunc go() -> void:\n'
+                                '\tget_tree().change_scene_to_file("uid://child34")\n'
+                                'func unused():\n\tget_tree().change_scene_to_file("res://draft.tscn")\n')
+        self.docs[chapter] = CHILD + (
+            '[node name="Back" type="TextureButton" parent="."]\n'
+            '[connection signal="pressed" from="Back" to="." method="back"]\n')
+        self.docs['chapter/child.gd'] = ('extends Node\nfunc back():\n'
+                                         '\tget_tree().change_scene_to_packed(preload("res://main.tscn"))\n')
+        self.docs['draft.tscn'] = '[gd_scene format=3]\n[node name="Draft" type="Node"]\n'
+        def inspect(docs):
+            inputs = [(Path(name), name, val) for name, val in docs.items() if not name.endswith('.uid')]
+            trace = godot.godot_source_trace.analyze(inputs, godot.script_literals, godot.value_at,
+                                                     godot.DISPLAY, godot.DISPLAY_CALLS)
+            issues = []
+            result = translation_scenes(self.config('res://main.tscn', 'Boot="*res://boot.gd"'), docs, trace, issues)
+            return result, issues
+        (startup, main, scenes, edges), issues = inspect(self.docs)
+        self.assertEqual(startup, {'boot.gd', 'main.gd'})
+        self.assertEqual(main, 'main.tscn')
+        self.assertEqual(scenes, {main: {'main.gd'}, chapter: {'chapter/child.gd', 'chapter/speaker.gd'}})
+        self.assertEqual(edges, {main: {chapter}, chapter: {main}})
+        self.assertEqual(issues, [])
+        for prop in ('disabled = true', 'visible = false'):
+            docs = {**self.docs, main: self.docs[main].replace('[connection', prop + '\n[connection')}
+            self.assertEqual(inspect(docs)[0][-1], {main: set()})
+        docs = {**self.docs, 'main.gd': self.docs['main.gd'].replace('"uid://child34"', 'save_slot.chapter')}
+        result, issues = inspect(docs)
+        self.assertEqual(result[-1], {main: set()})
+        self.assertEqual([(i['file'], i['line'], i['method']) for i in issues], [('main.gd', 3, 'go')])
+
+    def test_pressed_button_claims_a_pack_but_follows_only_its_verified_destination(self):
+        main, chapter, pack = 'main.tscn', 'chapter/child.tscn', 'chapters/part2.pck'
+        self.docs[main] = MAIN.split('[node name="Pier"')[0] + (
+            '[node name="Go" type="Button" parent="."]\n'
+            '[connection signal="pressed" from="Go" to="." method="go"]\n')
+        guard = f'if ProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("{pack}")):'
+        scene_change = f'get_tree().change_scene_to_file("res://{chapter}")'
+        script = f'extends Node\nfunc go():\n\t{guard}\n\t\t{scene_change}\n'
+
+        def inspect(source, owners):
+            docs = {**self.docs, 'main.gd': source}
+            inputs = [(Path(name), name, val) for name, val in docs.items() if name.endswith('.gd')]
+            trace = godot.godot_source_trace.analyze(inputs, godot.script_literals, godot.value_at,
+                                                     godot.DISPLAY, godot.DISPLAY_CALLS)
+            requests, issues = {}, []
+            _, _, _, edges = translation_scenes(self.config('res://main.tscn'), docs, trace, issues,
+                                                pack_requests=requests, chapter_owners=owners)
+            return requests, edges[main], issues
+        for owners in ({}, {chapter: 'draft/part2.pck'}):
+            requests, edges, issues = inspect(script, owners)
+            self.assertEqual(requests, {pack: {chapter}})
+            self.assertEqual(edges, set())
+            self.assertEqual(issues[0]['archive'], pack)
+        self.assertEqual(inspect(script, {chapter: pack}), ({pack: {chapter}}, {chapter}, []))
+        for invalid in (script.replace('func go()', 'func unused()'), script.replace('if Project', 'if not Project'),
+                        script.replace('if Project', 'if should_travel and Project'),
+                        script.replace(f'"{pack}"', 'settings.path'), script.replace(pack, '../part2.pck'),
+                        script.replace('extends Node', 'extends Node\nvar ProjectSettings = Other'),
+                        script.replace(scene_change, 'log_travel()\n\t\t' + scene_change),
+                        script.replace('\t\t' + scene_change, '\t' + scene_change)):
+            requests, edges, _ = inspect(invalid, {chapter: pack})
+            self.assertEqual((requests, edges), ({}, set()), invalid)

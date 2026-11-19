@@ -20,7 +20,7 @@ from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
 import godot_gettext
-from godot_scene_bindings import startup_scripts
+from godot_scene_bindings import CHAPTER_CALL, nested_pack_name, translation_scenes
 import godot_source_trace
 from native_attempt import NativeAttempt
 
@@ -282,19 +282,22 @@ def unpack(path, output, helpers, *, names=None):
         for entry in index['entries']:
             if requested is not None and entry['file'] not in requested:
                 continue
-            target = destination(output, entry['file'])
-            target.parent.mkdir(parents=True, exist_ok=True)
-            stream.seek(entry['offset'])
-            remaining, md5 = entry['bytes'], hashlib.md5()
-            with target.open('xb') as dest:
-                while remaining:
-                    data = exact(stream, min(remaining, 1024 * 1024))
-                    remaining -= len(data)
-                    md5.update(data)
-                    dest.write(data)
-            if md5.hexdigest() != entry['md5']:
-                raise ValueError('Godot resource checksum mismatch: ' + entry['file'])
+            unpack_entry(stream, entry, destination(output, entry['file']))
     return index
+
+
+def unpack_entry(stream, entry, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    stream.seek(entry['offset'])
+    remaining, md5 = entry['bytes'], hashlib.md5()
+    with target.open('xb') as dest:
+        while remaining:
+            data = exact(stream, min(remaining, 1024 * 1024))
+            remaining -= len(data)
+            md5.update(data)
+            dest.write(data)
+    if md5.hexdigest() != entry['md5']:
+        raise ValueError('Godot resource checksum mismatch: ' + entry['file'])
 
 
 def legacy_remaps(pack, index, source):
@@ -478,15 +481,44 @@ def script_literals(text):
     return literals, ''.join(masked)
 
 
-def chapter_loads(text):
+def chapter_loads(text, *, nested=False):
     literals, code = script_literals(text)
     at = {start: value for start, _, value in literals}
-    # Match the complete first argument so a literal prefix of a dynamic path is never a claim of ownership.
-    pattern = (r'(?<![\w.])ProjectSettings\s*\.\s*load_resource_pack\s*\(\s*'
-               r'(?:(?P<join>OS\s*\.\s*get_executable_path\s*\(\s*\)\s*\.\s*get_base_dir\s*\(\s*\)'
-               r'\s*\.\s*path_join\s*\()\s*)?(?P<name>\x00)\s*(?(join)\)\s*)'
-               r'(?:,\s*(?:true|false)\s*(?:,\s*0\s*)?)?\)')
-    for match in re.finditer(pattern, code):
+    if nested:
+        if re.search(r'\b(?:var|const|class|func)\s+(?:OS|ProjectSettings)\b', code):
+            return
+        # Only a directly reached load in a mounted startup callback can select a nested physical pack.
+        code = ''.join(char if char in '\r\n' else masked for char, masked in zip(text, code))
+        callback, indent = False, ''
+        for line in re.finditer(r'[^\n]+', code):
+            value = line[0].strip()
+            if not value:
+                continue
+            prefix = line[0][:len(line[0]) - len(line[0].lstrip())]
+            if not prefix:
+                callback = bool(re.fullmatch(r'func\s+(?:_init|_enter_tree|_ready)\s*\(\s*\)\s*(?:->\s*void\s*)?:', value))
+                indent = ''
+                continue
+            if not callback:
+                continue
+            if not indent:
+                indent = prefix
+            if indent != prefix:
+                continue
+            if re.match(r'return\b', value):
+                callback = False
+                continue
+            match = CHAPTER_CALL.search(line[0])
+            if not match or not match['join']:
+                continue
+            before, after = line[0][:match.start()].strip(), line[0][match.end():].strip()
+            if (before, after) not in (('', ''), ('if', ':')):
+                continue
+            name = nested_pack_name(at[line.start() + match.start('name')])
+            if name:
+                yield name
+        return
+    for match in CHAPTER_CALL.finditer(code):
         name = at[match.start('name')].removeprefix('./')
         if '/' not in name and '\\' not in name:
             yield name
@@ -564,7 +596,7 @@ def recover_chapter_scenes(pack, source, index, eligible, unresolved, helpers):
         return result
 
 
-def chapter_sources(game, source, main, archives, helpers):
+def chapter_sources(game, source, main, archives, helpers, *, game_files=()):
     """Mount directly readable, unambiguous chapter members at their original res:// paths."""
     occupied, directories = {}, {}
 
@@ -580,14 +612,45 @@ def chapter_sources(game, source, main, archives, helpers):
                 directories[folded] = None
 
     # Validate the recovered filesystem even for games that have no external chapters.
-    loads = set()
-    for rel, path in helpers.files_in(source):
-        if archives:
+    loads, nested_scripts, scripts, button_packs = set(), {}, {}, {}
+    button_candidates = False
+    # The game fingerprint already contains physical paths. Only inspect packs named by the recovered script.
+    nested_packs = {rel for rel in game_files if '/' in rel and rel.lower().endswith('.pck')
+                    and not helpers.excluded(rel)} if main.get('entries') and main['version'][0] == 4 else set()
+    source_paths = dict(helpers.files_in(source))
+    for rel, path in source_paths.items():
+        if archives or nested_packs:
             register(rel)
             if path.suffix.lower() == '.gd' and not rel.startswith('.') and not helpers.excluded(rel):
-                loads.update(chapter_loads(formats.decode_source(path.read_bytes())[0]))
+                script = formats.decode_source(path.read_bytes())[0]
+                if archives:
+                    loads.update(chapter_loads(script))
+                if nested_packs:
+                    scripts[rel] = script
+                    if 'load_resource_pack' in script and 'change_scene_to_file' in script:
+                        button_candidates = True
+                    names = set(chapter_loads(script, nested=True)) & nested_packs
+                    if names:
+                        nested_scripts[rel] = names
+    if (nested_scripts or button_candidates) and 'project.godot' in source_paths:
+        documents = {rel: formats.decode_source(path.read_bytes())[0]
+                     for rel, path in source_paths.items() if rel.endswith(('.tscn', '.gd.uid'))
+                     and not rel.startswith('.') and not helpers.excluded(rel)}
+        documents.update(scripts)
+        trace = None
+        if button_candidates:
+            navigation = [(source_paths[file], file, text) for file, text in scripts.items() if 'change_scene_to_' in text]
+            trace = godot_source_trace.analyze(navigation, script_literals, value_at, DISPLAY, DISPLAY_CALLS)
+        mounted = translation_scenes(source_paths['project.godot'].read_text(encoding='utf-8-sig'),
+                                     documents, trace, pack_requests=button_packs)[0]
+        confirmed = {archive for script in mounted & nested_scripts.keys() for archive in nested_scripts[script]}
+        button_packs = {archive: scenes for archive, scenes in button_packs.items()
+                        if archive in nested_packs and archive not in confirmed}
+        confirmed.update(button_packs)
+        archives = sorted(set(archives) | confirmed)
+        loads.update(confirmed)
     if not archives:
-        return {}, {}, []
+        return {}, {}, [], [], {}
     for name in [row['file'] for row in main['entries']] + main['removed']:
         register(name)
 
@@ -599,7 +662,7 @@ def chapter_sources(game, source, main, archives, helpers):
                         and directories[parent.as_posix().casefold()] == parent.as_posix()
                         for parent in Path(name).parents))
 
-    issues, indexes, members, remapped = [], {}, {}, {}
+    issues, indexes, members, remapped, catalogs = [], {}, {}, {}, {}
 
     def pending(archive, message, names=()):
         issues.append({'kind': 'godot_additional_packs', 'file': archive, 'message': message,
@@ -621,6 +684,12 @@ def chapter_sources(game, source, main, archives, helpers):
             indexes[archive] = index
 
     for archive, index in indexes.items():
+        if archive in button_packs:
+            paths = {entry['file'] for entry in index['entries']}
+            if not any((scene in paths or scene + '.remap' in paths) and eligible(scene)
+                       for scene in button_packs[archive]):
+                pending(archive, '按钮指定的场景未能唯一定位到这个章节包。', button_packs[archive])
+                continue
         selected, unresolved = [], []
         for entry in index['entries']:
             name = entry['file']
@@ -628,7 +697,10 @@ def chapter_sources(game, source, main, archives, helpers):
             if helpers.excluded(name) or extension in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf',
                                                        '.woff', '.woff2', '.gdshader', '.shader', '.glsl', '.uid'):
                 continue
-            if extension in ('.tscn', '.tres', '.gd', '.json') and eligible(name):
+            if index['version'][0] == 4 and extension in ('.mo', '.po') and eligible(name):
+                # The scene that registers the language table may itself live in this chapter.
+                catalogs[name] = (archive, entry)
+            elif extension in ('.tscn', '.tres', '.gd', '.json') and eligible(name):
                 selected.append(name)
             else:
                 unresolved.append(name)
@@ -669,7 +741,7 @@ def chapter_sources(game, source, main, archives, helpers):
                 unresolved.discard(scene['target'])
         if unresolved:
             pending(archive, reason, unresolved)
-    return members, remapped, issues
+    return members, remapped, issues, archives, catalogs
 
 
 def display_wrappers(scripts):
@@ -1056,7 +1128,8 @@ def _extract(game, work, info, helpers, args, attempt):
         major, minor = map(int, feature.groups()) if feature else (2, 1) if legacy else (4, 0) if 'config_version=5' in config else (3, 0)
         index = {'format': 2 if major == 4 else 1 if major == 3 else 0, 'version': [major, minor, 0]}
         detail = ''
-    chapters, chapter_remaps, chapter_issues = chapter_sources(game, source, index, info.get('additionalArchives', []), helpers)
+    chapters, chapter_remaps, chapter_issues, chapter_archives, chapter_catalogs = chapter_sources(
+        game, source, index, info.get('additionalArchives', []), helpers, game_files=source_files)
     chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     collector = formats.Collector(source, 'Godot', 'spans', int(args.get('batchSize', 120)))
     configuration = source / ('engine.cfg' if index['version'][0] == 2 else 'project.godot')
@@ -1085,17 +1158,33 @@ def _extract(game, work, info, helpers, args, attempt):
             scene_entries(text, collector, file, index['version'][0])
     native_messages, fallback_locales = set(), set()
     if index['version'][0] == 4:
-        registered, withdrawn = set(), set()
+        def prepare_catalog(rel):
+            if rel not in chapter_catalogs:
+                return
+            archive, entry = chapter_catalogs[rel]
+            with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
+                verified = Path(scratch) / 'catalog'
+                with destination(game, archive).open('rb') as stream:
+                    unpack_entry(stream, entry, verified)
+                target = destination(source, rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                verified.rename(target)
+            chapters.setdefault(archive, []).append(rel)
+            chapter_by_member[rel] = archive
+
         if any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values()):
             bindings = dict(provenance.documents)
             for file in provenance.lexed:
                 uid_file = helpers.clean_path(source / (file + '.uid'))
                 if uid_file.is_file() and uid_file.stat().st_size <= 128:
                     bindings[file + '.uid'] = uid_file.read_bytes().decode('ascii', errors='replace')
-            scripts = startup_scripts(config_text, bindings)
-            registered, withdrawn, fallback_locales = godot_gettext.script_registrations(
-                scripts, provenance.lexed, provenance.documents, collector.review)
-        native_messages = godot_gettext.collect(config_text, collector, helpers, registered, withdrawn)
+            startup, main, scenes, edges = translation_scenes(config_text, bindings, provenance, collector.review,
+                                                              chapter_owners=chapter_by_member)
+            native_messages, fallback_locales = godot_gettext.collect_scenes(
+                config_text, collector, helpers, provenance.lexed, provenance.documents, startup, main, scenes, edges,
+                messages, prepare_catalog=prepare_catalog)
+        else:
+            native_messages = godot_gettext.collect(config_text, collector, helpers, prepare_catalog=prepare_catalog)
     current = translation_tables(source, messages, collector, native_messages)
     # A generated Translation would mask the native resource's locale, context and plural selectors.
     messages = {k: locations for k, locations in messages.items() if k[:2] not in native_messages}
@@ -1115,6 +1204,13 @@ def _extract(game, work, info, helpers, args, attempt):
         collector.review.append({'kind': 'godot_managed_code', 'files': managed,
                                  'message': 'Scene and translation resources are writable; managed-only literals retain their assembly'})
     collector.review.extend(chapter_issues)
+    for item in collector.review:
+        member = item.get('file')
+        if member in chapter_catalogs and item.get('kind') in ('godot_mo_unresolved', 'godot_po_unresolved'):
+            # Give the investigation the original physical PCK, even if recovery produced no usable file.
+            item.update(file=chapter_catalogs[member][0], members=[member], memberCount=1,
+                        reasonKind=item['kind'], kind='godot_additional_packs',
+                        message='章节语言表需要核对：' + str(item.get('detail', member)))
     for unit in collector.units.values():
         if unit['file'] in chapter_by_member:
             for context in unit['contexts']:
@@ -1130,7 +1226,7 @@ def _extract(game, work, info, helpers, args, attempt):
         'nativeSource': str(source), 'archives': info.get('archives', []),
         'godot': {'format': index['format'], 'version': index['version'],
                   'configuration': configuration.name,
-                  'additionalArchives': info.get('additionalArchives', []),
+                  'additionalArchives': chapter_archives,
                   'chapterPacks': chapters,
                   'chapterRemaps': chapter_remaps,
                   'legacyRemaps': remaps,
@@ -1166,6 +1262,10 @@ def _extract(game, work, info, helpers, args, attempt):
         resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units,
                           **({'archive': chapter_by_member[rel]} if rel in chapter_by_member else {})})
     recovered_paths = {row['file'] for row in resources}
+    for member, (archive, entry) in chapter_catalogs.items():
+        if member not in recovered_paths:
+            resources.append({'file': member, 'archive': archive, 'bytes': entry['bytes'], 'units': 0,
+                              'status': 'format_unclassified', 'originalPreserved': True})
     for entry in index.get('entries', []):
         if entry['file'] not in recovered_paths:
             record = attempt.resources[entry['file']]
@@ -1535,7 +1635,9 @@ def assemble(args, helpers):
                     helpers.archive_tools.repack({'inputDir': str(changes), 'format': 'pck',
                                                   'originalArchive': str(destination(game, archive)),
                                                   'outputFile': str(rebuilt)}, helpers, omit_pck_remaps=omitted)
-                    rebuilt.replace(destination(output, archive))
+                    chapter_output = destination(output, archive)
+                    chapter_output.parent.mkdir(parents=True, exist_ok=True)
+                    rebuilt.replace(chapter_output)
             inventory['localizedChapterPacks'] = sorted(chapter_edits)
     inventory.update(status='assembled_structurally_checked', launchers=[launch.name],
                      pack=target.name, packFormat=godot['format'], godotVersion=godot['version'],
