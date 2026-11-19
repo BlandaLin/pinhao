@@ -10,8 +10,19 @@ from unittest import mock
 import worker
 import unity_native as unity
 import unity_textasset_delimited as delimited
-from test_unity_native import fixture_nodes, serialized_file, unity_serialized, unity_bundle
+from test_unity_native import fixture_nodes, serialized_file, unity_archive, unity_serialized, unity_bundle
 from test_unity_textasset_consumers import COMPILER, fixture_assembly
+
+
+def player_manager(refs, external='resources.assets'):
+    from UnityPy.helpers.TypeTreeHelper import write_typetree
+    from UnityPy.streams import EndianBinaryWriter
+
+    tree = fixture_nodes(extra_types=(147,))[147]
+    out = EndianBinaryWriter(endian='<')
+    rows = [('neutral/dialog', {'m_FileID': 1, 'm_PathID': ident}) for ident in refs]
+    write_typetree({'m_Container': rows, 'm_DependentAssets': []}, tree, out, None)
+    return serialized_file({147: tree}, [(71, 147, out.bytes)], externals=[external])
 
 
 @unittest.skipUnless(unity.available() and COMPILER.is_file(), 'UnityPy and the existing compiler are required')
@@ -76,16 +87,6 @@ class DelimiterNativeTests(unittest.TestCase):
                 delimited.entries(original_text, pending, unity.readable)
 
     def test_resources_load_uses_player_table_before_bundle_or_other_data_folder(self):
-        from UnityPy.helpers.TypeTreeHelper import write_typetree
-        from UnityPy.streams import EndianBinaryWriter
-
-        def manager(refs, external='resources.assets'):
-            tree = fixture_nodes(extra_types=(147,))[147]
-            out = EndianBinaryWriter(endian='<')
-            rows = [('neutral/dialog', {'m_FileID': 1, 'm_PathID': ident}) for ident in refs]
-            write_typetree({'m_Container': rows, 'm_DependentAssets': []}, tree, out, None)
-            return serialized_file({147: tree}, [(71, 147, out.bytes)], externals=[external])
-
         with tempfile.TemporaryDirectory(prefix='unity-player-table-') as temporary:
             root = Path(temporary)
             tools = self.reader_tools(root)
@@ -107,7 +108,7 @@ class DelimiterNativeTests(unittest.TestCase):
                 target.save_typetree(tree)
                 (data / file).write_bytes(top.save(packer='original'))
             global_file = data / 'globalgamemanagers'
-            global_file.write_bytes(manager([1]))
+            global_file.write_bytes(player_manager([1]))
             peer = game / 'Peer_Data'
             peer.mkdir()
             for file in ('globalgamemanagers', 'resources.assets'):
@@ -136,12 +137,12 @@ class DelimiterNativeTests(unittest.TestCase):
             loaded = {rel: unity.load_carrier(game / rel) for rel in info['carriers']}
             name = 'Fixture_Data/globalgamemanagers'
             # No directory/name guessing if keys collide, the PPtr is stale or its owner is missing.
-            for raw in (manager([1, 2]), manager([10000]), manager([1], '../Peer_Data/resources.assets'),
-                        manager([1], 'missing/resources.assets')):
+            for raw in (player_manager([1, 2]), player_manager([10000]), player_manager([1], '../Peer_Data/resources.assets'),
+                        player_manager([1], 'missing/resources.assets')):
                 with self.subTest(manager=raw[-60:]):
                     loaded[name] = unity.load_carrier_bytes(raw)
                     self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
-            _, damaged = unity.load_carrier_bytes(manager([1]))
+            _, damaged = unity.load_carrier_bytes(player_manager([1]))
             damaged.objects[71].set_raw_data(b'\x01')
             loaded[name] = unity.load_carrier_bytes(damaged.save())
             with self.assertRaises(Exception):
@@ -151,6 +152,35 @@ class DelimiterNativeTests(unittest.TestCase):
             self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
             del loaded[name]
             self.assertEqual(delimited.resource_bindings(loaded, report, info['dataRoots'], game), {})
+
+    def test_packed_player_resolves_only_its_own_serialized_members(self):
+        root = 'Fixture_Data'
+        pack = root + '/data.unity3d'
+        manager = ('globalgamemanagers', player_manager([1]))
+        resource = ('resources.assets', unity_serialized())
+        contract = {'displayQualified': True, 'assemblyFile': root + '/Managed/Reader.dll',
+                    'resourceKey': 'neutral/dialog', 'proof': 'direct-resources-textasset-line-tail-to-ui',
+                    'delimiter': ',', 'skipFields': 2}
+        with tempfile.TemporaryDirectory() as game:
+            data = Path(game) / root
+            data.mkdir()
+            loaded = {root + '/resources.assets': unity.load_carrier_bytes(resource[1]),
+                      root + '/draft.bundle': unity.load_carrier_bytes(unity_bundle(unity_serialized(container=True)))}
+
+            def bindings(*members):
+                loaded[pack] = unity.load_carrier_bytes(unity_archive(members))
+                return delimited.resource_bindings(loaded, {'contracts': [contract]}, [root], game)
+
+            self.assertEqual(bindings(manager, resource), {(pack, 'resources.assets:1'): contract})
+            # A loose copy, an adjacent bundle or a different member with the same object ID
+            # cannot repair an incomplete or ambiguous reference inside the Player archive.
+            self.assertEqual(bindings(manager, ('preview/resources.assets', resource[1])), {})
+            self.assertEqual(bindings(manager, resource, ('RESOURCES.assets', resource[1])), {})
+            self.assertEqual(bindings(('globalgamemanagers', player_manager([1, 2])), resource), {})
+            self.assertEqual(bindings(('globalgamemanagers', player_manager([1], '../resources.assets')), resource), {})
+            self.assertEqual(bindings(resource), {})
+            (data / 'globalgamemanagers').write_bytes(manager[1])
+            self.assertEqual(bindings(manager, resource), {})
 
 
 if __name__ == '__main__':

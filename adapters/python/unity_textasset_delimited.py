@@ -62,21 +62,37 @@ def resource_paths(loaded):
 
 def player_resource_targets(loaded, root, wanted, game):
     """A Player ResourceManager owns Resources.Load keys for this data root."""
+    from UnityPy.files.BundleFile import BundleFile
     from UnityPy.files.SerializedFile import SerializedFile
+    from unity_native import object_key
 
-    standalone = {name: top for name, (_, top) in loaded.items() if isinstance(top, SerializedFile)}
+    # A compressed Player keeps its manager and external files in a single
+    # ArchiveFile. Keep that namespace separate from loose assets and DLC.
+    pack_path = root + '/data.unity3d'
+    packs = [(name, top) for name, (_, top) in loaded.items() if name.casefold() == pack_path.casefold()]
+    loose_manager = root + '/globalgamemanagers'
     files = defaultdict(list)
-    for name in standalone:
-        files[name.casefold()].append(name)
-    manager_name = root + '/globalgamemanagers'
-    managers = files[manager_name.casefold()]
-    if not managers:
-        # A present but unreadable player file cannot give an adjacent bundle ownership.
-        return {} if filesystem_path(Path(game) / manager_name).is_file() else None
+    if packs or filesystem_path(Path(game) / pack_path).is_file():
+        if (len(packs) != 1 or not isinstance(packs[0][1], BundleFile)
+                or filesystem_path(Path(game) / loose_manager).is_file()
+                or any(name.casefold() == loose_manager.casefold() for name in loaded)):
+            return {}
+        carrier, archive = packs[0]
+        for member, serialized in archive.files.items():
+            if isinstance(serialized, SerializedFile):
+                files[member.casefold()].append((carrier, member, serialized))
+    else:
+        for name, (_, serialized) in loaded.items():
+            if name.startswith(root + '/') and isinstance(serialized, SerializedFile):
+                files[name[len(root) + 1:].casefold()].append((name, '@', serialized))
+        if not files.get('globalgamemanagers') and not filesystem_path(Path(game) / loose_manager).is_file():
+            return None   # Bundle-only layout with no Player directory.
+
+    managers = files['globalgamemanagers']
     if len(managers) != 1:
         return {}
-    carrier = managers[0]
-    serialized = standalone[carrier]
+    manager = managers[0]
+    serialized = manager[2]
     objects = [obj for obj in serialized.objects.values() if obj.type.name == 'ResourceManager']
     targets = defaultdict(set)
     for obj in objects:
@@ -91,17 +107,16 @@ def player_resource_targets(loaded, root, wanted, game):
                 if key not in wanted:
                     continue
                 file_id, path_id = pointer['m_FileID'], pointer['m_PathID']
-                target_file = carrier if file_id == 0 else None
+                owner = manager if file_id == 0 else None
                 if 0 < file_id <= len(serialized.externals):
                     reference = serialized.externals[file_id - 1].path.replace('\\', '/')
-                    # Match the external's full path relative to this manager. A bundle
-                    # member, or a file in another game's data root, cannot satisfy it.
+                    # Only an unambiguous external in the manager's own namespace qualifies.
                     if all(part not in ('', '.', '..') for part in reference.split('/')) and ':' not in reference:
-                        owners = files[(root + '/' + reference).casefold()]
+                        owners = files[reference.casefold()]
                         if len(owners) == 1:
-                            target_file = owners[0]
-                target = standalone[target_file].objects.get(path_id) if target_file and path_id else None
-                location = (target_file, '@:' + str(path_id)) if target and target.type.name == 'TextAsset' else None
+                            owner = owners[0]
+                target = owner[2].objects.get(path_id) if owner and path_id else None
+                location = (owner[0], object_key(owner[1], target)) if target and target.type.name == 'TextAsset' else None
                 targets[key].add(location)
         except (ValueError, TypeError, KeyError, AttributeError, EOFError):
             # An incomplete manager cannot establish uniqueness or authorize a bundle substitute.

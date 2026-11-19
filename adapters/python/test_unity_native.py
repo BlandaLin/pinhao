@@ -201,6 +201,10 @@ def serialized_file(nodes, records, stripped=False, endian='<', externals=()):
 
 def unity_bundle(raw):
     members = [('CAB-fixture', raw), ('CAB-fixture.resS', b'opaque resource stream; preserve every byte!')]
+    return unity_archive(members)
+
+
+def unity_archive(members):
     directory = b'\0' * 16 + struct.pack('>iIIH', 1, sum(len(data) for _, data in members), sum(len(data) for _, data in members), 0)
     directory += struct.pack('>i', len(members))
     offset = 0
