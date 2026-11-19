@@ -12,7 +12,7 @@ const SIBLING_RESERVE = 4096; // keeps room for sibling fields behind one long s
 const PAGED_FIELDS = new Set(['records', 'units', 'dynamicCandidates', 'extractionIssues', 'nativeReviewIssues', 'unknownClusters', 'expressionCandidates', 'groups', 'items', 'files', 'fields']);
 const NAVIGATION_FIELDS = new Set(['evidenceId', 'receiptId', 'occurrenceId', 'schema', 'file', 'pointer', 'directory', 'root', 'sourceIndex', 'sourceCount', 'query', 'matchMode', 'mode', 'route', 'relativePath',
   'offset', 'nextOffset', 'readResult', 'nextCall', 'nextPage', 'sourcePage', 'fieldCursors', 'fieldCounts', 'total', 'dynamicTotal', 'extractionIssueTotal', 'nativeReviewTotal', 'unknownTotal', 'expressionTotal', 'totalFields',
-  'outputTruncated', 'checkpointTruncated', 'pageCandidateIds', 'resolvedLocation', 'readCall', 'corrections', 'sourceRef', 'workRef',
+  'outputTruncated', 'checkpointTruncated', 'pageCandidateIds', 'resolvedLocation', 'readCall', 'unpackCall', 'corrections', 'sourceRef', 'workRef',
   'runId', 'stream', 'captureGeneration', 'captureStatus', 'sourcePage', 'view', 'status', 'exitCode', 'error', 'errorCode']);
 
 const capacityError = (message, details) => Object.assign(new Error(message), { code: 'CONTEXT_CAPACITY_BLOCKED', details });
@@ -150,6 +150,17 @@ export function boundedToolOutput(output, options) {
   const maxDepth = original?.schema === 'pinhao-native-field-review-v1' ? 9 : 6;
   const copy = (value, depth = 0, wholeItems = false) => {
     if (remaining <= 0 || depth > maxDepth) { truncated = true; return '[记录已省略，可分页读取]'; }
+    // Context embeds the host's archive index navigation several levels below coverage.
+    // Project this flat command as one bounded item so that its path arguments remain executable.
+    if (value?.tool === 'run_tool' && value.input?.tool === 'native_archive_index'
+        && Object.keys(value).length === 2 && Object.keys(value.input).length === 3
+        && Number.isSafeInteger(value.input.sourceIndex) && value.input.sourceIndex >= 0 && Array.isArray(value.input.args)
+        && value.input.args.length <= 8 && value.input.args.every(arg => typeof arg === 'string' && arg.length <= MAX_STRING)) {
+      const size = JSON.stringify(value).length;
+      if (size <= remaining) { remaining -= size; return value; }
+      truncated = true;
+      return '[记录已省略，可分页读取]';
+    }
     if (typeof value === 'string') {
       const limit = Math.min(MAX_STRING, Math.max(0, remaining - Math.min(SIBLING_RESERVE, Math.floor(remaining / 8))));
       let text = value.slice(0, limit);

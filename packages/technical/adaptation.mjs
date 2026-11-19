@@ -597,7 +597,11 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
     if (root !== undefined && !['source', 'work'].includes(root)) throw new Error('资源根目录请选择 source 或 work');
     return root === 'work' ? workspaceDir : readDir;
   };
-  const archiveIndexCall = (file, sourceIndex, format = 'zip') => ({ tool: 'run_tool', input: { tool: 'native_archive_index', args: [file, format], sourceIndex } });
+  const archiveIndexCall = (file, sourceIndex, format = 'zip', member) => ({ tool: 'run_tool', input: {
+    tool: 'native_archive_index', args: member ? [file, format, '--contains', member] : [file, format], sourceIndex } });
+  const diagnosticMembers = issue => (Array.isArray(issue.members) ? issue.members.slice(0, 8) : []).filter(member => {
+    try { return !isPrivateGamePath(checkedResourceFile(member)); } catch { return false; }
+  });
   const extractionIssuePage = async (offset, limit) => {
     const issues = (coverage?.extractionIssues ?? []).filter(item => inScope(reviewResourcePath(item)));
     const page = issues.slice(offset, offset + limit);
@@ -608,8 +612,12 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       const original = path.resolve(project.gameDir, project.resourceRoot ?? '.');
       const sources = await describeReadSources(readDir, readRoots).catch(() => []);
       const source = sources.find(item => !path.relative(original, item.directory));
-      if (source) extractionIssues = page.map(item => item.kind === 'godot_additional_packs' && item.file
-        ? { ...item, indexCall: archiveIndexCall(item.file, source.sourceIndex, 'pck') } : item);
+      if (source) extractionIssues = page.map(item => {
+        if (item.kind !== 'godot_additional_packs' || !item.file) return item;
+        const calls = diagnosticMembers(item).map(member => archiveIndexCall(item.file, source.sourceIndex, 'pck', member));
+        return { ...item, indexCall: calls[0] ?? archiveIndexCall(item.file, source.sourceIndex, 'pck'),
+          ...(calls.length > 1 ? { memberIndexCalls: calls } : {}) };
+      });
     }
     return { extractionIssueTotal: issues.length, extractionIssues };
   };
@@ -1211,11 +1219,31 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           toolRoot = source.directory;
         }
         output = await lab.runTool({ ...input, args: prepared.args, gameDir: toolRoot, workDir: workspaceDir, signal });
-        if (input.sourceIndex !== undefined && input.tool === 'native_archive_index') {
+        if (input.sourceIndex !== undefined && ['native_archive_index', 'native_unpack'].includes(input.tool)) {
           const sourceIndex = input.sourceIndex, file = prepared.args[0];
-          const member = output.members?.find(row => row.materializable && !isPrivateGamePath(row.path) && ['text', 'script'].includes(resourceRoute(row.path)));
-          output = { ...output, sourceIndex, ...(member ? { unpackCall: { tool: 'run_tool', input: { tool: 'native_unpack', sourceIndex,
-            args: [file, output.format, '--files', JSON.stringify([member.path])] } } } : {}) };
+          const issues = output.format === 'pck' && inScope(file) ? (coverage?.extractionIssues ?? []).filter(
+            issue => issue.kind === 'godot_additional_packs' && issue.file === file) : [];
+          const named = issues.some(issue => Array.isArray(issue.members) && issue.members.length);
+          const original = project.gameDir && path.resolve(project.gameDir, project.resourceRoot ?? '.');
+          const targets = new Set(original && !path.relative(original, toolRoot) ? issues.flatMap(diagnosticMembers) : []);
+          if (input.tool === 'native_archive_index') {
+            const member = output.members?.find(row => row.materializable && !isPrivateGamePath(row.path) && (named
+              ? targets.has(row.path) && (!output.filter || !targets.has(output.filter) || row.path === output.filter)
+              : ['text', 'script'].includes(resourceRoute(row.path))));
+            output = { ...output, sourceIndex };
+            if (member) {
+              output.unpackCall = { tool: 'run_tool', input: { tool: 'native_unpack', sourceIndex,
+                args: [file, output.format, '--files', JSON.stringify([member.path])] } };
+            } else if (targets.has(output.filter) && Number.isSafeInteger(output.nextOffset)
+                && !output.members.some(row => row.path === output.filter)) {
+              output.nextCall = { tool: 'run_tool', input: { tool: 'native_archive_index', sourceIndex,
+                args: [file, output.format, '--contains', output.filter, '--offset', String(output.nextOffset), '--limit', String(output.limit)] } };
+            }
+          } else if (output.memberRoot && output.members?.length === 1 && targets.has(output.members[0].path)) {
+            const name = output.members[0].path;
+            output = { ...output, readCall: { tool: 'read_resource', input: {
+              root: 'work', file: `${output.memberRoot}/${name}`, ...(['text', 'script'].includes(resourceRoute(name)) ? {} : { encoding: 'base64' }) } } };
+          }
         }
         if (output?.nativeFailure?.attemptId) {
           state.nativeFailures ??= {};

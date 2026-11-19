@@ -172,12 +172,15 @@ test('an incomplete Godot import hands the specific chapter and failure reason t
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
   const original = path.join(root, 'original'), prepared = path.join(root, 'prepared'), work = path.join(root, 'work');
   for (const dir of [original, prepared, work]) await mkdir(dir);
-  const file = 'chapter.pck', member = 'story.txt', text = 'The bridge is closed tonight.';
-  await writeFile(path.join(original, file), pck([[member, Buffer.from(text)]]));
-  await writeFile(path.join(original, 'extra.pck'), 'broken archive');
+  const file = 'chapters/story.pck', member = 'i18n/north/damaged.mo', bytes = Buffer.from([0xde, 0x12, 0x04, 0x95, 0, 0xff]);
+  await mkdir(path.join(original, 'chapters'));
+  const similarlyNamed = Array.from({ length: 50 }, (_, i) => [`backup${i}/${member}`, Buffer.alloc(0)]);
+  await writeFile(path.join(original, file), pck([['hall.gd', Buffer.from('extends Node')], ...similarlyNamed,
+    [member + '.bak', Buffer.from('wrong member')], [member, bytes], ['i18n/missing.mo.bak', Buffer.from('another draft')]]));
+  await writeFile(path.join(original, 'extra.pck'), pck([['episode.gd', Buffer.from('extends Node')]]));
   const issues = [
-    { kind: 'godot_additional_packs', file, message: 'Conflicting resource paths', members: [member], memberCount: 1 },
-    { kind: 'godot_additional_packs', file: 'extra.pck', message: 'Invalid PCK header' },
+    { kind: 'godot_additional_packs', file, message: 'Damaged chapter catalogs', members: [member, 'i18n/missing.mo'], memberCount: 2 },
+    { kind: 'godot_additional_packs', file: 'extra.pck', message: 'Chapter loading has not been verified' },
   ];
   const inventory = { unitCount: 1, reviewItems: issues };
   const coverage = await scanCoverage({ rootDir: original, sourceRoots: [prepared], inventory, scanCache: false });
@@ -202,23 +205,48 @@ test('an incomplete Godot import hands the specific chapter and failure reason t
     const [issue] = page.extractionIssues;
     assert.equal(issue.file, file);
     assert.equal(issue.message, issues[0].message);
-    assert.deepEqual(issue.members, [member]);
+    assert.deepEqual(issue.members, [member, 'i18n/missing.mo']);
+    assert.equal(issue.indexCall.input.args.at(-1), member);
     const context = await session.tools.inspect_context.execute({});
     assert.equal(context.coverage.extractionIssueTotal, 1);
     assert.equal(context.coverage.extractionIssues[0].message, issue.message);
     assert.deepEqual(context.coverage.extractionIssues[0].indexCall, issue.indexCall);
-    const index = await run(issue.indexCall);
+    const first = await run(issue.indexCall);
+    assert.equal(first.members.length, 50);
+    assert.equal(first.unpackCall, undefined);
+    const index = await run(first.nextCall);
     assert.equal(index.error, undefined, JSON.stringify(index.error));
     assert.equal(index.format, 'pck');
-    assert.equal(index.members[0].path, member);
+    assert.ok(index.members.some(row => row.path === member));
+    assert.deepEqual(index.unpackCall.input.args, [file, 'pck', '--files', JSON.stringify([member])]);
+    const absent = await run(issue.memberIndexCalls[1]);
+    assert.deepEqual(absent.members.map(row => row.path), ['i18n/missing.mo.bak']);
+    assert.equal(absent.unpackCall, undefined);
     const selected = await run(index.unpackCall);
     assert.equal(selected.error, undefined, JSON.stringify(selected.error));
-    assert.equal(await readFile(path.join(work, selected.memberRoot, member), 'utf8'), text);
+    assert.deepEqual(selected.members.map(row => row.path), [member]);
+    assert.deepEqual(await readFile(path.join(work, selected.memberRoot, member)), bytes);
+    const view = await run(selected.readCall);
+    assert.equal(view.root, 'work');
+    assert.deepEqual(Buffer.from(view.content, 'base64'), bytes);
     assert.equal(session.result(), undefined);
     assert.equal(session.coverage().needsAdaptation, true);
   } finally {
     await session.close();
     await session.flush();
+  }
+  const extra = jobs.find(job => job.files.includes('extra.pck'));
+  const browsing = adaptationTools({ project: { id: 'pck-browse', engine: 'Godot', gameDir: original }, inventory,
+    coverage: scopeAdaptationCoverage(coverage, extra.files), assignment: extra, lab, gameDir: prepared,
+    readDir: prepared, readRoots: [original], workspaceDir: work, state: { status: 'running', failures: {}, events: [] } });
+  try {
+    const [issue] = (await browsing.tools.inspect_coverage.execute({})).extractionIssues;
+    assert.deepEqual(issue.indexCall.input.args, ['extra.pck', 'pck']);
+    const index = await browsing.tools.run_tool.execute(issue.indexCall.input);
+    assert.deepEqual(index.unpackCall.input.args, ['extra.pck', 'pck', '--files', '["episode.gd"]']);
+  } finally {
+    await browsing.close();
+    await browsing.flush();
   }
 });
 
