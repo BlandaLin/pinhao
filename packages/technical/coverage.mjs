@@ -3,6 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { createJsonCoverage } from './coverage-json.mjs';
+import { createZipCoverage } from './coverage-archive.mjs';
+import { decodeGameJson, gameJsonEncoding } from './game-json.mjs';
 import { inspectDisplayCalls } from './coverage-calls.mjs';
 import { COVERAGE_DECISION_VERSION, coverageContextIdentity, coverageDecisionFresh, coverageDigest, displayCandidateIdentity, displayCandidatePosition, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
 import { isPrivateGamePath } from '../core/private-paths.mjs';
@@ -61,7 +63,7 @@ function scanDocuments(signal) {
     }),
     json: target => shared(target, 'json', entry => {
       let value;
-      try { value = JSON.parse(entry.bytes.toString('utf8').replace(/^\uFEFF/, '')); } catch { value = undefined; }
+      try { value = decodeGameJson(entry.bytes).value; } catch { value = undefined; }
       return { value, cost: value === undefined ? 0 : entry.bytes.length * 3 };
     }),
     charOffsets: target => shared(target, 'charOffsets', entry => {
@@ -95,6 +97,11 @@ function createScanIndex(file) {
   let state = empty, dirty = false, status = file ? 'miss' : 'disabled';
   const claimed = new Set();
   const keyOf = target => path.resolve(target);
+  const current = (target, info) => {
+    if (!file || !info || !Number.isFinite(info.mtimeMs)) return;
+    const entry = state.files[keyOf(target)];
+    if (entry && sameStamp(entry, info) && (entry.dev === undefined || entry.dev === info.dev && entry.ino === info.ino)) return entry;
+  };
   return {
     get status() { return status; },
     get size() { return Object.keys(state.files).length; },
@@ -118,17 +125,23 @@ function createScanIndex(file) {
       if (!file || !info) return;
       const key = keyOf(target), entry = state.files[key];
       claimed.add(key);
-      if (entry && !sameStamp(entry, info)) { delete state.files[key]; dirty = true; }
+      if (entry && !current(target, info)) { delete state.files[key]; dirty = true; }
     },
     hit(target, info) {
-      if (!file || !info || !Number.isFinite(info.mtimeMs)) return undefined;
-      const entry = state.files[keyOf(target)];
-      return entry && sameStamp(entry, info) && typeof entry.h === 'string' ? entry : undefined;
+      const entry = current(target, info);
+      return typeof entry?.h === 'string' ? entry : undefined;
+    },
+    zip(target, info) {
+      const entry = current(target, info);
+      if (entry?.zip === false && entry.c === info.ctimeMs && entry.dev === info.dev && entry.ino === info.ino) return false;
+      return typeof entry?.h === 'string' && entry.zip ? entry.zip : undefined;
     },
     want(target, info, values) {
       if (!file || !info || !Number.isFinite(info.mtimeMs)) return;
-      const key = keyOf(target);
-      state.files[key] = { m: info.mtimeMs, c: info.ctimeMs, s: info.size, ...values };
+      const key = keyOf(target), previous = current(target, info);
+      const negative = values.zip === false || previous?.zip === false && values.zip === undefined;
+      state.files[key] = { ...(values.zip === false ? previous : undefined), m: info.mtimeMs, c: info.ctimeMs, s: info.size,
+        ...(negative ? { zip: false, dev: info.dev, ino: info.ino } : {}), ...values };
       claimed.add(key); dirty = true;
     },
     async save({ prune = true } = {}) {
@@ -136,7 +149,10 @@ function createScanIndex(file) {
       const keep = candidate => { if (!prune) return candidate; const files = {}; for (const key of claimed) if (candidate[key]) files[key] = candidate[key]; return files; };
       let body = JSON.stringify({ version: SCAN_INDEX_VERSION, files: keep(state.files) });
       // A profile-heavy ledger that grew past the cap keeps only stamps and digests.
-      if (body.length > SCAN_INDEX_LIMIT) body = JSON.stringify({ version: SCAN_INDEX_VERSION, files: Object.fromEntries(Object.entries(keep(state.files)).map(([key, entry]) => [key, { m: entry.m, s: entry.s, h: entry.h }])) });
+      if (body.length > SCAN_INDEX_LIMIT) {
+        const digests = Object.entries(keep(state.files)).filter(([, entry]) => typeof entry.h === 'string');
+        body = JSON.stringify({ version: SCAN_INDEX_VERSION, files: Object.fromEntries(digests.map(([key, entry]) => [key, { m: entry.m, c: entry.c, s: entry.s, h: entry.h }])) });
+      }
       if (body.length > SCAN_INDEX_LIMIT) return this;
       try {
         await mkdir(path.dirname(file), { recursive: true });
@@ -151,7 +167,7 @@ function createScanIndex(file) {
   };
 }
 
-const SCAN_INDEX_VERSION = `pinhao-coverage-index-3:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
+const SCAN_INDEX_VERSION = `pinhao-coverage-index-4:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
 const SCAN_INDEX_LIMIT = 64 * 1024 * 1024;
 const scanIndexMemory = new Map();
 // mtime alone can be replayed (archive extraction, `touch -d`, copy tools); the inode change
@@ -289,13 +305,15 @@ async function classifyCandidates(candidates, roots, signal, documents) {
       const canonical = await realpath(root), target = await realpath(path.resolve(canonical, file)), relative = path.relative(canonical, target);
       if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
       const info = await lstat(target); if (!info.isFile() || info.size > 4 * 1024 * 1024) continue;
-      const loaded = await documents.text(target); if (!loaded.valid) continue;
-      const text = loaded.text, extension = path.extname(file).toLowerCase();
+      const extension = path.extname(file).toLowerCase();
       if (extension === '.json') {
         const value = await documents.json(target);
         if (value === undefined) continue;
-        document = { text, value };
-      } else document = { text, offsets: await documents.charOffsets(target), syntax: await documents.syntax(target, extension) };
+        document = { value };
+      } else {
+        const loaded = await documents.text(target); if (!loaded.valid) continue;
+        document = { text: loaded.text, offsets: await documents.charOffsets(target), syntax: await documents.syntax(target, extension) };
+      }
       for (const { item, index } of group) {
         const evidence = contextualIdentity(item, document, extension);
         // A resolved identity field is not game text: keep the evidence, drop it from the open queue.
@@ -394,15 +412,16 @@ async function nativeTargetUnits(inventory, units, roots, signal, readBytes = re
       const info = await lstat(targetFile); if (!info.isFile() || info.size > 4 * 1024 * 1024) continue;
       const raw = await readBytes(targetFile, { signal }), resourceHash = createHash('sha256').update(raw).digest('hex');
       if (manifest.files?.[file]?.sha256 !== resourceHash) continue;
-      const bom = raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : 0;
-      const text = raw.subarray(bom).toString('utf8'); if (!Buffer.from(text).equals(raw.subarray(bom))) continue;
-      const offsets = [bom];
-      if (entries.some(({ target }) => target?.render === 'quoted')) {
+      let document;
+      if (path.extname(file).toLowerCase() === '.json') { try { document = decodeGameJson(raw).value; } catch { continue; } }
+      const offsets = [];
+      if (entries.some(({ target }) => target?.render === 'quoted') && gameJsonEncoding(raw) === 'utf-8') {
+        const bom = raw.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : 0;
+        const text = raw.subarray(bom).toString('utf8'); if (!Buffer.from(text).equals(raw.subarray(bom))) continue;
+        offsets.push(bom);
         let bytes = bom;
         for (const character of text) offsets.push(bytes += Buffer.byteLength(character));
       }
-      let document;
-      if (path.extname(file).toLowerCase() === '.json') { try { document = JSON.parse(text); } catch { continue; } }
       for (const { id, unit, target, value } of entries) {
         const evidence = { manifestSha256: manifestHash, resourceSha256: resourceHash };
         if (Array.isArray(target)) {
@@ -468,7 +487,7 @@ async function resolveJsonCandidates(candidates, units, roots, signal, store) {
         if (relative.startsWith('..') || path.isAbsolute(relative)) continue;
         const info = await lstat(target);
         if (!info.isFile() || info.size > 4 * 1024 * 1024) continue;
-        if (!(await store.text(target)).valid) continue;
+        if (path.extname(file).toLowerCase() !== '.json' && !(await store.text(target)).valid) continue;
         const parsed = await store.json(target);
         if (parsed === undefined) continue;
         let value = parsed;
@@ -562,16 +581,28 @@ async function resolveByteCandidates(candidates, units, roots, signal, store) {
 }
 
 /** A resource ledger records extraction evidence separately from translated-unit progress. */
-export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inventory = {}, units = [], decisions = [], signal, maxFiles = 100000, sampleFiles = 96, scanCache, scanCacheFile }) {
+export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inventory = {}, units = [], decisions = [], signal, maxFiles = 100000, sampleFiles = 96, scanCache, scanCacheFile, readZipJsonMembers }) {
   // All stages share bounded source bytes for this scan; a later scan re-reads only changed files.
   const documents = scanDocuments(signal);
   const readBytes = target => documents.bytes(target);
   const index = await createScanIndex(scanCacheFile ?? scanCachePath({ rootDir, inventory, enabled: scanCache })).load();
   const roots = [rootDir, ...sourceRoots.map(item => typeof item === 'string' ? item : item.path)].filter(Boolean);
   const knownUnits = [...units, ...(Array.isArray(inventory.units) ? inventory.units : [])];
-  const evidenceUnits = [...knownUnits, ...await nativeTargetUnits(inventory, knownUnits, roots, signal, readBytes)];
+  // A packed member can have exactly the same path and text as a loose file.
+  const looseUnits = knownUnits.filter(unit => !unit.context?.carrier);
+  const evidenceUnits = [...looseUnits, ...await nativeTargetUnits(inventory, looseUnits, roots, signal, readBytes)];
   const generatedViews = await nativeGeneratedViews(inventory, signal);
   const jsonCoverage = await createJsonCoverage({ units: evidenceUnits, inventory, signal, rootMetadata: jsonMetadata });
+  const memberJson = readZipJsonMembers && await createJsonCoverage({ units: [], signal, rootMetadata: jsonMetadata });
+  const inspectZip = memberJson && createZipCoverage({ readZipJsonMembers, units: knownUnits, index, signal,
+    inspectJson(file, bytes) {
+      const result = memberJson.inspect(file, bytes);
+      const document = { leafSources: result.leafSources, metadata: result.metadata };
+      const unresolvedUse = !result.metadata && (result.unknownClusters?.some(cluster => cluster.proseLike)
+        || result.embeddedExpressions?.length > 0);
+      return { truncated: !result.parsed || result.truncated || Boolean(unresolvedUse),
+        candidates: result.candidates.filter(item => !contextualIdentity(item, document, '.json')) };
+    } });
   const jsonCandidates = [];
   const callCandidates = [], displaySites = [], unknownClusters = [];
   const clusterDocuments = new Map();
@@ -588,7 +619,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const classifiedPositions = new Map(classifiedCandidates.map(item => [JSON.stringify([resourcePath(item.file ?? item.context?.file), item.target]), item]));
   const evidenceByFile = new Map(), legacyPositions = new Map();
   const supplementalByFile = new Map(), nativeUnitFiles = new Set();
-  for (const unit of knownUnits) {
+  for (const unit of looseUnits) {
     const locator = unit.context?.adaptationLocator;
     const file = resourcePath(locator?.file ?? unit.locator?.file ?? unit.context?.file ?? unit.file);
     if (!file) continue;
@@ -615,10 +646,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const candidateCounts = new Map();
   for (const item of dynamicCandidates) { const file = resourcePath(item.file ?? item.context?.file ?? item.locator?.file); candidateCounts.set(file, (candidateCounts.get(file) ?? 0) + 1); }
   for (const unit of units) {
-    const file = resourcePath(unit.context?.file ?? unit.locator?.file);
+    const file = resourcePath(unit.context?.carrier ?? unit.context?.file ?? unit.locator?.file);
     if (file) processed.add(file);
-    const carrier = resourcePath(unit.context?.carrier);
-    if (carrier) processed.add(carrier);
   }
   for (const item of inventory.processedResources ?? inventory.coverage?.processedResources ?? []) {
     const file = resourcePath(typeof item === 'string' ? item : item.file ?? item.path);
@@ -660,7 +689,17 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         // `canonical` is already resolved and every directory on the way here came from a
         // non-symlink Dirent, so the joined path is its own real path; no per-file realpath.
         index.touch(target, info);
-        const extension = path.extname(entry.name).toLowerCase(), route = resourceRoute(file);
+        const extension = path.extname(entry.name).toLowerCase();
+        let route = resourceRoute(file), archive;
+        if (inspectZip) {
+          try { archive = await inspectZip({ gameDir: canonical, file, target, info }); }
+          catch (error) {
+            abort(signal);
+            issues.push({ file, kind: 'archive-inspection-failed', message: error.code ?? 'read_failed' });
+            truncated = true;
+          }
+          if (archive) { route = 'container'; if (archive.truncated) truncated = true; }
+        }
         const context = { file, target, sourceIndex: seenRoots.size - 1, size: info.size, modified: info.mtimeMs, info };
         contextFiles.push(context);
         const parts = file.split('/');
@@ -775,7 +814,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           }
         }
         // Unknown binary-looking files cannot consume the established text/script sampling budget.
-        if (!extracted && !metadata && !nativeScanned && !runtimeResource(file) && isDisplaySampleResource(file) && (route === 'unknown' ? sampledUnknown : sampled) < sampleFiles && info.size <= 4 * 1024 * 1024 && !/^(?:package(?:-lock)?|project|plugins|config)\./i.test(entry.name)) {
+        if (!archive && !extracted && !metadata && !nativeScanned && !runtimeResource(file) && isDisplaySampleResource(file) && (route === 'unknown' ? sampledUnknown : sampled) < sampleFiles && info.size <= 4 * 1024 * 1024 && !/^(?:package(?:-lock)?|project|plugins|config)\./i.test(entry.name)) {
           if (route === 'unknown') sampledUnknown++; else sampled++;
           const handle = await open(target, 'r');
           let text;
@@ -797,7 +836,14 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             id: `resource-file:${coverageDigest([file, sourceIndex]).slice(0, 24)}`,
             evidenceHash: coverageDigest(['resource-file', file, sourceIndex, sourceHash, info.size, bindingHash]) };
         }
-        resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount, ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
+        if (archive?.pending) {
+          kind = 'display-text-candidate';
+          candidateCount += archive.pending;
+          evidence = 'ZIP 成员中的 JSON 显示字段尚未接入，需核对实际显示用途';
+        }
+        resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount,
+          ...(archive && { archiveHint: archive.hint, archiveMembers: archive.members ?? [], archivePendingFields: archive.pending ?? 0, archiveInspectionTruncated: archive.truncated, sourceIndex: context.sourceIndex }),
+          ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
       }
     }
     if (pending.length) truncated = true;
@@ -866,7 +912,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     const sourceIndex = context.sourceIndex, sourceHash = context.hash ?? await hashOf(context.target, context.info);
     Object.assign(candidate, { sourceIndex, sourceHash, evidenceHash: coverageDigest([COVERAGE_DECISION_VERSION, sourceIndex, sourceHash, displayCandidatePosition(candidate), candidate.source]) });
   }
-  const knownIds = new Set(evidenceUnits.map(unit => unit.legacyId ?? unit.id));
+  const knownIds = new Set(knownUnits.map(unit => unit.legacyId ?? unit.id));
   const rejectedCandidates = new Set();
   for (const candidate of exactCandidates) {
     const id = displayCandidateIdentity(candidate);
@@ -975,7 +1021,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const unresolved = resources.filter(item => item.kind === 'display-text-candidate');
   const summary = Object.fromEntries(['extracted', 'display-text-candidate', 'script-resource', 'image-candidate', 'technical-metadata', 'unclassified'].map(kind => [kind, resources.filter(item => item.kind === kind).length]));
   summary.extracted = resources.filter(item => item.hasExtractedText).length;
-  summary.unresolvedCandidates = dynamicCandidates.length + jsonCandidates.length + callCandidates.length;
+  summary.archivePendingFields = resources.reduce((count, item) => count + (item.archivePendingFields ?? 0), 0);
+  summary.archiveInspectionIncomplete = resources.filter(item => item.archiveInspectionTruncated).length + issues.filter(item => item.kind === 'archive-inspection-failed').length;
+  summary.unresolvedCandidates = dynamicCandidates.length + jsonCandidates.length + callCandidates.length + summary.archivePendingFields;
   summary.resolvedCandidates = exactMatches.size;
   summary.adapterCandidates = classifiedCandidates.filter(item => item.classification === 'adapter_required').length;
   summary.nonDisplayCandidates = classifiedCandidates.filter(item => item.classification && !['display_unresolved', 'adapter_required', 'display-reference', 'non-linguistic-display'].includes(item.classification)).length;

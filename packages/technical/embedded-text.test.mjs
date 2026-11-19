@@ -21,19 +21,26 @@ async function writeConsumers(gameDir) {
 }
 
 test('protected program fields remain protected while embedded command sources enter technical review', async () => {
-  const document = events(), text = '\uFEFF' + JSON.stringify(document, null, 2);
+  const document = events();
+  document[1].name = '内部事件😀';
+  const text = '\uFEFF' + JSON.stringify(document, null, 2);
   assert.throws(() => assertJsonFieldWritable({ file, document, pointer }));
   const scan = await createJsonCoverage({ units: [] });
-  const result = scan.inspect(file, Buffer.from(text));
-  assert.equal(result.embeddedExpressions.length, 1);
-  const candidate = result.embeddedExpressions[0];
-  assert.equal(candidate.embedded.command, 'NOTICE_PANEL');
-  assert.equal(candidate.locator.pointer, pointer);
-  assert.equal(result.exactlyAccounted, false);
-  assert.equal(JSON.parse(Buffer.from(text).subarray(candidate.byteStart, candidate.byteEnd)), document[1].list[0].parameters[0]);
-  const replay = scan.inspect(file, undefined, { profile: result.profile, hash: 'a'.repeat(64) });
-  assert.equal(replay.embeddedExpressions.length, 1);
-  assert.equal(replay.embeddedExpressions[0].id, candidate.id);
+  for (const [encoding, bytes] of [
+    ['utf-8', Buffer.from(text)], ['utf-16le', Buffer.from(text, 'utf16le')], ['utf-16be', Buffer.from(text, 'utf16le').swap16()],
+  ]) {
+    const result = scan.inspect(file, bytes);
+    assert.equal(result.embeddedExpressions.length, 1);
+    const candidate = result.embeddedExpressions[0];
+    assert.equal(candidate.embedded.command, 'NOTICE_PANEL');
+    assert.equal(candidate.locator.pointer, pointer);
+    assert.equal(result.exactlyAccounted, false);
+    const literal = new TextDecoder(encoding, { fatal: true }).decode(bytes.subarray(candidate.byteStart, candidate.byteEnd));
+    assert.equal(JSON.parse(literal), document[1].list[0].parameters[0]);
+    const replay = scan.inspect(file, undefined, { profile: result.profile, hash: 'a'.repeat(64) });
+    assert.equal(replay.embeddedExpressions.length, 1);
+    assert.equal(replay.embeddedExpressions[0].id, candidate.id);
+  }
 });
 
 test('host-selected command segments need real consumer qualification before writing', async t => {

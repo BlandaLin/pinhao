@@ -7,6 +7,7 @@ import { verifyTextStructure, ordinaryScriptLiterals } from './literal-structure
 import { assertJsonFieldWritable } from '../json-field-policy.mjs';
 import { assertScriptFieldsWritable } from '../script-field-policy.mjs';
 import { selectEmbeddedText, embeddedText } from '../embedded-text.mjs';
+import { decodeGameJson } from '../game-json.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 24);
 const pointerFor = parts => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
@@ -26,8 +27,9 @@ function jsonValue(document, pointer) {
 }
 
 // This function is serialized into the same restricted guest as handwritten adapters.
-function textAdapter(specifications, segmentText) {
+function textAdapter(specifications, segmentText, utf16Files) {
   const files = [...new Set(specifications.map(item => item.file))];
+  const encodingFor = file => Object.hasOwn(utf16Files, file) ? utf16Files[file] : 'utf-8';
   const utf8Size = text => {
     let size = 0;
     for (const character of text) { const code = character.codePointAt(0); size += code < 128 ? 1 : code < 2048 ? 2 : code < 65536 ? 3 : 4; }
@@ -44,7 +46,7 @@ function textAdapter(specifications, segmentText) {
   const extract = host => {
     const units = [];
     for (const file of files) {
-      const text = host.readText(file), selected = specifications.filter(item => item.file === file);
+      const text = host.readText(file, encodingFor(file)), selected = specifications.filter(item => item.file === file);
       if (selected[0].pointer) {
         const document = JSON.parse(text.replace(/^\uFEFF/, ''));
         for (const item of selected) {
@@ -80,7 +82,8 @@ function textAdapter(specifications, segmentText) {
     roundtrip(host) { for (const file of files) host.writeBytes(file, host.readBytes(file)); return {}; },
     build(host, input) {
       for (const file of files) {
-        let text = host.readText(file);
+        const encoding = encodingFor(file);
+        let text = host.readText(file, encoding);
         const selected = input.units.filter(item => item.locator.file === file);
         if (selected[0].locator.pointer) {
           const document = JSON.parse(text.replace(/^\uFEFF/, ''));
@@ -97,14 +100,14 @@ function textAdapter(specifications, segmentText) {
             }
             Object.defineProperty(target.parent, target.key, { value: segment ? segment.prefix + translated + segment.suffix : translated, enumerable: true, configurable: true, writable: true });
           }
-          text = JSON.stringify(document);
+          text = (text.startsWith('\uFEFF') ? '\uFEFF' : '') + JSON.stringify(document);
         } else {
           for (const item of selected.sort((left, right) => right.context.textAdapter.charStart - left.context.textAdapter.charStart)) if (Object.hasOwn(input.translations, item.id)) {
             const target = item.context.textAdapter;
             text = text.slice(0, target.charStart) + input.translations[item.id] + text.slice(target.charEnd);
           }
         }
-        host.writeText(file, text);
+        host.writeText(file, text, encoding);
       }
       return {};
     },
@@ -130,13 +133,13 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     if (!document) {
       const source = await checkedPath(gameDir, file);
       if ((await lstat(source)).size > 16 * 1024 * 1024) throw new Error('文字脚手架使用不超过 16 MiB 的单个文本资源');
-      const bytes = await readFile(source), text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-      document = { bytes, text }; documents.set(file, document);
+      document = { bytes: await readFile(source) }; documents.set(file, document);
     }
     const pointer = candidate.locator?.pointer ?? (Array.isArray(candidate.path) ? pointerFor(candidate.path) : undefined);
     let specification, locator;
     if (path.extname(file).toLowerCase() === '.json' && pointer) {
-      const parsed = JSON.parse(document.text.replace(/^\uFEFF/, ''));
+      document.json ??= decodeGameJson(document.bytes);
+      const parsed = document.json.value;
       const value = jsonValue(parsed, pointer);
       if (candidate.locator?.segment) {
         locator = selectEmbeddedText({ file, document: parsed, pointer, text: candidate.source, reason: candidate.reason });
@@ -151,6 +154,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     } else {
       const { start, end, render } = candidate.target ?? {};
       if (render !== 'quoted' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) throw new Error('文字脚手架需要精确的引号字符串或 JSON 字段定位');
+      document.text ??= new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(document.bytes);
       const characters = Array.from(document.text);
       if (end > characters.length) throw new Error('候选字符串超出资源范围');
       const literal = characters.slice(start, end).join(''), decoded = decodeQuotedLiteral(literal);
@@ -171,8 +175,13 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
   }
   specifications.sort((left, right) => left.file.localeCompare(right.file) || (left.literalStart ?? 0) - (right.literalStart ?? 0));
   const files = [...documents.keys()].sort();
-  return { manifest: { schemaVersion: 1, id: id ?? `text-${hash(specifications)}`, version: '1.0.0', engine: engine || 'unknown', scope: { files }, license: 'GPL-3.0-or-later', sources: [] },
-    code: `(${textAdapter.toString()})(${JSON.stringify(specifications)}, ${embeddedText.toString()})`, ...(producerHints.length?{producerHints}:{}) };
+  const utf16Files = Object.fromEntries(files.flatMap(file => {
+    const encoding = documents.get(file).json?.encoding;
+    return encoding && encoding !== 'utf-8' ? [[file, encoding]] : [];
+  }));
+  const recipeKey = Object.keys(utf16Files).length ? [specifications, utf16Files] : specifications;
+  return { manifest: { schemaVersion: 1, id: id ?? `text-${hash(recipeKey)}`, version: '1.0.0', engine: engine || 'unknown', scope: { files }, license: 'GPL-3.0-or-later', sources: [] },
+    code: `(${textAdapter.toString()})(${JSON.stringify(specifications)}, ${embeddedText.toString()}, ${JSON.stringify(utf16Files)})`, ...(producerHints.length?{producerHints}:{}) };
 }
 
 /** The agent selects proven display text; the host owns its protected container boundaries. */
@@ -185,7 +194,7 @@ export async function createEmbeddedSelections({ selections, gameDir, engine, ex
     if (!documents.has(file)) {
       const source = await checkedPath(gameDir, file);
       if ((await lstat(source)).size > 16 * 1024 * 1024) throw new Error('显示片段单个资源不超过 16 MiB');
-      documents.set(file, JSON.parse((await readFile(source, 'utf8')).replace(/^\uFEFF/, '')));
+      documents.set(file, decodeGameJson(await readFile(source)).value);
     }
     const locator = selectEmbeddedText({ file, document: documents.get(file), pointer: selection.pointer, text: selection.text, reason: selection.reason });
     candidates.push({ file, source: selection.text, reason: selection.reason, ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), locator, classification: 'display_unresolved' });

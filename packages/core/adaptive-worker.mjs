@@ -436,7 +436,7 @@ async function copyAdaptationSource({ gameDir, sourceRoots = [], outputDir, file
   const resourceHashes = new Map(files.map(file => [file.relative, file]));
   if (snapshot && (snapshot.files.some(file => resourceHashes.get(file.relative)?.sha256 !== file.sha256
         || resourceHashes.get(file.relative)?.sourceIndex !== (file.sourceIndex ?? 0))
-      || !selectedFiles && snapshot.scope !== 'selected' && previous !== identity)) throw new Error('原版资源已更新，请接入新版以保留现有技术进度');
+      || !selectedFiles && snapshot.scope !== 'selected' && previous !== identity)) throw new Error('原版资源已更新。要继续这个项目，请恢复导入时的游戏文件；要汉化更新后的版本，请从当前游戏目录新建项目。已有成果保留在原项目中。');
   if (!previous) await writeFile(checkpoint, identity, { flag: 'wx' });
   else if (previous !== identity) {
     const temporary = `${checkpoint}.${randomUUID()}.tmp`;

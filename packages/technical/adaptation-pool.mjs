@@ -75,6 +75,7 @@ export function scopeAdaptationCoverage(coverage, files) {
   const adapterCandidates = classifiedCandidates.filter(item => item.classification === 'adapter_required').length;
   const expressions = classifiedCandidates.filter(item => item.kind === 'script_display_expression_candidate' && item.id);
   const unresolvedExpressions = expressions.filter(item => item.status !== 'resolved').length;
+  const archivePendingFields = resources.reduce((count, item) => count + (item.archivePendingFields ?? 0), 0);
   const triggers = [...(resources.some(item => item.kind === 'display-text-candidate') || dynamicCandidates.length ? ['suspected-omission'] : []), ...(extractionIssues.length ? ['partial-extraction'] : [])];
   if (unreviewedClusters) triggers.push('unknown-text-clusters');
   if (nativeReviewIssues.length) triggers.push('native-schema-review');
@@ -82,7 +83,7 @@ export function scopeAdaptationCoverage(coverage, files) {
   return { ...coverage, resources, dynamicCandidates, classifiedCandidates, extractionIssues, unknownClusters, nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems,
     displaySites: (coverage?.displaySites ?? []).filter(item => owned.has(fileOf(item))),
     reviewItems: (coverage?.reviewItems ?? []).filter(item => owned.has(fileOf(item))),
-    summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, unresolvedCandidates: dynamicCandidates.length, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
+    summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, archivePendingFields, unresolvedCandidates: dynamicCandidates.length + archivePendingFields, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
       ...summarizeReviewDiagnostics({ nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems }),
       ...prefilteredSummary({ informationalItems, nonTextReviewItems }) },
     needsAdaptation: triggers.length > 0, triggers };

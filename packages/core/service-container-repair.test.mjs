@@ -14,7 +14,7 @@ import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
 const member = 'data/story.json';
-const carriers = ['a.zip', 'b.zip'];
+const carriers = ['a.pak', 'b.dat'];
 const originalCaption = 'A complete hidden caption.';
 const translations = { 'a:caption': '第一份档案的完整译文。', 'b:caption': '第二份档案的不同译文。' };
 const nativeTranslation = '保留已有人工校对的原生译文。';
@@ -60,8 +60,9 @@ async function fixture(t) {
     memberDocuments.set(carrier, document); binaryMembers.set(carrier, binary);
     await writeFile(path.join(loose, member), JSON.stringify(document));
     await writeFile(path.join(loose, 'untouched.bin'), binary);
-    const packed = await realCodec('native_repack', { inputDir: loose, outputFile: path.join(gameDir, carrier), format: 'zip' });
+    const packed = await realCodec('native_repack', { inputDir: loose, outputFile: path.join(root, carrier), format: 'zip' });
     assert.equal(packed.memberReadback, true, JSON.stringify(packed.error));
+    await cp(path.join(root, carrier), path.join(gameDir, carrier));
   }
   await assert.rejects(access(path.join(gameDir, member)), { code: 'ENOENT' }, 'The original has archives, not loose adapter members');
   const originalHashes = new Map(await Promise.all(['Game.exe', 'data/native.json', 'save/private.sav', ...carriers]
@@ -75,7 +76,8 @@ async function fixture(t) {
     assert.equal(path.dirname(resolved), path.resolve(base), 'Only this isolated fixture may be removed');
     await rm(resolved, { recursive: true, force: true, maxRetries: 6, retryDelay: 30 });
   });
-  const worker = async (command, args) => {
+  const worker = async (command, args, options) => {
+    if (command === 'native_unpack' || command === 'native_repack') return realCodec(command, args, options);
     if (command === 'catalog') return { engines: [] };
     if (command === 'assistInfo') return { supported: false, modes: [] };
     if (command === 'probe') return { engine: 'Neutral Native', root: '.', capabilities: { extract: true, nativeBuild: true, assist: false } };
@@ -108,14 +110,6 @@ async function fixture(t) {
   };
   service = await createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
     technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native route', selectedCandidateIds: [] }),
-    coverageScanner: async ({ units = [] }) => {
-      const covered = new Set(units.map(unit => unit.context?.carrier));
-      const missing = carriers.filter(carrier => !covered.has(carrier));
-      return { unitCount: units.length, completeness: missing.length ? 'partial' : 'complete', needsAdaptation: missing.length > 0,
-        resources: carriers.map(file => ({ file, kind: covered.has(file) ? 'extracted' : 'display-text-candidate', units: covered.has(file) ? 1 : 0 })),
-        dynamicCandidates: [], triggers: missing.length ? ['suspected-omission'] : [],
-        summary: { extracted: covered.size, 'display-text-candidate': missing.length, unresolvedCandidates: 0 } };
-    },
     provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => {
       const current = withStore(store => store.unit(project.id, unit.id));
       calls.translated.push(current.legacyId);
@@ -129,6 +123,9 @@ async function fixture(t) {
         const owned = args.assignment?.files;
         assert.equal(owned?.length, 1, 'The normal service assigns each physical carrier to a resource job');
         const carrier = owned[0]; assert.ok(carriers.includes(carrier)); calls.sessions.push(carrier);
+        const coverage = await tools.inspect_coverage.execute({ kind: 'display-text-candidate' });
+        assert.deepEqual(coverage.records.map(item => item.file), [carrier]);
+        assert.deepEqual(coverage.records[0].archiveMembers, [member]);
         const saved = await tools.write_adapter.execute(adapter(carrier)); assert.ok(saved.candidateId, JSON.stringify(saved.error));
         const validated = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
         assert.equal(validated.passed, true, JSON.stringify(validated.error));
@@ -151,7 +148,7 @@ async function fixture(t) {
   return { service, project, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
 }
 
-test('normal service accepts two real ZIP member writers and publishes independent native carriers without touching originals', { timeout: 90000 }, async t => {
+test('default service coverage finds two renamed ZIPs and publishes independent member translations without touching originals', { timeout: 90000 }, async t => {
   const f = await fixture(t);
   await f.service.startProject({ projectId: f.project.id });
   let completed;
@@ -167,6 +164,8 @@ test('normal service accepts two real ZIP member writers and publishes independe
   assert.equal(completed.total, 3, JSON.stringify({ calls: f.calls, issues: completed.issues,
     tasks: f.withStore(store => store.tasks(f.project.id)).map(task => ({ role: task.role, status: task.status, error: task.error })) }));
   assert.equal(completed.publication.integrated, 2);
+  assert.equal(completed.coverage.needsAdaptation, false);
+  assert.equal(completed.coverage.completeness, 'review-required', 'unclassified prose alongside the accepted captions still needs review');
   assert.equal(completed.publication.pendingIntegration, 0); assert.equal(completed.builds.length, 1);
   assert.deepEqual(f.calls.sessions.slice().sort(), carriers);
   assert.equal(f.calls.accepted.length, 2); assert.deepEqual(f.calls.translated.slice().sort(), Object.keys(translations));
@@ -185,6 +184,7 @@ test('normal service accepts two real ZIP member writers and publishes independe
     assert.deepEqual(Object.keys(item.carrierHashes), [item.sourceView.container.file]);
   }
   const product = completed.builds[0];
+  assert.equal(product.checks.find(check => check.name === '资源文字覆盖').status, 'pending');
   assert.equal(product.runtimeVerified, false, 'Archive readback is not gameplay verification');
   assert.equal(product.validationProofs.length, 2); assert.ok(product.validationProofs.every(proof => proof.finalProofRef));
   assert.ok(f.calls.nativeBuild > 0); assert.ok(f.calls.nativeAssemble > 0);
@@ -195,6 +195,7 @@ test('normal service accepts two real ZIP member writers and publishes independe
     const id = `${carrier[0]}:caption`, unit = units.find(unit => unit.legacyId === id);
     assert.ok(unit, `The ${carrier} location must become a formal workbench unit`);
     assert.equal(unit.context.carrier, carrier); assert.equal(unit.context.file, member);
+    assert.equal(unit.context.carrierHash, f.originalHashes.get(carrier));
     assert.equal(unit.translation, translations[id]); assert.equal(unit.status, 'translated');
     const checked = path.join(f.root, `checked-${carrier[0]}`);
     const unpacked = await f.codec('native_unpack', { archive: path.join(product.path, carrier), outputDir: checked, format: 'zip' });

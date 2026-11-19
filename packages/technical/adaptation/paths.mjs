@@ -2,6 +2,8 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, readdir, realpath, open, readFile } from 'node:fs/promises';
 import { RESOURCE_ROUTES, resourceRoute } from '../resource-routing.mjs';
+import { gameJsonEncoding } from '../game-json.mjs';
+import { detectZipFile, isZipCandidate } from '../archive-discovery.mjs';
 
 export function relativeFile(value, { directory = false } = {}) {
   if (typeof value !== 'string' || value.includes('\0') || value.includes('\\') || value.includes(':') || path.isAbsolute(value)) throw new Error('资源路径须使用项目内的相对路径');
@@ -84,9 +86,18 @@ export async function listFiles(root, relative = '', maxFiles = 20000, { exclude
   const selected = await checkedPath(root, relative, { directory: true }), selectedInfo = await lstat(selected);
   if (excludePath(relative, { directory: selectedInfo.isDirectory() })
     || excludePrefixes.some(excluded => relative === excluded || relative.startsWith(`${excluded}/`))) return { files: [], truncated: false };
+  const describeFile = async (file, target, size, explicitKind) => {
+    const zip = await detectZipFile(file, target, size);
+    const fileRoute = zip ? 'container' : resourceRoute(file);
+    if (route !== undefined && fileRoute !== route) return null;
+    return { path: file, size, ...(explicitKind ? { kind: 'file' } : {}),
+      ...(zip ? { archiveHint: { format: 'zip', evidence: 'zip-signature' } } : {}) };
+  };
   if (selectedInfo.isFile()) {
-    if (allowFile) return { files: route !== undefined && resourceRoute(relative) !== route ? []
-      : [{ path: relative, kind: 'file', size: selectedInfo.size }], truncated: false };
+    if (allowFile) {
+      const row = await describeFile(relative, selected, selectedInfo.size, true);
+      return { files: row ? [row] : [], truncated: false };
+    }
     const parent = path.posix.dirname(relative) === '.' ? '' : path.posix.dirname(relative);
     throw Object.assign(new Error('当前路径是文件，不是文件夹；文件内容与原生对象可继续检查'), {
       code: 'ENOTDIR', resource: { kind: 'file', relativePath: relative, parent, size: selectedInfo.size },
@@ -110,9 +121,10 @@ export async function listFiles(root, relative = '', maxFiles = 20000, { exclude
       }
       else if (entry.isFile()) {
         const fileRoute = resourceRoute(file);
-        if (route !== undefined && fileRoute !== route) continue;
-        const info = await lstat(await checkedPath(root, file));
-        files.push({ path: file, size: info.size, ...(!recursive ? { kind: 'file' } : {}) });
+        if (route !== undefined && fileRoute !== route && !(route === 'container' && isZipCandidate(file))) continue;
+        const target = await checkedPath(root, file), info = await lstat(target);
+        const row = await describeFile(file, target, info.size, !recursive);
+        if (row) files.push(row);
       }
     }
   }
@@ -121,7 +133,8 @@ export async function listFiles(root, relative = '', maxFiles = 20000, { exclude
 }
 
 export async function readSlice(root, file, { offset = 0, length = 65536, encoding = 'utf8', complete = true, strictCursor = false } = {}) {
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > 1024 * 1024 || !['utf8', 'base64'].includes(encoding)) throw new Error('资源读取范围或编码无效');
+  const jsonText = encoding === 'game-json' && /\.json$/i.test(file);
+  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0 || length > 1024 * 1024 || (!jsonText && !['utf8', 'base64'].includes(encoding))) throw new Error('资源读取范围或编码无效');
   const target = await checkedPath(root, file);
   const info = await lstat(target);
   if (!info.isFile()) throw Object.assign(new Error('读取目标须为普通文件'), { code: 'EISDIR', resource: { kind: 'directory', relativePath: file } });
@@ -131,6 +144,27 @@ export async function readSlice(root, file, { offset = 0, length = 65536, encodi
     const buffer = Buffer.alloc(Math.min(length, Math.max(0, info.size - offset)));
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
     let returnedBytes = bytesRead;
+    if (jsonText) {
+      const header = Buffer.alloc(2);
+      await handle.read(header, 0, 2, 0);
+      const textEncoding = gameJsonEncoding(header);
+      if (textEncoding !== 'utf-8') {
+        if (info.size % 2) throw new Error('UTF-16 JSON 文件末尾缺少一个字节');
+        if (offset % 2) throw new Error('UTF-16 游标落在码元中间，请使用此前返回的续读位置');
+        returnedBytes -= returnedBytes % 2;
+        if (offset + returnedBytes < info.size && returnedBytes >= 2) {
+          const last = textEncoding === 'utf-16le' ? buffer.readUInt16LE(returnedBytes - 2) : buffer.readUInt16BE(returnedBytes - 2);
+          if (last >= 0xd800 && last <= 0xdbff) returnedBytes -= 2;
+        }
+        const bomBytes = offset === 0 && returnedBytes >= 2 ? 2 : 0;
+        if (offset < info.size && returnedBytes === bomBytes && offset + returnedBytes < info.size) throw Object.assign(new Error('UTF-16 片段需要容纳完整字符，请增加 length'), { code: 'READ_LENGTH_TOO_SMALL' });
+        const content = new TextDecoder(textEncoding, { fatal: true, ignoreBOM: true }).decode(buffer.subarray(bomBytes, returnedBytes));
+        if (content.includes('\0')) throw new Error('JSON 正文包含无效空字符');
+        return { file, offset, totalBytes: info.size, encoding, textEncoding, bomBytes, content, returnedBytes,
+          nextOffset: offset + returnedBytes < info.size ? offset + returnedBytes : null };
+      }
+      encoding = 'utf8';
+    }
     if (encoding === 'utf8' && bytesRead && (buffer[0] & 0xc0) === 0x80) throw Object.assign(new Error('UTF-8 游标落在字符中间，请使用此前返回的续读位置或 base64'), { code: 'INVALID_UTF8_CURSOR', offset });
     if (encoding === 'utf8' && (offset + bytesRead < info.size || !complete)) {
       // Continue on a complete UTF-8 boundary rather than replacing a split character.
@@ -141,13 +175,16 @@ export async function readSlice(root, file, { offset = 0, length = 65536, encodi
       } else returnedBytes = bytesRead;
       if (!returnedBytes && bytesRead && (complete || offset + bytesRead < info.size)) throw Object.assign(new Error('UTF-8 片段长度需要容纳一个完整字符，请增加 length 或使用 base64'), { code: 'READ_LENGTH_TOO_SMALL', minimumLength: 4 });
     }
-    return { file, offset, totalBytes: info.size, encoding, content: buffer.subarray(0, returnedBytes).toString(encoding), returnedBytes,
+    const page = buffer.subarray(0, returnedBytes);
+    const content = jsonText ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(page) : page.toString(encoding);
+    if (jsonText && content.includes('\0')) throw new Error('JSON 正文包含无效空字符');
+    return { file, offset, totalBytes: info.size, encoding, content, returnedBytes,
       nextOffset: offset + returnedBytes < info.size || !complete ? offset + returnedBytes : null,
       ...(!complete && returnedBytes < bytesRead ? { pendingBytes: bytesRead - returnedBytes } : {}) };
   } finally { await handle.close(); }
 }
 
-const describeResource = row => row.kind === 'directory' ? row : { ...row, route: resourceRoute(row.path) };
+const describeResource = row => row.kind === 'directory' ? row : { ...row, route: row.archiveHint ? 'container' : resourceRoute(row.path) };
 
 export async function inspectFilePage(root, { relativePath = '', offset = 0, limit = 20000, excludePrefixes = [], excludePath, recursive = true, allowFile = false, route } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 20000 || !Number.isSafeInteger(offset) || offset < 0 || offset + limit > 200000) throw new Error('资源清单分页范围无效，请按子目录继续');
@@ -198,8 +235,9 @@ export async function inspectReadSources(root, { sourceRoots = [], sourceIndex, 
     for (const row of listing.files) {
       const key = process.platform === 'win32' ? row.path.toLowerCase() : row.path;
       const record = files.get(key);
-      if (record) record.origins.push({ sourceIndex: index, size: row.size });
-      else files.set(key, { ...row, sourceIndex: index, origins: [{ sourceIndex: index, size: row.size }] });
+      const origin = { sourceIndex: index, size: row.size, ...(row.archiveHint ? { archiveHint: row.archiveHint } : {}) };
+      if (record) record.origins.push(origin);
+      else files.set(key, { ...row, sourceIndex: index, origins: [origin] });
     }
   }
   if (!found) throw missing;

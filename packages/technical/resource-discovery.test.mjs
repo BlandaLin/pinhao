@@ -181,6 +181,23 @@ test('route-filtered multi-source pages preserve same-name origins and selected-
   assert.equal((await readSourceSlice(root, selected.files[0].path, { sourceRoots: [alternate], sourceIndex: 1 })).content, 'alternate consumer\n');
 });
 
+test('container discovery uses ZIP header hints for data carriers and leaves private files, media and malformed headers out', async t => {
+  const root = await fixture(t), signature = Buffer.from([0x50, 0x4b, 3, 4]);
+  const candidates = ['dialog.zip', 'dialog.dat', 'dialog.pak', 'dialog.bin', 'dialog'];
+  await mkdir(path.join(root, 'save'));
+  for (const file of [...candidates, 'cover.png', 'music.ogg', 'save/slot.dat']) await writeFile(path.join(root, file), signature);
+  await writeFile(path.join(root, 'plain.dat'), 'ordinary data');
+  await writeFile(path.join(root, 'short.bin'), signature.subarray(0, 3));
+  const options = { recursive: true, route: 'container', excludePath: isPrivateGamePath };
+  const rows = (await inspectReadSources(root, options)).files;
+  assert.deepEqual(rows.map(row => row.path).sort(), candidates.sort());
+  assert.ok(rows.every(row => row.archiveHint?.evidence === 'zip-signature' && row.route === 'container'));
+  const ordinary = (await inspectReadSources(root, { relativePath: 'plain.dat', allowFile: true })).files[0];
+  assert.equal(ordinary.route, 'unknown'); assert.equal(ordinary.archiveHint, undefined);
+  const { resourceRouteSummary } = await import('./resource-routing.mjs');
+  assert.equal(resourceRouteSummary(rows).container, candidates.length);
+});
+
 test('route-aware search continuations preserve scope without scanning unrelated media', async t => {
   const root = await fixture(t);
   await writeFile(path.join(root, 'scripts', 'second.gd'), 'label.text = "Another heading"\n');

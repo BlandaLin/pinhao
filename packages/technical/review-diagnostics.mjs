@@ -99,6 +99,7 @@ export function describeRemainingCoverage(coverage = {}) {
     ...(coverage.resources ?? []).filter(item => item.kind === 'display-text-candidate').map(item => item.file)].filter(Boolean));
   const parts = [];
   if (candidates) parts.push(`${candidates} 处文字候选待确认`);
+  if (count(summary.archiveInspectionIncomplete)) parts.push(`${summary.archiveInspectionIncomplete} 个资源包尚未检查完`);
   if (components) parts.push(`${components} 个原生组件待适配`);
   if (files.size) parts.push(`${files.size} 个资源文件需要检查`);
   else if (groups.extractionIssues.length) parts.push('仍有提取问题需要处理');

@@ -141,7 +141,7 @@ export function hasCoverageDecisionProof(decision) {
       if (receipt.kind === 'read') return relative(receipt.file) && hex(receipt.hash)
         && Number.isSafeInteger(receipt.offset) && receipt.offset >= 0 && Number.isSafeInteger(receipt.length) && receipt.length >= 0
         && Number.isSafeInteger(receipt.requestLength) && receipt.requestLength >= receipt.length && receipt.requestLength <= 262144
-        && ['utf8', 'base64'].includes(receipt.encoding);
+        && (['utf8', 'base64'].includes(receipt.encoding) || receipt.encoding === 'game-json' && /\.json$/i.test(receipt.file));
       return receipt.kind === 'listing' && relative(receipt.relativePath) && hex(receipt.hash)
         && (receipt.route === undefined || RESOURCE_ROUTES.includes(receipt.route))
         && (receipt.recursive === undefined || typeof receipt.recursive === 'boolean')

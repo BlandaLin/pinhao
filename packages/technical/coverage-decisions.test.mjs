@@ -198,6 +198,15 @@ test('read receipts separate actual coverage from requested length and reject ol
   const binaryInput = { file: 'utf8.txt', length: 4, encoding: 'base64' };
   const binary = coverageReadReceipt(binaryInput, await readSourceSlice(f.gameDir, binaryInput.file, binaryInput));
   assert.equal(await fresh({ ...decision, reads: [receipt, binary] }), true);
+  const jsonInput = { file: 'menu.json', encoding: 'game-json', length: 7 };
+  await writeFile(path.join(f.gameDir, jsonInput.file), Buffer.from('\uFEFF"😀"', 'utf16le').swap16());
+  const slice = await readSourceSlice(f.gameDir, jsonInput.file, jsonInput);
+  const jsonReceipt = coverageReadReceipt(jsonInput, slice);
+  assert.equal(jsonReceipt.length, 4);
+  assert.equal(await fresh({ ...decision, reads: [receipt, jsonReceipt] }), true);
+  assert.equal(hasCoverageDecisionProof({ ...decision, reads: [receipt, { ...jsonReceipt, file: 'menu.bin' }] }), false);
+  await writeFile(path.join(f.gameDir, jsonInput.file), Buffer.from('\uFEFF"😀"', 'utf16le'));
+  assert.equal(await fresh({ ...decision, reads: [receipt, jsonReceipt] }), false, 'a changed source encoding invalidates the original read');
 });
 
 async function resourceFixture(t) {

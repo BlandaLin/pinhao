@@ -257,6 +257,34 @@ test('only the sent UTF8 prefix and actual evidence continuation earn credit; pr
   assert.equal(f.state.control.materialSerial, 2);
 });
 
+for (const bigEndian of [false, true]) test(`a presented UTF-16${bigEndian ? 'BE' : 'LE'} JSON range excludes the BOM and resolves its field finding`, async t => {
+  const f = await fixture(t), file = 'data/story.json', text = '{"text":"漢🚪Door"}';
+  const bytes = Buffer.from('\ufeff' + text, 'utf16le');
+  if (bigEndian) bytes.swap16();
+  await writeFile(path.join(f.gameDir, file), bytes);
+  const lab = await createAdapterLab({ dataDir: path.join(f.root, 'lab') });
+  const raw = await lab.readResource({ gameDir: f.gameDir, file, encoding: 'game-json' });
+  const receipt = await f.call('read_resource', { file }, raw);
+  const start = text.indexOf('漢'), byteStart = 2 + 2 * start;
+  const send = (offset, content) => f.session.modelPresented({ modelRequestId: 'preview-' + offset,
+    messages: [{ role: 'tool', content: JSON.stringify({ evidenceId: receipt.outputEvidenceId, receiptId: receipt.receiptId,
+      pointer: '/content', offset, content }) }] });
+  await send(start, '漢🚪');
+  await send(start + 3, 'Forged text');
+  assert.deepEqual(Object.values(f.state.control.readRanges), [[[byteStart, byteStart + 6]]]);
+  const pageInput = { file, encoding: 'game-json', offset: byteStart + 6, length: 8 };
+  const page = await lab.readResource({ gameDir: f.gameDir, ...pageInput });
+  assert.equal(page.content, 'Door');
+  await f.present([await f.call('read_resource', pageInput, page)]);
+  assert.deepEqual(Object.values(f.state.control.readRanges), [[[byteStart, byteStart + 14]]]);
+  await assert.rejects(f.call('read_resource', pageInput, { ...page, bomBytes: 2 }), { code: 'RESOURCE_CHANGED' });
+  const consumer = await f.read('consumer.js');
+  const finding = await f.session.recordFinding({ file, locator: { pointer: '/text' },
+    selection: { file, pointer: '/text', text: '漢🚪Door', reason: 'Fixture consumer shows this field.' },
+    sourceEvidenceRefs: [receipt.receiptId], consumerEvidenceRefs: [consumer.receiptId] });
+  assert.equal(finding.status, 'ready_for_attempt');
+});
+
 test('redaction that changes byte lengths earns only clean-view credit and never invents raw source ranges', async t => {
   const f = await fixture(t), file = 'data/story.json', raw = 'Caption TEST_SECRET_NEUTRAL end.';
   await writeFile(path.join(f.gameDir, file), raw);

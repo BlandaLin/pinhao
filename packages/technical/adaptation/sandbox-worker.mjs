@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { newQuickJSWASMModuleFromVariant } from 'quickjs-emscripten-core';
 import RELEASE_SYNC from '@jitl/quickjs-wasmfile-release-sync';
 import { isPrivateGamePath } from '../../core/private-paths.mjs';
+import { decodeGameJsonText, encodeGameJsonText } from '../game-json.mjs';
 
 const { code, action, input, sourceDir, outputDir, allowedFiles, limits } = workerData;
 const maxLogBytes = limits.maxLogBytes ?? limits.maxResultBytes;
@@ -72,7 +73,13 @@ const capabilities = {
     readHashes[file] = hash(bytes);
     return bytes.toString('base64');
   },
-  readText(file) { return Buffer.from(capabilities.readBytes(file), 'base64').toString('utf8'); },
+  readText(file, encoding = 'utf-8') {
+    const bytes = Buffer.from(capabilities.readBytes(file), 'base64');
+    if (encoding === 'utf-8' || encoding === 'utf8') return bytes.toString('utf8');
+    const document = decodeGameJsonText(bytes);
+    if (!document.bom || document.encoding !== encoding) throw new Error('UTF-16 文本需要与声明编码一致的字节顺序标记');
+    return '\uFEFF' + document.text;
+  },
   writeBytes(file, base64) {
     tick();
     if (!['roundtrip', 'build', 'assemble'].includes(action) || !outputDir) throw new Error('当前适配步骤仅提供读取能力');
@@ -86,9 +93,10 @@ const capabilities = {
     writtenBytes += bytes.length; writes.add(file);
     return { bytes: bytes.length };
   },
-  writeText(file, text) {
+  writeText(file, text, encoding = 'utf-8') {
     if (typeof text !== 'string') throw new Error('输出文字须为字符串');
-    return capabilities.writeBytes(file, Buffer.from(text, 'utf8').toString('base64'));
+    const bytes = encodeGameJsonText(text, { encoding: encoding === 'utf8' ? 'utf-8' : encoding, bom: false });
+    return capabilities.writeBytes(file, bytes.toString('base64'));
   },
   log(...values) {
     tick();

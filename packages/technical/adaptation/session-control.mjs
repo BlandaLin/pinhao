@@ -6,6 +6,7 @@ import { checkedPath, describeReadSources, readSlice } from './paths.mjs';
 import { migrateControl, normalizeObservation, normalizeFailure, reduceControl, decideContinuation } from './control-state.mjs';
 import { migrateWorkItems, normalizeFinding, applyWorkItemEvent, reconcileDependencies, projectWorkItems } from './work-items.mjs';
 import { createDisplayFactStore, normalizeDisplaySubject } from './display-facts.mjs';
+import { decodeGameJson } from '../game-json.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stamp = () => new Date().toISOString();
@@ -97,7 +98,9 @@ export function createSessionControl({ state, project, assignment, readDir, read
       if (tool === 'read_resource' && !failed(output) && typeof output?.content === 'string' && Number.isSafeInteger(output.returnedBytes)) {
         const observed = await readSlice(roots[ref.sourceIndex].directory, file,
           { offset: output.offset ?? 0, length: Math.max(1, output.returnedBytes), encoding: output.encoding ?? input.encoding ?? 'utf8' });
-        if (observed.returnedBytes !== output.returnedBytes || sanitize(observed.content) !== output.content) throw Object.assign(new Error('读取结果与当前来源不一致，请重新读取'), { code: 'RESOURCE_CHANGED' });
+        if (observed.returnedBytes !== output.returnedBytes || sanitize(observed.content) !== output.content
+            || output.encoding === 'game-json' && ((input.encoding ?? 'game-json') !== 'game-json' || observed.encoding !== output.encoding
+              || observed.textEncoding !== output.textEncoding || observed.bomBytes !== output.bomBytes)) throw Object.assign(new Error('读取结果与当前来源不一致，请重新读取'), { code: 'RESOURCE_CHANGED' });
         if (observed.content !== output.content) ref.sourceRangeMappable = false;
       }
       refs.push(ref);
@@ -286,14 +289,19 @@ export function createSessionControl({ state, project, assignment, readDir, read
           const start = view.view?.offset ?? (view.pointer === '/content' ? view.offset ?? 0 : 0);
           if (!Number.isSafeInteger(start) || start < 0 || raw.content.slice(start, start + view.content.length) !== view.content) continue;
           if (/^[\uDC00-\uDFFF]/.test(view.content) || /[\uD800-\uDBFF]$/.test(view.content)) continue;
-          if ((raw.encoding ?? input.encoding ?? 'utf8') !== 'utf8') continue;
+          const encoding = raw.encoding ?? input.encoding ?? 'utf8';
+          const utf16 = encoding === 'game-json' && (input.encoding ?? 'game-json') === 'game-json' && /\.json$/i.test(input.file)
+            && ['utf-16le', 'utf-16be'].includes(raw.textEncoding) && raw.bomBytes === (raw.offset === 0 ? 2 : 0);
+          if (encoding !== 'utf8' && !utf16) continue;
           if (refs.some(ref => ref.sourceRangeMappable === false)) {
             const ref = refs[0];
             observations.push({ tool: receipt.tool, itemIds: receipt.itemIds ?? [], facts: view.content.length ? [{ kind: 'presented-view-range',
               key: hash([ref.originId, ref.path, ref.baselineHash, view.evidenceId, '/content']), start, end: start + view.content.length }] : [] });
             continue;
           }
-          output = { ...raw, content: view.content, offset: (raw.offset ?? input.offset ?? 0) + Buffer.byteLength(raw.content.slice(0, start)), returnedBytes: Buffer.byteLength(view.content) };
+          const sourceOffset = raw.offset ?? input.offset ?? 0;
+          output = { ...raw, content: view.content, offset: sourceOffset + (utf16 ? raw.bomBytes + 2 * start : Buffer.byteLength(raw.content.slice(0, start))),
+            returnedBytes: utf16 ? 2 * view.content.length : Buffer.byteLength(view.content) };
         } else if (receipt.tool !== 'read_resource') {
           const key = Array.isArray(raw.files) ? 'files' : 'items', full = raw[key] ?? [];
           const shown = Array.isArray(view[key]) ? view[key] : view.pointer === `/${key}` && Array.isArray(view.items) ? view.items : [];
@@ -331,8 +339,8 @@ export function createSessionControl({ state, project, assignment, readDir, read
       let locatorVerified = false, rawSource;
       if (typeof finding.locator?.pointer === 'string') {
         roots ??= await describeReadSources(readDir, readRoots);
-        const text = await readFile(await checkedPath(roots[ref.sourceIndex].directory, ref.path), 'utf8');
-        let value = JSON.parse(text.replace(/^\uFEFF/, ''));
+        const bytes = await readFile(await checkedPath(roots[ref.sourceIndex].directory, ref.path));
+        let value = /\.json$/i.test(ref.path) ? decodeGameJson(bytes).value : JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
         for (const key of finding.locator.pointer.slice(1).split('/').map(key => key.replaceAll('~1', '/').replaceAll('~0', '~'))) value = value?.[key];
         locatorVerified = typeof value === 'string' && (!finding.selection?.text || value.includes(finding.selection.text));
         if (locatorVerified) rawSource = finding.selection?.text ?? value;

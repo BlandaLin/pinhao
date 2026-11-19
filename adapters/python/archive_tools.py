@@ -136,9 +136,12 @@ def unpack_to(source, output, kind, host, *, names=None):
 
 def unpack(args, host):
     source = host.path_arg(args, 'archive', 'filePath', 'sourcePath')
-    kind = kind_for(source, args.get('format'))
+    requested = args.get('format')
+    kind = kind_for(source, requested)
     if type(args.get('indexOnly', False)) is not bool:
         raise host.WorkerError('INVALID_ARGUMENT', 'indexOnly must be boolean')
+    if requested is None and kind not in ('zip', 'xp3', 'rgss', 'pck', 'asar') and zipfile.is_zipfile(filesystem_path(source)):
+        kind = 'zip'
     catalog = archive_directory(source, kind, host)
     if args.get('indexOnly'):
         return {**catalog, 'operation': 'index', 'memberPayloadsDecoded': False, 'filesMaterialized': 0}

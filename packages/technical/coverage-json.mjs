@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { jsonFieldIdentity } from './json-field-policy.mjs';
 import { jsonStringSpans, embeddedExpression } from './embedded-text.mjs';
+import { decodeGameJsonText } from './game-json.mjs';
 
 const normalize = value => typeof value === 'string' ? value.replace(/^res:\/\//, '').replaceAll('\\', '/').replace(/^\.\//, '') : '';
 const pointer = parts => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
@@ -39,9 +40,9 @@ export async function createJsonCoverage({ units, signal, rootMetadata = () => u
 
   // Display-eligible string leaves and their visibility depend on the document alone, so one
   // collection pass can serve every later scan; ownership and source counts stay per scan.
-  const collect = (value, file, text) => {
+  const collect = (value, file, decoded) => {
     const leaves = [];
-    const stringSpan = jsonStringSpans(text);
+    const stringSpan = jsonStringSpans(decoded.text, decoded);
     let truncated = false;
     const visit = (node, path, visible, depth) => {
       if (depth > 128) { truncated = true; return; }
@@ -117,9 +118,10 @@ export async function createJsonCoverage({ units, signal, rootMetadata = () => u
         const result = replay(file, cached.profile, cached.hash, reviewed);
         return { ...result, parsed: true, metadata: cached.profile.metadata ?? undefined, profile: cached.profile };
       }
-      let value;
-      try { value = JSON.parse((cached?.text ?? bytes.toString('utf8')).replace(/^\uFEFF/, '')); } catch { return { candidates: [], unknownClusters: [], parsed: false, truncated: false, profile: null }; }
-      const profile = { ...collect(value, file, cached?.text ?? bytes.toString('utf8')), metadata: rootMetadata(value) ?? null };
+      let decoded, value;
+      try { decoded = decodeGameJsonText(bytes); value = JSON.parse(decoded.text); }
+      catch { return { candidates: [], unknownClusters: [], parsed: false, truncated: false, profile: null }; }
+      const profile = { ...collect(value, file, decoded), metadata: rootMetadata(value) ?? null };
       const stored = profile.leaves.length > MAX_PROFILE_LEAVES ? null : profile;
       const result = replay(file, profile, cached?.hash ?? createHash('sha256').update(bytes).digest('hex'), reviewed);
       return { ...result, parsed: true, metadata: profile.metadata ?? undefined, profile: stored };

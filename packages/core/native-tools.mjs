@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, readFile, realpath, rename, rm, writeFile, copyFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, copyFile } from 'node:fs/promises';
 import path from 'node:path';
-import { checkedPath } from '../technical/adaptation/paths.mjs';
+import { checkedPath, independentRoot } from '../technical/adaptation/paths.mjs';
+import { detectZipFile } from '../technical/archive-discovery.mjs';
+import { isPrivateGamePath } from './private-paths.mjs';
 import { createEvidenceStore } from '../technical/adaptation/evidence.mjs';
 import { unitFileMatches } from '../technical/adaptation/unit-location.mjs';
 import { nativeWorkerError, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
@@ -21,6 +23,15 @@ const within = (root, file) => {
 };
 const archiveReadFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'pck', 'asar'];
 const archiveWriteFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'pck'];
+const zipJsonMemberLimit = 16, zipJsonFileBytes = 256 * 1024, zipJsonTotalBytes = 1024 * 1024;
+const packageMetadata = /^(?:package(?:-lock)?|npm-shrinkwrap|(?:ts|js)config(?:\.[^.]+)?)\.json$/i;
+const dialogueMember = /\.(?:txt|csv|tsv|ks|rpy|po|srt|vtt|ass|ssa|ink|yarn)$/i;
+const documentationMember = /^(?:licen[cs]es?|copying|notices?|third[-_ ]?party[-_ ]?notices?|readme|changelog)(?:[._ -]|$)/i;
+function isGameArchiveMember(file) {
+  const name = path.posix.basename(file);
+  return !isPrivateGamePath(file) && !/(?:^|\/)(?:node_modules|__MACOSX|site-packages|[^/]+\.dist-info)\//i.test(file)
+    && !packageMetadata.test(name) && !name.startsWith('._') && !/\.pinhao-archive\.json$/i.test(name);
+}
 const archiveMember = value => {
   if (typeof value !== 'string' || !value || path.isAbsolute(value) || value.includes(':')
       || value.split(/[\\/]/).some(part => !part || part === '.' || part === '..')) throw new Error('归档成员需要相对路径');
@@ -136,6 +147,7 @@ export function createNativeTools({ worker }) {
   const sourceMetadata = new Map(), sourceBaselines = new Map(), materializedSources = new Map();
   const reviews = new Map();
   const archiveCatalogs = new Map();
+  const zipDiscoveries = new Map();
   const reviewAnswers = new Map(), reviewWorkbenches = new Map();
   const seeded = new WeakSet();
   const call = async (command, input, signal) => {
@@ -279,6 +291,76 @@ export function createNativeTools({ worker }) {
     const originalArchive = await checkedPath(gameDir, container.file);
     return call('native_repack', { inputDir, outputFile, format: container.format, originalArchive }, signal);
   };
+  const inspectZipMembers = async (options, archive, version) => {
+    const { gameDir, workDir, signal } = options;
+    const catalog = await indexArchive(options);
+    const selected = [], members = [];
+    let size = 0, truncated = false;
+    for (const row of catalog.members) {
+      if (!isGameArchiveMember(row.path)) continue;
+      if (!/\.json$/i.test(row.path)) {
+        if (row.size > 0 && dialogueMember.test(row.path) && !documentationMember.test(path.posix.basename(row.path))) truncated = true;
+        continue;
+      }
+      if (row.materializable !== true || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > zipJsonFileBytes
+          || selected.length >= zipJsonMemberLimit || size + row.size > zipJsonTotalBytes) { truncated = true; continue; }
+      selected.push(row); size += row.size;
+    }
+    if (selected.length) {
+      // Only the verified bytes escape discovery. A cancelled extraction never leaves a
+      // half-published member view for the next scan to reuse.
+      const scratch = await mkdtemp(path.join(await independentRoot(gameDir, workDir), 'scan-'));
+      try {
+        const view = await resolveArchive({ ...options, workDir: scratch, files: selected.map(row => row.path) });
+        if (view.archiveHash !== catalog.archiveHash || !within(scratch, view.sourceDir)) throw new Error('归档成员视图与本次资源目录不一致');
+        const extracted = new Map(view.members.map(row => [row.path, row]));
+        for (const row of selected) {
+          signal.throwIfAborted();
+          const file = await checkedPath(view.sourceDir, row.path);
+          if ((await lstat(file)).size !== row.size) throw new Error('归档成员大小与目录不一致');
+          const bytes = await readFile(file, { signal });
+          if (bytes.length !== row.size || hash(bytes) !== extracted.get(row.path)?.sha256) throw new Error('归档成员内容与提取回执不一致');
+          members.push({ file: row.path, bytes });
+        }
+      } finally {
+        await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
+    if (await stamp(archive) !== version) throw Object.assign(new Error('归档在检查成员期间发生变化'), { code: 'SOURCE_CHANGED' });
+    return { archiveHash: catalog.archiveHash, members, truncated };
+  };
+  const readZipJsonMembers = async ({ gameDir, workDir, container, signal }) => {
+    signal?.throwIfAborted();
+    if (container.format && container.format !== 'zip' || isPrivateGamePath(container.file)) return null;
+    const archive = await checkedPath(gameDir, container.file);
+    const candidate = await detectZipFile(container.file, archive, (await lstat(archive)).size);
+    signal?.throwIfAborted();
+    if (!candidate) return null;
+    const version = await stamp(archive), key = JSON.stringify([archive, version, path.resolve(workDir)]);
+    signal?.throwIfAborted();
+    let shared = zipDiscoveries.get(key);
+    if (!shared || shared.controller.signal.aborted) {
+      shared = { controller: new AbortController(), readers: 0 };
+      zipDiscoveries.set(key, shared);
+      const options = { gameDir, workDir, container: { file: container.file, format: 'zip' }, signal: shared.controller.signal };
+      shared.result = inspectZipMembers(options, archive, version).finally(() => {
+        if (zipDiscoveries.get(key) === shared) zipDiscoveries.delete(key);
+      });
+    }
+    shared.readers++;
+    let cancel;
+    try {
+      const cancelled = signal && new Promise((_, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+      const result = await (cancelled ? Promise.race([shared.result, cancelled]) : shared.result);
+      return shared.readers === 1 ? result : { ...result, members: result.members.map(row => ({ ...row, bytes: Buffer.from(row.bytes) })) };
+    } finally {
+      if (cancel) signal.removeEventListener('abort', cancel);
+      if (--shared.readers === 0 && signal?.aborted) shared.controller.abort(signal.reason);
+    }
+  };
   const resolveFinalView = async ({gameDir,outputDir,nativeWorkspaceDir,files,workDir,signal}) => {
     const pending = message => Object.assign(new Error(message),{code:'FORMAT_FINAL_VIEW_REQUIRED'});
     if(!nativeWorkspaceDir||!Array.isArray(files)||!files.length)throw pending('缺少原生工作台的容器来源和最终成员范围');
@@ -368,6 +450,7 @@ export function createNativeTools({ worker }) {
     materializeSource,
     indexArchive,
     resolveArchive,
+    readZipJsonMembers,
     repackArchive,
     resolveFinalView,
     allocateReviewWorkbench,

@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { createAdaptationBudget } from '../../core/adaptation-budget.mjs';
 import { createDisplayVerifier, createRequestRecordReader, DISPLAY_REVIEW_PROTOCOL } from './display-review.mjs';
+import { createEvidenceStore } from './evidence.mjs';
 
 const connection = { baseUrl: 'http://local-fixture.invalid/v1', model: 'test-model', apiKey: 'private-fixture-key' };
 async function fixture(t, count = 2) {
@@ -381,6 +382,63 @@ test('display needs actual exact-root source reads and real consumer evidence, n
     await assert.rejects(tools.finish_review.execute({ decisions: [{ ref: '1', status: 'display-supported', reason: 'The author says safe.', evidenceIds: [source.evidenceId], consumerEvidenceIds: [consumer.evidenceId] }] }), /实际读取来源/);
   } });
   assert.equal((await verify(input)).status, 'pending');
+});
+
+for (const encoding of ['utf-16le', 'utf-16be']) test(`BOM ${encoding} JSON reads, search and display facts bind to the original bytes`, async t => {
+  const input = await fixture(t, 1), file = 'lines.json', source = '漢🚪Door';
+  input.units[0].source = source;
+  const encode = text => {
+    const bytes = Buffer.from(text, 'utf16le');
+    return encoding === 'utf-16be' ? bytes.swap16() : bytes;
+  };
+  const document = JSON.stringify({ label: '前', lines: [source] }, null, 2);
+  const original = encode('\ufeff' + document), sourceOffset = original.indexOf(encode(source));
+  const resource = path.join(input.gameDir, file);
+  await writeFile(resource, original);
+  let receiptId;
+  const verify = createDisplayVerifier({ connectionFor: () => connection, projectFor: () => ({ workspaceDir: input.workspaceDir }),
+    generate: async ({ tools }) => {
+      const listing = await tools.list_files.execute({});
+      const read = await tools.read_resource.execute(listing.files.find(row => row.path === file).readCall.input);
+      assert.equal(read.textEncoding, encoding); assert.equal(read.bomBytes, 2);
+      await assert.rejects(tools.read_resource.execute({ file, encoding: 'utf8' }), /UTF-16/);
+      assert.equal(read.content, document); assert.equal(read.returnedBytes, original.length);
+      receiptId = read.receiptId;
+      const search = await tools.search_files.execute({ relativePath: file, query: source, content: true });
+      assert.equal(search.items[0].matchOffset, sourceOffset);
+      assert.equal(search.items[0].matchLengthBytes, encode(source).length);
+      assert.match((await tools.read_resource.execute(search.items[0].nextRead.input)).content, /漢🚪Door/);
+      const page = await tools.read_resource.execute({ file, offset: sourceOffset, length: 4 });
+      assert.equal(page.content, '漢'); assert.equal(page.returnedBytes, 2);
+      assert.equal((await tools.read_resource.execute(page.nextCall.input)).content, '🚪');
+      await assert.rejects(tools.read_resource.execute({ file, offset: sourceOffset + 1 }), /UTF-16/);
+      await assert.rejects(tools.read_resource.execute({ file, offset: sourceOffset + 4 }));
+      const consumer = await tools.read_resource.execute({ file: 'main.gd' });
+      const decision = { ref: '1', status: 'display-supported', reason: 'Consumer loads lines.json and assigns the selected field to label.text.',
+        evidenceIds: [receiptId], consumerEvidenceIds: [consumer.receiptId] };
+      await assert.rejects(tools.finish_review.execute({ decisions: [{ ...decision, consumerEvidenceIds: [search.evidenceId] }] }), { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED' });
+      await tools.finish_review.execute({ decisions: [decision] });
+    } });
+  const result = await verify(input);
+  assert.equal(result.status, 'passed'); assert.equal(result.displayFactRefs.length, 1);
+  const evidence = createEvidenceStore(path.join(input.workspaceDir, 'display-review'));
+  const receipt = await evidence.resolveReceipt(receiptId);
+  assert.equal(receipt.resourceRefs[0].baselineHash, createHash('sha256').update(original).digest('hex'));
+  assert.equal(await verify.isFresh(result, input), true);
+  const invalidTarget = createDisplayVerifier({ connectionFor: () => connection, generate: async value => {
+    await assert.rejects(decide(value), /字段定位或原文/);
+  } });
+  const letterOffset = original.indexOf(encode('Door')) + Number(encoding === 'utf-16be');
+  const halfUnit = { id: 'half-unit', source: 'D', locator: { file, byteStart: letterOffset, byteEnd: letterOffset + 1 } };
+  assert.equal((await invalidTarget({ ...input, units: [halfUnit] })).status, 'pending');
+  await writeFile(resource, original.subarray(0, -2));
+  assert.equal((await invalidTarget(input)).status, 'pending');
+  await writeFile(resource, original.subarray(0, -1));
+  assert.equal(await verify.isFresh(result, input), false);
+  const truncated = createDisplayVerifier({ connectionFor: () => connection, generate: async ({ tools }) => {
+    await assert.rejects(tools.read_resource.execute({ file }), /UTF-16/);
+  } });
+  assert.equal((await truncated(input)).status, 'pending');
 });
 
 test('all unit refs must be unique and complete; unresolved and non-display do not pass', async t => {

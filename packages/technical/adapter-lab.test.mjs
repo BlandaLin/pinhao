@@ -193,6 +193,27 @@ test('host JSON pointer checks accept a UTF-8 BOM while keeping the unchanged ro
   assert.deepEqual(await readFile(file), original);
 });
 
+test('BOM UTF-16 JSON exposes its source encoding and refuses a sample written as UTF-8', async t => {
+  const { lab, gameDir } = await fixture(t);
+  const file = 'data/dialogue.json', source = path.join(gameDir, file);
+  const text = await readFile(source, 'utf8');
+  const original = Buffer.from('\uFEFF' + text, 'utf16le').swap16();
+  await writeFile(source, original);
+  const view = await lab.readFormatView({ gameDir, file });
+  assert.deepEqual(view.sourceEncoding, { name: 'utf-16be', bom: true });
+  assert.deepEqual(view.content, JSON.parse(text));
+  const readsOriginal = code.replaceAll("host.readText('data/dialogue.json')", "host.readText('data/dialogue.json','utf-16be').slice(1)");
+  const candidate = await lab.writeAdapter({ manifest, code: readsOriginal });
+  const validation = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(validation.passed, false);
+  assert.equal(validation.error.code, 'FORMAT_PRESERVATION_FAILED');
+  assert.deepEqual(await readFile(source), original);
+  for (const invalid of [original.subarray(2), original.subarray(0, -1)]) {
+    await writeFile(source, invalid);
+    await assert.rejects(lab.readFormatView({ gameDir, file }), { code: 'FORMAT_STRUCTURE_INVALID' });
+  }
+});
+
 test('real guest build rejects a parseable translation that closes a JavaScript string', async t => {
   const { root, lab, gameDir, workspaceDir } = await fixture(t);
   const original = 'drawText("Safe text");';
@@ -301,6 +322,21 @@ test('generated units use a namespace distinct from built-in script and image ro
     assert.equal(validation.passed, false);
     assert.match(validation.error.message, /独立 ID 前缀/);
     await assert.rejects(lab.submitRecipe({ ...candidate, validationId: validation.validationId }), /晋升/);
+  }
+});
+
+test('a loose-file adapter cannot claim that its lines came from an unopened archive', async t => {
+  const { lab, gameDir, workspaceDir } = await fixture(t);
+  const spoofed = code.replace("scene:'intro'", "scene:'intro',carrier:'story.dat',carrierHash:'pretend-archive'");
+  const candidate = await lab.writeAdapter({ manifest, code: spoofed });
+  const validation = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(validation.passed, true, validation.error?.message);
+  const recipe = await lab.submitRecipe({ ...candidate, validationId: validation.validationId });
+  const extraction = await lab.extractRecipe({ ...recipe, gameDir, workspaceDir });
+  for (const unit of extraction.units) {
+    assert.equal(unit.context.scene, 'intro');
+    assert.equal(unit.context.carrier, undefined);
+    assert.equal(unit.context.carrierHash, undefined);
   }
 });
 

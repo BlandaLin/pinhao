@@ -18,6 +18,7 @@ import { embeddedText, replaceEmbeddedText } from '../embedded-text.mjs';
 import { EMBEDDED_CONTRACT_PROTOCOL, qualifyEmbeddedContracts, assertEmbeddedContractsFresh, encodeEmbeddedTarget } from '../embedded-command-contract.mjs';
 import { createFormatCapabilities, formatFailure } from './format-capabilities.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
+import { decodeGameJson } from '../game-json.mjs';
 import { assertScriptFieldsWritable, SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
 import { launchManagedProcess, processEnvironment } from '../../core/managed-process.mjs';
 import { PYTHON_ADAPTER_DRIVER, PYTHON_ADAPTER_PROTOCOL } from './python-adapter-driver.mjs';
@@ -138,7 +139,11 @@ function protectUnits(result, scope) {
       controls[key] = text; tokens.push(key); return key;
     });
     if (/\{\{|\}\}/.test(source.replace(/\{\{CTRL\d{4}\}\}/g, ''))) throw new Error(`源文保护标记存在歧义：${raw.id}`);
-    return { id: raw.id, legacyId: raw.id, source, rawSource: raw.source, kind: typeof raw.kind === 'string' ? raw.kind : 'text', tokens, controls, context: { ...raw.context, file, protectedControlSyntax: 'rpgmaker-v1', adaptationLocator: raw.locator }, locator: raw.locator };
+    const context = { ...raw.context, file, protectedControlSyntax: 'rpgmaker-v1', adaptationLocator: raw.locator };
+    // The host attaches the verified archive identity when it binds a member view.
+    delete context.carrier;
+    delete context.carrierHash;
+    return { id: raw.id, legacyId: raw.id, source, rawSource: raw.source, kind: typeof raw.kind === 'string' ? raw.kind : 'text', tokens, controls, context, locator: raw.locator };
   });
 }
 
@@ -153,6 +158,21 @@ function jsonTarget(root, pointer) {
   const key = parts.at(-1);
   if (!parent || typeof parent !== 'object' || !Object.hasOwn(parent, key)) throw new Error('JSON 文字字段已经变化');
   return { parent, key };
+}
+
+function unitsFromValidation(validation) {
+  const { units } = validation.extraction;
+  if (!validation.sourceView) return units;
+  const { container, archiveHash } = validation.sourceView;
+  return units.map(unit => ({ ...unit, context: { ...unit.context, carrier: container.file, carrierHash: archiveHash } }));
+}
+
+function jsonWritebackPair(before, after, file) {
+  let source, output;
+  try { source = decodeGameJson(before); output = decodeGameJson(after); }
+  catch (cause) { throw Object.assign(new Error(`JSON 定位的资源须为 UTF-8 或带字节顺序标记的 UTF-16：${file}`, { cause }), { code: 'FORMAT_STRUCTURE_INVALID' }); }
+  if (source.encoding !== output.encoding) throw formatFailure('FORMAT_PRESERVATION_FAILED', `回写改变了原版 JSON 的编码：${file}`);
+  return [source.value, output.value];
 }
 
 async function verifyResourceStructure({ candidate, gameDir, outputDir, units, translations, structuralVerifier, representationContracts = {}, formatCatalog, verificationPlan, purpose = 'build', signal }) {
@@ -174,9 +194,7 @@ async function verifyResourceStructure({ candidate, gameDir, outputDir, units, t
       continue;
     }
     if (located.every(unit => typeof unit.locator.pointer === 'string')) {
-      let original, actual;
-      try { original = JSON.parse(before.toString('utf8').replace(/^\uFEFF/, '')); actual = JSON.parse(after.toString('utf8').replace(/^\uFEFF/, '')); }
-      catch { throw new Error(`JSON 定位的资源需要可解析的 UTF-8 结构：${file}`); }
+      const [original, actual] = jsonWritebackPair(before, after, file);
       for (const unit of located) {
         const { parent, key } = jsonTarget(original, unit.locator.pointer);
         if (unit.locator.segment) {
@@ -497,7 +515,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     gameDir = validation.gameDir;
     await fingerprintsMatch(gameDir, validation.resourceHashes, signal);
     workspaceDir = await independentRoot(gameDir, workspaceDir);
-    const units = validation.sourceView ? validation.extraction.units.map(unit => ({ ...unit, context: { ...unit.context, carrier: validation.sourceView.container.file } })) : validation.extraction.units;
+    const units = unitsFromValidation(validation);
     const binding = { format: 'pinhao-adapter-binding', version: 1, recipeId: recipe.recipeId, candidateId: candidate.candidateId, codeHash: candidate.codeHash, gameDir: path.resolve(gameDir), ...(validation.sourceView ? { sourceView: validation.sourceView } : {}), ...(validation.representationContracts ? { representationContracts: validation.representationContracts } : {}), ...(validation.verificationPlan ? { verificationPlan: validation.verificationPlan } : {}), resourceHashes: validation.resourceHashes, units, validationId: validation.validationId, runtime: validation.runtime };
     binding.recordNamespace = { root:storageRoot(), ...(executionContext.getStore()?.projectId ? {projectId:executionContext.getStore().projectId} : {}) };
     await appendRecord(path.join(workspaceDir, bindingName), binding);
@@ -667,16 +685,20 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       }
       const descriptor=formatCatalog.describe().find(item=>item.capabilityId===capabilityId);
       if (!descriptor || !await formatCatalog.fresh(descriptor)) throw formatFailure('FORMAT_READER_MISSING','没有当前可用且有资格的来源解码器');
-      let parsed;
+      let parsed, sourceEncoding;
       if (capabilityId === 'builtin-json-pointer') {
-        try {parsed=JSON.parse(new TextDecoder('utf8',{fatal:true}).decode(bytes).replace(/^\uFEFF/,''));}
-        catch(error){throw Object.assign(new Error('JSON来源损坏或不是受支持的UTF-8结构'),{code:'FORMAT_STRUCTURE_INVALID',cause:error});}
+        try {
+          const document = decodeGameJson(bytes);
+          parsed = document.value;
+          sourceEncoding = { name: document.encoding, bom: document.bom };
+        }
+        catch (cause) { throw Object.assign(new Error('JSON 来源损坏，或不属于 UTF-8、带字节顺序标记的 UTF-16'), { code: 'FORMAT_STRUCTURE_INVALID', cause }); }
       } else {
         const profile=formatCatalog.get(capabilityId);
         if (typeof profile?.read !== 'function') throw formatFailure('FORMAT_READER_MISSING','该检查能力没有声明可信来源读取视图');
         parsed=await profile.read({bytes:Buffer.from(bytes),file,signal});
       }
-      return {format:'pinhao-source-view-1',view:'parsed-value-1',sourceRef,capabilityRef:descriptor.capabilityRef,viewHash:hash([sourceHash,descriptor.capabilityRef,parsed]),content:parsed,proofScope:['host-decoded-source-only']};
+      return {format:'pinhao-source-view-1',view:'parsed-value-1',sourceRef,capabilityRef:descriptor.capabilityRef,viewHash:hash([sourceHash,descriptor.capabilityRef,parsed]),...(sourceEncoding && {sourceEncoding}),content:parsed,proofScope:['host-decoded-source-only']};
     },
     assertAcceptedFresh: async function assertAcceptedFresh(input) {
       const { extraction, gameDir, signal } = input;
@@ -684,7 +706,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       if (!binding?.candidateId || !binding.validationId) throw Object.assign(new Error('接入缺少主机接受证明'), { code: 'ADAPTER_ACCEPTED_STALE' });
       if (binding.recordNamespace?.root && executionContext.getStore()?.recordRoot !== binding.recordNamespace.root) return executionContext.run({ ...executionContext.getStore(), recordRoot:binding.recordNamespace.root }, () => assertAcceptedFresh(input));
       const candidate = await readCandidate(binding.candidateId), validation = await readJson(fileFor('validations', binding.validationId));
-      const expectedUnits = validation.sourceView ? validation.extraction?.units.map(unit => ({ ...unit, context: { ...unit.context, carrier: validation.sourceView.container.file } })) : validation.extraction?.units;
+      const expectedUnits = unitsFromValidation(validation);
       if (!isDeepStrictEqual(extraction.units ?? binding.units,expectedUnits) || !isDeepStrictEqual(binding.units,expectedUnits) || !isDeepStrictEqual(binding.resourceHashes,validation.resourceHashes)) throw Object.assign(new Error('接受回执的单位或来源绑定与主机验证不一致'), { code: 'ADAPTER_ACCEPTED_STALE' });
       if (candidate.codeHash !== binding.codeHash || !await proofMatches(validation,candidate,binding.gameDir ?? gameDir,signal)) throw Object.assign(new Error('已接受成果的来源、消费者或验证资格已经变化，请保留成果并重验'), { code: 'ADAPTER_ACCEPTED_STALE' });
       if (validation.sourceView && await archiveHash(gameDir ?? validation.sourceView.originalGameDir,validation.sourceView.container.file) !== validation.sourceView.archiveHash) throw Object.assign(new Error('已接受成果的原容器已经变化'), { code: 'ADAPTER_ACCEPTED_STALE' });
@@ -725,8 +747,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         for (const group of proof.groupReceipts ?? []) await buildFingerprintsMatch(outputDir,group.outputHashes,signal);
         const pointers = binding.units.filter(unit => typeof unit.locator.pointer === 'string' && (!unitIds || unitIds.includes(unit.id)));
         for (const file of new Set(pointers.map(unit => unit.locator.file))) {
-          const before = JSON.parse((await readFile(await checkedPath(buildDir,file),'utf8')).replace(/^\uFEFF/,''));
-          const after = JSON.parse((await readFile(await checkedPath(outputDir,file),'utf8')).replace(/^\uFEFF/,''));
+          const [before, after] = jsonWritebackPair(await readFile(await checkedPath(buildDir, file)), await readFile(await checkedPath(outputDir, file)), file);
           for (const unit of pointers.filter(item => item.locator.file === file)) {
             const expected=jsonTarget(before,unit.locator.pointer), actual=jsonTarget(after,unit.locator.pointer);
             if (expected.parent[expected.key] !== actual.parent[actual.key]) throw formatFailure('FORMAT_PRESERVATION_FAILED',`最终成品没有保留本次正文：${unit.id}`);

@@ -107,6 +107,44 @@ class ArchiveToolTests(unittest.TestCase):
                 self.assertEqual(filesystem_path(output / 'data/story.json').read_bytes(), resources['data/story.json'])
                 self.assertFalse(filesystem_path(output / 'media.bin').exists())
 
+    def test_index_and_select_zip_bytes_without_a_registered_suffix(self):
+        root = self.deep_root()
+        original = root / 'original.zip'
+        archive_tools.repack({'inputDir': str(self.source), 'outputFile': str(original)}, worker)
+        archive_bytes = filesystem_path(original).read_bytes()
+        for name in ('game.zip', 'game.dat', 'game.bin', 'game.pak', 'game'):
+            with self.subTest(name=name):
+                archive = root / name
+                filesystem_path(archive).write_bytes(archive_bytes)
+                index = archive_tools.unpack({'archive': str(archive), 'indexOnly': True}, worker)
+                self.assertEqual(index['format'], 'zip')
+                self.assertEqual(index['filesMaterialized'], 0)
+                self.assertEqual([row['path'] for row in index['members']], ['Data/text.json', 'texture.bin'])
+                output = root / (name + '-members')
+                selected = archive_tools.unpack({'archive': str(archive), 'outputDir': str(output),
+                                                 'files': ['Data/text.json']}, worker)
+                self.assertEqual(selected['archiveHash'], index['archiveHash'])
+                self.assertEqual(selected['unselectedMembers'], 1)
+                self.assertEqual(filesystem_path(output / 'Data/text.json').read_bytes(),
+                                 (self.source / 'Data/text.json').read_bytes())
+                self.assertFalse(filesystem_path(output / 'texture.bin').exists())
+
+        with self.assertRaisesRegex(ValueError, 'ASAR'):
+            archive_tools.unpack({'archive': str(root / 'game.dat'), 'format': 'asar', 'indexOnly': True}, worker)
+        named_asar = root / 'game.asar'
+        filesystem_path(named_asar).write_bytes(archive_bytes)
+        with self.assertRaisesRegex(ValueError, 'ASAR'):
+            archive_tools.unpack({'archive': str(named_asar), 'indexOnly': True}, worker)
+        invalid = root / 'broken.dat'
+        for content in (b'plain asset', archive_bytes[:32]):
+            filesystem_path(invalid).write_bytes(content)
+            with self.assertRaises(worker.WorkerError) as error:
+                archive_tools.unpack({'archive': str(invalid), 'indexOnly': True}, worker)
+            self.assertEqual(error.exception.code, 'UNSUPPORTED_ARCHIVE')
+        filesystem_path(invalid).write_bytes(archive_bytes.replace(b'PK\x01\x02', b'FAIL', 1))
+        with self.assertRaises(zipfile.BadZipFile):
+            archive_tools.unpack({'archive': str(invalid), 'indexOnly': True}, worker)
+
     def test_deep_worker_zip_and_unzip_preserve_members_and_conflicts(self):
         root = self.deep_root()
         source = root / 'source'

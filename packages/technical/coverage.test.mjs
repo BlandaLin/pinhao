@@ -29,6 +29,51 @@ async function fixture(t) {
   return { root, known: { id: 'known', source: 'Known scene.', context: { file: 'known.json' }, locator: { file: 'known.json', pointer: '/text' } } };
 }
 
+test('cached ZIP fields are owned only by matching carrier, baseline, member, pointer and source', async t => {
+  const { root, known } = await fixture(t), carrier = 'content.dat', member = 'scenes/intro.json';
+  const file = path.join(root, carrier), source = 'Welcome to the old inn.';
+  const header = Buffer.from([0x50, 0x4b, 3, 4, 7]);
+  await writeFile(file, header);
+  let reads = 0;
+  const scan = units => scanCoverage({ rootDir: root, units: [known, ...units], scanCacheFile: path.join(root, '.index', 'index.json'),
+    readZipJsonMembers: async () => {
+      reads++;
+      return { archiveHash: hash(await fs.promises.readFile(file)), truncated: false,
+        members: [{ file: member, bytes: Buffer.from(JSON.stringify({ caption: source, text: source, id: 'keep' })) }] };
+    } });
+  const bound = (pointer, context = {}) => ({ source, locator: { file: member, pointer }, context: { carrier, carrierHash: hash(header), ...context } });
+  const result = await scan([]);
+  assert.equal(result.summary.archivePendingFields, 2);
+  assert.deepEqual(result.resources.find(row => row.file === carrier).archiveMembers, [member]);
+  assert.deepEqual(planAdaptationJobs(result, { partition: true }).map(job => job.files), [[carrier]]);
+  const partial = await scan([bound('/caption'), bound('/text', { carrier: 'another.zip' }), bound('/text', { carrierHash: hash('older') }),
+    { ...bound('/text'), source: 'Wrong caption' }, { ...bound('/text'), locator: { file: 'other.json', pointer: '/text' } }]);
+  assert.equal(partial.summary.archivePendingFields, 1);
+  assert.equal((await scan([bound('/caption'), bound('/text')])).summary.archivePendingFields, 0);
+  assert.equal(reads, 1);
+  await mkdir(path.join(root, 'scenes'));
+  await writeFile(path.join(root, member), JSON.stringify({ text: source }));
+  const loose = await scan([bound('/caption'), bound('/text')]);
+  assert.equal(loose.resources.find(row => row.file === member).hasExtractedText, false);
+  assert.ok(loose.dynamicCandidates.some(candidate => candidate.file === member && candidate.locator.pointer === '/text'));
+  await writeFile(file, Buffer.concat([header, Buffer.from([8])]));
+  assert.equal((await scan([bound('/caption'), bound('/text')])).summary.archivePendingFields, 2);
+  assert.equal(reads, 2);
+});
+
+test('unreadable and partly inspected ZIPs keep coverage pending without inventing dialogue', async t => {
+  const { root, known } = await fixture(t);
+  for (const name of ['partial.zip', 'bad.dat']) await writeFile(path.join(root, name), Buffer.from([0x50, 0x4b, 3, 4]));
+  const result = await scanCoverage({ rootDir: root, units: [known], scanCache: false, readZipJsonMembers: async ({ container }) => {
+    if (container.file === 'bad.dat') throw new Error('Unreadable central directory');
+    return { archiveHash: hash('partial'), members: [{ file: 'scene.json', bytes: Buffer.from('{"linePayload":"Follow the distant lighthouse."}') }], truncated: false };
+  } });
+  assert.equal(result.summary.archivePendingFields, 0);
+  assert.equal(result.needsAdaptation, false);
+  assert.equal(result.summary.archiveInspectionIncomplete, 2);
+  assert.equal(result.completeness, 'review-required');
+});
+
 test('resource routes never settle mixed native failures, unknown prose or image review work', async t => {
   const { root, known } = await fixture(t);
   await writeFile(path.join(root, 'title.png'), Buffer.from([137, 80, 78, 71, 0]));
@@ -401,12 +446,15 @@ test('native sealed quoted targets resolve exact Unicode byte positions and JSON
 test('native JSON context paths verify original fields and keep equal text at other locations pending', async t => {
   const { root, known } = await fixture(t);
   const file = 'scene.json', source = 'Repeated whole scene.';
-  await writeFile(path.join(root, file), JSON.stringify({ entries: [source, source] }));
+  const text = JSON.stringify({ entries: [source, source] });
   const candidates = [0, 1].map(index => ({ file, source, path: ['entries', index], classification: 'display_unresolved' }));
   const unit = { id: 'native', source, context: { file, path: ['entries', 0] } };
-  const report = await scanCoverage({ rootDir: root, inventory: { dynamicCandidates: candidates }, units: [known, unit] });
-  assert.equal(report.summary.resolvedCandidates, 1);
-  assert.deepEqual(report.dynamicCandidates, [candidates[1]]);
+  for (const bytes of [Buffer.from(text), Buffer.from('\uFEFF' + text, 'utf16le'), Buffer.from('\uFEFF' + text, 'utf16le').swap16()]) {
+    await writeFile(path.join(root, file), bytes);
+    const report = await scanCoverage({ rootDir: root, inventory: { dynamicCandidates: candidates }, units: [known, unit], scanCache: false });
+    assert.equal(report.summary.resolvedCandidates, 1);
+    assert.deepEqual(report.dynamicCandidates, [candidates[1]]);
+  }
 });
 
 test('native JSON array-path ownership does not construct quoted character-offset tables', async t => {
@@ -464,4 +512,54 @@ test('schema-linked game data, locale tables and credits retain display text reg
   assert.equal(report.summary['technical-metadata'], 0);
   assert.ok(['schemas/runtime.json', 'languages/EN/items.json', 'CREDITS.json', 'schema-label-only.json'].every(file => report.resources.find(item => item.file === file).kind === 'display-text-candidate'));
   assert.ok(report.dynamicCandidates.some(item => item.file === 'languages/EN/items.json' && item.locator.pointer === '/item/description'));
+});
+
+test('negative ZIP signatures reuse stable file identities, without digesting files or caching failed reads', async t => {
+  const { root, known } = await fixture(t), indexFile = path.join(root, '.index', 'index.json');
+  const canonical = await fs.promises.realpath(root);
+  const targets = Array.from({ length: 180 }, (_, i) => path.join(canonical, `asset-${i}.dat`));
+  const negative = Buffer.alloc(22), zip = Buffer.from(negative);
+  zip.writeUInt32BE(0x504b0506); // Empty ZIP end-of-central-directory record, same size as the other resources.
+  await Promise.all(targets.map(file => writeFile(file, negative)));
+  const timestamp = new Date('2023-01-01T00:00:00Z');
+  await fs.promises.utimes(targets[0], timestamp, timestamp);
+  let opens = 0, indexed = 0, unavailable, cancel;
+  const original = fs.promises.open;
+  fs.promises.open = async (file, ...args) => {
+    if (path.extname(file) === '.dat') {
+      opens++;
+      if (file === unavailable) throw Object.assign(new Error('temporarily unavailable'), { code: 'EACCES' });
+      cancel?.abort();
+    }
+    return original(file, ...args);
+  };
+  syncBuiltinESMExports();
+  t.after(() => { fs.promises.open = original; syncBuiltinESMExports(); });
+  const scan = signal => scanCoverage({ rootDir: root, units: [known], scanCacheFile: indexFile, sampleFiles: 0, signal,
+    readZipJsonMembers: async ({ container }) => {
+      indexed++; assert.equal(container.file, path.basename(targets[0]));
+      return { archiveHash: hash(zip), members: [], truncated: false };
+    } });
+  await scan(); assert.equal(opens, 180);
+  const entries = JSON.parse(await fs.promises.readFile(indexFile, 'utf8')).files;
+  assert.equal(entries[targets[0]].zip, false); assert.equal(Object.hasOwn(entries[targets[0]], 'h'), false);
+  await scan(); assert.equal(opens, 180); assert.equal(indexed, 0);
+  const replacement = path.join(root, 'replacement');
+  await writeFile(replacement, zip);
+  await fs.promises.utimes(replacement, timestamp, timestamp);
+  await fs.promises.rename(replacement, targets[0]);
+  const changed = await scan();
+  assert.equal(opens, 181); assert.equal(indexed, 1);
+  assert.equal(changed.resources.find(row => row.file === path.basename(targets[0])).archiveHint.format, 'zip');
+
+  const retry = path.join(canonical, 'retry.dat');
+  await writeFile(retry, negative); unavailable = retry;
+  const unreadable = await scan(); assert.equal(opens, 182);
+  assert.equal(unreadable.summary.archiveInspectionIncomplete, 1);
+  assert.equal(unreadable.completeness, 'review-required');
+  unavailable = undefined; cancel = new AbortController();
+  await assert.rejects(scan(cancel.signal), { name: 'AbortError' }); assert.equal(opens, 183);
+  cancel = undefined;
+  await scan(); assert.equal(opens, 184);
+  await scan(); assert.equal(opens, 184);
 });

@@ -138,11 +138,32 @@ test('T01: SDK completes SSE tool calls before upstream EOF without being mistak
   assert.notEqual(result.status, 'verified');
 });
 
-for (const truncateFirst of [false, true]) {
-test(`L2: actual SDK ${truncateFirst ? 'recovers truncated output then' : ''} consumes passed validation and submits its next call into an accepted SQLite publication`, { ...runtimeCheck, timeout: 120000 }, async t => {
-  const manifest = { schemaVersion: 1, id: 'neutral-caption', version: '1.0.0', engine: 'Godot',
+for (const scenario of ['JavaScript', 'truncated JavaScript', 'Python v2', 'Python v2 UTF-16BE']) {
+test(`L2: actual SDK validates and submits a ${scenario} adapter into an accepted SQLite publication`, { ...runtimeCheck, timeout: 120000 }, async t => {
+  const truncateFirst = scenario === 'truncated JavaScript';
+  const python = scenario.startsWith('Python v2');
+  const utf16 = scenario.endsWith('UTF-16BE');
+  const manifest = { schemaVersion: python ? 2 : 1, ...(python && { verification: { status: 'proposal-only' } }),
+    id: 'neutral-caption', version: '1.0.0', engine: 'Godot',
     license: 'GPL-3.0-or-later', scope: { files: ['story.json'] } };
-  const code = `({detect(){return true},extract(host){return {units:[{id:'caption',source:JSON.parse(host.readText('story.json')).text,locator:{file:'story.json',pointer:'/text'}}]}},validate(){return true},roundtrip(host){host.writeBytes('story.json',host.readBytes('story.json'));return {}},build(host,input){const value=JSON.parse(host.readText('story.json'));value.text=input.translations.caption??value.text;host.writeText('story.json',JSON.stringify(value));return {}},assemble(){return {}}})`;
+  const code = python ? `import base64, json
+def source(host): return base64.b64decode(host.readBytes('story.json'))
+def detect(host,input): return 'text' in json.loads(source(host))
+def extract(host,input):
+    value = json.loads(source(host))
+    return {'units':[{'id':'caption','source':value['text'],'locator':{'file':'story.json','pointer':'/text'}}]}
+def validate(host,input): return True
+def roundtrip(host,input): return host.writeBytes('story.json',host.readBytes('story.json'))
+def build(host,input):
+    raw = source(host)
+    value = json.loads(raw)
+    value['text'] = input['translations'].get('caption',value['text'])
+    text = json.dumps(value,ensure_ascii=False)
+    data = raw[:2] + text.encode('utf-16-be') if raw.startswith(bytes.fromhex('feff')) else text.encode('utf-8')
+    host.writeBytes('story.json',base64.b64encode(data).decode('ascii'))
+    return {}
+def assemble(host,input): return {}
+` : `({detect(){return true},extract(host){return {units:[{id:'caption',source:JSON.parse(host.readText('story.json')).text,locator:{file:'story.json',pointer:'/text'}}]}},validate(){return true},roundtrip(host){host.writeBytes('story.json',host.readBytes('story.json'));return {}},build(host,input){const value=JSON.parse(host.readText('story.json'));value.text=input.translations.caption??value.text;host.writeText('story.json',JSON.stringify(value));return {}},assemble(){return {}}})`;
   let written, validated, accepted, publications = 0;
   const resultFor = (body, id) => {
     const message = body.messages.find(row => row.role === 'tool' && row.tool_call_id === id);
@@ -156,11 +177,17 @@ test(`L2: actual SDK ${truncateFirst ? 'recovers truncated output then' : ''} co
     }
     businessCalls++;
     if (truncateFirst && businessCalls === 1) return { _finishReason: 'length', content: 'Incomplete tool plan' };
-    const index = businessCalls - (truncateFirst ? 1 : 0);
-    if (index === 1) return tool('write_adapter', { manifest, code }, 'write-neutral-caption');
+    if (utf16 && businessCalls === 1) return tool('read_resource', { root: 'source', file: 'story.json' }, 'inspect-json');
+    if (utf16 && businessCalls === 2) {
+      const source = resultFor(body, 'inspect-json');
+      assert.equal(source.textEncoding, 'utf-16be');
+      assert.equal(JSON.parse(source.content).text, 'A complete neutral story.');
+    }
+    const index = businessCalls - (truncateFirst || utf16 ? 1 : 0);
+    if (index === 1) return tool(python ? 'write_python_adapter' : 'write_adapter', { manifest, code }, 'write-neutral-caption');
     if (index === 2) {
       written = resultFor(body, 'write-neutral-caption');
-      assert.match(written.candidateId, /^candidate-/);
+      assert.match(written.candidateId ?? '', /^candidate-/, JSON.stringify(written));
       return tool('validate_adapter', { candidateId: written.candidateId }, 'validate-neutral-caption');
     }
     if (index === 3) {
@@ -175,7 +202,12 @@ test(`L2: actual SDK ${truncateFirst ? 'recovers truncated output then' : ''} co
     }
     return { content: 'No additional changes are proposed.' };
   });
-  const f = await fixture(t, local.baseUrl, { maxHttp: truncateFirst ? 8 : 4, name: 'sdk-acceptance-closure' });
+  const f = await fixture(t, local.baseUrl, { maxHttp: truncateFirst ? 8 : utf16 ? 5 : 4, name: 'sdk-acceptance-closure' });
+  if (utf16) {
+    const file = path.join(f.gameDir, 'story.json');
+    const text = await readFile(file, 'utf8');
+    await writeFile(file, Buffer.from('\uFEFF' + text, 'utf16le').swap16());
+  }
   const before = await readFile(path.join(f.gameDir, 'story.json'));
   const store = createStore(path.join(f.root, 'database'));
   const ledger = createAcceptanceLedger({ store: { ...store, transaction: (_id, action) => store.transaction(action) },
@@ -196,7 +228,7 @@ test(`L2: actual SDK ${truncateFirst ? 'recovers truncated output then' : ''} co
       accepted = { record, extraction };
     } });
     assert.ok(validated && accepted, JSON.stringify({ status: result.status, error: result.error }));
-    assert.ok(local.requests.length >= 3 && local.requests.length <= (truncateFirst ? 7 : 4), 'allow recovery and a legitimate final SDK request, not repeated acceptance');
+    assert.ok(local.requests.length >= 3 && local.requests.length <= (truncateFirst ? 7 : utf16 ? 5 : 4), 'allow recovery and a legitimate final SDK request, not repeated acceptance');
     assert.equal(f.owner.snapshot().httpSentKnown, local.requests.length);
     assert.equal(publications, 1);
     assert.equal(store.units(f.project.id).length, 1);

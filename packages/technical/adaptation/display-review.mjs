@@ -11,6 +11,7 @@ import { createResourceDiscovery } from './resource-discovery.mjs';
 import { RESOURCE_ROUTES } from '../resource-routing.mjs';
 import { DISPLAY_REVIEW_PROOF_VERSION } from '../coverage-decisions.mjs';
 import { embeddedText, jsonStringTarget } from '../embedded-text.mjs';
+import { decodeGameJson, gameJsonEncoding } from '../game-json.mjs';
 import { createDisplayFactStore, normalizeDisplaySubject, displayReviewContext, displayFactHash, normalizeConsumerHints } from './display-facts.mjs';
 
 export const DISPLAY_REVIEW_PROTOCOL = DISPLAY_REVIEW_PROOF_VERSION;
@@ -18,7 +19,7 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 const schema = (properties, required = Object.keys(properties)) => jsonSchema({ type: 'object', properties, required, additionalProperties: false });
 const string = { type: 'string' }, integer = { type: 'integer', minimum: 0 };
 const route = { type: 'string', enum: RESOURCE_ROUTES };
-const readProperties = { file: string, sourceIndex: integer, offset: integer, length: { type: 'integer', minimum: 1, maximum: 65536 } };
+const readProperties = { file: string, sourceIndex: integer, offset: integer, length: { type: 'integer', minimum: 1, maximum: 65536 }, encoding: { type: 'string', enum: ['game-json', 'utf8'] } };
 const listProperties = { sourceIndex: integer, relativePath: string, route, recursive: { type: 'boolean' }, offset: integer, limit: { type: 'integer', minimum: 1, maximum: 2000 } };
 const decisionFields = [
   ['ref', value => typeof value === 'string', '字符串'],
@@ -45,9 +46,10 @@ const policyIdentity = hash({ instructions, protocol: DISPLAY_REVIEW_PROTOCOL, p
 
 const fileHash = async (roots, file, sourceIndex) => createHash('sha256').update(await readFile(await checkedPath(roots[sourceIndex ?? 0], file))).digest('hex');
 export async function readDisplaySnapshot(roots, file, options = {}, { readSlice = readSourceSlice, hashFile = fileHash } = {}) {
-  const first = await readSlice(roots[0], file, { sourceRoots: roots.slice(1), ...options, encoding: 'utf8' });
+  const encoding = /\.json$/i.test(file) ? 'game-json' : 'utf8';
+  const first = await readSlice(roots[0], file, { sourceRoots: roots.slice(1), ...options, encoding });
   const sourceIndex = first.sourceIndex ?? 0, before = await hashFile(roots, file, sourceIndex);
-  const data = await readSlice(roots[0], file, { sourceRoots: roots.slice(1), ...options, sourceIndex, encoding: 'utf8' });
+  const data = await readSlice(roots[0], file, { sourceRoots: roots.slice(1), ...options, sourceIndex, encoding });
   const digest = await hashFile(roots, file, sourceIndex);
   if (before !== digest || hash(first) !== hash(data)) throw new Error('证据读取期间资源已改变，无法绑定同一快照；请重新读取');
   return { data, digest, sourceIndex };
@@ -116,10 +118,11 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       })());
       const snapshot = await snapshots.get(key), bytes = snapshot.bytes; let actual;
       if (typeof locator.pointer === 'string') {
-        const document = snapshot.document ??= JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+        const document = snapshot.document ??= /\.json$/i.test(file) ? decodeGameJson(bytes).value : JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
         const target = jsonStringTarget(document, locator.pointer);
         actual = locator.segment ? embeddedText(target.parent[target.key], locator.segment) : target.parent[target.key];
       } else {
+        if (/\.json$/i.test(file) && gameJsonEncoding(bytes) !== 'utf-8') return null;
         if (locator.byteStart < 0 || locator.byteEnd < locator.byteStart || locator.byteEnd > bytes.length) return null;
         actual = bytes.subarray(locator.byteStart, locator.byteEnd).toString('utf8');
       }
@@ -140,7 +143,12 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       if (hash(current.rootKeys) !== record.identity.roots || current.modelIdentity !== record.identity.model || record.identity.policy !== policyIdentity) return false;
       for (const item of record.dependencies) {
         input.signal?.throwIfAborted();
-        if (item.kind === 'read' && await fileHash(current.roots, item.file, item.sourceIndex) !== item.hash) return false;
+        if (item.kind === 'read') {
+          const bytes = await readFile(await checkedPath(current.roots[item.sourceIndex ?? 0], item.file));
+          if (createHash('sha256').update(bytes).digest('hex') !== item.hash) return false;
+          const encoding = /\.json$/i.test(item.file) ? gameJsonEncoding(bytes) : 'utf-8';
+          if (encoding !== 'utf-8' && item.textEncoding !== encoding) return false;
+        }
         if (item.kind === 'read' && item.originRef) {
           const origin = await current.sourceResolver?.resolve({ file: item.file, sourceIndex: item.sourceIndex });
           if (!origin || origin.originId !== item.originRef.originId || origin.hash !== item.originRef.hash) return false;
@@ -308,9 +316,10 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       const reads = new Map(resumed?.reads ?? []); let decisions = resumed?.decisions, transport, durable = resumed;
       const requestRecords = async () => readRequestRecords(await transport?.flush() ?? []);
       const save = async (value, metadata) => ({ ...value, ...await evidence.save(value, metadata) });
-      const readSnapshot = async ({ file, sourceIndex, offset = 0, length = 16384 }) => {
+      const readSnapshot = async ({ file, sourceIndex, offset = 0, length = 16384, encoding }) => {
         signal?.throwIfAborted();
         if (isPrivateGamePath(file)) throw new Error('存档与私人配置不属于显示用途证据');
+        if (encoding === 'game-json' && !/\.json$/i.test(file)) throw new Error('game-json 仅用于 JSON 资源');
         let snapshot;
         try { snapshot = await readDisplaySnapshot(roots, file, { sourceIndex, offset, length }); }
         catch (error) {
@@ -323,22 +332,30 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
           throw error;
         }
         const { data, digest, sourceIndex: selected } = snapshot;
+        if (encoding === 'utf8' && data.textEncoding) throw new Error('该 JSON 带有 UTF-16 字节顺序标记，请按原编码复核');
         const origin = await current.sourceResolver?.resolve({ file, sourceIndex: selected });
         if (origin && origin.hash !== digest) throw Object.assign(new Error('工作视图与真实显示来源已经不同，请重验当前资源'), { code: 'DISPLAY_SOURCE_STALE' });
-        depend({ kind: 'read', file, sourceIndex: selected, originId: origin?.originId ?? origins[selected], hash: digest, hashAlgorithm: 'sha256-bytes-1',
+        const originId = origin?.originId ?? origins[selected];
+        depend({ kind: 'read', file, sourceIndex: selected, originId, hash: digest, hashAlgorithm: 'sha256-bytes-1',
+          ...(data.textEncoding ? { textEncoding: data.textEncoding } : {}),
           ...(origin ? { originRef: origin } : {}) });
-        return data;
+        return { data, originId, digest };
       };
       const read = async input => {
-        const data = await readSnapshot(input);
+        const { data, originId, digest } = await readSnapshot(input);
+        if (data.textEncoding) {
+          const address = { file: data.file, sourceIndex: data.sourceIndex, offset: data.offset, length: input.length ?? 16384 };
+          data.readCall = { tool: 'read_resource', input: address };
+          data.nextCall = data.nextOffset === null ? null : { tool: 'read_resource', input: { ...address, offset: data.nextOffset } };
+        }
         const result = await save(data, { tool: 'read_resource' });
         const savedInput = await evidence.save(input, { tool: 'read_resource', source: 'tool-input' }), operationId = `display-read:${randomUUID()}`;
         await evidence.recordReceipt({ operationId, tool: 'read_resource', phase: 'started', inputEvidenceId: savedInput.evidenceId });
         const sourceIndex = data.sourceIndex ?? 0;
-        const origin = await current.sourceResolver?.resolve({ file: data.file, sourceIndex });
         const receipt = await evidence.recordReceipt({ operationId, tool: 'read_resource', phase: 'completed', inputEvidenceId: savedInput.evidenceId,
-          outputEvidenceId: result.evidenceId, resourceRefs: [{ originId: origin?.originId ?? origins[sourceIndex], path: data.file, baselineHash: await fileHash(roots, data.file, sourceIndex) }] });
-        const location = { file: data.file, sourceIndex, offset: data.offset, length: data.returnedBytes, nonempty: data.returnedBytes > 0, receiptId: receipt.receiptId };
+          outputEvidenceId: result.evidenceId, resourceRefs: [{ originId, path: data.file, baselineHash: digest }] });
+        const location = { file: data.file, sourceIndex, offset: data.offset, length: data.returnedBytes, nonempty: data.content.length > 0, receiptId: receipt.receiptId,
+          ...(data.textEncoding ? { textEncoding: data.textEncoding } : {}) };
         const previous = reads.get(result.evidenceId);
         reads.set(result.evidenceId, previous && (previous.ambiguous || previous.file !== data.file || previous.sourceIndex !== sourceIndex) ? { ambiguous: true, nonempty: false } : location);
         reads.set(receipt.receiptId, location);
@@ -361,7 +378,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
         if (current.sourceResolver) depend({ kind: 'origin-list', input: parameters, hash: await current.sourceResolver.listingHash(parameters) });
         return value;
       };
-      const discovery = createResourceDiscovery({ list, read: readSnapshot, signal,
+      const discovery = createResourceDiscovery({ list, read: async input => (await readSnapshot(input)).data, signal,
         limits: { pathFiles: 2000, contentFiles: 40, maxContentBytes: 1024 * 1024, maxFileBytes: 8 * 1024 * 1024, scanBytes: 40 * 1024 * 1024, maxMatchesPerFile: 100 } });
       const searched = new Map();
       const evidenceError = async (row, invalid = []) => {
@@ -381,7 +398,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
           { code: 'DISPLAY_REVIEW_EVIDENCE_REQUIRED', details });
       };
       const tools = {
-        read_resource: tool({ description: '只读真实来源/消费者的UTF8片段；长度按字节，按nextOffset续读，多来源用sourceIndex。', inputSchema: schema(readProperties, ['file']), execute: read }),
+        read_resource: tool({ description: '读取真实来源和消费者的 UTF-8 片段，JSON 同时支持带 BOM 的 UTF-16。偏移和长度按原始字节，按 nextOffset 续读，多来源用 sourceIndex。', inputSchema: schema(readProperties, ['file']), execute: read }),
         list_files: tool({ description: '分页列真实游戏和已解包来源，不列私人存档；默认一层，recursive:true递归，按nextOffset续读。可选route筛资源类型，省略列全部；类型不代表显示用途。', inputSchema: schema(listProperties, []), execute: async value => save(await discovery.list(value), { tool: 'list_files' }) }),
         search_files: tool({ description: '显式content:false查路径，content:true查正文；query默认literal逐字匹配，正则需matchMode:regex，错误正则会明确报错。relativePath可限定精确文件或目录。路径每页2000文件，正文每页40文件且每文件首1MB；跳过媒体/二进制及大于8MB文件。items是线索，partial/nextOffset给真实续读位置，命中后read_resource读取裁决证据。',
           inputSchema: schema({ query: { type: 'string', minLength: 1, maxLength: 400 }, matchMode: { type: 'string', enum: ['literal', 'regex'] }, content: { type: 'boolean' }, relativePath: string, sourceIndex: integer, route, offset: integer, limit: { type: 'integer', minimum: 1, maximum: 100 } }, ['query', 'content']),
@@ -408,6 +425,10 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
               const source = item.evidenceIds.some(id => reads.get(id)?.nonempty && reads.get(id).file === row.file && reads.get(id).sourceIndex === row.sourceIndex);
               const invalid = [...new Set([...item.evidenceIds.filter(id => !reads.has(id)), ...item.consumerEvidenceIds.filter(id => !reads.get(id)?.nonempty)])];
               if (invalid.length || item.status !== 'unresolved' && (!source || !item.consumerEvidenceIds.length)) await evidenceError(row, invalid);
+              if (item.status !== 'unresolved' && item.evidenceIds.some(id => reads.get(id)?.file === row.file && reads.get(id).sourceIndex === row.sourceIndex && reads.get(id).textEncoding)) {
+                const unit = units.find(unit => unit.id === row.id);
+                if (!subjects.get(row.id) && !await subjectFor(unit, input, current)) throw new Error('UTF-16 JSON 的字段定位或原文与实际资源不符');
+              }
             }
             if (found.size !== rows.length) throw new Error('必须覆盖本批全部ref，不能只审抽样');
             decisions = value.decisions.map(item => ({ id: rows.find(row => row.ref === item.ref).id, ...item }));

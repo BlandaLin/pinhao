@@ -42,6 +42,24 @@ test('JSON pointer merges keep native translations, formatting and resource refe
   assert.equal(await readFile(f.adapterFile, 'utf8'), adapter);
 });
 
+for (const endian of ['le', 'be']) test('UTF-16' + endian + ' JSON merge preserves the native bytes outside the supplemental string', async t => {
+  const encode = text => {
+    const bytes = Buffer.from('\uFEFF' + text, 'utf16le');
+    return endian === 'be' ? bytes.swap16() : bytes;
+  };
+  const baseline = '{\r\n  "native": "🌙 Hero",  "extra" : "Welcome", "asset":"hero.png"\r\n}\r\n';
+  const native = baseline.replace('Hero', '勇者');
+  const adapter = baseline.replace('Welcome', '欢迎🌙');
+  const f = await fixture(t, encode(baseline), encode(native), encode(adapter));
+  const units = [jsonUnit('extra', '/extra', 'Welcome')];
+  await mergeAdapterResource({ ...f, units });
+  assert.deepEqual(await readFile(f.outputFile), encode(native.replace('Welcome', '欢迎🌙')));
+  await writeFile(f.adapterFile, encode(adapter.replace('hero.png', 'other.png')));
+  await assert.rejects(mergeAdapterResource({ ...f, units }), /逻辑或资源引用/);
+  await writeFile(f.adapterFile, adapter, 'utf8');
+  await assert.rejects(mergeAdapterResource({ ...f, units }), { code: 'ADAPTER_MERGE_ENCODING' });
+});
+
 test('unchanged JSON supplement returns native bytes exactly including BOM and whitespace', async t => {
   const baseline = '{"name":"Hero","resource":"hero.png"}';
   const native = '\uFEFF{\r\n\t"name" : "勇者", "resource":"hero.png"\r\n}\r\n';

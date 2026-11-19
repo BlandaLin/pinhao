@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createNativeTools } from './native-tools.mjs';
@@ -62,6 +62,78 @@ test('Agent indexes, selects, reuses and safely repacks actual ZIP/XP3/RGSS carr
   }
 });
 
+test('ZIP discovery selects only bounded game JSON and returns bytes bound to the original archive', async t => {
+  const f = await fixture(t);
+  const pack = async (name, entries) => {
+    const source = path.join(f.root, 'members-' + name), archive = path.join(f.gameDir, name);
+    for (const [file, text] of entries) {
+      await mkdir(path.join(source, path.dirname(file)), { recursive: true });
+      await writeFile(path.join(source, file), text);
+    }
+    const result = await f.realWorker('native_repack', { inputDir: source, outputFile: archive, format: 'zip' });
+    assert.equal(result.memberReadback, true, JSON.stringify(result.error));
+    return archive;
+  };
+  const inspect = (file, native = f.native) => native.readZipJsonMembers({ gameDir: f.gameDir, workDir: f.workDir, container: { file, format: 'zip' } });
+  const text = '{"text":"A new beginning."}', big = '"' + 'x'.repeat(256 * 1024 - 2) + '"';
+  const metadata = ['package.json', 'node_modules/lib/story.json', 'package-lock.json', 'save/slot.json', '__MACOSX/cache.json', 'movie.bin'];
+  const empty = await pack('framework.dat', metadata.map(file => [file, text]));
+  assert.deepEqual(await inspect('framework.dat'), { archiveHash: digest(await readFile(empty)), members: [], truncated: false });
+  assert.ok(f.calls.every(call => call.input.indexOnly), 'No payloads materialized for dependencies, private data or media');
+  const archive = await pack('story.pak', [['data/story.json', text], ['oversize.json', big + ' '], ...[0, 1, 2, 3].map(i => ['samples/' + i + '.json', big])]);
+  const found = await inspect('story.pak');
+  assert.equal(found.archiveHash, digest(await readFile(archive))); assert.equal(found.truncated, true);
+  assert.deepEqual(found.members.map(row => row.file), ['data/story.json', 'samples/0.json', 'samples/1.json', 'samples/2.json']);
+  assert.deepEqual(found.members[0].bytes, Buffer.from(text));
+  assert.deepEqual(f.calls.at(-1).input.files, found.members.map(row => row.file));
+  await pack('many', Array.from({ length: 17 }, (_, i) => ['row-' + i + '.json', text]));
+  const many = await inspect('many');
+  assert.equal(many.members.length, 16); assert.equal(many.truncated, true);
+  await writeFile(path.join(f.gameDir, 'plain.bin'), Buffer.from('plain material'));
+  assert.equal(await inspect('plain.bin'), null);
+  await writeFile(path.join(f.gameDir, 'broken.bin'), Buffer.from([0x50, 0x4b, 3, 4, 1, 2, 3]));
+  await assert.rejects(inspect('broken.bin'));
+  const changing = createNativeTools({ worker: async (command, input, options) => {
+    if (!input.indexOnly) await writeFile(archive, await readFile(empty));
+    return f.realWorker(command, input, options);
+  } });
+  await assert.rejects(inspect('story.pak', changing));
+});
+
+test('overlapping ZIP discoveries share the same version and a cancelled reader leaves the other reader running', async t => {
+  const f = await fixture(t), container = { file: 'story.pak', format: 'zip' };
+  await writeFile(path.join(f.source, 'data/story.json'), '{"text":"Ready to go."}');
+  const archive = path.join(f.gameDir, container.file);
+  await f.realWorker('native_repack', { inputDir: f.source, outputFile: archive, format: 'zip' });
+  const input = { gameDir: f.gameDir, workDir: f.workDir, container };
+  const read = () => f.native.readZipJsonMembers(input);
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.deepEqual(first, second);
+  assert.notEqual(first.members[0].bytes, second.members[0].bytes);
+  assert.equal(f.calls.filter(call => call.input.indexOnly).length, 1);
+  assert.equal(f.calls.filter(call => call.input.outputDir).length, 1);
+  assert.deepEqual(await readdir(f.workDir), []);
+
+  const started = Promise.withResolvers(), proceed = Promise.withResolvers(), calls = [];
+  const native = createNativeTools({ worker: async (command, args, options) => {
+    calls.push(args);
+    if (args.files) { started.resolve(options.signal); await proceed.promise; }
+    return f.realWorker(command, args, options);
+  } });
+  const one = new AbortController(), two = new AbortController();
+  const stopped = native.readZipJsonMembers({ ...input, signal: one.signal });
+  const completing = native.readZipJsonMembers({ ...input, signal: two.signal });
+  const workerSignal = await started.promise;
+  try {
+    one.abort(new DOMException('First reader left', 'AbortError'));
+    await assert.rejects(stopped, { name: 'AbortError' });
+    assert.equal(workerSignal.aborted, false);
+  } finally { proceed.resolve(); }
+  assert.deepEqual(await completing, first);
+  assert.equal(calls.filter(call => call.files).length, 1);
+  assert.deepEqual(await readdir(f.workDir), []);
+});
+
 test('archive directory caching is bound to current file identity and cancellation', async t => {
   const f = await fixture(t), file = path.join(f.gameDir, 'game.zip');
   await writeFile(file, 'first carrier');
@@ -107,6 +179,43 @@ test('normal Agent run_tool reaches indexed selection with positional prefix and
   assert.match(invalid.error.message, /--files/);
 });
 
+test('agent follows a renamed ZIP from discovery to the selected original even when the working copy differs', { timeout: 60000 }, async t => {
+  const f = await fixture(t), alternate = path.join(f.root, 'alternate'), working = path.join(f.root, 'working'), file = 'payload.dat';
+  await mkdir(alternate); await mkdir(working);
+  for (const [directory, caption] of [[working, 'Wrong working copy'], [f.gameDir, 'First original'], [alternate, 'Selected original']]) {
+    await writeFile(path.join(f.source, 'data/story.txt'), caption);
+    await f.realWorker('native_repack', { inputDir: f.source, outputFile: path.join(directory, file), format: 'zip' });
+  }
+  const lab = await createAdapterLab({ dataDir: path.join(f.root, 'lab'), trustedTools: f.native.trustedTools });
+  const archiveHint = { format: 'zip', evidence: 'zip-signature' };
+  const source = 'A complete menu caption', locator = { file: 'menu.json', pointer: '/caption' };
+  await writeFile(path.join(f.gameDir, locator.file), JSON.stringify({ caption: source }));
+  const coverage = { resources: [{ file, sourceIndex: 1, archiveHint }], dynamicCandidates: [{ file: locator.file, source, locator, classification: 'display_unresolved' }] };
+  const session = adaptationTools({ project: { id: 'archive-agent', engine: 'unknown' }, inventory: {}, lab, coverage,
+    gameDir: working, readDir: f.gameDir, readRoots: [alternate], workspaceDir: f.workDir, state: { status: 'running', failures: {}, events: [] } });
+  t.after(async () => { await session.close(); await session.flush(); });
+  const tools = session.tools, run = call => tools[call.tool].execute(call.input);
+  const context = await tools.inspect_context.execute({});
+  const [candidate] = context.coverage.dynamicCandidates;
+  assert.match(candidate.id, /^display-/);
+  assert.equal((await tools.inspect_coverage.execute({})).dynamicCandidates[0].id, candidate.id);
+  const call = context.archiveCandidates[0].indexCall;
+  assert.deepEqual(call.input, { tool: 'native_archive_index', args: [file, 'zip'], sourceIndex: 1 });
+  const listing = await run(context.archiveListCall);
+  assert.equal(listing.files.find(row => row.path === file).indexCall.input.sourceIndex, 0);
+  assert.deepEqual(listing.alternateArchiveIndexCalls, [call]);
+  const hits = await tools.search_files.execute({ root: 'source', route: 'container', query: file, content: false, sourceIndex: 1 });
+  assert.deepEqual(hits.items[0].indexCall, call);
+  const index = await run(call);
+  assert.equal(index.archiveHash, digest(await readFile(path.join(alternate, file))));
+  assert.equal(index.filesMaterialized, 0);
+  const selected = await run(index.unpackCall);
+  assert.equal(selected.archiveHash, index.archiveHash);
+  assert.equal(await readFile(path.join(f.workDir, selected.memberRoot, 'data/story.txt'), 'utf8'), 'Selected original');
+  assert.ok((await tools.run_tool.execute({ tool: 'native_unpack', sourceIndex: 1, args: [file, 'zip'] })).error);
+  assert.ok((await tools.run_tool.execute({ tool: 'native_archive_index', sourceIndex: 1, args: ['save/private.dat', 'zip'] })).error);
+});
+
 test('ASAR selection binds external member changes without requiring unrelated sidecars', { timeout: 60000 }, async t => {
   const f = await fixture(t), archive = path.join(f.gameDir, 'app.asar');
   const original = 'First caption.', changed = 'Other caption.';
@@ -141,4 +250,31 @@ test('archive tools reject malformed selection and paging rather than silently e
   }
   assert.equal(tools.native_unpack.validateArgs(['app.asar', 'asar', '--files', '["story.txt"]']), true);
   assert.equal(tools.native_repack.validateArgs(['members', 'output/app.asar', 'asar', 'app.asar']), false);
+});
+
+test('unchecked dialogue members and empty game JSON keep ZIP inspection open without creating adaptation work', async t => {
+  const f = await fixture(t);
+  for (const [name, entries] of [
+    ['dialogue', [['scenario/intro.ks', 'Hello.'], ['locales/subtitles.srt', 'Hello.']]],
+    ['empty', [['data/scene.json', '']]],
+    ['other', [['media/intro.ogg', 'audio'], ['__main__.py', 'import sys'], ['scripts/loader.js', 'render(data)'],
+      ['LICENSE.txt', 'License'], ['docs/README.en.txt', 'Instructions'], ['node_modules/lib/words.csv', 'vendor'], ['save/slot.txt', 'private']]],
+  ]) {
+    const source = path.join(f.root, name), packed = path.join(f.root, name + '.zip');
+    for (const [file, content] of entries) {
+      await mkdir(path.dirname(path.join(source, file)), { recursive: true });
+      await writeFile(path.join(source, file), content);
+    }
+    await f.realWorker('native_repack', { inputDir: source, outputFile: packed, format: 'zip' });
+    await writeFile(path.join(f.gameDir, name + '.zip'), await readFile(packed));
+  }
+  const { scanCoverage } = await import('../technical/coverage.mjs');
+  const coverage = await scanCoverage({ rootDir: f.gameDir, inventory: { unitCount: 1 },
+    readZipJsonMembers: input => f.native.readZipJsonMembers({ ...input, workDir: f.workDir }) });
+  assert.deepEqual(coverage.resources.map(row => [row.file, row.archiveInspectionTruncated]),
+    [['dialogue.zip', true], ['empty.zip', true], ['other.zip', false]]);
+  assert.equal(coverage.summary.archiveInspectionIncomplete, 2);
+  assert.equal(coverage.summary.archivePendingFields, 0);
+  assert.equal(coverage.completeness, 'review-required'); assert.equal(coverage.needsAdaptation, false);
+  assert.ok(f.calls.every(call => call.input.indexOnly));
 });

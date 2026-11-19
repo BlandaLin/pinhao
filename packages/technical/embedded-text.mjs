@@ -22,8 +22,11 @@ export function jsonStringTarget(document, pointer) {
 }
 
 /** Source offsets come from one parse of the already validated JSON, never from the model. */
-export function jsonStringSpans(text) {
+export function jsonStringSpans(text, { encoding = 'utf-8', bom = false } = {}) {
   let root;
+  const byteOffset = encoding === 'utf-8'
+    ? index => (bom ? 3 : 0) + Buffer.byteLength(text.slice(0, index))
+    : index => (bom ? 2 : 0) + index * 2;
   return parts => {
     try {
       root ??= parseExpressionAt(text, text.charCodeAt(0) === 0xfeff ? 1 : 0, { ecmaVersion: 'latest' });
@@ -34,7 +37,7 @@ export function jsonStringSpans(text) {
         else return;
       }
       if (node?.type === 'Literal' && typeof node.value === 'string') return {
-        byteStart: Buffer.byteLength(text.slice(0, node.start)), byteEnd: Buffer.byteLength(text.slice(0, node.end)),
+        byteStart: byteOffset(node.start), byteEnd: byteOffset(node.end),
       };
     } catch { return; }
   };

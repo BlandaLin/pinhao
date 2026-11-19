@@ -8,16 +8,17 @@ export function technicalToolCharacters(connection = {}, capacity = {}) {
 /** Full evidence is already persisted; keep navigation ahead of potentially huge object metadata. */
 export function contextMap(value, evidenceId, maxCharacters) {
   const read = pointer => ({ tool: 'read_evidence', input: { evidenceId, pointer } });
-  const { coverage, tools, progress, failure, executionContext, ...rest } = value;
-  const result = { projectionVersion: 2, ...(coverage || tools?.trusted?.length ? { outputTruncated: true } : {}),
-    tools: tools ? { ...tools, trusted: tools.trusted?.map(item => ({ name: item.name,
+  const { coverage, tools, progress, failure, executionContext, archiveCandidates, archiveListCall, ...rest } = value;
+  const details = { tools: tools ? { ...tools, trusted: tools.trusted?.map(item => ({ name: item.name,
     interface: item.interface, argsHint: item.argsHint, argContract: item.argContract })), read: read('/tools') } : tools,
-    progress, failure, executionContext, ...rest, fullContext: read(''), coverage: coverage ? {
+    progress, failure, executionContext, ...rest };
+  const result = { projectionVersion: 2, ...(coverage || tools?.trusted?.length ? { outputTruncated: true } : {}),
+    ...(archiveCandidates ? { archiveCandidates, archiveListCall } : {}), fullContext: read(''), coverage: coverage ? {
     summary: coverage.summary, triggers: coverage.triggers, unknownTotal: coverage.unknownTotal,
     candidateInterfaces: coverage.candidateInterfaces, readMore: coverage.readMore,
     read: read('/coverage'),
   } : null };
-  if (!coverage) return result;
+  if (!coverage) return { ...result, ...details };
   const fields = ['unknownClusters', 'resources', 'dynamicCandidates', 'nativeReviewIssues', 'expressionCandidates', 'issues', 'displaySites'];
   const pages = fields.filter(field => Array.isArray(coverage[field])).map(field => {
     const items = coverage[field];
@@ -25,8 +26,10 @@ export function contextMap(value, evidenceId, maxCharacters) {
     result.coverage[field] = [];
     return { field, items };
   });
-  // Round-robin gives each resource category a visible entry instead of letting the first win.
+  // Reserve the first actionable entry in each category before directory, history and capability details.
+  const detailsLength = JSON.stringify(details).length;
   for (let index = 0; pages.some(page => index < page.items.length); index++) {
+    const available = maxCharacters - 1600 - (index ? detailsLength : 0);
     for (const { field, items } of pages) {
       if (index >= items.length) continue;
       const item = items[index];
@@ -35,8 +38,8 @@ export function contextMap(value, evidenceId, maxCharacters) {
           .map(key => [key, item[key]])) : { summary: String(item).slice(0, 120) };
       entry.read = read(`/coverage/${field}/${index}`);
       result.coverage[field].push(entry);
-      if (JSON.stringify(result).length > maxCharacters - 1600) result.coverage[field].pop();
+      if (JSON.stringify(result).length > available) result.coverage[field].pop();
     }
   }
-  return result;
+  return { ...result, ...details };
 }

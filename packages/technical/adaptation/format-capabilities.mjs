@@ -23,7 +23,7 @@ const locatorType = locator => typeof locator?.pointer === 'string' ? 'json-poin
 
 export const FORMAT_KERNEL_FILES = ['literal-structure.mjs', 'adapter-lab.mjs', '../embedded-command-contract.mjs',
   '../embedded-consumer-chain.mjs', 'format-capabilities.mjs', 'format-verification.mjs', 'xp3-format.mjs', 'table-format.mjs',
-  'table-adapter.mjs', '../native-embedded.mjs', '../../runtime/rpgmaker-plugins.mjs'];
+  'table-adapter.mjs', '../native-embedded.mjs', '../embedded-text.mjs', '../game-json.mjs', '../../runtime/rpgmaker-plugins.mjs'];
 
 /** Bundlers embed the exact source identities before relocating the modules. */
 export async function readFormatKernelIdentity() {
@@ -40,7 +40,7 @@ export async function createFormatCapabilities({ profiles = [] } = {}) {
   if (FORMAT_KERNEL_FILES.some(file => !/^[a-f0-9]{64}$/.test(content?.[file] ?? ''))) throw new Error('Missing built-in format implementation identity');
   const hostKernelDigest=formatDigest(content);
   const builtins = [
-    { capabilityId: 'builtin-json-pointer', profileFamily: 'json', locatorContracts: ['json-pointer'], claims: requiredClaims, integrationModes: ['independent', 'json-pointer'], limits: { byteExactRoundtrip: true }, contentRef: { implementationDigest: content['adapter-lab.mjs'] } },
+    { capabilityId: 'builtin-json-pointer', profileFamily: 'json', locatorContracts: ['json-pointer'], claims: requiredClaims, integrationModes: ['independent', 'json-pointer'], limits: { byteExactRoundtrip: true, encodings: ['utf-8', 'utf-16le with BOM', 'utf-16be with BOM'] }, contentRef: { implementationDigest: content['adapter-lab.mjs'] } },
     { capabilityId: 'builtin-utf8-span', profileFamily: 'utf8-text', locatorContracts: ['utf8-span'], claims: requiredClaims, integrationModes: ['independent', 'utf8-span'], limits: { extensions: [...spans], guarantees: 'plain span / supported literal grammar; not arbitrary CSV or engine semantics' }, contentRef: { implementationDigest: content['literal-structure.mjs'] } },
     { capabilityId: 'builtin-mv-command356', profileFamily: 'mv-command356', locatorContracts: ['json-pointer'], claims: requiredClaims, integrationModes: ['independent', 'json-pointer'], limits: { mapping: ['one-argument','joined-range-before-tail'], qualifiedActiveConsumersRequired: true }, contentRef: { implementationDigest: content['../embedded-command-contract.mjs'] } },
     xp3TextProfile({ implementationDigest: content['xp3-format.mjs'] }),

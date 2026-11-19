@@ -8,6 +8,7 @@ import { diffChars } from 'diff';
 import { checkedPath, ensureRoot, independentRoot, relativeFile } from '../technical/adaptation/paths.mjs';
 import { validateTranslation } from '../exchange/index.mjs';
 import { embeddedText, replaceEmbeddedText } from '../technical/embedded-text.mjs';
+import { decodeGameJson, decodeGameJsonText, encodeGameJsonText } from '../technical/game-json.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -85,15 +86,19 @@ function targetOf(unit, index) {
 }
 
 function mergeJson(baseline, native, adapter, units, index, representationContracts) {
-  const baselineText = utf8(baseline), nativeText = utf8(native), adapterText = utf8(adapter);
-  let base, current, supplied;
+  let originalDoc, nativeDoc, adapterDoc, current;
   try {
-    base = JSON.parse(baselineText.replace(/^\uFEFF/, ''));
-    current = JSON.parse(nativeText.replace(/^\uFEFF/, ''));
-    supplied = JSON.parse(adapterText.replace(/^\uFEFF/, ''));
+    originalDoc = decodeGameJson(baseline);
+    nativeDoc = decodeGameJsonText(native);
+    current = JSON.parse(nativeDoc.text);
+    adapterDoc = decodeGameJson(adapter);
   } catch { throw failure('JSON 合并需要完整可解析的三个资源版本', 'ADAPTER_MERGE_FORMAT'); }
+  if (originalDoc.encoding !== nativeDoc.encoding || originalDoc.encoding !== adapterDoc.encoding) {
+    throw failure('回写改变了原版 JSON 的编码', 'ADAPTER_MERGE_ENCODING');
+  }
+  const base = originalDoc.value, supplied = adapterDoc.value, nativeText = nativeDoc.text;
   const expectedAdapter = structuredClone(base), expectedOutput = structuredClone(current);
-  const root = parseExpressionAt(nativeText, nativeText.search(/[^\s\uFEFF]/), { ecmaVersion: 'latest' });
+  const root = parseExpressionAt(nativeText, nativeText.search(/\S/), { ecmaVersion: 'latest' });
   const patches = [], changes = [], pointers = new Set();
   for (const unit of units) {
     const parts = pointerParts(unit.locator.pointer);
@@ -123,8 +128,8 @@ function mergeJson(baseline, native, adapter, units, index, representationContra
   if (!isDeepStrictEqual(expectedAdapter, supplied)) throw failure('补充文件改变了文字定位之外的逻辑或资源引用');
   let output = nativeText;
   for (const patch of patches.sort((left, right) => right.start - left.start)) output = output.slice(0, patch.start) + patch.text + output.slice(patch.end);
-  if (!isDeepStrictEqual(JSON.parse(output.replace(/^\uFEFF/, '')), expectedOutput)) throw failure('JSON 合并结果与结构白名单不一致');
-  return { output: patches.length ? Buffer.from(output, 'utf8') : native, kind: 'json-pointer', changes, nativeChanges: baseline.equals(native) ? 0 : 1 };
+  if (!isDeepStrictEqual(JSON.parse(output), expectedOutput)) throw failure('JSON 合并结果与结构白名单不一致');
+  return { output: patches.length ? encodeGameJsonText(output, nativeDoc) : native, kind: 'json-pointer', changes, nativeChanges: baseline.equals(native) ? 0 : 1 };
 }
 
 async function byteEdits(before, after, { signal, timeoutMs, maxEditLength }) {

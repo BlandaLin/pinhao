@@ -40,6 +40,6 @@ export function isDisplaySampleResource(file) {
 
 export function resourceRouteSummary(resources = []) {
   const counts = Object.fromEntries(RESOURCE_ROUTES.map(route => [route, 0]));
-  for (const item of resources) counts[resourceRoute(item.file ?? item.path)]++;
+  for (const item of resources) counts[RESOURCE_ROUTES.includes(item.route) ? item.route : resourceRoute(item.file ?? item.path)]++;
   return counts;
 }

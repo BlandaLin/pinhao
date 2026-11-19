@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createTextAdapter } from './adaptation/text-adapter.mjs';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
+import { scanCoverage } from './coverage.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-text-scaffold-'));
@@ -40,6 +41,50 @@ test('host scaffold validates JSON pointers and multiple changing Unicode quoted
   assert.equal(JSON.parse(await readFile(path.join(built.buildDir, 'story.json'), 'utf8')).logic.id, 7);
   assert.equal(await readFile(path.join(gameDir, 'dialogue.gd'), 'utf8'), script);
   assert.equal(await readFile(path.join(gameDir, 'story.json'), 'utf8'), data);
+});
+
+test('coverage and the host scaffold preserve each JSON encoding and write only selected display fields', async t => {
+  const { root, gameDir } = await fixture(t);
+  const original = { text: 'Start the journey 😀', locale: 'en_US', terms: {}, switches: [], variables: [] };
+  const translated = '开始旅程🌙';
+  const encoders = new Map([
+    ['utf8', text => Buffer.from(text)],
+    ['utf8-bom', text => Buffer.from('\uFEFF' + text)],
+    ['le', text => Buffer.from('\uFEFF' + text, 'utf16le')],
+    ['be', text => Buffer.from('\uFEFF' + text, 'utf16le').swap16()],
+  ]);
+  const files = [];
+  for (const [directory, encode] of encoders) {
+    const file = directory + '/System.json'; files.push(file);
+    await mkdir(path.join(gameDir, directory));
+    await writeFile(path.join(gameDir, file), encode(JSON.stringify(original)));
+  }
+  const le = encoders.get('le')(JSON.stringify(original));
+  await writeFile(path.join(gameDir, 'truncated.json'), le.subarray(0, le.length - 1));
+  await writeFile(path.join(gameDir, 'unmarked.json'), le.subarray(2));
+  await writeFile(path.join(gameDir, 'unrelated.js'), encoders.get('le')('label.text = "Start the journey";'));
+  const coverage = await scanCoverage({ rootDir: gameDir, scanCache: false });
+  assert.deepEqual(coverage.dynamicCandidates.map(item => item.file).sort(), [...files].sort());
+  assert.ok(coverage.dynamicCandidates.every(item => item.locator.pointer === '/text' && item.source === original.text));
+  assert.deepEqual(coverage.classifiedCandidates.filter(item => item.classificationEvidence?.rule === 'rpg-system-language-config').map(item => item.file).sort(), [...files].sort());
+  await assert.rejects(createTextAdapter({ gameDir, candidates: [{ file: 'be/System.json', source: original.locale, path: ['locale'] }] }), { code: 'PROTECTED_JSON_IDENTITY' });
+  await assert.rejects(createTextAdapter({ gameDir, candidates: [{ file: 'truncated.json', source: original.text, path: ['text'] }] }));
+  const definition = await createTextAdapter({ gameDir, candidates: coverage.dynamicCandidates });
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
+  const candidate = await lab.writeAdapter(definition);
+  const validation = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(validation.passed, true, validation.error?.message);
+  const recipe = await lab.submitRecipe({ ...candidate, validationId: validation.validationId });
+  const extracted = await lab.extractRecipe({ ...recipe, gameDir, workspaceDir: path.join(root, 'work') });
+  assert.deepEqual(extracted.units.map(unit => unit.locator.file).sort(), [...files].sort());
+  assert.ok(extracted.units.every(unit => unit.locator.pointer === '/text' && unit.source === original.text));
+  const built = await lab.dispatch('build', { workspaceDir: extracted.workspaceDir, outputDir: path.join(root, 'built'),
+    translations: extracted.units.map(unit => ({ id: unit.id, translation: translated })) });
+  for (const [directory, encode] of encoders) {
+    const file = directory + '/System.json';
+    assert.deepEqual(await readFile(path.join(built.buildDir, file)), encode(JSON.stringify({ ...original, text: translated })));
+    assert.deepEqual(await readFile(path.join(gameDir, file)), encode(JSON.stringify(original)));
+  }
 });
 
 test('text scaffold rejects stale, duplicate, already owned and out-of-assignment targets', async t => {
