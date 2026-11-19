@@ -84,6 +84,126 @@ class GodotPackContracts(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'checksum mismatch'):
             godot.unpack(pack, self.root / 'bad-output', worker)
 
+    def test_chapter_load_requires_a_complete_literal_in_executable_code(self):
+        script = '''
+# ProjectSettings.load_resource_pack("comment.pck")
+var example = 'ProjectSettings.load_resource_pack("example.pck")'
+ProjectSettings.load_resource_pack("prefix.pck" + suffix)
+ProjectSettings.load_resource_pack(OS.get_executable_path().get_base_dir().path_join("side.pck"))
+ProjectSettings.load_resource_pack("./episode.pck", false)
+ProjectSettings.load_resource_pack("zero.pck", true, 0)
+ProjectSettings.load_resource_pack("offset.pck", true, 4096)
+ProjectSettings.load_resource_pack("other/episode.pck")
+'''
+        self.assertEqual(list(godot.chapter_loads(script)), ['side.pck', 'episode.pck', 'zero.pck'])
+
+    def test_chapter_scene_requires_one_unconditional_same_scheme_mapping(self):
+        single = b'[remap]\npath="res://.godot/exported/tower.scn"\n'
+        self.assertEqual(godot.chapter_scene_target(single, worker), '.godot/exported/tower.scn')
+        for data in (single + b'path.features="res://fallback.scn"', single + b'path="res://second.scn"',
+                     single.replace(b'.godot/exported/', b'../'), single.replace(b'res://', b'user://')):
+            with self.assertRaises(ValueError):
+                godot.chapter_scene_target(data, worker)
+
+    def test_chapters_accept_only_unique_members_and_report_the_physical_pack(self):
+        source = self.root / 'native'
+        source.mkdir()
+        (source / 'main.gd').write_text(''.join(f'ProjectSettings.load_resource_pack("{name}.pck")\n'
+                                                for name in ('first', 'second', 'broken')), encoding='utf-8')
+        (source / 'menu.tscn').write_bytes(b'menu')
+        main_index = {'entries': [{'file': 'level.tscn.remap'}, {'file': 'fileonly'}],
+                      'version': [4, 4, 1], 'removed': []}
+        simple_pack(self.root / 'first.pck', {'unique.tscn': b'first chapter', 'shared.gd': b'first',
+                    'Menu.tscn': b'override', 'level.tscn': b'override', 'fileonly/deep.gd': b'x',
+                    'music.ogg': b'music', 'undecoded.res': b'binary', 'bad.gd': b'\xff',
+                    'overridden.gd': b'first', 'Maps/room.tscn': b'room', 'save/private.json': b'private'})
+        simple_pack(self.root / 'second.pck', {'unique2.tscn': b'second chapter', 'shared.gd': b'second',
+                                                'maps/door.tscn': b'door'})
+        simple_pack(self.root / 'broken.pck', {'broken.gd': b'chapter'})
+        broken = self.root / 'broken.pck'
+        broken.write_bytes(broken.read_bytes()[:-1] + b'X')
+        simple_pack(self.root / 'backup.pck', {'old.gd': b'backup', 'overridden.gd': b'unknown load order'})
+        members, remaps, issues = godot.chapter_sources(self.root, source, main_index,
+                         ['first.pck', 'second.pck', 'broken.pck', 'backup.pck'], worker)
+        self.assertEqual(members, {'first.pck': ['unique.tscn'], 'second.pck': ['unique2.tscn']})
+        self.assertEqual(remaps, {})
+        issues = {row['file']: row for row in issues}
+        self.assertEqual(set(issues), {'first.pck', 'second.pck', 'broken.pck', 'backup.pck'})
+        self.assertEqual(set(issues['first.pck']['members']), {'shared.gd', 'Menu.tscn', 'level.tscn',
+                                            'fileonly/deep.gd', 'undecoded.res', 'bad.gd', 'overridden.gd', 'Maps/room.tscn'})
+        self.assertEqual(issues['second.pck']['members'], ['maps/door.tscn', 'shared.gd'])
+        self.assertIn('checksum', issues['broken.pck']['message'])
+        self.assertEqual((source / 'menu.tscn').read_bytes(), b'menu')
+        self.assertEqual((source / 'unique2.tscn').read_bytes(), b'second chapter')
+        self.assertEqual({f.name for f in source.iterdir()}, {'main.gd', 'menu.tscn', 'unique.tscn', 'unique2.tscn'})
+
+    def test_chapter_edits_check_each_original_and_leave_unchanged_packs_alone(self):
+        game, stage = self.root / 'game', self.root / 'stage'
+        game.mkdir()
+        stage.mkdir()
+        scene, other = 'dock.tscn', 'hillside.tscn'
+        simple_pack(game / 'port.pck', {scene: b'Ferry'})
+        simple_pack(game / 'hill.pck', {other: b'Hotel'})
+        packs = {'port.pck': [scene], 'hill.pck': [other]}
+        metadata = {'archives': ['main.pck'], 'sourceFiles': {key: worker.digest_file(game / key) for key in packs},
+                    'godot': {'additionalArchives': list(packs), 'chapterPacks': packs}}
+        manifest = {'files': {scene: {'sha256': hashlib.sha256(b'Ferry').hexdigest()}}}
+        (stage / scene).write_bytes(b'Localized')
+        (stage / 'menu.tscn').write_bytes(b'Menu')
+        scratch = self.root / 'changes'
+        changed = {'res://' + scene, 'res://menu.tscn'}
+        with self.assertRaisesRegex(worker.WorkerError, 'ownership'):
+            godot.take_chapter_edits(game, stage, scratch, changed, {'entries': [{'file': scene}]},
+                                     metadata, manifest, worker)
+        simple_pack(game / 'port.pck', {scene: b'Updated source'})
+        with self.assertRaisesRegex(worker.WorkerError, 'ownership'):
+            godot.take_chapter_edits(game, stage, scratch, changed, {'entries': []}, metadata, manifest, worker)
+        simple_pack(game / 'port.pck', {scene: b'Ferry'})
+        result = godot.take_chapter_edits(game, stage, scratch, changed, {'entries': []}, metadata, manifest, worker)
+        self.assertEqual(set(result), {'port.pck'})
+        changes, omitted = result['port.pck']
+        self.assertEqual(omitted, [])
+        self.assertEqual((changes / scene).read_bytes(), b'Localized')
+        self.assertEqual([p.name for p in stage.iterdir()], ['menu.tscn'])
+
+    def test_edited_compiled_chapter_requires_verified_remap_target_and_recovered_scene(self):
+        stage = self.root / 'stage'
+        stage.mkdir()
+        archive, scene = 'episode.pck', 'tower.tscn'
+        remap, target, other = scene + '.remap', '.godot/exported/tower.scn', '.godot/exported/other.scn'
+        raw = b'[remap]\npath="res://.godot/exported/tower.scn"\n'
+        original = {remap: raw, target: b'Compiled tower', other: b'Other scene'}
+        simple_pack(self.root / archive, original)
+        (stage / scene).write_bytes(b'Changed tower')
+        recovered_sha = hashlib.sha256(b'Recovered tower').hexdigest()
+        manifest = {'files': {scene: {'sha256': recovered_sha}}}
+        binding = {'target': target, 'sourceSha256': recovered_sha, 'remapSha256': hashlib.sha256(raw).hexdigest(),
+                   'targetSha256': hashlib.sha256(original[target]).hexdigest()}
+        metadata = {'archives': ['main.pck'], 'sourceFiles': {archive: worker.digest_file(self.root / archive)},
+                    'godot': {'additionalArchives': [archive], 'chapterPacks': {archive: [scene]}}}
+
+        def take(record):
+            metadata['godot']['chapterRemaps'] = {archive: {scene: record}}
+            return godot.take_chapter_edits(self.root, stage, self.root / 'changes', {'res://' + scene},
+                                            {'entries': []}, metadata, manifest, worker)
+
+        for key in ('sourceSha256', 'targetSha256', 'remapSha256'):
+            with self.subTest(key=key), self.assertRaisesRegex(worker.WorkerError, 'scene remap'):
+                take({**binding, key: '0' * 64})
+        with self.assertRaisesRegex(worker.WorkerError, 'scene remap'):
+            take({**binding, 'target': other, 'targetSha256': hashlib.sha256(original[other]).hexdigest()})
+        simple_pack(self.root / archive, {**original, 'TOWER.TSCN': b'Collides on Windows'})
+        with self.assertRaisesRegex(worker.WorkerError, 'scene remap'):
+            take(binding)
+        simple_pack(self.root / archive, original)
+        (stage / scene).write_bytes(b'Recovered tower')
+        self.assertEqual(take(binding), {})
+        self.assertFalse((stage / scene).exists())
+        (stage / scene).write_bytes(b'Changed tower')
+        changes, omitted = take(binding)[archive]
+        self.assertEqual(omitted, [remap])
+        self.assertEqual((changes / scene).read_bytes(), b'Changed tower')
+
     def test_config_autoload_order_and_message_keys(self):
         text = 'config_version=5\n[autoload]\nExisting="*res://old.gd"\n[rendering]\nvalue=1\n'
         result = godot.config_setting(text, 'autoload', 'PinHaoLocalization', '"*res://.pinhao/startup.gd"', first=True)
@@ -334,8 +454,7 @@ if not RUNTIME:
     RUNTIME = str(candidate) if candidate.is_file() else None
 
 
-@unittest.skipUnless(RUNTIME and godot.executable(), 'Godot runtime and GDRETools enable native acceptance')
-class GodotRuntimeAcceptance(unittest.TestCase):
+class GodotRuntimeFixture:
     VERSION = '4.4.1'
     RUNTIME = RUNTIME
 
@@ -377,8 +496,16 @@ class GodotRuntimeAcceptance(unittest.TestCase):
         if self.major >= 4:
             script = script.replace('\tget_tree().quit()',
                                     '\tvar data = JSON.parse_string(FileAccess.get_file_as_string("res://content/story.json"))\n'
-                                    '\tprint("PINHAO_JSON_TITLE=", data["title"])\n'
-                                    '\tprint("PINHAO_JSON_BODY=", data["pages"][0])\n'
+                                    '\tvar story_title = Label.new()\n'
+                                    '\tvar story_body = Label.new()\n'
+                                    '\tadd_child(story_title)\n'
+                                    '\tadd_child(story_body)\n'
+                                    '\tstory_title.position.y = 40\n'
+                                    '\tstory_body.position.y = 80\n'
+                                    '\tstory_title.text = data["title"]\n'
+                                    '\tstory_body.text = data["pages"][0]\n'
+                                    '\tprint("PINHAO_JSON_TITLE=", story_title.text)\n'
+                                    '\tprint("PINHAO_JSON_BODY=", story_body.text)\n'
                                     '\tprint("PINHAO_HELPER=", message_caption("A helper label"))\n'
                                     '\tget_tree().quit()')
             script += ('func message_caption(value):\n\tvar label = Label.new()\n\tlabel.text = value\n'
@@ -436,6 +563,9 @@ class GodotRuntimeAcceptance(unittest.TestCase):
         except UnicodeDecodeError:
             return raw.decode('mbcs' if os.name == 'nt' else 'utf-8', errors='replace')
 
+
+@unittest.skipUnless(RUNTIME and godot.executable(), 'Godot runtime and GDRETools enable native acceptance')
+class GodotRuntimeAcceptance(GodotRuntimeFixture, unittest.TestCase):
     def pipeline(self, embedded=False, image_overlay=False, text_overlay=False):
         pack = self.game / ('Neutral.exe' if embedded else 'Neutral.pck')
         args = ['--pck-create=' + str(self.resources), '--pck-version=' + str(self.pack_format), '--pck-engine-version=' + self.VERSION, '--output=' + str(pack)]
@@ -535,6 +665,35 @@ class GodotRuntimeAcceptance(unittest.TestCase):
         if self.major < 4:
             self.skipTest('JSON fixture and text overlay assertions use Godot 4')
         self.pipeline(image_overlay=True, text_overlay=True)
+
+
+@unittest.skipUnless(RUNTIME and godot.executable(), 'Godot 4 and GDRETools enable compiled chapter acceptance')
+class Godot4ChapterAcceptance(GodotRuntimeFixture, unittest.TestCase):
+    def test_extracts_dialogue_from_a_loaded_compiled_chapter(self):
+        scene = 'chapter/tower.tscn'
+        compiled = '.godot/exported/main.scn'
+        episode = self.root / 'episode'
+        (episode / 'chapter').mkdir(parents=True)
+        (episode / compiled).parent.mkdir(parents=True)
+        shutil.copyfile(self.resources / 'main.tscn.remap', episode / (scene + '.remap'))
+        shutil.copyfile(self.resources / compiled, episode / compiled)
+        menu = self.root / 'menu'
+        menu.mkdir()
+        shutil.copyfile(self.source / 'project.godot', menu / 'project.godot')
+        (menu / 'main.tscn').write_bytes((self.source / 'main.tscn').read_bytes().replace(
+            b'Whole scene text', b'Open the tower'))
+        loader = ('extends Control\nfunc _ready():\n'
+                  '\tif scene_file_path == "res://main.tscn" and ProjectSettings.load_resource_pack("episode.pck"):\n'
+                  f'\t\tget_tree().change_scene_to_file.call_deferred("res://{scene}")\n')
+        (menu / 'main.gd').write_text(loader, encoding='utf-8')
+        for directory, name in ((menu, 'Neutral.pck'), (episode, 'episode.pck')):
+            godot.run(godot.executable(), ['--pck-create=' + str(directory), '--pck-version=2',
+                      '--pck-engine-version=' + self.VERSION, '--output=' + str(self.game / name)])
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.root / 'work')})
+        self.assertEqual([row['file'] for row in result['units'] if row['source'] == 'Whole scene text'], [scene])
+        self.assertIn(('Open the tower', 'main.tscn'), [(row['source'], row['file']) for row in result['units']])
+        owners = [row.get('archive') for row in result['coverage']['resources'] if row['file'] == scene]
+        self.assertEqual(owners, ['episode.pck'])
 
 
 GODOT3 = worker.ROOT / 'local/dependencies/godot3/Godot_v3.6.1-stable_win64.exe'

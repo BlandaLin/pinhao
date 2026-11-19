@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import json
 import shutil
 import struct
@@ -394,6 +395,28 @@ class ArchiveToolTests(unittest.TestCase):
                                        'originalArchive': str(original)}, worker)
         self.assertEqual({row['path'] for row in result['members']}, {'content/first.json', 'asset.bin'})
         self.assertTrue(result['memberReadback'])
+
+    def test_scene_remap_omission_requires_native_binding_and_a_distinct_receipt(self):
+        if godot_native.executable(worker.ROOT) is None:
+            self.skipTest('Prepare the fixed Godot codec')
+        scene, remap, compiled = 'tower.tscn', 'tower.tscn.remap', '.godot/exported/tower.scn'
+        original, overlay = self.root / 'chapter.pck', self.root / 'overlay'
+        payload = b'Original compiled payload'
+        simple_pack(original, {remap: b'[remap]\npath="res://.godot/exported/tower.scn"\n', compiled: payload})
+        overlay.mkdir()
+        (overlay / scene).write_bytes(b'Localized scene')
+        args = {'inputDir': str(overlay), 'originalArchive': str(original), 'outputFile': str(self.root / 'plain.pck'),
+                'omit_pck_remaps': [remap]}
+        plain = archive_tools.repack(args, worker)
+        self.assertEqual({row['path'] for row in plain['members']}, {remap, compiled, scene})
+        with self.assertRaises(worker.WorkerError) as error:
+            archive_tools.repack(args, worker, omit_pck_remaps=[remap])
+        self.assertEqual(error.exception.code, 'ARTIFACT_CONFLICT')
+        args['outputFile'] = str(self.root / 'localized.pck')
+        result = archive_tools.repack(args, worker, omit_pck_remaps=[remap])
+        self.assertEqual({row['path']: row['sha256'] for row in result['members']},
+                         {compiled: hashlib.sha256(payload).hexdigest(), scene: worker.digest_file(overlay / scene)})
+        self.assertTrue(archive_tools.repack(args, worker, omit_pck_remaps=[remap])['reused'])
 
     def test_unsafe_archive_fails_before_output_publication(self):
         archive = self.root / 'invalid.zip'

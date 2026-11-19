@@ -255,7 +255,7 @@ def pack_to(source, output, kind, original, host):
         raise host.WorkerError('UNSUPPORTED_ARCHIVE', 'Choose ZIP, XP3, RGSS version 1 or Godot PCK')
 
 
-def repack(args, host):
+def repack(args, host, *, omit_pck_remaps=()):
     source = host.path_arg(args, 'inputDir', 'sourceDir')
     output = host.path_arg(args, 'outputFile', 'filePath')
     original = host.path_arg(args, 'originalArchive', 'reference') if args.get('originalArchive') or args.get('reference') else None
@@ -276,6 +276,14 @@ def repack(args, host):
     incoming = inventory(source, host)
     identity = {'tool': VERSION, 'operation': 'repack', 'format': kind, 'members': incoming,
                 'originalHash': host.digest_file(original) if original else None}
+    if omit_pck_remaps:
+        incoming_names = {row['path'] for row in incoming}
+        omitted = sorted({host.safe_member(name) for name in omit_pck_remaps})
+        if (kind != 'pck' or original is None or
+                any(not name.lower().endswith('.tscn.remap') or name in incoming_names
+                    or name[:-6] not in incoming_names for name in omitted)):
+            raise host.WorkerError('REPACK_REFERENCE', 'Each omitted scene remap needs its replacement scene')
+        identity['omitPckRemaps'] = omitted
     prior = reusable(output, identity, host, False)
     if prior:
         return prior
@@ -303,6 +311,11 @@ def repack(args, host):
                 unpack_to(original, members_root, kind, host)
             else:
                 filesystem_path(members_root).mkdir()
+            for name in identity.get('omitPckRemaps', ()):
+                remap = filesystem_path(destination(members_root, name))
+                if not remap.is_file() or filesystem_path(destination(members_root, name[:-6])).exists():
+                    raise host.WorkerError('REPACK_REFERENCE', 'Original scene remap layout differs: ' + name)
+                remap.unlink()
             for name, path in host.files_in(source):
                 target = destination(members_root, host.safe_member(name))
                 filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)

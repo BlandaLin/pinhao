@@ -363,6 +363,7 @@ export function createNativeTools({ worker }) {
   };
   const resolveFinalView = async ({gameDir,outputDir,nativeWorkspaceDir,files,workDir,signal}) => {
     const pending = message => Object.assign(new Error(message),{code:'FORMAT_FINAL_VIEW_REQUIRED'});
+    const stale = message => Object.assign(new Error(message), { code: 'FORMAT_SOURCE_STALE' });
     if(!nativeWorkspaceDir||!Array.isArray(files)||!files.length)throw pending('缺少原生工作台的容器来源和最终成员范围');
     let metadataBytes;
     try{metadataBytes=await readFile(await checkedPath(nativeWorkspaceDir,'technical/product-source.json'));}
@@ -373,19 +374,36 @@ export function createNativeTools({ worker }) {
     const archives=metadata.archives.map(relative),root=metadata.root==='.'||!metadata.root?'':relative(metadata.root),requested=[...new Set(files.map(relative))].sort();
     const kindOf=file=>({godot:'pck','nwjs-zip':'zip',rgssad:'rgss',rgss2a:'rgss',rgss3a:'rgss'}[metadata.archiveFormat]??metadata.archiveFormat??(metadata.engine==='Godot'&&metadata.godot?'pck':({rgssad:'rgss',rgss2a:'rgss',rgss3a:'rgss'}[path.extname(file).slice(1).toLowerCase()]??path.extname(file).slice(1).toLowerCase())));
     if(archives.some(file=>!['pck','zip','xp3','rgss','asar'].includes(kindOf(file))))throw pending('该原生容器还没有已登记的最终成员读取器');
-    for(const archive of archives){
+    const chapterOwners = new Map();
+    if (metadata.engine === 'Godot' && metadata.godot?.chapterPacks) {
+      for (const [archive, members] of Object.entries(metadata.godot.chapterPacks)) {
+        if (archive !== relative(archive) || !metadata.godot.additionalArchives?.includes(archive)
+            || archives.includes(archive) || !Array.isArray(members)) throw pending('章节包的来源记录无效');
+        for (const member of members) {
+          if (member !== relative(member) || chapterOwners.has(member)) throw pending('章节成员的归属不唯一');
+          chapterOwners.set(member, archive);
+        }
+      }
+    }
+    const verifyArchive = async archive => {
       if(!/^[a-f0-9]{64}$/.test(metadata.sourceFiles[archive]??''))throw pending('原生容器缺少已验证的原版摘要');
       await verifySource(await checkedPath(gameDir,archive),metadata.sourceFiles[archive]);
-    }
+    };
+    for(const archive of archives) await verifyArchive(archive);
     const grouped=new Map(),loose=[],artifactFiles=new Set(archives);
     for(const file of requested){
-      if(Object.hasOwn(metadata.sourceFiles,file)&&!archives.includes(file)){
+      const member=root?(file.startsWith(`${root}/`)?file.slice(root.length+1):null):file;
+      const chapter = chapterOwners.get(member);
+      if(!chapter&&Object.hasOwn(metadata.sourceFiles,file)&&!archives.includes(file)){
         await verifySource(await checkedPath(gameDir,file),metadata.sourceFiles[file]);loose.push(file);artifactFiles.add(file);continue;
       }
-      const member=root?(file.startsWith(`${root}/`)?file.slice(root.length+1):null):file;
       if(!member)throw pending('待验证成员不在已登记的资源根目录中');
       let archive;
-      if(metadata.archiveFormat==='xp3'&&Array.isArray(metadata.archiveLayouts)){
+      if (chapter) {
+        archive = chapter;
+        if (!artifactFiles.has(archive)) await verifyArchive(archive);
+        artifactFiles.add(archive);
+      } else if(metadata.archiveFormat==='xp3'&&Array.isArray(metadata.archiveLayouts)){
         for(const layout of metadata.archiveLayouts)if(layout.active!==false&&Array.isArray(layout.members)&&layout.members.includes(member)&&archives.includes(layout.file))archive=layout.file;
       }else if(archives.length===1)archive=archives[0];
       if(!archive)throw pending('多个原生容器之间缺少当前成员的已验证装载归属');
@@ -399,17 +417,57 @@ export function createNativeTools({ worker }) {
     const artifactHashes=Object.fromEntries(await Promise.all([...artifactFiles].sort().map(async file=>[file,await fileHash(await checkedPath(outputDir,file))])));
     await mkdir(workDir,{recursive:true});const reviewRoot=await realpath(workDir),attemptRoot=path.join(reviewRoot,`s-${randomUUID().replaceAll('-','')}`),sourceDir=path.join(attemptRoot,'view'),groupsDir=path.join(attemptRoot,'members');
     await mkdir(sourceDir,{recursive:true});
-    const publish=async(file,input)=>{
+    const publish=async(file,input,expected)=>{
       const target=await checkedPath(sourceDir,file,{write:true});await mkdir(path.dirname(target),{recursive:true});
       try{if(await fileHash(target)!==await fileHash(input))throw Object.assign(new Error('已验证的最终成员副本发生变化'),{code:'FORMAT_SOURCE_STALE'});}
       catch(error){if(error.code!=='ENOENT')throw error;await copyFile(input,target);}
+      if (expected && await fileHash(target) !== expected) throw stale('章节场景的恢复文本与提取时不同');
     };
     for(const file of loose)await publish(file,await checkedPath(outputDir,file));
     for(const [archive,rows] of grouped){
       signal?.throwIfAborted();const target=path.join(groupsDir,hash(archive).slice(0,24));
-      const result=await call('native_unpack',{archive:await checkedPath(outputDir,archive),outputDir:target,format:kindOf(archive),files:rows.map(row=>row.member)},signal);
-      if(result.archiveHash!==artifactHashes[archive]||result.files!==rows.length)throw Object.assign(new Error('最终容器成员回读与宿主范围不一致'),{code:'FORMAT_SOURCE_STALE'});
-      for(const row of rows)await publish(row.file,await checkedPath(result.outputDir??target,row.member));
+      const members = new Set(rows.map(row => row.member)), retained = new Map();
+      const bindings = metadata.godot?.chapterRemaps?.[archive];
+      const scenes = rows.filter(({ member }) => chapterOwners.get(member) === archive && bindings && Object.hasOwn(bindings, member));
+      if (scenes.length) {
+        const catalog = await indexArchive({ gameDir: outputDir, workDir, container: { file: archive, format: 'pck' }, signal });
+        if (catalog.archiveHash !== artifactHashes[archive]) throw stale('章节包在读取最终目录时已变化');
+        const listed = new Set(catalog.members.map(row => row.path));
+        for (const { member } of scenes) {
+          const binding = bindings[member], remap = member + '.remap';
+          if (!member.endsWith('.tscn') || !binding || binding.target !== relative(binding.target) || !binding.target.endsWith('.scn')
+              || ![binding.remapSha256, binding.targetSha256, binding.sourceSha256].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))) {
+            throw pending('章节场景缺少已验证的编译和恢复记录');
+          }
+          if (listed.has(member) === listed.has(remap)) throw pending('无法唯一确定最终章节加载的场景');
+          if (listed.has(remap)) {
+            if (!listed.has(binding.target)) throw pending('最终章节缺少映射指向的编译场景');
+            members.delete(member);
+            members.add(remap);
+            members.add(binding.target);
+            retained.set(member, binding);
+          }
+        }
+      }
+      const result=await call('native_unpack',{archive:await checkedPath(outputDir,archive),outputDir:target,format:kindOf(archive),files:[...members]},signal);
+      if(result.archiveHash!==artifactHashes[archive]||result.files!==members.size)throw stale('最终容器成员回读与宿主范围不一致');
+      const view = result.outputDir ?? target;
+      for (const { file, member } of rows) {
+        const binding = retained.get(member);
+        if (binding) {
+          if (await fileHash(await checkedPath(view, member + '.remap')) !== binding.remapSha256
+              || await fileHash(await checkedPath(view, binding.target)) !== binding.targetSha256) {
+            throw stale('最终章节的映射或编译场景与提取时不同');
+          }
+          const workspace = path.resolve(nativeWorkspaceDir), recovered = workspace + '-native-source';
+          if (!path.isAbsolute(metadata.nativeSource) || path.relative(recovered, metadata.nativeSource) !== '') {
+            throw pending('章节场景的恢复目录与本次提取不符');
+          }
+          await publish(file, await checkedPath(recovered, member), binding.sourceSha256);
+        } else {
+          await publish(file, await checkedPath(view, member));
+        }
+      }
     }
     for(const [file,expected] of Object.entries(artifactHashes))if(await fileHash(await checkedPath(outputDir,file))!==expected)throw Object.assign(new Error('最终容器在成员验证期间发生变化'),{code:'FORMAT_SOURCE_STALE'});
     return{sourceDir,artifactDir:path.resolve(outputDir),artifactFiles:[...artifactFiles].sort(),artifactHashes,nativeMetadataRef:{workspaceDir:path.resolve(nativeWorkspaceDir),sha256:metadataHash},

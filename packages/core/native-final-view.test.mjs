@@ -7,6 +7,9 @@ import os from 'node:os';
 import {createNativeTools} from './native-tools.mjs';
 import {createAdapterLab} from '../technical/adaptation/adapter-lab.mjs';
 import {productWorker} from '../../apps/desktop/electron/host.mjs';
+import { scanCoverage } from '../technical/coverage.mjs';
+import { planAdaptationJobs, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
+import { adaptationTools } from '../technical/adaptation.mjs';
 
 const digest=bytes=>createHash('sha256').update(bytes).digest('hex');
 function pck(entries){
@@ -21,14 +24,21 @@ function asarWithSidecar(){
   return Buffer.concat([header,padded,Buffer.alloc(1024*1024,19)]);
 }
 
-test('real Godot final member resolver validates actual targets without expanding packed media',{timeout:30000},async t=>{
+for (const archive of ['game.pck', 'episode.pck']) test(`real Godot final member resolver validates ${archive} without expanding packed media`,{timeout:30000},async t=>{
   const root=await mkdtemp(path.join(os.tmpdir(),'pinhao-native-final-'));t.after(()=>rm(root,{recursive:true,force:true,maxRetries:3}));
   const original=path.join(root,'original'),outputDir=path.join(root,'product'),nativeSource=path.join(root,'native-source'),nativeWorkspaceDir=path.join(root,'native-work');
   for(const dir of [original,outputDir,path.join(nativeSource,'data'),path.join(nativeWorkspaceDir,'technical')])await mkdir(dir,{recursive:true});
   const before=JSON.stringify({text:'An actual complete scene.',flag:7}),after=JSON.stringify({text:'一段完整的真实场景。',flag:7}),media=Buffer.alloc(1024*1024,17);
   const originalPack=pck([['data/story.json',Buffer.from(before)],['media/large.bin',media]]),finalPack=pck([['data/story.json',Buffer.from(after)],['media/large.bin',media]]);
-  await writeFile(path.join(original,'game.pck'),originalPack);await writeFile(path.join(outputDir,'game.pck'),finalPack);await writeFile(path.join(nativeSource,'data/story.json'),before);
-  const metadata={schema:'pinhao-native-source-v1',engine:'Godot',root:'.',packed:true,nativeSource,archives:['game.pck'],sourceFiles:{'game.pck':digest(originalPack)},godot:{version:[4,4,1]}};
+  await writeFile(path.join(original,archive),originalPack);await writeFile(path.join(outputDir,archive),finalPack);await writeFile(path.join(nativeSource,'data/story.json'),before);
+  const metadata={schema:'pinhao-native-source-v1',engine:'Godot',root:'.',packed:true,nativeSource,archives:['game.pck'],sourceFiles:{[archive]:digest(originalPack)},godot:{version:[4,4,1]}};
+  if (archive !== 'game.pck') {
+    const main = pck([['project.godot', Buffer.from('config_version=5')]]);
+    for (const dir of [original, outputDir]) await writeFile(path.join(dir, 'game.pck'), main);
+    metadata.sourceFiles['game.pck'] = digest(main);
+    metadata.godot.additionalArchives = [archive];
+    metadata.godot.chapterPacks = { [archive]: ['data/story.json'] };
+  }
   await writeFile(path.join(nativeWorkspaceDir,'technical/product-source.json'),JSON.stringify(metadata));
   const bundledPython=path.resolve('local/runtime/python/python.exe'),pythonPath=process.env.PINHAO_PYTHON??await access(bundledPython).then(()=>bundledPython,()=>process.platform==='win32'?'python':'python3');
   const realWorker=productWorker({pythonPath,workerPath:path.resolve('adapters/python/worker.py'),toolkitPath:path.resolve('kits/workbench-tutorial/toolkit'),dependencyDir:path.resolve('local/dependencies'),timeoutMs:60000}),calls=[];
@@ -43,10 +53,126 @@ test('real Godot final member resolver validates actual targets without expandin
   assert.ok(calls.length);assert.ok(calls.every(call=>call.command==='native_unpack'&&call.args.files.length===1&&call.args.files[0]==='data/story.json'));
   for(const call of calls)await assert.rejects(access(call.args.outputDir),{code:'ENOENT'},'successful selected-member verification is released after sealing');
   await rm(built.buildDir,{recursive:true});await lab.withBuildPublication({builds:sealed.proofs,commit:()=>committed++});assert.equal(committed,2);
-  assert.deepEqual(await readFile(path.join(original,'game.pck')),originalPack);
-  await writeFile(path.join(outputDir,'game.pck'),originalPack);
+  assert.deepEqual(await readFile(path.join(original,archive)),originalPack);
+  assert.ok(calls.every(call => path.basename(call.args.archive) === archive));
+  await writeFile(path.join(outputDir,archive),originalPack);
   await assert.rejects(lab.withBuildPublication({builds:sealed.proofs,commit:()=>committed++}),{code:'FORMAT_SOURCE_STALE'});assert.equal(committed,2);
   await assert.rejects(lab.withBuildPublication({builds:[item],commit:()=>committed++}),{code:'FORMAT_BUILD_PROOF_REQUIRED'});
+});
+
+test('Godot final readback distinguishes retained compiled chapters from edited scenes and rejects stale evidence', { timeout: 60000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-final-compiled-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const gameDir = path.join(root, 'game'), outputDir = path.join(root, 'product');
+  const nativeWorkspaceDir = path.join(root, 'work'), nativeSource = path.join(root, 'work-native-source');
+  for (const dir of [gameDir, outputDir, path.join(nativeSource, 'chapter'), path.join(nativeWorkspaceDir, 'technical')]) await mkdir(dir, { recursive: true });
+  const scenes = ['tower', 'ferry'].map(name => {
+    const member = 'chapter/' + name + '.tscn', target = '.godot/exported/' + name + '.scn';
+    const raw = Buffer.from('[remap]\npath="res://' + target + '"\n'), binary = Buffer.from('RSRC-' + name);
+    const recovered = Buffer.from('[gd_scene format=3]\n[node name="' + name + '" type="Label"]\ntext = "Original"\n');
+    return { member, target, raw, binary, recovered, remap: member + '.remap' };
+  });
+  const [tower, ferry] = scenes, chinese = Buffer.from(ferry.recovered.toString().replace('Original', '渡口'));
+  const main = pck([['project.godot', Buffer.from('config_version=5')]]), archive = 'episode.pck';
+  const media = ['music.bin', Buffer.alloc(1024 * 1024, 11)];
+  const original = pck([...scenes.flatMap(s => [[s.remap, s.raw], [s.target, s.binary]]), media]);
+  const final = [[tower.remap, tower.raw], [tower.target, tower.binary], [ferry.member, chinese], [ferry.target, ferry.binary], media];
+  for (const dir of [gameDir, outputDir]) await writeFile(path.join(dir, 'game.pck'), main);
+  await writeFile(path.join(gameDir, archive), original);
+  const product = path.join(outputDir, archive);
+  await writeFile(product, pck(final));
+  for (const s of scenes) await writeFile(path.join(nativeSource, s.member), s.recovered);
+  const files = scenes.map(s => s.member);
+  const chapterRemaps = { [archive]: Object.fromEntries(scenes.map(s => [s.member, { target: s.target, remapSha256: digest(s.raw),
+    targetSha256: digest(s.binary), sourceSha256: digest(s.recovered) }])) };
+  const metadata = { schema: 'pinhao-native-source-v1', engine: 'Godot', root: '.', packed: true, nativeSource,
+    archives: ['game.pck'], sourceFiles: { 'game.pck': digest(main), [archive]: digest(original) },
+    godot: { additionalArchives: [archive], chapterPacks: { [archive]: files }, chapterRemaps } };
+  await writeFile(path.join(nativeWorkspaceDir, 'technical/product-source.json'), JSON.stringify(metadata));
+  const bundled = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? await access(bundled).then(() => bundled, () => process.platform === 'win32' ? 'python' : 'python3');
+  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), timeoutMs: 30000 }), calls = [];
+  const native = createNativeTools({ worker: (cmd, args, options) => { calls.push(args); return worker(cmd, args, options); } });
+  const resolve = () => native.resolveFinalView({ gameDir, outputDir, nativeWorkspaceDir, files, workDir: path.join(root, 'readback') });
+  const view = await resolve();
+  assert.deepEqual(await readFile(path.join(view.sourceDir, tower.member)), tower.recovered);
+  assert.deepEqual(await readFile(path.join(view.sourceDir, ferry.member)), chinese);
+  assert.deepEqual(view.artifactHashes, { [archive]: digest(pck(final)), 'game.pck': digest(main) });
+  assert.equal(view.nativeMetadataRef.sha256, digest(JSON.stringify(metadata)));
+  assert.deepEqual(calls.map(call => call.indexOnly || call.files.sort()), [true, [tower.remap, tower.target, ferry.member].sort()]);
+  await view.release();
+  await writeFile(path.join(nativeSource, tower.member), 'Stale recovery');
+  await assert.rejects(resolve(), { code: 'FORMAT_SOURCE_STALE' });
+  await writeFile(path.join(nativeSource, tower.member), tower.recovered);
+  for (const modified of [tower.remap, tower.target]) {
+    await writeFile(product, pck(final.map(([name, bytes]) => [name, name === modified ? Buffer.from('Changed') : bytes])));
+    await assert.rejects(resolve(), { code: 'FORMAT_SOURCE_STALE' });
+  }
+  await writeFile(product, pck([...final, [tower.member, tower.recovered]]));
+  await assert.rejects(resolve(), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
+  await writeFile(product, pck(final.filter(([name]) => name !== tower.target)));
+  await assert.rejects(resolve(), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
+  await writeFile(product, pck(final));
+  const foreign = path.join(root, 'other-native-source');
+  await mkdir(path.join(foreign, 'chapter'), { recursive: true });
+  await writeFile(path.join(foreign, tower.member), tower.recovered);
+  await writeFile(path.join(nativeWorkspaceDir, 'technical/product-source.json'), JSON.stringify({ ...metadata, nativeSource: foreign }));
+  await assert.rejects(resolve(), { code: 'FORMAT_FINAL_VIEW_REQUIRED' });
+});
+
+test('an incomplete Godot import hands the specific chapter and failure reason to the assigned Agent', { timeout: 30000 }, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-pck-agent-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  const original = path.join(root, 'original'), prepared = path.join(root, 'prepared'), work = path.join(root, 'work');
+  for (const dir of [original, prepared, work]) await mkdir(dir);
+  const file = 'chapter.pck', member = 'story.txt', text = 'The bridge is closed tonight.';
+  await writeFile(path.join(original, file), pck([[member, Buffer.from(text)]]));
+  await writeFile(path.join(original, 'extra.pck'), 'broken archive');
+  const issues = [
+    { kind: 'godot_additional_packs', file, message: 'Conflicting resource paths', members: [member], memberCount: 1 },
+    { kind: 'godot_additional_packs', file: 'extra.pck', message: 'Invalid PCK header' },
+  ];
+  const inventory = { unitCount: 1, reviewItems: issues };
+  const coverage = await scanCoverage({ rootDir: original, sourceRoots: [prepared], inventory, scanCache: false });
+  assert.equal(coverage.completeness, 'review-required');
+  const jobs = planAdaptationJobs(coverage, { partition: true });
+  assert.deepEqual(jobs.map(job => job.files), [[file], ['extra.pck']]);
+  const [assignment] = jobs;
+  const scoped = scopeAdaptationCoverage(coverage, assignment.files);
+  assert.ok(scoped.needsAdaptation);
+  const bundledPython = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? await access(bundledPython).then(() => bundledPython, () => process.platform === 'win32' ? 'python' : 'python3');
+  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), timeoutMs: 30000 });
+  const native = createNativeTools({ worker });
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab'), trustedTools: native.trustedTools });
+  const session = adaptationTools({ project: { id: 'pck-chapters', engine: 'Godot', gameDir: original }, inventory,
+    coverage: scoped, assignment, lab, gameDir: prepared, readDir: prepared, readRoots: [original], workspaceDir: work,
+    state: { status: 'running', failures: {}, events: [] } });
+  try {
+    const run = call => session.tools[call.tool].execute(call.input);
+    const page = await session.tools.inspect_coverage.execute({ limit: 1 });
+    assert.equal(page.extractionIssueTotal, 1);
+    const [issue] = page.extractionIssues;
+    assert.equal(issue.file, file);
+    assert.equal(issue.message, issues[0].message);
+    assert.deepEqual(issue.members, [member]);
+    const context = await session.tools.inspect_context.execute({});
+    assert.equal(context.coverage.extractionIssueTotal, 1);
+    assert.equal(context.coverage.extractionIssues[0].message, issue.message);
+    assert.deepEqual(context.coverage.extractionIssues[0].indexCall, issue.indexCall);
+    const index = await run(issue.indexCall);
+    assert.equal(index.error, undefined, JSON.stringify(index.error));
+    assert.equal(index.format, 'pck');
+    assert.equal(index.members[0].path, member);
+    const selected = await run(index.unpackCall);
+    assert.equal(selected.error, undefined, JSON.stringify(selected.error));
+    assert.equal(await readFile(path.join(work, selected.memberRoot, member), 'utf8'), text);
+    assert.equal(session.result(), undefined);
+    assert.equal(session.coverage().needsAdaptation, true);
+  } finally {
+    await session.close();
+    await session.flush();
+  }
 });
 
 test('real ASAR final view binds selected external member and releases only its own temporary directory',{timeout:30000},async t=>{

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { ToolLoopAgent, NoSuchToolError, jsonSchema, tool } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { readPublicPage, searchPublicReferences } from './research.mjs';
+import { reviewResourcePath } from './review-diagnostics.mjs';
 import { createTextAdapter, createLiteralSelections, createEmbeddedSelections } from './adaptation/text-adapter.mjs';
 import { createTableSelections } from './adaptation/table-adapter.mjs';
 import { PYTHON_ADAPTER_PROTOCOL } from './adaptation/python-adapter-driver.mjs';
@@ -596,7 +597,22 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
     if (root !== undefined && !['source', 'work'].includes(root)) throw new Error('资源根目录请选择 source 或 work');
     return root === 'work' ? workspaceDir : readDir;
   };
-  const archiveIndexCall = (file, sourceIndex) => ({ tool: 'run_tool', input: { tool: 'native_archive_index', args: [file, 'zip'], sourceIndex } });
+  const archiveIndexCall = (file, sourceIndex, format = 'zip') => ({ tool: 'run_tool', input: { tool: 'native_archive_index', args: [file, format], sourceIndex } });
+  const extractionIssuePage = async (offset, limit) => {
+    const issues = (coverage?.extractionIssues ?? []).filter(item => inScope(reviewResourcePath(item)));
+    const page = issues.slice(offset, offset + limit);
+    let extractionIssues = page;
+    if (project.gameDir && page.some(item => item.kind === 'godot_additional_packs' && item.file)
+        && (await getCatalog()).some(tool => tool.name === 'native_archive_index')) {
+      // Native diagnostics refer to the original game. The Agent may start in a recovered member view.
+      const original = path.resolve(project.gameDir, project.resourceRoot ?? '.');
+      const sources = await describeReadSources(readDir, readRoots).catch(() => []);
+      const source = sources.find(item => !path.relative(original, item.directory));
+      if (source) extractionIssues = page.map(item => item.kind === 'godot_additional_packs' && item.file
+        ? { ...item, indexCall: archiveIndexCall(item.file, source.sourceIndex, 'pck') } : item);
+    }
+    return { extractionIssueTotal: issues.length, extractionIssues };
+  };
   const archiveContext = async () => {
     if (!(await getCatalog()).some(tool => tool.name === 'native_archive_index')) return {};
     const archives = (coverage?.resources ?? []).filter(row => row.archiveHint?.format === 'zip' && inScope(fileOf(row)))
@@ -876,10 +892,10 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       operationGuide: engineOperationsReference(engineOperations(project.engine, await getCatalog()), guideSection),
       verificationCapabilities: await lab.describeVerificationCapabilities?.(),
       ...(typedNames.has('native_review') && scopedNativeIssues().length ? { entrypoints: { nativeReview: { tool: 'native_review', input: assignment?.files?.length === 1 ? { file: assignment.files[0] } : {}, nextAction: '使用返回groups[].groupRef；首次读取不填groupRef，快照由主机绑定。' } } } : {}),
-      inventory: { unitCount: inventory.unitCount, kinds: inventory.kinds, capabilities: inventory.capabilities }, coverage: coverage ? { summary: coverage.summary, triggers: coverage.triggers, truncated: coverage.truncated, issues: coverage.issues?.slice(0, 40), nativeReviewIssues: scopedNativeIssues().slice(0, 40), resources: coverage.resources?.filter(item => item.kind === 'display-text-candidate' && inScope(fileOf(item))).slice(0, 40), dynamicCandidates: displayCandidates().slice(0, 40), unknownTotal: scopedUnknownClusters().length, unknownClusters: scopedUnknownClusters().slice(0, 40), candidateInterfaces: { display: 'dynamicCandidates[].id → write_text_adapter.candidateIds', classification: 'unknownClusters[].id → record_coverage_decisions', embedded: 'expressionCandidates[].embedded → write_embedded_text_adapter selections(file,pointer,text,reason) → validate_adapter → submit_recipe; only consumer-proven display text, never the whole command or logic parameters' }, readMore: { tool: 'inspect_coverage', offset: 0, limit: 50 }, expressionCandidates: expressionCandidates().slice(0, 40), displaySites: coverage.displaySites } : null, failure: failureSummary(failure), progress: { status: state.status, candidateId: state.candidateId, validationId: state.validationId, attempts: state.attempts, repairAttempts: state.repairAttempts, executionWindow: state.executionWindow, stopReason: state.stopReason, events: state.events.slice(-20), observations: observationIndex(state.observations, nativeReferences) }, tools: { trusted: (await getCatalog()).map(tool => ({ ...tool,
+      inventory: { unitCount: inventory.unitCount, kinds: inventory.kinds, capabilities: inventory.capabilities }, coverage: coverage ? { summary: coverage.summary, triggers: coverage.triggers, truncated: coverage.truncated, issues: coverage.issues?.slice(0, 40), ...await extractionIssuePage(0, 40), nativeReviewIssues: scopedNativeIssues().slice(0, 40), resources: coverage.resources?.filter(item => item.kind === 'display-text-candidate' && inScope(fileOf(item))).slice(0, 40), dynamicCandidates: displayCandidates().slice(0, 40), unknownTotal: scopedUnknownClusters().length, unknownClusters: scopedUnknownClusters().slice(0, 40), candidateInterfaces: { display: 'dynamicCandidates[].id → write_text_adapter.candidateIds', classification: 'unknownClusters[].id → record_coverage_decisions', embedded: 'expressionCandidates[].embedded → write_embedded_text_adapter selections(file,pointer,text,reason) → validate_adapter → submit_recipe; only consumer-proven display text, never the whole command or logic parameters' }, readMore: { tool: 'inspect_coverage', offset: 0, limit: 50 }, expressionCandidates: expressionCandidates().slice(0, 40), displaySites: coverage.displaySites } : null, failure: failureSummary(failure), progress: { status: state.status, candidateId: state.candidateId, validationId: state.validationId, attempts: state.attempts, repairAttempts: state.repairAttempts, executionWindow: state.executionWindow, stopReason: state.stopReason, events: state.events.slice(-20), observations: observationIndex(state.observations, nativeReferences) }, tools: { trusted: (await getCatalog()).map(tool => ({ ...tool,
         ...(typedNames.has(tool.name) ? { interface: 'direct', argsHint: typedHint(tool.name), argContract: '直接调用同名结构化工具，不通过run_tool' }
           : trustedToolArgs[tool.name] ? { argContract: trustedToolArgs[tool.name].hint } : {}) })) }, runtimeAcceptance: 'separate-from-structure' })),
-    inspect_coverage: define('inspect_coverage', '分页查看资源覆盖记录、unknownClusters未知字段簇、动态文字和显示表达式。kind仅筛选records的kind或reviewKind，省略则查看全部；resource-file查看可提交资源级决定的真实编号。带reviewKind:resource-file的资源、字段簇及表达式的id/evidenceHash可用于record_coverage_decisions，文件名和工具证据编号不能代替。', schema({ offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 }, kind: { ...string, enum: coverageResourceKinds, description: '仅筛选records：extracted/display-text-candidate/script-resource/image-candidate/technical-metadata/unclassified为资源kind；resource-file为reviewKind。省略则返回全部资源记录，其余候选数组独立分页。' } }, []), async ({ offset = 0, limit = 50, kind }) => {
+    inspect_coverage: define('inspect_coverage', '分页查看原生提取问题 extractionIssues（文件、原因、可用的归档目录入口）、资源覆盖记录、unknownClusters未知字段簇、动态文字和显示表达式。kind仅筛选records的kind或reviewKind，省略则查看全部；resource-file查看可提交资源级决定的真实编号。带reviewKind:resource-file的资源、字段簇及表达式的id/evidenceHash可用于record_coverage_decisions，文件名和工具证据编号不能代替。', schema({ offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 }, kind: { ...string, enum: coverageResourceKinds, description: '仅筛选records：extracted/display-text-candidate/script-resource/image-candidate/technical-metadata/unclassified为资源kind；resource-file为reviewKind。省略则返回全部资源记录，其余候选数组独立分页。' } }, []), async ({ offset = 0, limit = 50, kind }) => {
       if (!Number.isInteger(offset) || offset < 0 || !Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('覆盖分页参数无效');
       if (kind !== undefined && !coverageResourceKinds.includes(kind)) throw Object.assign(new Error(`inspect_coverage.kind 无效：${String(kind)}。可用值：${coverageResourceKinds.join('、')}；省略kind查看全部。`),
         { code: 'COVERAGE_KIND', nextAction: '用 {kind:"resource-file"} 获取可分类资源的真实id/evidenceHash；或省略kind查看全部，不使用records作为kind。', evidence: { allowedKinds: coverageResourceKinds } });
@@ -887,8 +903,10 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       const dynamicCandidates = displayCandidates();
       const expressions = expressionCandidates();
       const nativeReviewIssues = scopedNativeIssues(), unknownClusters = scopedUnknownClusters();
-      const nextOffset = offset + limit < Math.max(records.length, dynamicCandidates.length, nativeReviewIssues.length, expressions.length, unknownClusters.length) ? offset + limit : null;
+      const issues = await extractionIssuePage(offset, limit);
+      const nextOffset = offset + limit < Math.max(records.length, dynamicCandidates.length, nativeReviewIssues.length, issues.extractionIssueTotal, expressions.length, unknownClusters.length) ? offset + limit : null;
       return { total: records.length, records: records.slice(offset, offset + limit), dynamicTotal: dynamicCandidates.length, dynamicCandidates: dynamicCandidates.slice(offset, offset + limit),
+        ...issues,
         nativeReviewTotal: nativeReviewIssues.length, nativeReviewIssues: nativeReviewIssues.slice(offset, offset + limit),
         expressionTotal: expressions.length, expressionCandidates: expressions.slice(offset, offset + limit),
         unknownTotal: unknownClusters.length, unknownClusters: unknownClusters.slice(offset, offset + limit),

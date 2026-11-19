@@ -14,12 +14,12 @@ export function contextMap(value, evidenceId, maxCharacters) {
     progress, failure, executionContext, ...rest };
   const result = { projectionVersion: 2, ...(coverage || tools?.trusted?.length ? { outputTruncated: true } : {}),
     ...(archiveCandidates ? { archiveCandidates, archiveListCall } : {}), fullContext: read(''), coverage: coverage ? {
-    summary: coverage.summary, triggers: coverage.triggers, unknownTotal: coverage.unknownTotal,
+    summary: coverage.summary, triggers: coverage.triggers, unknownTotal: coverage.unknownTotal, extractionIssueTotal: coverage.extractionIssueTotal,
     candidateInterfaces: coverage.candidateInterfaces, readMore: coverage.readMore,
     read: read('/coverage'),
   } : null };
   if (!coverage) return { ...result, ...details };
-  const fields = ['unknownClusters', 'resources', 'dynamicCandidates', 'nativeReviewIssues', 'expressionCandidates', 'issues', 'displaySites'];
+  const fields = ['extractionIssues', 'unknownClusters', 'resources', 'dynamicCandidates', 'nativeReviewIssues', 'expressionCandidates', 'issues', 'displaySites'];
   const pages = fields.filter(field => Array.isArray(coverage[field])).map(field => {
     const items = coverage[field];
     result.coverage[`${field}PreviewTotal`] = items.length;
@@ -36,6 +36,10 @@ export function contextMap(value, evidenceId, maxCharacters) {
       const entry = item && typeof item === 'object' ? Object.fromEntries(
         ['id', 'file', 'carrier', 'kind', 'status', 'count', 'evidenceHash', 'sourceIndex', 'diagnosticId', 'scriptIdentity'].filter(key => item[key] !== undefined)
           .map(key => [key, item[key]])) : { summary: String(item).slice(0, 120) };
+      if (field === 'extractionIssues') {
+        if (typeof item.message === 'string') entry.message = item.message.slice(0, 400);
+        if (item.indexCall) entry.indexCall = item.indexCall;
+      }
       entry.read = read(`/coverage/${field}/${index}`);
       result.coverage[field].push(entry);
       if (JSON.stringify(result).length > available) result.coverage[field].pop();

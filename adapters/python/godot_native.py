@@ -140,7 +140,7 @@ def pack_index(path, validate_path=safe_relative):
         count = integer(stream)
         if count > size // 36:
             raise ValueError('Invalid Godot PCK entry count')
-        entries, seen = [], set()
+        entries, removed, seen = [], [], set()
         for _ in range(count):
             length = integer(stream)
             if length == 0 or length > 65536:
@@ -160,6 +160,7 @@ def pack_index(path, validate_path=safe_relative):
             if entry_flags & ~2:
                 raise ValueError('Encrypted or delta Godot resource requires a specific recipe: ' + name)
             if entry_flags & 2:
+                removed.append(name)
                 continue
             offset += base
             if offset < start or offset + length > size:
@@ -169,7 +170,8 @@ def pack_index(path, validate_path=safe_relative):
         if any(parent.as_posix().casefold() in files for entry in entries
                for parent in Path(entry['file']).parents if str(parent) != '.'):
             raise ValueError('Godot file/directory collision')
-        return {'format': version, 'version': [major, minor, patch], 'offset': start, 'entries': entries}
+        return {'format': version, 'version': [major, minor, patch], 'offset': start, 'entries': entries,
+                'removed': removed}
 
 
 def embed_pack(runtime, pack, output):
@@ -472,6 +474,200 @@ def script_literals(text):
             masked[cursor] = '\0'
         cursor = end
     return literals, ''.join(masked)
+
+
+def chapter_loads(text):
+    literals, code = script_literals(text)
+    at = {start: value for start, _, value in literals}
+    # Match the complete first argument so a literal prefix of a dynamic path is never a claim of ownership.
+    pattern = (r'(?<![\w.])ProjectSettings\s*\.\s*load_resource_pack\s*\(\s*'
+               r'(?:(?P<join>OS\s*\.\s*get_executable_path\s*\(\s*\)\s*\.\s*get_base_dir\s*\(\s*\)'
+               r'\s*\.\s*path_join\s*\()\s*)?(?P<name>\x00)\s*(?(join)\)\s*)'
+               r'(?:,\s*(?:true|false)\s*(?:,\s*0\s*)?)?\)')
+    for match in re.finditer(pattern, code):
+        name = at[match.start('name')].removeprefix('./')
+        if '/' not in name and '\\' not in name:
+            yield name
+
+
+def chapter_scene_target(raw, helpers):
+    if len(raw) > 65536:
+        raise ValueError('Oversized scene remap')
+    lines = [line.strip() for line in raw.decode('utf-8-sig').splitlines()
+             if line.strip() and not line.lstrip().startswith((';', '#'))]
+    if not lines or lines[0] != '[remap]':
+        raise ValueError('Missing scene remap section')
+    fields = {}
+    for line in lines[1:]:
+        field = re.fullmatch(r'(path|type|uid)\s*=\s*"([^"\\]+)"', line)
+        if not field or field[1] in fields:
+            raise ValueError('Scene remap needs a single unconditional target')
+        fields[field[1]] = field[2]
+    target = fields.get('path', '')
+    if not target.startswith('res://') or not target.endswith('.scn'):
+        raise ValueError('Scene remap does not target a binary scene')
+    return helpers.safe_member(target[6:])
+
+
+def recover_chapter_scenes(pack, source, index, eligible, unresolved, helpers):
+    """Recover only same-pack remap/binary pairs. Keep every other exported asset out of the recovery job."""
+    entries = {row['file']: row for row in index['entries']}
+    remaps = [name for name in unresolved if name.endswith('.tscn.remap') and entries[name]['bytes'] <= 65536
+              and eligible(name) and eligible(name.removesuffix('.remap'))]
+    if not remaps or index['version'][0] != 4:
+        return {}
+    with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
+        root = Path(scratch)
+        view, recovered = root / 'input', root / 'recovered'
+        unpack(pack, view, helpers, names=remaps)
+        scene_targets = {}
+        for remap in remaps:
+            try:
+                target = chapter_scene_target((view / remap).read_bytes(), helpers)
+            except ValueError:
+                (view / remap).unlink()
+                continue
+            if target not in entries or target not in unresolved or not eligible(target, internal=True):
+                (view / remap).unlink()
+                continue
+            scene_targets[remap] = target
+        if not scene_targets:
+            return {}
+        binaries = root / 'binaries'
+        unpack(pack, binaries, helpers, names=set(scene_targets.values()))
+        for target in set(scene_targets.values()):
+            output = view / target
+            output.parent.mkdir(parents=True, exist_ok=True)
+            (binaries / target).rename(output)
+        detail = run(executable(helpers.ROOT), ['--recover=' + str(view), '--output=' + str(recovered)])
+        if re.search(r'(?:Failed conversions|Not converted|Lossy):\s+[1-9]', detail):
+            raise ValueError('Unverified scene conversion')
+        outputs = dict(helpers.files_in(recovered))
+        result = {}
+        for remap, target in scene_targets.items():
+            logical = remap.removesuffix('.remap')
+            converted = outputs.get(logical)
+            if not converted:
+                continue
+            text, _, _ = formats.decode_source(converted.read_bytes())
+            if not re.match(r'^\[gd_scene[\s\]]', text):
+                continue
+            result[logical] = {'target': target, 'remapSha256': helpers.digest_file(view / remap),
+                               'targetSha256': helpers.digest_file(view / target),
+                               'sourceSha256': helpers.digest_file(converted)}
+        for logical in result:
+            path = source / logical
+            path.parent.mkdir(parents=True, exist_ok=True)
+            outputs[logical].rename(path)
+        return result
+
+
+def chapter_sources(game, source, main, archives, helpers):
+    """Mount directly readable, unambiguous chapter members at their original res:// paths."""
+    occupied, directories = {}, {}
+
+    def register(name):
+        key = name.casefold()
+        keys = [key, key.rsplit('.', 1)[0]] if key.endswith(('.remap', '.import')) else [key]
+        for resource in keys:
+            occupied[resource] = occupied.get(resource, 0) + 1
+        for parent in Path(name).parents:
+            spelling = parent.as_posix()
+            folded = spelling.casefold()
+            if directories.setdefault(folded, spelling) != spelling:
+                directories[folded] = None
+
+    # Validate the recovered filesystem even for games that have no external chapters.
+    loads = set()
+    for rel, path in helpers.files_in(source):
+        if archives:
+            register(rel)
+            if path.suffix.lower() == '.gd' and not rel.startswith('.') and not helpers.excluded(rel):
+                loads.update(chapter_loads(formats.decode_source(path.read_bytes())[0]))
+    if not archives:
+        return {}, {}, []
+    for name in [row['file'] for row in main['entries']] + main['removed']:
+        register(name)
+
+    def eligible(name, internal=False):
+        key = name.casefold()
+        return ((not key.startswith('.') or internal and key.startswith('.godot/exported/'))
+                and not helpers.excluded(name) and occupied[key] == 1 and key not in directories
+                and all(parent.as_posix().casefold() not in occupied
+                        and directories[parent.as_posix().casefold()] == parent.as_posix()
+                        for parent in Path(name).parents))
+
+    issues, indexes, members, remapped = [], {}, {}, {}
+
+    def pending(archive, message, names=()):
+        issues.append({'kind': 'godot_additional_packs', 'file': archive, 'message': message,
+                       **({'memberCount': len(names), 'members': sorted(names)[:8]} if names else {})})
+
+    for archive in archives:
+        try:
+            index = pack_index(game / archive, helpers.safe_member)
+        except ValueError as error:
+            pending(archive, '无法读取章节包目录：' + str(error))
+            continue
+        for name in [row['file'] for row in index['entries']] + index['removed']:
+            register(name)
+        if archive not in loads:
+            pending(archive, '未能从主包脚本确认这个附加包的加载路径，需要核对后再接入。')
+        elif index['offset'] or index['removed'] or index['version'][0] != main['version'][0]:
+            pending(archive, '章节包的位置、删除操作或引擎版本需要单独核对。')
+        else:
+            indexes[archive] = index
+
+    for archive, index in indexes.items():
+        selected, unresolved = [], []
+        for entry in index['entries']:
+            name = entry['file']
+            extension = Path(name).suffix.lower()
+            if helpers.excluded(name) or extension in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf',
+                                                       '.woff', '.woff2', '.gdshader', '.shader', '.glsl', '.uid'):
+                continue
+            if extension in ('.tscn', '.tres', '.gd', '.json') and eligible(name):
+                selected.append(name)
+            else:
+                unresolved.append(name)
+        if selected:
+            with tempfile.TemporaryDirectory(dir=source.parent) as scratch:
+                stage = Path(scratch) / 'members'
+                try:
+                    unpack(game / archive, stage, helpers, names=selected)
+                except ValueError as error:
+                    pending(archive, '章节资源校验失败：' + str(error), selected + unresolved)
+                    continue
+                accepted = []
+                for name in selected:
+                    staged = stage / name
+                    try:
+                        formats.decode_source(staged.read_bytes())
+                    except UnicodeError:
+                        unresolved.append(name)
+                        continue
+                    target = source / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    staged.rename(target)
+                    accepted.append(name)
+                if accepted:
+                    members[archive] = sorted(accepted)
+        reason = '这些成员的格式、编码或装载归属需要单独核对，尚未接入自动提取。'
+        unresolved = set(unresolved)
+        try:
+            scenes = recover_chapter_scenes(game / archive, source, index, eligible, unresolved, helpers)
+        except (ValueError, subprocess.TimeoutExpired):
+            scenes = {}
+            reason = '编译场景未能通过还原与校验，剩余成员需要技术核对。'
+        if scenes:
+            remapped[archive] = scenes
+            members[archive] = sorted([*members.get(archive, []), *scenes])
+            for name, scene in scenes.items():
+                unresolved.discard(name + '.remap')
+                unresolved.discard(scene['target'])
+        if unresolved:
+            pending(archive, reason, unresolved)
+    return members, remapped, issues
 
 
 def display_wrappers(scripts):
@@ -804,7 +1000,8 @@ def extract(game, work, info, helpers, args):
     attempt = NativeAttempt(work, 'Godot', helpers, {'name': 'GDRETools', 'expectedVersion': '2.7.4'})
     try:
         result = _extract(game, work, info, helpers, args, attempt)
-        partial = any(row.get('kind') == 'godot_recovery_partial' for row in result['reviewItems'])
+        partial = any(row.get('kind') in ('godot_recovery_partial', 'godot_additional_packs')
+                      for row in result['reviewItems'])
         return {**result, 'nativeAttempt': attempt.finish('partial' if partial else 'complete')}
     except Exception as error:
         attempt.fail(error, 'recover')
@@ -854,8 +1051,8 @@ def _extract(game, work, info, helpers, args, attempt):
         major, minor = map(int, feature.groups()) if feature else (2, 1) if legacy else (4, 0) if 'config_version=5' in config else (3, 0)
         index = {'format': 2 if major == 4 else 1 if major == 3 else 0, 'version': [major, minor, 0]}
         detail = ''
-    for _ in helpers.files_in(source):
-        pass
+    chapters, chapter_remaps, chapter_issues = chapter_sources(game, source, index, info.get('additionalArchives', []), helpers)
+    chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     collector = formats.Collector(source, 'Godot', 'spans', int(args.get('batchSize', 120)))
     configuration = source / ('engine.cfg' if index['version'][0] == 2 else 'project.godot')
     config_file, config_text = collector.document(configuration)
@@ -897,9 +1094,11 @@ def _extract(game, work, info, helpers, args, attempt):
     if managed:
         collector.review.append({'kind': 'godot_managed_code', 'files': managed,
                                  'message': 'Scene and translation resources are writable; managed-only literals retain their assembly'})
-    if info.get('additionalArchives'):
-        collector.review.append({'kind': 'godot_additional_packs', 'files': info['additionalArchives'],
-                                 'message': 'Additional packs retain their original resources and need a separate load-order recipe'})
+    collector.review.extend(chapter_issues)
+    for unit in collector.units.values():
+        if unit['file'] in chapter_by_member:
+            for context in unit['contexts']:
+                context['carrier'] = chapter_by_member[unit['file']]
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)
     manifest, sheets = core.load_work(work)
     fingerprint = core.sha(core.serialized(source_files))
@@ -912,6 +1111,8 @@ def _extract(game, work, info, helpers, args, attempt):
         'godot': {'format': index['format'], 'version': index['version'],
                   'configuration': configuration.name,
                   'additionalArchives': info.get('additionalArchives', []),
+                  'chapterPacks': chapters,
+                  'chapterRemaps': chapter_remaps,
                   'legacyRemaps': remaps,
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
@@ -940,7 +1141,8 @@ def _extract(game, work, info, helpers, args, attempt):
         status = ('display_candidates' if rel in candidate_files else 'text_extracted' if units
                   else 'text_scanned' if rel in collector.files else 'image_candidate' if rel in image_files
                   else 'asset_preserved' if preserved else 'format_unclassified')
-        resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units})
+        resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units,
+                          **({'archive': chapter_by_member[rel]} if rel in chapter_by_member else {})})
     recovered_paths = {row['file'] for row in resources}
     for entry in index.get('entries', []):
         if entry['file'] not in recovered_paths:
@@ -1019,6 +1221,81 @@ def runtime_script(major, catalog, font_name):
     return '\n'.join(script) + '\n'
 
 
+def packed_sha256(stream, entry):
+    stream.seek(entry['offset'])
+    remaining, digest = entry['bytes'], hashlib.sha256()
+    while remaining:
+        data = exact(stream, min(remaining, 1024 * 1024))
+        digest.update(data)
+        remaining -= len(data)
+    return digest.hexdigest()
+
+
+def check_chapter_remap(stream, rel, baseline_sha, binding, entries, original_names, helpers):
+    remap = entries.get(rel + '.remap')
+    target = entries.get(binding.get('target'))
+    if (rel.casefold() in original_names or (rel + '.import').casefold() in original_names
+            or not rel.lower().endswith('.tscn') or not remap or not target
+            or remap['bytes'] > 65536 or binding.get('sourceSha256') != baseline_sha):
+        raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter scene remap layout differs: ' + rel)
+    stream.seek(remap['offset'])
+    raw = exact(stream, remap['bytes'])
+    if (hashlib.sha256(raw).hexdigest() != binding.get('remapSha256')
+            or chapter_scene_target(raw, helpers) != target['file']
+            or packed_sha256(stream, target) != binding.get('targetSha256')):
+        raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter scene remap source differs: ' + rel)
+
+
+def take_chapter_edits(game, stage, scratch, changed, main_index, metadata, manifest, helpers):
+    """Move edited logical resources out of the main pack and back to their verified owners."""
+    edits = {}
+    touched = {name.removeprefix('res://') for name in changed}
+    godot = metadata['godot']
+    if not touched or not godot.get('chapterPacks'):
+        return edits
+    occupied = {row['file'].casefold() for row in main_index['entries']} | {
+        rel.casefold() for rel in main_index.get('removed', ())}
+    occupied.update(name.rsplit('.', 1)[0] for name in list(occupied) if name.endswith(('.remap', '.import')))
+    for archive, members in godot['chapterPacks'].items():
+        selected = sorted(touched.intersection(members))
+        if not selected:
+            continue
+        if (archive not in godot['additionalArchives'] or archive not in metadata['sourceFiles']
+                or archive in metadata['archives'] or not archive.lower().endswith('.pck')):
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter pack source is unverified: ' + archive)
+        original = destination(game, archive)
+        index = pack_index(original, helpers.safe_member)
+        if index['offset'] or index['removed']:
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter needs a standalone resource pack: ' + archive)
+        entries = {row['file']: row for row in index['entries']}
+        original_names = {name.casefold() for name in entries}
+        bindings = godot.get('chapterRemaps', {}).get(archive, {})
+        changes, omitted = destination(scratch, archive), []
+        with original.open('rb') as stream:
+            for rel in selected:
+                if rel.casefold() in occupied or rel not in manifest['files']:
+                    raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter resource ownership differs: ' + rel)
+                baseline = manifest['files'][rel]['sha256']
+                if rel in bindings and index['version'][0] == 4:
+                    check_chapter_remap(stream, rel, baseline, bindings[rel], entries, original_names, helpers)
+                elif (rel in bindings or rel not in entries or (rel + '.remap').casefold() in original_names
+                      or packed_sha256(stream, entries[rel]) != baseline):
+                    raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Chapter resource ownership differs: ' + rel)
+                occupied.add(rel.casefold())
+                staged = destination(stage, rel)
+                if helpers.digest_file(staged) == baseline:
+                    staged.unlink()
+                    continue
+                if rel in bindings:
+                    omitted.append(rel + '.remap')
+                target = destination(changes, rel)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                staged.replace(target)
+        if changes.is_dir():
+            edits[archive] = (changes, omitted)
+    return edits
+
+
 def assemble(args, helpers):
     game = helpers.clean_path(helpers.path_arg(args, 'gameDir'))
     work = helpers.clean_path(helpers.path_arg(args, 'workspaceDir', 'workDir'))
@@ -1046,18 +1323,20 @@ def assemble(args, helpers):
     inventory = {'engine': 'Godot', 'copied': 0, 'excluded': [], 'warnings': [], 'runtimeVerified': False,
                  'sourceFingerprint': metadata['sourceFingerprint'], 'nativeFiles': len(manifest['files'])}
     godot = metadata['godot']
-    if godot.get('additionalArchives'):
-        inventory['warnings'].append('Additional Godot packs retained unchanged: ' + ', '.join(godot['additionalArchives']))
-    inventory['warnings'].extend(item['message'] for item in core.read(work / 'review-required.json')
-                                 if item.get('kind') in ('godot_managed_code', 'godot_recovery_partial'))
+    for item in core.read(work / 'review-required.json'):
+        if item.get('kind') == 'godot_additional_packs':
+            inventory['warnings'].append(item['file'] + ': ' + item['message'])
+        elif item.get('kind') in ('godot_managed_code', 'godot_recovery_partial'):
+            inventory['warnings'].append(item['message'])
     pack = game / metadata['archives'][0] if metadata['packed'] else None
     configured_runtime = os.environ.get('PINHAO_GODOT_RUNTIME') if not pack else None
     if not pack and (not configured_runtime or not Path(configured_runtime).is_file()):
         raise helpers.WorkerError('GODOT_RUNTIME_MISSING', 'A matching Godot runtime is required for source-only projects')
     with tempfile.TemporaryDirectory(prefix='pinhao-godot-', dir=work.parent) as temp:
         stage = Path(temp) / 'pack'
+        main_index = {'entries': []}
         if pack:
-            unpack(pack, stage, helpers)
+            main_index = unpack(pack, stage, helpers)
         else:
             stage.mkdir()
             helpers.copy_tree(game, stage, inventory)
@@ -1076,6 +1355,8 @@ def assemble(args, helpers):
         for rel in adapted:
             Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
             changed.add('res://' + rel)
+        chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
+                                           main_index, metadata, manifest, helpers)
         catalog = godot['messageCatalog']
         needs_runtime = bool(catalog or font)
         configuration_file = (stage / config.name if config.name in adapted
@@ -1126,7 +1407,7 @@ def assemble(args, helpers):
             (stage / config.name).write_text(configuration, encoding='utf-8')
             (stage / ('engine.cfb' if godot['version'][0] == 2 else 'project.binary')).unlink(missing_ok=True)
         output.mkdir(parents=True)
-        helpers.copy_tree(game, output, inventory, omitted=metadata['archives'])
+        helpers.copy_tree(game, output, inventory, omitted=metadata['archives'], replacement_files=chapter_edits)
         launchers = [rel for rel, _ in helpers.files_in(output) if '/' not in rel and rel.lower().endswith('.exe')
                      and not re.search(r'console|crash|install|unins|setup|redist', rel, re.I)]
         if pack and godot['embedded']:
@@ -1160,14 +1441,18 @@ def assemble(args, helpers):
             raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed file inventory differs')
         with target.open('rb') as stream:
             for rel, digest in expected.items():
-                stream.seek(indexed[rel]['offset'])
-                remaining, hashed = indexed[rel]['bytes'], hashlib.sha256()
-                while remaining:
-                    data = exact(stream, min(remaining, 1024 * 1024))
-                    remaining -= len(data)
-                    hashed.update(data)
-                if hashed.hexdigest() != digest:
+                if packed_sha256(stream, indexed[rel]) != digest:
                     raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed payload differs: ' + rel)
+        if chapter_edits:
+            # Keep tool receipts private and publish only fully read-back chapter packs.
+            with tempfile.TemporaryDirectory(prefix='.pinhao-chapters-', dir=output) as checked:
+                for archive, (changes, omitted) in chapter_edits.items():
+                    rebuilt = destination(Path(checked), archive)
+                    helpers.archive_tools.repack({'inputDir': str(changes), 'format': 'pck',
+                                                  'originalArchive': str(destination(game, archive)),
+                                                  'outputFile': str(rebuilt)}, helpers, omit_pck_remaps=omitted)
+                    rebuilt.replace(destination(output, archive))
+            inventory['localizedChapterPacks'] = sorted(chapter_edits)
     inventory.update(status='assembled_structurally_checked', launchers=[launch.name],
                      pack=target.name, packFormat=godot['format'], godotVersion=godot['version'],
                      sourceOnly=False, packagedFiles=len(indexed))

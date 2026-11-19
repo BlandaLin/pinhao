@@ -9,9 +9,9 @@ const MAX_STRING = 64 * 1024;
 const MAX_ARRAY = 500;
 const MAX_KEYS = 80;
 const SIBLING_RESERVE = 4096; // keeps room for sibling fields behind one long string
-const PAGED_FIELDS = new Set(['records', 'units', 'dynamicCandidates', 'nativeReviewIssues', 'unknownClusters', 'expressionCandidates', 'groups', 'items', 'files', 'fields']);
+const PAGED_FIELDS = new Set(['records', 'units', 'dynamicCandidates', 'extractionIssues', 'nativeReviewIssues', 'unknownClusters', 'expressionCandidates', 'groups', 'items', 'files', 'fields']);
 const NAVIGATION_FIELDS = new Set(['evidenceId', 'receiptId', 'occurrenceId', 'schema', 'file', 'pointer', 'directory', 'root', 'sourceIndex', 'sourceCount', 'query', 'matchMode', 'mode', 'route', 'relativePath',
-  'offset', 'nextOffset', 'readResult', 'nextCall', 'nextPage', 'sourcePage', 'fieldCursors', 'fieldCounts', 'total', 'dynamicTotal', 'nativeReviewTotal', 'unknownTotal', 'expressionTotal', 'totalFields',
+  'offset', 'nextOffset', 'readResult', 'nextCall', 'nextPage', 'sourcePage', 'fieldCursors', 'fieldCounts', 'total', 'dynamicTotal', 'extractionIssueTotal', 'nativeReviewTotal', 'unknownTotal', 'expressionTotal', 'totalFields',
   'outputTruncated', 'checkpointTruncated', 'pageCandidateIds', 'resolvedLocation', 'readCall', 'corrections', 'sourceRef', 'workRef',
   'runId', 'stream', 'captureGeneration', 'captureStatus', 'sourcePage', 'view', 'status', 'exitCode', 'error', 'errorCode']);
 
@@ -200,7 +200,7 @@ export function boundedToolOutput(output, options) {
         const snapshotItems = sourceNavigation && key === 'items';
         const prior = original.fieldCursors?.[key];
         const offset = snapshotItems ? 0 : original.offset ?? prior?.offset ?? input.offset ?? 0, delivered = page[key]?.length ?? 0;
-        const total = key === 'nativeReviewIssues' ? original.nativeReviewTotal : key === 'dynamicCandidates' ? original.dynamicTotal : key === 'unknownClusters' ? original.unknownTotal : key === 'expressionCandidates' ? original.expressionTotal : key === 'fields' ? original.totalFields : ['records', 'units', 'items', 'groups'].includes(key) ? original.total : undefined;
+        const total = key === 'extractionIssues' ? original.extractionIssueTotal : key === 'nativeReviewIssues' ? original.nativeReviewTotal : key === 'dynamicCandidates' ? original.dynamicTotal : key === 'unknownClusters' ? original.unknownTotal : key === 'expressionCandidates' ? original.expressionTotal : key === 'fields' ? original.totalFields : ['records', 'units', 'items', 'groups'].includes(key) ? original.total : undefined;
         const snapshotSize = Math.max(values.length, original.fieldCounts?.[key] ?? 0);
         const more = snapshotItems ? delivered < snapshotSize || prior?.nextOffset != null : Number.isSafeInteger(total) ? offset + delivered < total
           : delivered < snapshotSize || prior?.nextOffset != null || original.nextOffset != null;
