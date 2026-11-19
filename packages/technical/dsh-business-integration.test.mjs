@@ -88,9 +88,13 @@ test('T13: real lab rejects a candidate that changes a non-target JSON field and
   const bridge = await fixture.bridge({ onAcceptedBatch: () => assert.fail('Invalid writeback must never reach acceptance') });
   const generated = await createTextAdapter({ candidates: fixture.candidates, gameDir: fixture.options.gameDir,
     engine: 'Godot', assignment: fixture.options.assignment, id: 'dsh-wrong-write' });
-  const needle = 'text = JSON.stringify(document);';
-  assert.equal(generated.code.split(needle).length, 2);
-  const corrupted = generated.code.replace(needle, 'document.logic.key = "corrupted"; text = JSON.stringify(document);');
+  const corrupted = `(adapter => ({ ...adapter, build(host, input) {
+    return adapter.build({ ...host, writeText(file, text, encoding) {
+      const document = JSON.parse(text);
+      document.logic.key = "corrupted";
+      host.writeText(file, JSON.stringify(document), encoding);
+    } }, input);
+  } }))(${generated.code})`;
   const written = (await invoke(bridge, 'write_adapter', { manifest: generated.manifest, code: corrupted })).output;
   assert.ok(written.candidateId, JSON.stringify(written));
   const validation = (await invoke(bridge, 'validate_adapter', { candidateId: written.candidateId })).output;

@@ -23,7 +23,7 @@ async function until(service, projectId, predicate) {
   assert.fail(`Native review did not reach its checkpoint: ${JSON.stringify(await service.getProject({ projectId }))}`);
 }
 
-async function fixture(t, { carrierCount = 2, fontOnly = false, generate, beforeNativeAdapt, coverageProjection } = {}) {
+async function fixture(t, { carrierCount = 2, fontOnly = false, initialText = true, scriptCaption = true, initialExtraction, generate, beforeNativeAdapt, coverageProjection } = {}) {
   const directory = await mkdtemp(path.join(parent, 'case-'));
   const gameDir = path.join(directory, 'game'), dataDir = path.join(directory, 'profile');
   const carriers = Array.from({ length: carrierCount }, (_, index) => `Neutral_Data/level${index}`);
@@ -31,7 +31,7 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, generate, before
   const evidenceFor = file => sha256(['neutral-display-schema', file]);
   await mkdir(path.join(gameDir, 'Neutral_Data'), { recursive: true });
   await mkdir(path.join(gameDir, 'js'));
-  await writeFile(path.join(gameDir, 'js', 'neutral.js'), 'const caption = "A complete supplemental caption.";');
+  await writeFile(path.join(gameDir, 'js', 'neutral.js'), scriptCaption ? 'const caption = "A complete supplemental caption.";' : 'const count = 0;');
   await mkdir(path.join(gameDir, 'save'));
   await writeFile(path.join(gameDir, 'save', 'slot01.sav'), 'Preserved neutral save.');
   await writeFile(path.join(gameDir, 'Game.exe'), 'Neutral launch marker.');
@@ -46,7 +46,7 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, generate, before
   const readState = async workspaceDir => JSON.parse(await readFile(path.join(workspaceDir, 'neutral-state.json'), 'utf8'));
   const saveWorkbench = async (workspaceDir, decisions = []) => {
     await mkdir(path.join(workspaceDir, 'technical'), { recursive: true });
-    const units = [primary, ...decisions.filter(decision => decision.disposition === 'display').map(decision => ({
+    const units = [...(initialText ? [primary] : []), ...decisions.filter(decision => decision.disposition === 'display').map(decision => ({
       id: `native:field:${carriers.indexOf(decision.file)}`, source: `A complete hidden scene ${carriers.indexOf(decision.file) + 1}.`, kind: 'message', tokens: [],
       context: { file: `__neutral_native__/field-${carriers.indexOf(decision.file)}.json`, carrier: decision.file, object: '@:field' },
     }))];
@@ -61,7 +61,11 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, generate, before
     if (command === 'catalog') return { engines: [] };
     if (command === 'assistInfo') return { supported: false, modes: [] };
     if (command === 'probe') return { engine: 'Unity', root: '.', capabilities: { extract: true, nativeBuild: true, assist: false } };
-    if (command === 'extract') { calls.extract++; return saveWorkbench(input.workspaceDir); }
+    if (command === 'extract') {
+      calls.extract++;
+      const extraction = await saveWorkbench(input.workspaceDir);
+      return { ...extraction, ...initialExtraction };
+    }
     if (command === 'roundtrip') { calls.roundtrip++; calls.roundtripPaths.push(input.workspaceDir); return { valid: true, passed: true, byteIdentical: true }; }
     if (command === 'native_review') {
       const { decisions } = await readState(input.workspaceDir);
@@ -104,7 +108,7 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, generate, before
     throw new Error(`Unexpected neutral native command: ${command}`);
   };
   const create = () => createService({ dataDir, worker, secrets, imageTools: null,
-    scriptTools: { extractDisplayText: async () => ({ units: [script], binding: { files: [{ file: 'js/neutral.js', candidates: [{ id: script.id, controls: {} }] }] } }) },
+    scriptTools: initialText ? { extractDisplayText: async () => ({ units: [script], binding: { files: [{ file: 'js/neutral.js', candidates: [{ id: script.id, controls: {} }] }] } }) } : null,
     technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral resource check complete.', selectedCandidateIds: [] }),
     provider: async ({ signal }) => {
       calls.provider++;
@@ -133,6 +137,126 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, generate, before
     async reopen(edit) { await service.close(); if (edit) { const store = createStore(dataDir); try { await edit(store); } finally { store.close(); } } service = await create(); },
   };
 }
+
+test('a verified language table gives a zero-text import an actionable next step while read failures stay visible', async t => {
+  const file = 'Neutral_Data/level0';
+  const issue = { category: 'native-schema', file, kind: 'json_language_selection_required', object: '@:1' };
+  for (const condition of ['complete', 'partial', 'read-failure']) {
+    const reviewItems = condition === 'read-failure' ? [issue, { category: 'extraction-failure', file, kind: 'unreadable' }] : [issue];
+    const f = await fixture(t, { carrierCount: 1, initialText: false,
+      initialExtraction: { reviewItems, nativeAttempt: { status: condition === 'partial' ? 'partial' : 'complete' } } });
+    const project = await f.service.createProject({ gameDir: f.gameDir });
+    assert.equal(project.total, 0);
+    assert.equal(project.publication.materialReady, false);
+    assert.equal(project.adaptationPending, true);
+    assert.equal(project.status, condition === 'complete' ? 'ready' : 'failed');
+    if (condition === 'complete') {
+      assert.equal(project.stage, '已找到多语言文字表');
+      assert.equal(project.lanes.adaptation.status, 'ready');
+      assert.equal(project.lastError, undefined);
+      assert.equal(f.calls.adaptations.length, 0);
+      await f.reopen(db => {
+        const previous = db.one('projects', project.id);
+        db.put('projects', { ...previous, status: 'paused', adaptationDeferred: true, roundtripError: 'Previous check failed',
+          nativeDependencyFailure: { code: 'DEPENDENCY_MISSING', message: 'Prior dependency missing', environmentFingerprint: 'prior-environment' } });
+        for (const category of ['native-dependency', 'adapter', 'font-review'])
+          db.put('issues', { id: 'previous-' + category, category, message: 'Prior issue', createdAt: previous.createdAt }, project.id);
+      });
+      const retried = await f.service.startProject({ projectId: project.id });
+      assert.equal(retried.status, 'ready');
+      assert.equal(retried.nativeDependencyFailure, undefined);
+      assert.equal(retried.adaptationDeferred, false);
+      assert.equal(retried.adaptationPending, true);
+      assert.equal(retried.publication.materialReady, false);
+      assert.ok(retried.issues.filter(item => ['native-dependency', 'adapter'].includes(item.category)).every(item => item.resolvedAt));
+      assert.ok(retried.issues.some(item => item.id === 'previous-font-review' && !item.resolvedAt));
+    }
+  }
+});
+
+test('the first verified native field publishes material before the technical task finishes', async t => {
+  const f = await fixture(t, { carrierCount: 1, initialText: false, generate: async ({ tools, assignment, signal }) => {
+    const file = assignment.files[0];
+    const { groups } = await tools.native_review.execute({ file });
+    const accepted = await tools.native_review_decide.execute({ decisions: [{ groupRef: groups[0].groupRef,
+      disposition: 'display', fields: [{ path: ['text'], kind: 'message' }], reason: 'The scene displays this dialogue field.' }] });
+    assert.equal(accepted.taskComplete, true);
+    await new Promise((_, reject) => {
+      if (signal.aborted) reject(signal.reason);
+      else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  } });
+  const created = await f.service.createProject({ gameDir: f.gameDir });
+  assert.equal(created.total, 0);
+  assert.equal(created.publication.materialReady, false);
+  assert.equal(created.adaptationAvailable, true);
+  await f.service.retryAdaptation({ projectId: created.id });
+  const accepted = await until(f.service, created.id, project => project.total === 1);
+  assert.equal(accepted.publication.materialReady, true);
+  assert.equal(accepted.adaptationAvailable, true);
+  await f.service.cancelProject({ projectId: created.id });
+  await f.reopen();
+  const reopened = await f.service.getProject({ projectId: created.id });
+  assert.equal(reopened.publication.materialReady, true);
+  const { units: [line] } = await f.service.listText({ projectId: created.id });
+  assert.equal(line.source, 'A complete hidden scene 1.');
+  await f.service.saveText({ projectId: created.id, unitId: line.id, expectedRevision: line.revision, translation: '新的开场白。', action: 'confirm' });
+});
+
+test('a verified non-display classification cannot publish an empty workbench', async t => {
+  const f = await fixture(t, { carrierCount: 1, initialText: false, generate: async ({ tools, assignment }) => {
+    const { groups } = await tools.native_review.execute({ file: assignment.files[0] });
+    const receipt = await tools.native_review_decide.execute({ decisions: [{ groupRef: groups[0].groupRef,
+      disposition: 'non-display', reason: 'The reviewed fixture field is an unused scene identifier.' }] });
+    assert.equal(receipt.addedUnits, 0);
+  } });
+  const created = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.retryAdaptation({ projectId: created.id });
+  const reviewed = await until(f.service, created.id, project => project.publication.generation > 0);
+  assert.equal(reviewed.total, 0);
+  assert.equal(reviewed.publication.materialReady, false);
+});
+
+for (const initialText of [false, true]) test(`a ${initialText ? 'partially populated' : 'zero-text'} workbench extracts with only a technical model and stops before text production`, async t => {
+  const f = await fixture(t, { initialText, scriptCaption: initialText });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id };
+  assert.equal(project.total, initialText ? 2 : 0);
+  const settings = defaultSettings();
+  settings.concurrency = 1;
+  await f.service.saveSettings(settings);
+  await assert.rejects(f.service.retryAdaptation(input), /技术模型/);
+  assert.equal(f.calls.adaptations.length, 0);
+  settings.roles.technical.useShared = false;
+  settings.roles.technical.connection.model = 'neutral-technical-only';
+  await f.service.saveSettings(settings);
+  await f.service.retryAdaptation(input);
+  const ready = await until(f.service, project.id, current => current.status === 'ready');
+  assert.equal(ready.total, project.total + 2);
+  assert.equal(ready.publication.materialReady, true);
+  assert.deepEqual(ready.tasks.map(task => task.role), ['technical']);
+  assert.equal(f.calls.provider, 0);
+  assert.equal(ready.builds.length, 0);
+  const { units } = await f.service.listText(input);
+  const additions = units.filter(unit => unit.source.startsWith('A complete hidden scene'));
+  assert.equal(additions.length, 2);
+  for (const [index, unit] of additions.entries()) {
+    await f.service.saveText({ ...input, unitId: unit.id, expectedRevision: unit.revision, translation: ['第一句对白。', '第二句对白。'][index], action: 'confirm' });
+  }
+  await f.reopen();
+  const reopened = (await f.service.listText(input)).units.filter(unit => additions.some(added => added.id === unit.id));
+  assert.deepEqual(reopened.map(unit => unit.status), ['proofread', 'proofread']);
+});
+
+test('starting ordinary production with configured models continues from empty native review into translation', async t => {
+  const f = await fixture(t, { initialText: false, carrierCount: 1, scriptCaption: false });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id };
+  assert.equal(project.total, 0);
+  await f.service.startProject(input);
+  await until(f.service, project.id, current => current.total === 1 && f.calls.provider > 0);
+  await f.service.cancelProject(input);
+});
 
 test('opening a legacy font-only project keeps the available text flow and never opens adaptation', async t => {
   const f = await fixture(t, { fontOnly: true });

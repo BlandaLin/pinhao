@@ -72,8 +72,15 @@ export function groupReviewDiagnostics(items = []) {
       file, kind, category: 'native-schema', ...(group ? { group } : {}), count: 0, examples: [] });
     const entry = groups.get(identity);
     entry.count += quantity(item);
-    if (entry.examples.length < 3) entry.examples.push({ ...(object !== undefined ? { object } : {}),
-      ...(typeof item.name === 'string' ? { name: item.name } : {}), ...(typeof item.detail === 'string' ? { detail: item.detail } : {}) });
+    if (entry.examples.length < 3) {
+      const samples = item.id === entry.id && Array.isArray(item.examples) ? item.examples : [item];
+      for (const sample of samples.slice(0, 3 - entry.examples.length)) {
+        if (!sample || typeof sample !== 'object') continue;
+        const sampleObject = sample.object ?? sample.objectId ?? sample.locator?.object;
+        entry.examples.push({ ...(sampleObject !== undefined ? { object: sampleObject } : {}),
+          ...(typeof sample.name === 'string' ? { name: sample.name } : {}), ...(typeof sample.detail === 'string' ? { detail: sample.detail } : {}) });
+      }
+    }
   }
   const nativeReviewIssues = [...groups.values()];
   const result = { nativeReviewIssues, extractionIssues, presentationItems, nonTextReviewItems, informationalItems };

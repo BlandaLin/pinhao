@@ -629,7 +629,9 @@ export default function App() {
                   <h2>{active && <LoaderCircle size={23} className="spin" aria-hidden="true" />}{uiMessage(stageLabels[project.stage] || project.stage)}</h2>
                   {reviewing && <ProgressPanel progress={progress} compact />}
                   <p>
-                    {active
+                    {project.status === "ready" && project.stage === "已找到多语言文字表"
+                      ? tr("点击“继续提取文字”，让技术 Agent 检查游戏使用哪种语言，再提取对应文字。")
+                      : active
                       ? tr("正在制作，进度自动保存。")
                       : project.status === "paused"
                         ? project.adaptationPending

@@ -177,6 +177,8 @@ function compactReviewItems(items) {
     ...groups.nonTextReviewItems, ...groups.informationalItems];
 }
 
+const languageReviewStage = '已找到多语言文字表';
+
 function extractionCoverageFailure(coverage, repairBundle) {
   if (!coverage.needsAdaptation && !(coverage.summary?.adapterCandidates > 0)) return;
   return { code: 'EXTRACTION_COVERAGE', message: coverage.needsAdaptation ? '资源覆盖记录发现显示文字缺口' : '资源覆盖记录发现需要外部适配器的显示文字',
@@ -571,7 +573,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         status: project.acceptance?.pendingIntegration ? 'pending-integration' : 'published',
         materialReady: Boolean(project.prepared && project.workbenchDir && !project.roundtripError && !project.acceptance?.pendingIntegration) },
       lanes: { adaptation: { status: laneCounts.adaptation.running ? 'running'
-          : project.adaptationRequest && !project.adaptationDeferred ? project.status === 'running' ? 'queued' : 'paused' : 'idle' },
+          : project.adaptationRequest && !project.adaptationDeferred ? project.status === 'running' ? 'queued'
+            : project.status === 'ready' && project.stage === languageReviewStage ? 'ready' : 'paused' : 'idle' },
         text: { status: laneCounts.text.running ? 'running' : laneCounts.text.queued ? 'queued' : 'idle' },
         build: { status: building.has(id) ? 'running' : 'idle' } },
       adaptationPending: Boolean(project.adaptationRequest && !project.adaptationDeferred),
@@ -614,11 +617,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (changed) store.addRevision(projectId, next);
     return next;
   };
-  const connectionFor = async (role, fixed) => {
+  const configuredConnection = role => {
     const connectionRole = role === 'proofreading' ? 'translation' : role;
-    const selected = fixed ?? (settings.roles[connectionRole].useShared ? settings.connection : settings.roles[connectionRole].connection);
+    return settings.roles[connectionRole].useShared ? settings.connection : settings.roles[connectionRole].connection;
+  };
+  const connectionFor = async (role, fixed) => {
+    const selected = fixed ?? configuredConnection(role);
     const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected) };
-    if (!connection.model.trim()) throw new Error('请在设置中填写模型名称');
+    if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术 Agent 选择已配置的共享连接' : '请在设置中填写模型名称');
     const url = new URL(connection.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('API 地址需要 HTTP 或 HTTPS');
     if (selected.keyCipher) {
@@ -954,6 +960,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       enqueue('technical', [], 'adaptation');
       if (!project.prepared || !project.workbenchDir || project.roundtripError || project.acceptance?.pendingIntegration) return;
     }
+    if (project.runConfig?.extractionOnly) {
+      if (!adapting && project.status === 'running') updateProject(projectId, { status: 'ready', stage: '文字工作台就绪', runConfig: undefined });
+      return;
+    }
     if (['all', 'translation'].includes(project.runConfig?.mode ?? 'all') && (project.runConfig?.processImages ?? settings.processImages) && !project.imagesPrepared) { queueImages(projectId); return; }
     let units = planningUnits = textSnapshot(projectId).units;
     let glossary = project.nameGlossary ?? scanTerminology([], undefined, project.runConfig?.targetLanguage ?? settings.targetLanguage);
@@ -1141,9 +1151,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     adaptationWakes.set(projectId, timer);
   }
   function dispatchQueued(projectId) {
-    if (closing || closed || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) return [];
-    const tasks = store.tasks(projectId, { statuses: ['queued'] });
-    const lastLane = requiredProject(projectId).executionLanes?.lastServed;
+    if (closing || closed) return [];
+    const project = requiredProject(projectId);
+    if (project.status !== 'running' || textPausePending(projectId)) return [];
+    const queued = store.tasks(projectId, { statuses: ['queued'] });
+    const tasks = project.runConfig?.extractionOnly ? queued.filter(task => task.kind === 'adaptation') : queued;
+    const lastLane = project.executionLanes?.lastServed;
     tasks.sort((left, right) => Number((left.kind === 'adaptation' ? 'technical' : 'text') === lastLane)
       - Number((right.kind === 'adaptation' ? 'technical' : 'text') === lastLane));
     if (tasks.length) adaptationDelays.delete(projectId);
@@ -2067,7 +2080,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
             throw Object.assign(new Error('原生接入版本已变化，保留成果等待重新对账'), { code: 'INTEGRATION_PENDING', hostFailure: true });
           const position = store.counts(projectId).total;
           additions.forEach((unit, index) => { store.putUnit(projectId, unit, position + index); store.addRevision(projectId, unit); });
-          updateProject(projectId, { workbenchDir, publication: nextPublication({ workbenchDir }), coverage: markCoverageStale(latest.coverage, additions.length), nativeStage: { ...latest.nativeStage, path: stagedFile, unitCount: incoming.length, status: 'verified',
+          updateProject(projectId, { workbenchDir, publication: nextPublication({ workbenchDir }),
+            ...(latest.nativePrepared && additions.length ? { prepared: true } : {}),
+            coverage: markCoverageStale(latest.coverage, additions.length), nativeStage: { ...latest.nativeStage, path: stagedFile, unitCount: incoming.length, status: 'verified',
             initialWorkbenchDir: latest.nativeStage.initialWorkbenchDir ?? project.workbenchDir, previousWorkbenchDir: current.workbenchDir },
             sourceFingerprint: additions.length ? sha256([...existing.values(), ...additions]
               .map(unit => [unit.legacyId, unit.sourceHash, unit.tokens, unit.context?.controlFingerprint,
@@ -2524,13 +2539,15 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       store.transaction(projectId, () => {
         store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now() });
         const current = requiredProject(projectId);
+        const continueProduction = current.runConfig && !current.runConfig.extractionOnly;
         updateProject(projectId, { prepared: true, adaptationRequest: undefined, adaptationDeferred: false, adaptationProgress: { ...current.adaptationProgress, status: 'verified', retryable: false, blocked: false,
-          reason: '资源适配已接入，继续文字制作', stopReason: '适配完成', remainingCandidates: 0,
+          reason: continueProduction ? '资源适配已接入，继续文字制作' : '已提取文字，可在工作台中定稿', stopReason: '适配完成', remainingCandidates: 0,
           recipeId: result.recipe?.recipeId, reused: Boolean(result.reused), runtime: result.validation?.runtime ?? { status: 'pending' } },
           technicalPlan: { decision: 'verified-adapter', summary: '技术配方已完成原样回写与改文小样', selectedCandidateIds: [] },
           nameGlossary: scanTerminology(store.units(projectId), current.nameGlossary, current.targetLanguage),
-          status: current.status === 'running' ? current.runConfig ? 'running' : 'ready' : current.status,
-          runConfig: current.runConfig, stage: current.status === 'running' ? '适配完成，继续文字制作' : current.stage, lastError: undefined,
+          status: current.status === 'running' ? continueProduction ? 'running' : 'ready' : current.status,
+          runConfig: continueProduction ? current.runConfig : undefined,
+          stage: current.status === 'running' ? continueProduction ? '适配完成，继续文字制作' : '文字工作台就绪' : current.stage, lastError: undefined,
           inventory: { ...current.inventory, adaptationRecipe: result.recipe?.recipeId },
         });
       });
@@ -2758,6 +2775,15 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           ? { id: previous?.adaptationRequest?.id ?? randomUUID(), nativeRevision, failure } : undefined });
         if (!units.length) {
           updateProject(id, { nativePrepared: true });
+          const groups = coverage.nativeReviewIssues ?? [];
+          const extractionComplete = !extraction.nativeAttempt || extraction.nativeAttempt.status === 'complete';
+          if (engine === 'Unity' && failure && extractionComplete && !coverage.extractionIssues?.length && groups.length &&
+              groups.every(group => ['csv_language_selection_required', 'json_language_selection_required'].includes(group.kind))) {
+            updateProject(id, { status: 'ready', stage: languageReviewStage, lastError: undefined,
+              nativeDependencyFailure: undefined, roundtripError: undefined, adaptationDeferred: false });
+            resolveIssues(id, ['adapter', 'native-dependency']);
+            return detail(id);
+          }
           throw Object.assign(new Error('原生资源往返已完成，技术 Agent 继续定位显示文字'), { code: 'ZERO_TEXT_UNITS' });
         }
         store.transaction(id, () => {
@@ -3038,6 +3064,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       textRecovery.delete(projectId);
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       requiredProject(projectId);
+      if (retryAdaptation && project.adaptationRequest
+          && (project.runConfig?.extractionOnly || !configuredConnection('translation').model || !store.counts(projectId).total)) {
+        const technical = clone(configuredConnection('technical'));
+        await connectionFor('technical', technical);
+        updateProject(projectId, { status: 'running', stage: '正在提取文字', lastError: undefined,
+          runConfig: { extractionOnly: true, targetLanguage: settings.targetLanguage, connections: { technical } } });
+        await plan(projectId); wake(); return detail(projectId);
+      }
       const reviewOnly = ['proofreading', 'review-issues'].includes(mode);
       const proofreading = reviewOnly || (mode !== 'translation' && settings.proofreading);
       if (!reviewOnly) await connectionFor('translation');
@@ -3097,7 +3131,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
-          nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages, connections: Object.fromEntries(roles.map((role) => [role, clone(settings.roles[role === 'proofreading' ? 'translation' : role].useShared ? settings.connection : settings.roles[role === 'proofreading' ? 'translation' : role].connection)])) } });
+          nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages, connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
       await plan(projectId); wake(); return detail(projectId);

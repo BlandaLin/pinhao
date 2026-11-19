@@ -48,6 +48,18 @@ test('different types share a carrier job while retaining separate review groups
   assert.equal(result.extractionIssues.length, 1);
 });
 
+test('native review keeps its evidence and object counts from import through the technical handoff', () => {
+  const issues = Array.from({ length: 5 }, (_, index) => ({ file: 'Game_Data/resources.assets',
+    kind: 'csv_language_selection_required', category: 'native-schema', object: `@:${index + 1}`,
+    name: `Chapter${index + 1}`, detail: '先调用 native_review，再查游戏的活动语言。' }));
+  const imported = groupReviewDiagnostics(issues);
+  const received = groupReviewDiagnostics(imported.nativeReviewIssues);
+  assert.deepEqual(received, imported);
+  assert.equal(received.summary.nativeReviewObjects, 5);
+  assert.equal(received.nativeReviewIssues[0].examples.length, 3);
+  assert.equal(received.nativeReviewIssues[0].examples[0].detail, issues[0].detail);
+});
+
 test('remaining coverage describes native failures without calling their fields text units', () => {
   const coverage = { needsAdaptation: true, summary: { unresolvedCandidates: 0 }, reviewItems: [
     { kind: 'native_record_roundtrip_failed', category: 'extraction-failure', file: 'data/GameSettings.rbr',

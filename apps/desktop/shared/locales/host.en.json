@@ -1,4 +1,7 @@
 {
+  "已找到多语言文字表": "Multilingual text table found",
+  "请在模型设置中填写技术模型名称，或为技术 Agent 选择已配置的共享连接": "In Model Settings, enter a technical model name or select a configured shared connection for the technical agent.",
+  "已提取文字，可在工作台中定稿": "Extracted text is ready to edit and finalize in the workbench.",
   "工作记录需要处理": "Working records need attention",
   "模型回复待修正": "Model reply needs correction",
   "模型容量需要调整": "Model capacity needs adjustment",
