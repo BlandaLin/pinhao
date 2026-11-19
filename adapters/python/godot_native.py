@@ -19,6 +19,7 @@ import text_formats as formats
 from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
+import godot_direct_scene
 import godot_gettext
 import godot_spreadsheet
 from godot_scene_bindings import CHAPTER_CALL, nested_pack_name, translation_scenes
@@ -1235,6 +1236,10 @@ def _extract(game, work, info, helpers, args, attempt):
     configuration = source / ('engine.cfg' if index['version'][0] == 2 else 'project.godot')
     config_file, config_text = collector.document(configuration)
     configuration_entries(config_text, collector, config_file)
+    direct_scene = godot_direct_scene.recover_main(
+        pack, index, source, config_text, collector, helpers, exe, run, unpack_entry,
+        additional_archives=(rel for rel in source_files if rel.lower().endswith('.pck')
+                             and rel not in info.get('archives', ())), read_index=pack_index)
     messages, documents, candidates = {}, [], []
     for path in sorted(source.rglob('*')):
         if not path.is_file() or path.suffix.lower() not in ('.tscn', '.tres', '.gd', '.json'):
@@ -1320,6 +1325,9 @@ def _extract(game, work, info, helpers, args, attempt):
         if unit['file'] in chapter_by_member:
             for context in unit['contexts']:
                 context['carrier'] = chapter_by_member[unit['file']]
+        elif direct_scene and unit['file'] == direct_scene['editable']:
+            for context in unit['contexts']:
+                context.update(carrier=info['archives'][0], member=direct_scene['original'])
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)
     manifest, sheets = core.load_work(work)
     fingerprint = core.sha(core.serialized(source_files))
@@ -1334,6 +1342,7 @@ def _extract(game, work, info, helpers, args, attempt):
                   'additionalArchives': chapter_archives,
                   'chapterPacks': chapters,
                   'chapterRemaps': chapter_remaps,
+                  'directMainScene': direct_scene,
                   'legacyRemaps': remaps,
                   'embedded': bool(info.get('embedded')), 'configurationSha256': helpers.digest_file(configuration),
                   'messageCatalog': '.pinhao/messages.json' if messages else None,
@@ -1360,6 +1369,8 @@ def _extract(game, work, info, helpers, args, attempt):
     for rel, path in helpers.files_in(source):
         if rel.startswith(('.godot/', '.import/', '.autoconverted/', '.pinhao/')) or helpers.excluded(rel):
             continue
+        if direct_scene and rel in (direct_scene['original'], direct_scene['editable']):
+            continue
         units = collector.counts[rel]
         preserved = path.suffix.lower() in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf', '.woff', '.woff2',
                                            '.gdshader', '.shader', '.glsl')
@@ -1368,6 +1379,13 @@ def _extract(game, work, info, helpers, args, attempt):
                   else 'asset_preserved' if preserved else 'format_unclassified')
         resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units,
                           **({'archive': chapter_by_member[rel]} if rel in chapter_by_member else {})})
+    if direct_scene:
+        original, editable = direct_scene['original'], direct_scene['editable']
+        units = collector.counts[editable]
+        status = 'text_extracted' if units else 'text_scanned'
+        attempt.resource(original, status=status, recoveredFile=editable, units=units)
+        resources.append({'file': original, 'archive': info['archives'][0], 'recoveredFile': editable,
+                          'status': status, 'units': units, 'originalPreserved': True})
     recovered_paths = {row['file'] for row in resources}
     for member, (archive, entry) in chapter_catalogs.items():
         if member not in recovered_paths:
@@ -1640,6 +1658,7 @@ def assemble(args, helpers):
         for rel in adapted:
             Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
             changed.add('res://' + rel)
+        godot_direct_scene.stage_remap(stage, godot.get('directMainScene'), changed, manifest, helpers)
         chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
                                            main_index, metadata, manifest, helpers)
         catalog = godot['messageCatalog']
