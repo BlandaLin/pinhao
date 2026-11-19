@@ -74,6 +74,63 @@ class LcfNativeTests(unittest.TestCase):
     def test_rpg2003_full_native_data_pipeline(self):
         self.pipeline('2k3')
 
+    def teleport_pipeline(self, engine):
+        game = self.fixture(engine)
+        def command(mode, map_id):
+            return ('<EventCommand><code>11810</code><indent>0</indent><string></string>'
+                    f'<parameters>{mode} {map_id} 4 7 0 1</parameters></EventCommand>')
+
+        def write_native(name, xml):
+            ext = lcf.XML_EXT[Path(name).suffix]
+            source = self.root / (name + ext)
+            source.write_text(xml, encoding='utf-8')
+            native = lcf.convert(self.exe, source, self.root / (name + '-fixture'), '932', engine)
+            shutil.copyfile(native, game / name)
+
+        fixtures = worker.ROOT / 'adapters/fixtures'
+        database = (fixtures / 'lcf-neutral.edb').read_text(encoding='utf-8').replace(
+            '</Database>', '<commonevents><CommonEvent id="1"><event_commands>' + command(0, 3) +
+            '</event_commands></CommonEvent></commonevents></Database>')
+        write_native('RPG_RT.ldb', database)
+        map_xml = (fixtures / 'lcf-neutral.emu').read_text(encoding='utf-8')
+        write_native('Map0001.lmu', map_xml.replace('</event_commands>', command(0, 2) + command(0, 2)
+                                                     + command(1, 4) + '</event_commands>'))
+        write_native('Map0099.lmu', map_xml.replace('</event_commands>', command(0, 5) + '</event_commands>'))
+        names = ['Start room', 'North Harbor', 'Mountain Village', 'Unused destination', 'Internal staging']
+        tree_xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<LMT><TreeMap><maps>' + ''.join(
+            f'<MapInfo id="{idx}"><name>{name}</name><type>1</type></MapInfo>'
+            for idx, name in enumerate(names, 1)) + '</maps><tree_order>1 2 3 4 5</tree_order>'
+            '<start><Start><party_map_id>1</party_map_id></Start></start></TreeMap></LMT>')
+        write_native('RPG_RT.lmt', tree_xml)
+        write_native('Backup.lmt', tree_xml)
+        original = {name: worker.digest_file(game / name) for name in ('RPG_RT.lmt', 'RPG_RT.ldb', 'Map0001.lmu')}
+        work, built, output = [self.root / name for name in ('work', 'built', 'output')]
+        extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'lcfEngine': engine})
+        actual = [row for row in extracted['units'] if row['file'].lower().endswith('.lmt.json')]
+        self.assertEqual([row['source'] for row in actual], names[1:3])
+        self.assertTrue(all(row['file'] == 'RPG_RT.lmt.json' for row in actual))
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        changes = [{'id': row['id'], 'translation': value} for row, value in zip(actual, ('北港', '山村'))]
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': changes})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+        def decoded(name):
+            return ET.parse(lcf.convert(self.exe, output / name, self.root / ('read-' + name), '936', engine))
+        final_tree = decoded('RPG_RT.lmt')
+        labels = {int(item.get('id')): item.findtext('name') for item in final_tree.iter('MapInfo')}
+        for name, expected in [('Map0001.lmu', ['北港', '北港']), ('RPG_RT.ldb', ['山村'])]:
+            destinations = [list(map(int, event.findtext('parameters').split())) for event in decoded(name).iter('EventCommand')
+                            if event.findtext('code') == '11810']
+            self.assertEqual([labels[p[1]] for p in destinations if p[0] == 0], expected)
+            self.assertTrue(all(p[2:] == [4, 7, 0, 1] for p in destinations))
+        self.assertEqual([labels[i] for i in (1, 4, 5)], [names[i-1] for i in (1, 4, 5)])
+        self.assertEqual(original, {name: worker.digest_file(game / name) for name in original})
+
+    def test_rpg2000_teleport_destinations_in_the_map_tree(self):
+        self.teleport_pipeline('2k')
+
+    def test_rpg2003_teleport_destinations_in_the_map_tree(self):
+        self.teleport_pipeline('2k3')
+
     def test_native_nochange_delivery_is_original_bytes(self):
         game = self.fixture('2k3')
         work, built = self.root / 'work', self.root / 'built'

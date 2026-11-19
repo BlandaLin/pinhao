@@ -94,7 +94,7 @@ def add_group(collector, file, texts, paths, kind, context):
         collector.targets.add(key)
 
 
-def collect(collector, file, doc):
+def collect(collector, file, doc, teleport_destinations, active_events):
     def walk(current, path, context, parent=''):
         tag = current['tag']
         context = dict(context)
@@ -131,6 +131,11 @@ def collect(collector, file, doc):
                         collector.add(file, target, value, 'choice' if code == 20140 else 'actor_attribute', ctx)
                     if code == 20140:
                         branches[indent] = {'type': 'choice', 'label': value}
+                elif code == 11810 and active_events:
+                    # TeleportTargets registers a map ID. The selection window reads its name from the LMT.
+                    params = child_value(command, 'parameters').split()
+                    if len(params) >= 6 and params[0] == '0' and params[1].isdecimal() and int(params[1]) > 0:
+                        teleport_destinations.setdefault(int(params[1]), {'file': file, **ctx})
                 elif code == 12010:
                     branches[indent] = {'type': 'conditional', 'side': 'then', 'command': index}
                 elif code == 22010:
@@ -148,6 +153,13 @@ def collect(collector, file, doc):
                               {**context, 'record_type': tag, 'record': current['attributes'].get('id'), 'field': entry['tag']})
             elif tag == 'Terms' and not entry['children']:
                 collector.add(file, target + ['text'], entry['text'], 'system_term', {'field': entry['tag']})
+            elif tag == 'MapInfo' and entry['tag'] == 'name' and file.casefold() == 'rpg_rt.lmt.json':
+                map_id = int(current['attributes']['id'])
+                # Runtime lookup takes the first matching record, even if a malformed tree repeats an ID.
+                registration = teleport_destinations.pop(map_id, None)
+                if registration:
+                    collector.add(file, target + ['text'], entry['text'], 'teleport_destination',
+                                  {'map_id': map_id, 'registration': registration})
             walk(entry, target, context, tag)
     walk(doc, [], {})
 
@@ -178,13 +190,24 @@ def extract(game, work, exe, helpers, args):
         projection = root / 'projection'
         projection.mkdir()
         collector = text_formats.Collector(projection, 'RPG Maker 2000/2003', 'json', int(args.get('batchSize', 120)))
-        for index, path in enumerate(files):
+        teleport_destinations = {}
+        active_events = {'rpg_rt.ldb'}
+        map_tree = None
+        for index, path in enumerate(sorted(files, key=lambda item: item.name.casefold() != 'rpg_rt.lmt')):
             xml = convert(exe, path, root / ('resource-%d' % index), encoding, engine)
-            document = node(ET.parse(xml).getroot())
+            xml_root = ET.parse(xml).getroot()
+            document = node(xml_root)
             target = projection / (path.name + '.json')
             helpers.json_write(target, document)
             file, doc = collector.document(target)
-            collect(collector, file, doc)
+            if path.name.casefold() == 'rpg_rt.lmt':
+                map_tree = file, doc
+                active_events.update(f'Map{int(info.get("id")):04}.lmu'.casefold()
+                                     for info in xml_root.iterfind('./TreeMap/maps/MapInfo'))
+            else:
+                collect(collector, file, doc, teleport_destinations, path.name.casefold() in active_events)
+        if map_tree:
+            collect(collector, *map_tree, teleport_destinations, False)
         report = collector.finish(work)
     originals = {path.name: helpers.digest_file(path) for path in files}
     for path in files:
