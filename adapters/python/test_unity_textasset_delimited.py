@@ -86,6 +86,70 @@ class DelimiterNativeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'not display authorization'):
                 delimited.entries(original_text, pending, unity.readable)
 
+    def test_local_bundle_load_without_a_base_carrier_selects_only_the_named_chapter(self):
+        with tempfile.TemporaryDirectory(prefix='unity-chapter-load-') as temporary:
+            root = Path(temporary)
+            tools = self.reader_tools(root)
+            game = root / 'game'
+            managed = game / 'Fixture_Data/Managed'
+            managed.mkdir(parents=True)
+            (game / 'UnityPlayer.dll').touch()
+            api = root / 'api.cs'
+            api.write_text('namespace UnityEngine { public class MonoBehaviour {} '
+                           'public static class Application {public static string dataPath {get {return null;}}} '
+                           'public class AssetBundle {public static AssetBundle LoadFromFile(string path){return null;}} }')
+            reader = root / 'reader.cs'
+            reader.write_text('using System.IO; using UnityEngine; public class Chapter : MonoBehaviour { '
+                              'void Start(){AssetBundle.LoadFromFile(Path.Combine(Application.dataPath,"../DLC/day.resource")); '
+                              'AssetBundle.LoadFromFile(Path.Combine(Application.dataPath,"../DLC/sound.resource"));} '
+                              'void DebugOnly(){AssetBundle.LoadFromFile(Path.Combine(Application.dataPath,"../DLC/old.bundle"));} }')
+            runtime = managed / 'UnityEngine.dll'
+            subprocess.run([str(COMPILER), '/nologo', '/optimize+', '/target:library', '/out:' + str(runtime), str(api)], check=True)
+            subprocess.run([str(COMPILER), '/nologo', '/optimize+', '/target:library', '/r:' + str(runtime),
+                            '/out:' + str(managed / 'Assembly-CSharp.dll'), str(reader)], check=True)
+            (game / 'DLC').mkdir()
+            _, serialized = unity.load_carrier_bytes(unity_serialized(container=True))
+            chapter = serialized.objects[1]
+            chapter.save_typetree({**chapter.parse_as_dict(), 'm_Name': 'Deck07',
+                                   'm_Script': 'id,text,route\nstart,The tide has turned.,pier\n'})
+            directory = serialized.objects[17]
+            listing = directory.parse_as_dict()
+            listing['m_Container'] = [('Assets/Chapters/Harbour.csv', listing['m_Container'][0][1])]
+            directory.save_typetree(listing)
+            raw = serialized.save()
+            (game / 'DLC/day.resource').write_bytes(unity_bundle(raw))
+            (game / 'DLC/old.bundle').write_bytes(unity_bundle(raw))
+            (game / 'DLC/sound.resource').write_bytes(b'ordinary resource stream')
+            work = root / 'work'
+            with mock.patch.dict(os.environ, {'PINHAO_MANAGED_TOOLS': str(tools)}):
+                result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+            self.assertEqual({row['context']['carrier'] for row in result['units']}, {'DLC/day.resource'})
+            self.assertIn('The tide has turned.', [row['source'] for row in result['units']])
+            metadata = worker.native.read(work / 'technical/product-source.json')
+            self.assertEqual(metadata['bundleDataRoots'], {'DLC/day.resource': ['Fixture_Data']})
+            self.assertEqual(unity.unity_semantics.managed_root('DLC/day.resource', metadata), 'Fixture_Data')
+            pending = [row for row in result['reviewItems'] if row['kind'] == 'unity_local_bundle_load']
+            self.assertEqual(len(pending), 1)
+            self.assertIn('DLC/sound.resource', pending[0]['detail'])
+            self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+            (game / 'Other_Data').mkdir()
+            with mock.patch.dict(os.environ, {'PINHAO_MANAGED_TOOLS': str(tools)}):
+                multi = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'two-players')})
+            self.assertIn('The tide has turned.', [row['source'] for row in multi['units']])
+            loaded = {'DLC/day.resource': unity.load_carrier(game / 'DLC/day.resource')}
+            roots = ['Fixture_Data', 'Other_Data']
+            for ambiguous in ({}, {'DLC/day.resource': roots}):
+                published = set()
+                delimited.resource_bindings(loaded, {'contracts': []}, roots, game, published_tables=published,
+                                            bundle_roots=ambiguous)
+                self.assertEqual(published, set())
+            (game / 'DLC/day.resource').write_bytes(b'unavailable chapter')
+            with mock.patch.dict(os.environ, {'PINHAO_MANAGED_TOOLS': str(tools)}):
+                handoff = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'handoff'), 'allowEmpty': True})
+            self.assertEqual(handoff['units'], [])
+            self.assertTrue(any(i['kind'] == 'unity_local_bundle_load' and 'DLC/day.resource' in i['detail']
+                                for i in handoff['reviewItems']))
+
     def test_resources_load_uses_player_table_before_bundle_or_other_data_folder(self):
         with tempfile.TemporaryDirectory(prefix='unity-player-table-') as temporary:
             root = Path(temporary)

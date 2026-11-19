@@ -131,6 +131,9 @@ def managed_root(carrier, metadata=None):
     if root.casefold().endswith('_data'):
         return root
     roots = (metadata or {}).get('dataRoots', [])
+    owners = (metadata or {}).get('bundleDataRoots', {}).get(carrier)
+    if owners is not None:
+        return owners[0] if len(owners) == 1 and owners[0] in roots else None
     if root.casefold() == 'assetbundles' and len(roots) == 1:
         candidate = roots[0]
         if Path(candidate).name == candidate and candidate.casefold().endswith('_data'):

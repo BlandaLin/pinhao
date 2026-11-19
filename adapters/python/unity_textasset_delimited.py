@@ -110,15 +110,15 @@ def player_resource_targets(loaded, root, wanted, game):
     return targets
 
 
-def resource_bindings(loaded, report, data_roots, game, *, published_tables=None, issues=None):
+def resource_bindings(loaded, report, data_roots, game, *, published_tables=None, issues=None, bundle_roots=None):
     matches = defaultdict(list)
     for root in data_roots:
         contracts = [item for item in report['contracts'] if item['assemblyFile'].split('/', 1)[0] == root
                      and item.get('displayQualified')]
         if not contracts and published_tables is None:
             continue
-        scope = {name: value for name, value in loaded.items()
-                 if unity_semantics.managed_root(name, {'dataRoots': data_roots}) == root}
+        owners = {'dataRoots': data_roots, 'bundleDataRoots': bundle_roots or {}}
+        scope = {name: value for name, value in loaded.items() if unity_semantics.managed_root(name, owners) == root}
         scoped_report = {'contracts': contracts}
         wanted = {item['resourceKey'].lower() for item in contracts}
         targets = player_resource_targets(scope, root, wanted if published_tables is None else None, game)

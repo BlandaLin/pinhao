@@ -12,6 +12,7 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import struct
@@ -33,6 +34,7 @@ from unity_textasset_policy import valid_text, visible_text
 import unity_textasset_consumers
 import unity_textasset_delimited
 import unity_uitoolkit
+import unity_loose_chapters
 from native_attempt import NativeAttempt, filesystem_path
 
 ENGINE = 'Unity'
@@ -143,6 +145,44 @@ def probe(game):
                     carriers.append(path.relative_to(game).as_posix())
     return {'engine': ENGINE, 'root': '.', 'support': READY, 'carriers': carriers,
             'dataRoots': [path.name for path in data_roots]}
+
+
+def bundled_chapters(game, roots, sites, issues, helpers, attempt):
+    owners = {}
+    for site in sites:
+        root, anchor, literal = site['dataRoot'], site.get('anchor'), site.get('relativePath')
+        if root not in roots:
+            continue
+        relative = ''
+        if isinstance(literal, str) and literal and anchor in ('dataPath', 'streamingAssetsPath'):
+            name = literal.replace('\\', '/')
+            if not name.startswith('/') and ':' not in name and '\0' not in name:
+                base = root if anchor == 'dataPath' else root + '/StreamingAssets'
+                relative = posixpath.normpath(posixpath.join(base, name))
+        detail = None
+        if not relative or relative in ('.', '..') or relative.startswith('../') or private_paths.excluded(relative):
+            detail = '章节加载位置需要运行时确认。'
+        else:
+            try:
+                path = helpers.clean_path(destination(game, relative))
+                if path.is_file() and carrier_kind(path) == 'UnityFS':
+                    actual = path.resolve().relative_to(game.resolve())
+                    if actual.parts[0] in roots and actual.parts[0] != root:
+                        detail = '章节位置属于其他 Unity 玩家目录。'
+                    else:
+                        owners.setdefault(actual.as_posix(), set()).add(root)
+                else:
+                    detail = '该位置缺少可读取的本地 UnityFS 章节包。'
+            except (ValueError, OSError):
+                detail = '该位置未能确认为可独立读取的游戏内常规文件。'
+        if detail:
+            message = f"{site['method']}（{relative or '动态路径'}）：{detail}"
+            issues.append({'file': site['assemblyFile'], 'kind': 'unity_local_bundle_load', 'category': 'extraction-failure',
+                           'detail': message})
+            key = f"{site['assemblyFile']}:{site['method']}:{site['offset']}"
+            attempt.resource(key, file=site['assemblyFile'], phase='locate_bundle', status='failed',
+                             error={'code': 'UNITY_LOCAL_BUNDLE_UNRESOLVED', 'message': message})
+    return {rel: sorted(values) for rel, values in owners.items()}
 
 
 def serialized_files(top, prefix='@'):
@@ -669,7 +709,7 @@ def review_groups(source, metadata, helpers, file=None):
     selected = [issue for issue in issues if issue.get('kind') in REVIEW_KINDS
                 and issue.get('object') and (file is None or issue.get('file') == file)]
     groups, loaded, indexed = {}, {}, {}
-    schema_context = {'dataRoots': metadata.get('dataRoots', [])}
+    schema_context = {'dataRoots': metadata.get('dataRoots', []), 'bundleDataRoots': metadata.get('bundleDataRoots', {})}
     for rel, digest in metadata.get('assemblyFilesSha256', {}).items():
         if helpers.digest_file(helpers.clean_path(destination(source, rel))) != digest:
             raise helpers.WorkerError('SOURCE_CHANGED', 'Unity schema source snapshot changed: ' + rel)
@@ -799,7 +839,8 @@ def collect_display_entry(collector, file, index, entry, context, syntax, issues
     try:
         ident = collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'], context, syntax)
     except formats.SourceControlError as error:
-        issues.append({'file': context['carrier'], 'object': context['object'], 'field': entry['path'],
+        issues.append({'file': context['carrier'], **({'object': context['object']} if 'object' in context else {}),
+                       'field': entry['path'],
                        'kind': 'unity_display_controls_require_review', 'category': 'extraction-failure',
                        'detail': '此条显示文字的控制符无法安全写回，已保留原文。' + str(error),
                        **{key: entry[key] for key in ('language', 'key', 'branch') if key in entry}})
@@ -865,9 +906,22 @@ def _extract(game, work, info, helpers, args, attempt):
     source = helpers.fresh(work.parent / (work.name + '-native-source'), (game, work))
     source.mkdir(parents=True)
     loaded, issues, native_hashes = {}, [], {}
-    for rel in info['carriers']:
+    assemblies = {}
+    roots = info.get('dataRoots', [])
+    for root in roots:
+        for path in schema_files(game, root, info):
+            name = path.relative_to(game).as_posix()
+            path = helpers.clean_path(path)
+            target = destination(source, name)
+            filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(filesystem_path(path), filesystem_path(target))
+            assemblies[name] = helpers.digest_file(path)
+    reader_report = unity_textasset_consumers.discover(source, assemblies)
+    chapter_roots = bundled_chapters(game, roots, reader_report.get('bundleLoads', []), issues, helpers, attempt)
+    carriers = dict.fromkeys([*info['carriers'], *sorted(chapter_roots)])
+    for rel in carriers:
         attempt.resource(rel, file=rel, phase='load_carrier', status='unexamined')
-    for rel in info['carriers']:
+    for rel in carriers:
         path = helpers.clean_path(destination(game, rel))
         input_hash = helpers.digest_file(path)
         try:
@@ -883,25 +937,13 @@ def _extract(game, work, info, helpers, args, attempt):
         native_hashes[rel] = input_hash
         attempt.resource(rel, phase='load_carrier', status='extracted_unverified', inputSha256=input_hash,
                          originalPreserved=True)
-    assemblies = {}
-    for rel in loaded:
-        for path in schema_files(game, rel, info):
-            name = path.relative_to(game).as_posix()
-            if name in assemblies:
-                continue
-            path = helpers.clean_path(path)
-            target = destination(source, name)
-            filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(filesystem_path(path), filesystem_path(target))
-            assemblies[name] = helpers.digest_file(path)
     collector = formats.Collector(source, ENGINE, 'json', int(args.get('batchSize', 120)))
     records, fonts, prefiltered_groups = {}, [], {}
-    # The source snapshot is immutable during this extract; new operations get a new scope.
-    reader_report = unity_textasset_consumers.discover(source, assemblies)
     published_tables = set()
     reader_bindings = unity_textasset_delimited.resource_bindings(loaded, reader_report, info.get('dataRoots', []), game,
-                                                                  published_tables=published_tables, issues=issues)
-    schema_context = {'playerSourceRoot': game, 'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
+                                                                  published_tables=published_tables, issues=issues,
+                                                                  bundle_roots=chapter_roots)
+    schema_context = {'playerSourceRoot': game, 'dataRoots': roots, 'bundleDataRoots': chapter_roots, 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
                       'textAssetContracts': reader_bindings, 'publishedTextAssets': published_tables}
     objectless = []
     for rel, (_, top) in sorted(loaded.items()):
@@ -983,14 +1025,26 @@ def _extract(game, work, info, helpers, args, attempt):
                               {'carrier': rel, 'object': key, 'asset': tree.get('m_Name', ''), 'field': entry['path'], 'type': obj.type.name,
                                **{name: entry[name] for name in ('language', 'key', 'branch') if name in entry}}, syntax, issues)
     issues.extend(sorted(prefiltered_groups.values(), key=lambda item: (item['file'], item['script']['className'])))
-    if len(objectless) == len(loaded):
+    streaming = reader_report.get('streamingTables', [])
+    loose_hashes = unity_loose_chapters.collect(
+        game, collector, records, streaming, roots, assemblies, helpers, issues, collect_display_entry)
+    for rel, digest in loose_hashes.items():
+        attempt.resource(rel, file=rel, phase='read_chapter', status='extracted_unverified',
+                         inputSha256=digest, originalPreserved=True)
+    for issue in issues:
+        if issue.get('kind') == 'unity_streaming_table_requires_review':
+            rel = issue['file']
+            attempt.resource(rel, file=rel, phase='read_chapter', status='failed',
+                             error={'code': 'UNITY_CHAPTER_TABLE_UNRESOLVED', 'message': issue['detail']})
+    handoff = args.get('allowEmpty') is True and (streaming or reader_report.get('bundleLoads'))
+    if len(objectless) == len(loaded) and not loose_hashes and not handoff:
         raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', 'Unity resources contain no readable serialized object records')
-    source_hashes = {**native_hashes, **assemblies}
+    source_hashes = {**native_hashes, **assemblies, **loose_hashes}
     fingerprint = core.sha(core.serialized(source_hashes))
     metadata = {'schema': 'pinhao-native-unity-v1', 'engine': ENGINE, 'root': '.', 'sourceFiles': source_hashes,
                 'sourceFingerprint': fingerprint, 'nativeSource': str(source), 'recordMap': records,
-                'nativeFilesSha256': native_hashes, 'assemblyFilesSha256': assemblies, 'dataRoots': info.get('dataRoots', []),
-                'objectlessCarriers': objectless,
+                'nativeFilesSha256': native_hashes, 'assemblyFilesSha256': assemblies, 'dataRoots': roots, 'bundleDataRoots': chapter_roots,
+                'objectlessCarriers': objectless, 'streamingFilesSha256': loose_hashes,
                 'fonts': fonts, 'issues': issues, 'unityPyVersion': UNITYPY_VERSION, 'typeTreeVersion': TYPE_TREE_VERSION}
     metadata['textAssetReaderEvidence'] = reader_report
     managed = unity_semantics.code_groups(source, metadata, helpers)
@@ -1022,23 +1076,25 @@ def build(work, editable, output, helpers):
     core.verify(work, editable, output)
     metadata = core.read(work / 'technical/product-source.json')
     source = Path(metadata['nativeSource'])
-    for rel, digest in {**metadata['nativeFilesSha256'], **metadata.get('assemblyFilesSha256', {})}.items():
+    for rel, digest in metadata['sourceFiles'].items():
         if helpers.digest_file(destination(source, rel)) != digest:
             raise helpers.WorkerError('SOURCE_CHANGED', 'Unity source snapshot changed; extract a new workbench: ' + rel)
-    changed, display_updates = {}, []
+    changed, display_updates, loose_updates = {}, [], {}
     for virtual, record in metadata['recordMap'].items():
         before = core.read(work / 'baseline' / virtual)['entries']
         after = core.read(output / virtual)['entries']
         updates = [(entry, translated['source']) for entry, translated in zip(before, after) if entry['source'] != translated['source']]
         if updates:
-            if record.get('reviewGroup') or record.get('binding', {}).get('format') == 'unity-display-site':
+            if record['type'] == 'StreamingTable':
+                loose_updates[record['carrier']] = (record, updates)
+            elif record.get('reviewGroup') or record.get('binding', {}).get('format') == 'unity-display-site':
                 display_updates.extend(updates)
             else:
                 changed.setdefault(record['carrier'], []).append((record, updates))
     loaded = {rel: load_carrier(destination(source, rel)) for rel in changed}
     if changed:
         loaded.update({rel: load_carrier(destination(source, rel)) for rel in metadata['nativeFilesSha256'] if rel not in loaded})
-    schema_context = {'dataRoots': metadata.get('dataRoots', [])}
+    schema_context = {'dataRoots': metadata.get('dataRoots', []), 'bundleDataRoots': metadata.get('bundleDataRoots', {})}
     for rel in metadata['nativeFilesSha256']:
         original = destination(source, rel)
         target = destination(output, rel)
@@ -1074,9 +1130,19 @@ def build(work, editable, output, helpers):
         filesystem_path(target).write_bytes(save_checked(top, expected, nodes_map))
     display_reports = unity_semantics.build(source, output, display_updates, helpers)
     hashes = {rel: helpers.digest_file(destination(output, rel)) for rel in metadata['nativeFilesSha256']}
+    for rel in metadata.get('streamingFilesSha256', {}):
+        original = filesystem_path(destination(source, rel))
+        target = filesystem_path(destination(output, rel))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if rel in loose_updates:
+            target.write_bytes(unity_loose_chapters.write_table(original.read_bytes(), *loose_updates[rel]))
+        else:
+            shutil.copyfile(original, target)
+        hashes[rel] = helpers.digest_file(target)
     hashes.update({item['file']: item['outputSha256'] for item in display_reports})
     report['files_sha256'].update(hashes)
-    report.update(nativeFiles=len(metadata['nativeFilesSha256']), nativeChangedFiles=len(changed),
+    report.update(nativeFiles=len(metadata['nativeFilesSha256']) + len(metadata.get('streamingFilesSha256', {})),
+                  nativeChangedFiles=len(changed) + len(loose_updates),
                   displayFiles=[item['file'] for item in display_reports], displayValidation=display_reports)
     helpers.json_write(output / 'build-report.json', report)
     return {**report, 'engine': ENGINE, 'buildDir': str(output), 'outputDir': str(output), 'runtimeVerified': False}
@@ -1096,7 +1162,11 @@ def roundtrip(work, helpers):
             # A media-only bundle may be empty at both reads; every carrier must still match its own baseline.
             if bool(objects(top)) != (rel not in objectless):
                 raise helpers.WorkerError('ROUNDTRIP_MISMATCH', 'Unity serialized object presence changed: ' + rel)
-    return {'engine': ENGINE, 'files': len(metadata['nativeFilesSha256']), 'units': len(manifest['units']),
+        for rel, expected in metadata.get('streamingFilesSha256', {}).items():
+            if helpers.digest_file(destination(output, rel)) != expected:
+                raise helpers.WorkerError('ROUNDTRIP_MISMATCH', 'Unity chapter no-change readback differs: ' + rel)
+    return {'engine': ENGINE, 'files': len(metadata['nativeFilesSha256']) + len(metadata.get('streamingFilesSha256', {})),
+            'units': len(manifest['units']),
             'byteIdentical': True, 'status': 'nochange_byte_identical', 'runtimeVerified': False}
 
 
@@ -1131,7 +1201,8 @@ def assemble(args, helpers):
         if helpers.digest_file(destination(built, rel)) != digest:
             raise helpers.WorkerError('BUILD_CHANGED', 'Unity build changed; rebuild this revision: ' + rel)
     inventory = {'engine': ENGINE, 'copied': 0, 'excluded': [], 'warnings': [], 'runtimeVerified': False,
-                 'sourceFingerprint': metadata['sourceFingerprint'], 'nativeFiles': len(metadata['nativeFilesSha256'])}
+                 'sourceFingerprint': metadata['sourceFingerprint'],
+                 'nativeFiles': len(metadata['nativeFilesSha256']) + len(metadata.get('streamingFilesSha256', {}))}
     output.mkdir(parents=True)
     helpers.copy_tree(game, output, inventory)
     font = helpers.path_arg(args, 'fontPath') if args.get('fontPath') else None
@@ -1150,6 +1221,8 @@ def assemble(args, helpers):
         shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(destination(output, rel)))
     if report.get('displayValidation'):
         inventory['displayValidation'] = report['displayValidation']
+    for rel in metadata.get('streamingFilesSha256', {}):
+        shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(destination(output, rel)))
     if font:
         if metadata['fonts']:
             inventory['font'] = {'family': family, 'objects': len(metadata['fonts']), 'sha256': helpers.digest_file(font)}

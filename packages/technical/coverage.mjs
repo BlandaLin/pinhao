@@ -351,7 +351,7 @@ async function nativeGeneratedViews(inventory, signal) {
     for (const [name, record] of Object.entries(metadata.recordMap)) {
       const file = resourcePath(name), sha256 = manifest.files?.[file]?.sha256;
       if (!file || file.split('/').includes('..') || path.isAbsolute(file) || !/^[a-f\d]{64}$/i.test(sha256 ?? '')
-          || !record || !['TextAsset', 'TextMesh', 'MonoBehaviour', 'ManagedMethod'].includes(record.type)) continue;
+          || !record || !['TextAsset', 'TextMesh', 'MonoBehaviour', 'ManagedMethod', 'StreamingTable'].includes(record.type)) continue;
       result.set(path.join(source, file), { sha256, manifestSha256: manifest.manifestSha256, schema: metadata.schema });
     }
   } catch (error) { if (!(error instanceof SyntaxError) && !['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error; }

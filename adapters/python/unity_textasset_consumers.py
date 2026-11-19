@@ -280,7 +280,10 @@ def inspect_report(report):
                               'displayQualified': bool(display), **(display or {}),
                               'detail': ('Direct resource reader and UI consumer proved' if display else
                                          'Tail-loop syntax candidate; builder, resource loading and display consumers need qualification')})
-    return {'schema': VERSION, 'assemblySha256': digest, 'contracts': contracts}
+    from unity_streaming_tables import streaming_contracts
+    return {'schema': VERSION, 'assemblySha256': digest, 'contracts': contracts,
+            'streamingTables': streaming_contracts(report) if report.get('streamingFileReaders') is True else [],
+            'bundleLoads': report.get('bundleLoads', [])}
 
 
 def inspect(assembly, executable):
@@ -300,6 +303,7 @@ def inspect(assembly, executable):
 
 def discover(game, assemblies, executable=None):
     """Inspect only hash-declared snapshot assemblies, once per extraction scope."""
+    from unity_streaming_tables import streaming_table_paths
     root = Path(__file__).resolve().parents[2]
     choices = [Path(executable)] if executable else []
     if os.environ.get('PINHAO_MANAGED_TOOLS'):
@@ -307,7 +311,7 @@ def discover(game, assemblies, executable=None):
     choices.extend((root / 'local/dependencies/managed/Pinhao.UnityTextAsset.exe',
                     Path(__file__).parent.parent / 'dependencies/managed/Pinhao.UnityTextAsset.exe'))
     tool = next((path for path in choices if path.is_file()), None)
-    contracts, pending = [], []
+    contracts, pending, streaming, bundles = [], [], [], []
     for relative, expected in sorted(assemblies.items()):
         path = Path(game).joinpath(*relative.replace('\\', '/').split('/'))
         if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
@@ -318,6 +322,10 @@ def discover(game, assemblies, executable=None):
         try:
             report = inspect(path, tool)
             contracts.extend({**item, 'assemblyFile': relative} for item in report['contracts'])
+            owner = Path(relative).parent.parent.as_posix()
+            for key, target in (('streamingTables', streaming), ('bundleLoads', bundles)):
+                target.extend({**item, 'assemblyFile': relative, 'dataRoot': owner} for item in report[key])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             pending.append({'assemblyFile': relative, 'detail': str(error)[:300]})
-    return {'schema': VERSION, 'contracts': contracts, 'pending': pending}
+    return {'schema': VERSION, 'contracts': contracts, 'pending': pending,
+            'streamingTables': streaming_table_paths(streaming), 'bundleLoads': bundles}
