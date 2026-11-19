@@ -401,7 +401,11 @@ def pgmm_entries(obj, collector, file):
                 collector.add(file, base + ['text', locale], text, 'resource_text',
                               {'resource_id': item['id'], 'resource_name': item.get('name'), 'locale': locale, 'folders': folders}, 'plain')
     walk(obj['textList'], ['textList'], [])
-    collector.add(file, ['gameInformation', 'title'], obj['gameInformation'].get('title', ''), 'game_title', {}, 'plain')
+    information = obj['gameInformation']
+    collector.add(file, ['gameInformation', 'title'], information.get('title'), 'game_title', {}, 'plain')
+    for field, label in (('genre', '游戏资料 · 类型'), ('description', '游戏资料 · 简介')):
+        collector.add(file, ['gameInformation', field], information.get(field), 'ui_text',
+                      {'field': field, 'label': label})
     collector.review.append({'file': file, 'kind': 'fonts_images_runtime_executable_separate'})
 
 

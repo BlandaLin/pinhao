@@ -85,6 +85,31 @@ class PgmmNativeTests(unittest.TestCase):
         self.assertNotEqual(result['support'], pgmm_native.READY)
         self.assertEqual(result['diagnostic']['state'], 'missing')
 
+    def test_game_data_menu_reads_project_genre_and_description(self):
+        game = self.root / 'game'
+        document = project()
+        document['gameInformation'].update(genre='Harbor adventure', description='Find the lighthouse.', author='Ink Studio')
+        document['objectList'] = [{'id': 7, 'name': 'Lighthouse trigger'}]
+        self.write(game / 'data', document)
+        catalog = {'title': 'Neutral game', 'genre': 'Catalog category', 'description': 'Store draft'}
+        worker.json_write(game / 'data/info.json', catalog)
+        work, built = self.root / 'work', self.root / 'built'
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        menu = [row for row in result['units'] if row['kind'] == 'ui_text']
+        translations = {'Harbor adventure': '港口冒险', 'Find the lighthouse.': '找到灯塔。'}
+        self.assertCountEqual((row['source'] for row in menu), translations.keys())
+        self.assertFalse({'Ink Studio', 'Lighthouse trigger', 'Catalog category', 'Store draft'}
+                         .intersection(row['source'] for row in result['units']))
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': [
+            {'id': row['id'], 'translation': translations[row['source']]} for row in menu]})
+        assembled = self.root / 'output'
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                         'outputDir': str(assembled)})
+        expected = dict(document['gameInformation'], genre='港口冒险', description='找到灯塔。')
+        self.assertEqual(worker.native.read(assembled / 'data/project.json'), dict(document, gameInformation=expected))
+        self.assertEqual(worker.native.read(assembled / 'data/info.json'), catalog)
+
     def test_native_ttf_and_bitmap_settings_preserve_ids_sizes_and_layout(self):
         data = self.root / 'data'
         original = project()
