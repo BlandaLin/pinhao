@@ -137,7 +137,7 @@ def attr(value, key, default=None):
     return value.attrs.get('@' + key, default) if isinstance(value, RObject) else default
 
 
-def extract(game, output, batch_size=120, embedded_text=None):
+def extract(game, output, batch_size=120, embedded_text=None, rgss_startup=None):
     info = probe(game)
     if info['support'] != 'standard_text_roundtrip':
         raise ValueError('Engine not ready for extraction: ' + info['support'] + '; run probe/unpack first')
@@ -146,7 +146,14 @@ def extract(game, output, batch_size=120, embedded_text=None):
     output = fresh(output, (Path(game),))
     ruby = info['engine'] in ('VX Ace', 'VX', 'XP')
     raw_files, docs, readers = {}, {}, {}
-    for path in sorted((root / info['data_dir']).glob('*' + info['extension'])):
+    files = set((root / info['data_dir']).glob('*' + info['extension']))
+    if ruby and rgss_startup is not None:
+        files.discard(root / info['data_dir'] / ('Scripts' + info['extension']))
+        if rgss_startup['file']:
+            script = destination(root, rgss_startup['file'])
+            if script.is_file():
+                files.add(script)
+    for path in sorted(files):
         rel, raw = path.relative_to(root).as_posix(), path.read_bytes()
         raw_files[rel] = raw
         if ruby:
@@ -317,7 +324,9 @@ def extract(game, output, batch_size=120, embedded_text=None):
 
     for file, obj in docs.items():
         stem = Path(file).stem
-        if stem in FIELDS:
+        if ruby and rgss_startup is not None and file == rgss_startup['file']:
+            review.append({'file': file, 'kind': 'ruby_scripts', 'editable': False, 'records': len(obj)})
+        elif stem in FIELDS:
             for index, record in enumerate(obj):
                 if record is None: continue
                 for key in FIELDS[stem]: field(file, record, key, [index], 'database_' + key,
@@ -372,7 +381,9 @@ def extract(game, output, batch_size=120, embedded_text=None):
         for path in sorted((root / folder).rglob('*')):
             if path.is_file() and path.suffix.lower() in ('.png', '.png_', '.rpgmvp', '.jpg', '.webp', '.bmp'):
                 image_paths.append({'file': path.relative_to(root).as_posix(), 'status': 'unreviewed_image'})
-    if not rows: raise ValueError('No standard display text extracted')
+    # The host processes script display bindings after sealing these Marshal baselines.
+    if not rows and not (ruby and rgss_startup is not None and rgss_startup['file'] in docs):
+        raise ValueError('No standard display text extracted')
     sheets = {}
     by_file = collections.defaultdict(list)
     for row in rows: by_file[units[row['id']]['file']].append(row)
@@ -396,6 +407,7 @@ def extract(game, output, batch_size=120, embedded_text=None):
         write(output / 'editable' / name, sheet)
         write(output / 'technical' / 'row-baseline' / name, sheet)
     write(output / 'manifest.json', manifest)
+    (output / 'technical').mkdir(exist_ok=True)
     (output / 'technical' / 'manifest.sha256').write_text(sha(serialized(manifest)) + '\n', encoding='ascii')
     native_targets = {'format': 'pinhao-native-targets-1', 'manifestSha256': sha(serialized(manifest)),
                       'schema': manifest['schema'], 'files': manifest['files'],

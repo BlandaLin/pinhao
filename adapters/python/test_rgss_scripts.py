@@ -7,10 +7,90 @@ import zlib
 
 import worker
 from ruby_marshal import Reader
-from test_worker import ruby_game, ruby_value
+from test_rgss_display import LABELS, WINDOW
+from test_rpgmaker import archive_v1, archive_v3
+from test_worker import font_fixture, ruby_game, ruby_value, snapshot
+
+
+def script_slots(label):
+    return b'\x04\x08' + ruby_value([[1, 'Labels', zlib.compress(LABELS.replace('Buy goods', label).encode())],
+                                     [2, 'Main', zlib.compress(WINDOW.encode())]])
 
 
 class RgssScriptTests(unittest.TestCase):
+    def test_startup_config_and_archive_ownership_through_product(self):
+        for engine, ext, archive, pack in (('XP', 'rxdata', 'Game.rgssad', archive_v1),
+                                          ('VX', 'rvdata', 'Game.rgss2a', archive_v1),
+                                          ('VX Ace', 'rvdata2', 'Game.rgss3a', archive_v3)):
+            for packed in (False, True):
+                with self.subTest(engine=engine, packed=packed), tempfile.TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    game = ruby_game(root / 'game', engine)
+                    active = f'Data/Harbor.{ext}' if packed else f'Chapters/Harbor.{ext}'
+                    old = f'Data/Scripts.{ext}'
+                    (game / old).write_bytes(script_slots('Unused draft'))
+                    (game / 'Chapters').mkdir()
+                    (game / active).write_bytes(script_slots('Board the ferry'))
+                    ini = game / 'Game.ini'
+                    ini.write_text('[other]\nScripts=wrong\n[Game]\nScripts="' + active.replace('/', '\\') + '"\n',
+                                   encoding='utf-16' if packed else 'utf-8-sig')
+                    if packed:
+                        resources = [(p.relative_to(game).as_posix(), p.read_bytes()) for p in (game / 'Data').iterdir()]
+                        pack(game / archive, resources)
+                        (game / active).write_bytes(script_slots('Loose draft'))
+                    before = snapshot(game)
+                    work, built, product = root / 'work', root / 'built', root / 'product'
+                    result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+                    targets = [r for r in result['units'] if r['kind'] == 'script_display']
+                    self.assertEqual([(r['file'], r['source']) for r in targets], [(active, 'Board the ferry')])
+                    self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+                    worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                                  'translations': [{'legacyId': targets[0]['id'], 'translation': '登上渡船'}]})
+                    args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                            'outputDir': str(product), 'share': False}
+                    worker.assemble(args)
+                    slots = Reader((product / active).read_bytes()).root
+                    self.assertIn('登上渡船'.encode(), zlib.decompress(slots[0][2].raw))
+                    self.assertEqual(zlib.decompress(slots[1][2].raw), WINDOW.encode())
+                    self.assertEqual((product / old).read_bytes(), before[old])
+                    self.assertEqual((product / 'Game.ini').read_bytes(), before['Game.ini'])
+                    self.assertEqual(snapshot(game), before)
+                    if packed and engine == 'VX Ace':
+                        font = root / 'fixture.ttf'
+                        font_fixture(font)
+                        font_product = root / 'font-product'
+                        worker.assemble({**args, 'fontPath': str(font), 'outputDir': str(font_product)})
+                        main = Reader((font_product / active).read_bytes()).root[-1]
+                        self.assertIn(b'PinHaoLocalization.rb', zlib.decompress(main[2].raw))
+                        self.assertEqual((font_product / old).read_bytes(), before[old])
+                    ini.write_text(f'[Game]\nScripts={old}\n', encoding='ascii')
+                    with self.assertRaisesRegex(worker.WorkerError, 'Game.ini'):
+                        worker.assemble({**args, 'outputDir': str(root / 'stale')})
+
+    def test_missing_or_ambiguous_config_keeps_maps_and_does_not_offer_the_draft(self):
+        for declaration in ('Scripts=Missing.rxdata', 'Scripts=../Outside.rxdata',
+                            'Scripts=Missing.rxdata\nScripts=Data/Scripts.rxdata'):
+            with self.subTest(declaration=declaration), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                game = ruby_game(root / 'game', 'XP')
+                (game / 'Game.ini').write_text('[Game]\n' + declaration, encoding='ascii')
+                (game / 'Data/Scripts.rxdata').write_bytes(script_slots('Unused draft'))
+                result = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'work')})
+                self.assertFalse(any(row['kind'] == 'script_display' for row in result['units']))
+                self.assertTrue(any(row['file'] == 'Data/Map001.rxdata' for row in result['units']))
+                self.assertTrue(any(item['file'] == 'Game.ini' for item in result['reviewItems']))
+
+    def test_script_only_game_uses_verified_draw_binding(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = root / 'game'
+            (game / 'Data').mkdir(parents=True)
+            (game / 'Data/System.rxdata').write_bytes(b'\x04\x08' + ruby_value([]))
+            (game / 'Game.ini').write_text('[Game]\nScripts=Startup.bin\n', encoding='ascii')
+            (game / 'Startup.bin').write_bytes(script_slots('Open the harbor'))
+            result = worker.extract({'gameDir': str(game), 'workspaceDir': str(root / 'work')})
+            self.assertEqual([row['source'] for row in result['units']], ['Open the harbor'])
+
     def test_native_views_and_verified_overlay_keep_other_slots_and_original(self):
         for engine, extension in (('VX', 'rvdata'), ('VX Ace', 'rvdata2'), ('XP', 'rxdata')):
             with self.subTest(engine=engine), tempfile.TemporaryDirectory() as temp:

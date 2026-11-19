@@ -9,6 +9,7 @@ import tempfile
 import zlib
 
 from ruby_marshal import Reader, RString
+import rgss_scripts
 
 
 def digest(raw):
@@ -27,7 +28,25 @@ def atomic_write(path, raw):
         Path(name).unlink(missing_ok=True)
 
 
-def load_receipt(root, host):
+def startup_target(root, host):
+    info = host.native.probe(root)
+    engine = info['engine']
+    if engine in rgss_scripts.ENGINES:
+        game_root, extension = root / info['root'], info['extension']
+    else:
+        candidates = [(e, ext) for e, ext in (('XP', '.rxdata'), ('VX', '.rvdata'), ('VX Ace', '.rvdata2'))
+                      if (root / 'Data' / ('Scripts' + ext)).is_file()]
+        if engine != 'unknown' or len(candidates) != 1:
+            return None, None
+        (engine, extension), = candidates
+        game_root = root
+    if info['archives']:
+        return engine, None
+    route = rgss_scripts.project_script(game_root, game_root, extension, host)
+    return engine, game_root / route['file'] if route['file'] else None
+
+
+def load_receipt(root, host, scripts):
     directory = host.clean_path(root / '.pinhao-assist-install')
     receipt = host.clean_path(directory / 'receipt.json')
     if not directory.exists():
@@ -37,7 +56,7 @@ def load_receipt(root, host):
         if value['schema'] != 'pinhao-rgss-assist-v1':
             raise ValueError()
         host.safe_member(value['scripts'])
-        if value['scripts'] not in ('Data/Scripts.rxdata', 'Data/Scripts.rvdata', 'Data/Scripts.rvdata2'):
+        if scripts is None or value['scripts'] != scripts.relative_to(root).as_posix():
             raise ValueError()
     except (OSError, ValueError, KeyError):
         raise host.WorkerError('ASSIST_BACKUP_CONFLICT', 'Preserve the assistance backup and choose a fresh game build')
@@ -69,7 +88,7 @@ def restore(paths, originals):
 
 def install(root, scripts, engine, host):
     target = host.clean_path(root / 'PinHaoAssist.rb')
-    directory, receipt = load_receipt(root, host)
+    directory, receipt = load_receipt(root, host, scripts)
     before = scripts.read_bytes()
     ruby = target.read_bytes() if target.exists() else None
     source = (Path(__file__).parent / 'templates/assist.rb').read_text(encoding='utf-8').replace('__PINHAO_ENGINE__', engine).encode('utf-8')
@@ -156,10 +175,11 @@ def install(root, scripts, engine, host):
 
 def uninstall(args, host):
     root = host.path_arg(args, 'outputDir')
-    directory, receipt = load_receipt(root, host)
+    _, scripts = startup_target(root, host)
+    directory, receipt = load_receipt(root, host, scripts)
     if receipt is None:
         return {'removed': False, 'reason': 'installation_record_missing'}
-    scripts, target = host.clean_path(root / receipt['scripts']), host.clean_path(root / 'PinHaoAssist.rb')
+    target = host.clean_path(root / 'PinHaoAssist.rb')
     originals = original_files(directory, receipt, host)
     if receipt['state'] == 'removed':
         return {'removed': True, 'restored': True}

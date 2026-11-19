@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 import zlib
+import json
 from unittest import mock
 
 import worker
@@ -44,6 +45,29 @@ class AssistInstallTests(unittest.TestCase):
             self.assertFalse(result['supported'])
             self.assertEqual(result.get('modes', []), [])
             self.assertEqual(list(Path(temporary).iterdir()), [])
+
+    def test_configured_startup_is_the_only_install_and_restore_target(self):
+        with self.temporary() as temporary:
+            root = ruby_game(Path(temporary) / 'game', 'VX Ace')
+            draft = root / 'Data/Scripts.rvdata2'
+            original = draft.read_bytes()
+            actual = root / 'Chapters' / 'Harbor.bin'
+            actual.parent.mkdir()
+            actual.write_bytes(original)
+            ini = root / 'Game.ini'
+            ini.write_text('[Game]\nScripts=Chapters\\Harbor.bin\n', encoding='utf-8')
+            self.assertTrue(worker.assist_install({'outputDir': str(root)})['supported'])
+            self.assertNotEqual(actual.read_bytes(), original)
+            self.assertEqual(draft.read_bytes(), original)
+            receipt = root / '.pinhao-assist-install/receipt.json'
+            saved = receipt.read_bytes()
+            receipt.write_text(json.dumps({**json.loads(saved), 'scripts': 'Data/Scripts.rvdata2'}), encoding='utf-8')
+            with self.assertRaises(worker.WorkerError):
+                assist_install_rgss.uninstall({'outputDir': str(root)}, worker)
+            receipt.write_bytes(saved)
+            self.assertTrue(assist_install_rgss.uninstall({'outputDir': str(root)}, worker)['restored'])
+            self.assertEqual(actual.read_bytes(), original)
+            self.assertEqual(draft.read_bytes(), original)
 
     def test_uninstall_restores_exact_scripts_and_allows_reinstall(self):
         with self.temporary() as temporary:

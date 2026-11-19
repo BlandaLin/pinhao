@@ -37,6 +37,65 @@ def decode(raw):
     raise ValueError('RGSS script text encoding is unavailable')
 
 
+def project_script(game_root, resource_root, extension, helpers):
+    """Resolve [Game] Scripts against the same loose tree or archive used at startup."""
+    ini = helpers.clean_path(destination(game_root, 'Game.ini'))
+    raw = ini.read_bytes() if ini.is_file() else None
+    default = 'Data/Scripts' + extension
+    route = {'file': None, 'iniSha256': digest(raw) if raw is not None else None}
+    # Decode only the path from legacy INIs: an unrelated localized title can use another codepage.
+    raw = raw or b''
+    wide = raw.startswith((b'\xff\xfe', b'\xfe\xff'))
+    try:
+        text = raw.decode('utf-16') if wide else raw.removeprefix(b'\xef\xbb\xbf').decode('latin-1')
+    except UnicodeError:
+        return {**route, 'issue': 'Game.ini 编码不完整，需核对启动脚本。'}
+    section, paths = '', []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip().lower()
+        key, sep, value = line.partition('=')
+        if section == 'game' and sep and key.strip().lower() == 'scripts':
+            value = value.strip()
+            if len(value) > 1 and value[0] in ('"', "'") and value[-1] == value[0]:
+                value = value[1:-1]
+            paths.append(value)
+    if len(set(paths)) > 1:
+        route['issue'] = 'Game.ini 包含多个不同的启动脚本，请核对游戏使用的配置。'
+        return route
+    value = paths[0] if paths else default
+    candidates = set()
+    shadowed = set()
+    for encoding in (('utf-16',) if wide else ('utf-8', 'mbcs', 'cp932', 'gbk')):
+        try:
+            name = value if wide else value.encode('latin-1').decode(encoding)
+            name = helpers.safe_member(name.replace('\\', '/').removeprefix('./'))
+            if helpers.excluded(name):
+                continue
+            if game_root != resource_root:
+                loose = helpers.clean_path(destination(game_root, name))
+                if loose.is_file():
+                    shadowed.add(loose.resolve().relative_to(game_root.resolve()).as_posix())
+            path = helpers.clean_path(destination(resource_root, name))
+            if path.is_file():
+                candidates.add(path.resolve().relative_to(resource_root.resolve()).as_posix())
+        except (ValueError, LookupError):
+            continue
+    if shadowed:
+        route['shadowedLooseFiles'] = sorted(shadowed)
+    if len(candidates) == 1:
+        file, = candidates
+        with (resource_root / file).open('rb') as stream:
+            if stream.read(3) == b'\x04\x08[':
+                route['file'] = file
+                if shadowed:
+                    route['shadowedLooseFiles'] = [name for name in sorted(shadowed) if name.casefold() == file.casefold()]
+                return route
+    route['issue'] = '未能在游戏实际读取的资源中确认 Game.ini 指定的 RGSS 脚本数据。'
+    return route
+
+
 def prepare(work, resource_root, helpers):
     manifest, _ = helpers.native.load_work(work)
     if manifest['engine'] not in ENGINES:
@@ -44,10 +103,12 @@ def prepare(work, resource_root, helpers):
     metadata_file = work / 'technical/product-source.json'
     metadata = helpers.native.read(metadata_file)
     view = work.parent / (work.name + '-rgss-source')
-    records, issues, carriers = [], [], {}
-    for file in manifest['files']:
-        if Path(file).stem != 'Scripts':
-            continue
+    records, carriers = [], {}
+    route = metadata['rgssStartupScript']
+    issues = ([{'file': 'Game.ini', 'kind': 'rgss_script_source_adapter_required', 'detail': route['issue'], 'editable': False}]
+              if 'issue' in route else [])
+    file = route['file']
+    if file in manifest['files']:
         path = destination(resource_root, file)
         raw = path.read_bytes()
         reader = Reader(raw)

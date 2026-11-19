@@ -244,22 +244,28 @@ def catalog(args):
     return {'engines': engines, 'dependencyHealth': native_environment.catalog_health()}
 
 
-def source_info(game, work, info, native_source):
+def source_info(game, work, info, native_source, startup=None):
     manifest, _ = native.load_work(work)
     if info.get('packed'):
         source_files = {name: digest_file(game / name) for name in info['archives']}
+        shadowed = {name.casefold() for name in (startup or {}).get('shadowedLooseFiles', [])}
         for rel, path in files_in(game):
-            if rel.casefold().startswith('data/') and path.suffix.lower() in ('.rxdata', '.rvdata', '.rvdata2'):
+            if (rel.casefold().startswith('data/') and path.suffix.lower() in ('.rxdata', '.rvdata', '.rvdata2')
+                    and rel.casefold() not in shadowed):
                 source_files[rel] = digest_file(path)
     else:
         source_files = {str(PurePosixPath(info.get('root', '.')) / file): meta['sha256']
                         for file, meta in manifest['files'].items()}
+    if startup and startup['iniSha256'] is not None:
+        source_files[(PurePosixPath(info.get('root', '.')) / 'Game.ini').as_posix()] = startup['iniSha256']
     fingerprint = native.sha(native.serialized(source_files))
     metadata = {'schema': 'pinhao-native-source-v1', 'engine': info['engine'],
                 'root': info.get('root', '.'), 'sourceFiles': source_files,
                 'sourceFingerprint': fingerprint, 'packed': bool(info.get('packed')),
                 'nativeSource': str(native_source) if info.get('packed') else None,
                 'archives': info.get('archives', [])}
+    if startup:
+        metadata['rgssStartupScript'] = startup
     json_write(work / 'technical' / 'product-source.json', metadata)
     return fingerprint
 
@@ -291,23 +297,35 @@ def extract(args):
                                    batch_size=int(args.get('batchSize', 120)))
     if info['engine'] == 'RPG Maker 2000/2003':
         return lcf_native.extract(game, work, lcf_native.executable(ROOT), sys.modules[__name__], args)
-    source = game
+    source, startup = game, None
     if info.get('packed'):
         source = fresh(work.parent / (work.name + '-native-source'), (game, work))
         unpack(game / info['archives'][0], source, all_resources=True)
+    resource_root = source / info.get('root', '.')
+    if info['engine'] in rgss_scripts.ENGINES:
+        startup = rgss_scripts.project_script(game / info['root'], resource_root, info['extension'], sys.modules[__name__])
+    if info.get('packed'):
         # A loose data override is retained when a previous unpacked edition ships
-        # alongside its archive. The independent result contains loose data only.
+        # alongside its archive. RGSS always reads its startup script from the archive.
+        shadowed = {name.casefold() for name in (startup or {}).get('shadowedLooseFiles', [])}
         for rel, path in files_in(game):
             if rel.casefold().startswith('data/') and path.suffix.lower() in ('.rxdata', '.rvdata', '.rvdata2'):
+                if rel.casefold() in shadowed:
+                    continue
                 target = destination(source, rel)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
-    report = native.extract(source, work, batch_size=int(args.get('batchSize', 120)), embedded_text=args.get('embeddedText'))
-    fingerprint = source_info(game, work, info, source)
-    scripts = rgss_scripts.prepare(work, source, sys.modules[__name__])
+    report = native.extract(source, work, batch_size=int(args.get('batchSize', 120)), embedded_text=args.get('embeddedText'),
+                            rgss_startup=startup)
+    fingerprint = source_info(game, work, info, source, startup)
+    scripts = rgss_scripts.prepare(work, resource_root, sys.modules[__name__])
+    if scripts.get('nativeDisplayUnits'):
+        report = native.read(work / 'extraction-report.json')
     manifest, sheets = native.load_work(work)
     rows = [{**row, 'legacyId': row['id'], 'file': manifest['units'][row['id']]['file']}
             for sheet in sheets.values() for row in sheet['units']]
+    if not rows and not args.get('allowEmpty'):
+        raise WorkerError('NATIVE_TEXT_UNAVAILABLE', 'No supported display text found in the game data or startup script')
     review = native.read(work / 'review-required.json') + scripts['reviewItems']
     dynamic = dynamic_candidates(source, work)
     images = native.read(work / 'image-inventory.json')
@@ -441,6 +459,9 @@ def excluded(rel):
 
 
 def source_unchanged(game, metadata):
+    startup = metadata.get('rgssStartupScript')
+    if startup and startup['iniSha256'] is None and (game / metadata['root'] / 'Game.ini').exists():
+        raise WorkerError('SOURCE_CHANGED', 'Game.ini was added after extraction')
     for rel, expected in metadata['sourceFiles'].items():
         path = destination(game, rel)
         if not filesystem_path(path).is_file() or digest_file(path) != expected:
@@ -733,9 +754,9 @@ def install_rgss_runtime(game_root, work, build_dir, font, inventory):
         inventory['font'] = {'family': family, 'file': dest.relative_to(game_root).as_posix(), 'sha256': digest_file(dest)}
     if not config['font'] and not config['names']:
         return
-    ext = {'VX Ace': '.rvdata2', 'VX': '.rvdata', 'XP': '.rxdata'}[manifest['engine']]
-    scripts = game_root / 'Data' / ('Scripts' + ext)
-    if not scripts.is_file():
+    startup = native.read(work / 'technical/product-source.json')['rgssStartupScript']
+    scripts = destination(game_root, startup['file']) if startup['file'] else None
+    if scripts is None or not scripts.is_file():
         inventory['warnings'].append('Scripts container missing; font/name runtime was not installed')
         return
     reader = Reader(scripts.read_bytes())
@@ -782,12 +803,11 @@ def assist_install(args):
             transaction.remove(compiled)
             return {'supported': True, 'engine': "Ren'Py", 'transport': 'file'}
         return InstallTransaction(root, sys.modules[__name__]).run(install)
-    for engine, ext in [('VX Ace', '.rvdata2'), ('VX', '.rvdata'), ('XP', '.rxdata')]:
-        scripts = root / 'Data' / ('Scripts' + ext)
-        if not scripts.is_file():
-            continue
-        clean_path(scripts)
+    engine, scripts = assist_install_rgss.startup_target(root, sys.modules[__name__])
+    if scripts is not None:
         return assist_install_rgss.install(root, scripts, engine, sys.modules[__name__])
+    if engine in rgss_scripts.ENGINES:
+        return {'supported': False, 'engine': engine, 'detail': '无法确认成品实际加载的松散脚本，游玩辅助未安装。'}
     engine = probe({'gameDir': str(root)})['engine']
     if engine in ('RPG Maker 2000/2003', 'WOLF'):
         capability = assistance_info(root, engine)
@@ -852,6 +872,8 @@ def assemble(args):
                                                  font, inventory, sys.modules[__name__], args)
     output.mkdir(parents=True)
     omitted = list(metadata['archives']) if metadata['packed'] else []
+    shadowed_scripts = [str(PurePosixPath(metadata['root']) / name) for name in
+                        metadata.get('rgssStartupScript', {}).get('shadowedLooseFiles', [])]
     if manifest['engine'] == 'TyranoScript' and metadata['packed']:
         omitted.extend(rel for rel, _ in files_in(game) if rel.startswith('resources/app.asar.unpacked/'))
     if manifest['engine'] == "Ren'Py":
@@ -862,7 +884,7 @@ def assemble(args):
     overlay = build_report['files_sha256'] if manifest['engine'] in ('WOLF', 'RPG Maker 2000/2003') else manifest['files']
     replacements = set() if xp3 else {str(PurePosixPath(metadata['root']) / rel) for rel in overlay}
     reserve_bytes = 0 if xp3 else sum(destination(built, rel).stat().st_size for rel in overlay)
-    copy_tree(game, output, inventory, omit_archives=metadata['packed'], omitted=omitted,
+    copy_tree(game, output, inventory, omit_archives=metadata['packed'], omitted=omitted + shadowed_scripts,
               resource_root=metadata['root'], hardlink=hardlink, link_exclude=keep_copies, progress=copy_progress,
               replacement_files=replacements, reserve_bytes=reserve_bytes)
     if metadata.get('archiveFormat') == 'asar':
