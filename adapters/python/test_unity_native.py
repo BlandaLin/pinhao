@@ -232,6 +232,39 @@ class UnityNativeTests(unittest.TestCase):
             _, actual = adapter.load_carrier_bytes(saved)
             adapter.verify_carrier(top, actual, {})
 
+    def test_root_assetbundles_contribute_chapter_text_and_preserve_media(self):
+        game = unity_game(self.root)
+        root = game / 'AssetBundles'
+        chapter = 'AssetBundles/StandaloneWindows/chapter02'
+        (game / chapter).parent.mkdir(parents=True)
+        raw = unity_serialized().replace(b'A signpost.', b'Act 2 line.')
+        (game / chapter).write_bytes(unity_bundle(raw))
+        media = root / 'save' / 'audio.bundle'
+        media.parent.mkdir()
+        media.write_bytes(unity_bundle(b'opaque chapter audio'))
+        (root / 'old.bak').write_bytes(unity_bundle(raw))
+        (root / 'misleading.bundle').write_bytes(b'no Unity signature')
+        (root / 'unused.assets').write_bytes(raw)
+        (game / 'Backups').mkdir()
+        (game / 'Backups' / 'old.bundle').write_bytes(unity_bundle(raw))
+        info = worker.probe({'gameDir': str(game)})
+        self.assertCountEqual(info['carriers'], [chapter, 'AssetBundles/save/audio.bundle', 'Fixture_Data/resources.assets'])
+        self.assertEqual(adapter.unity_semantics.managed_root(chapter, info), 'Fixture_Data')
+        self.assertIsNone(adapter.unity_semantics.managed_root(chapter, {'dataRoots': ['A_Data', 'B_Data']}))
+        (root / 'Managed').mkdir()
+        (root / 'Managed' / 'Wrong.dll').write_bytes(b'not a game assembly')
+        managed = game / 'Fixture_Data/Managed'
+        managed.mkdir()
+        assembly = managed / 'Runtime.dll'
+        assembly.touch()
+        self.assertEqual(adapter.schema_files(game, chapter, info), [assembly])
+        self.assertEqual(adapter.schema_files(game, chapter, {'dataRoots': ['A_Data', 'Fixture_Data']}), [])
+        assembly.unlink()
+        work = self.root / 'work'
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertEqual([row['context']['carrier'] for row in result['units'] if row['source'] == 'Act 2 line.'], [chapter])
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+
     def test_stripped_schema_reads_pointer_endianness_and_checks_nontext_fields(self):
         nodes = fixture_nodes()[114]
         for endian in ('<', '>'):

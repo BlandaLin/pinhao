@@ -11,7 +11,7 @@ import hashlib
 import io
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import re
 import shutil
 import struct
@@ -24,6 +24,7 @@ import text_formats as formats
 from rgss_archive import destination
 import asset_overlay
 import adapter_overlay
+import private_paths
 import unity_semantics
 import unity_textasset_policy
 import unity_textasset_consumers
@@ -109,13 +110,21 @@ def carrier_kind(path):
 
 def probe(game):
     game = Path(game)
-    roots = [path for path in game.iterdir() if path.is_dir() and path.name.lower().endswith('_data')]
-    if not roots or not any((game / name).is_file() for name in ('UnityPlayer.dll', 'GameAssembly.dll')) and not any((path / 'globalgamemanagers').is_file() for path in roots):
+    folders = sorted(path for path in game.iterdir() if path.is_dir())
+    data_roots = [path for path in folders if path.name.lower().endswith('_data')]
+    if not data_roots or not any((game / name).is_file() for name in ('UnityPlayer.dll', 'GameAssembly.dll')) and not any((path / 'globalgamemanagers').is_file() for path in data_roots):
         return None
     carriers = []
-    for root in roots:
+    for root in data_roots + [path for path in folders if path.name.casefold() == 'assetbundles']:
+        bundle_folder = root not in data_roots
+        if root.is_symlink() or getattr(root, 'is_junction', lambda: False)():
+            raise ValueError('Choose a Unity directory with regular files and folders')
         for current, dirs, names in os.walk(root, followlinks=False):
-            for entry in [root, *(Path(current) / name for name in dirs + names)]:
+            if bundle_folder:
+                folder = Path(current).relative_to(game)
+                dirs[:] = sorted(name for name in dirs if not private_paths.excluded(folder / name))
+                names = [name for name in names if not private_paths.excluded(folder / name)]
+            for entry in (Path(current) / name for name in dirs + names):
                 if entry.is_symlink() or getattr(entry, 'is_junction', lambda: False)():
                     raise ValueError('Choose a Unity directory with regular files and folders')
             for name in sorted(names):
@@ -123,10 +132,10 @@ def probe(game):
                 if path.suffix.lower() in ('.dll', '.exe', '.ress', '.resource'):
                     continue
                 kind = carrier_kind(path)
-                if kind:
+                if kind and (not bundle_folder or kind == 'UnityFS'):
                     carriers.append(path.relative_to(game).as_posix())
     return {'engine': ENGINE, 'root': '.', 'support': READY, 'carriers': carriers,
-            'dataRoots': [path.relative_to(game).as_posix() for path in roots]}
+            'dataRoots': [path.name for path in data_roots]}
 
 
 def serialized_files(top, prefix='@'):
@@ -158,19 +167,21 @@ def objects(top):
             for obj in sorted(file.objects.values(), key=lambda value: value.path_id)}
 
 
-def schema_files(game, carrier):
-    data_root = Path(game) / PurePosixPath(carrier).parts[0]
-    managed = data_root / 'Managed'
+def schema_files(game, carrier, context=None):
+    root = unity_semantics.managed_root(carrier, context)
+    if not root:
+        return []
+    managed = Path(game) / root / 'Managed'
     return sorted(managed.glob('*.dll')) if managed.is_dir() else []
 
 
 def generated_nodes(obj, script, game, carrier, schema_context=None):
     from UnityPy.helpers.TypeTreeNode import TypeTreeNode
     from UnityPy.helpers.Tpk import get_typetree_node
-    scope_key = (os.path.abspath(game), PurePosixPath(carrier).parts[0], obj.assets_file.unity_version, TYPE_TREE_VERSION)
+    scope_key = (os.path.abspath(game), unity_semantics.managed_root(carrier, schema_context), obj.assets_file.unity_version, TYPE_TREE_VERSION)
     cached = schema_context.get(scope_key) if schema_context is not None else None
     if cached is None:
-        files = schema_files(game, carrier)
+        files = schema_files(game, carrier, schema_context)
         if not files:
             raise ValueError('Unity managed assemblies are required to recover this stripped type tree')
         file_state = []
@@ -595,6 +606,7 @@ def review_groups(source, metadata, helpers, file=None):
     selected = [issue for issue in issues if issue.get('kind') in REVIEW_KINDS
                 and issue.get('object') and (file is None or issue.get('file') == file)]
     groups, loaded, indexed = {}, {}, {}
+    schema_context = {'dataRoots': metadata.get('dataRoots', [])}
     for rel, digest in metadata.get('assemblyFilesSha256', {}).items():
         if helpers.digest_file(helpers.clean_path(destination(source, rel))) != digest:
             raise helpers.WorkerError('SOURCE_CHANGED', 'Unity schema source snapshot changed: ' + rel)
@@ -610,7 +622,7 @@ def review_groups(source, metadata, helpers, file=None):
         try:
             if obj.type.name != 'MonoBehaviour':
                 raise ValueError('Native field review requires a MonoBehaviour schema')
-            tree, nodes = typed_tree(obj, rel, loaded, source)
+            tree, nodes = typed_tree(obj, rel, loaded, source, schema_context=schema_context)
             script = resolve_script(obj, tree, rel, loaded)
             if not script:
                 raise ValueError('Unity MonoScript identity could not be resolved')
@@ -795,7 +807,7 @@ def _extract(game, work, info, helpers, args, attempt):
                          originalPreserved=True)
     assemblies = {}
     for rel in loaded:
-        for path in schema_files(game, rel):
+        for path in schema_files(game, rel, info):
             name = path.relative_to(game).as_posix()
             if name in assemblies:
                 continue
@@ -815,10 +827,14 @@ def _extract(game, work, info, helpers, args, attempt):
         matches = [match for match in matches if match]
         if len(matches) == 1:
             reader_bindings[identity] = matches[0]
-    schema_context = {'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
+    schema_context = {'dataRoots': info.get('dataRoots', []), 'assemblyFilesSha256': assemblies, 'sourceLanguage': args.get('sourceLanguage'),
                       'textAssetContracts': reader_bindings}
+    objectless = []
     for rel, (_, top) in sorted(loaded.items()):
-        for key, obj in objects(top).items():
+        indexed = objects(top)
+        if not indexed:
+            objectless.append(rel)
+        for key, obj in indexed.items():
             if obj.type.name == 'Font':
                 try:
                     tree = obj.parse_as_dict()
@@ -885,13 +901,14 @@ def _extract(game, work, info, helpers, args, attempt):
                     collector.units[collector.rows[-1]['id']]['sync_group'] = 'unity-display-' + core.sha(core.serialized([
                         display['assemblyFile'], sorted(display['sites']), entry['source']]))[:24]
     issues.extend(sorted(prefiltered_groups.values(), key=lambda item: (item['file'], item['script']['className'])))
-    if not loaded or not any(objects(top) for _, top in loaded.values()):
+    if len(objectless) == len(loaded):
         raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', 'Unity resources contain no readable serialized object records')
     source_hashes = {**native_hashes, **assemblies}
     fingerprint = core.sha(core.serialized(source_hashes))
     metadata = {'schema': 'pinhao-native-unity-v1', 'engine': ENGINE, 'root': '.', 'sourceFiles': source_hashes,
                 'sourceFingerprint': fingerprint, 'nativeSource': str(source), 'recordMap': records,
-                'nativeFilesSha256': native_hashes, 'assemblyFilesSha256': assemblies,
+                'nativeFilesSha256': native_hashes, 'assemblyFilesSha256': assemblies, 'dataRoots': info.get('dataRoots', []),
+                'objectlessCarriers': objectless,
                 'fonts': fonts, 'issues': issues, 'unityPyVersion': UNITYPY_VERSION, 'typeTreeVersion': TYPE_TREE_VERSION}
     metadata['textAssetReaderEvidence'] = reader_report
     managed = unity_semantics.code_groups(source, metadata, helpers)
@@ -939,6 +956,7 @@ def build(work, editable, output, helpers):
     loaded = {rel: load_carrier(destination(source, rel)) for rel in changed}
     if changed:
         loaded.update({rel: load_carrier(destination(source, rel)) for rel in metadata['nativeFilesSha256'] if rel not in loaded})
+    schema_context = {'dataRoots': metadata.get('dataRoots', [])}
     for rel in metadata['nativeFilesSha256']:
         original = destination(source, rel)
         target = destination(output, rel)
@@ -958,7 +976,7 @@ def build(work, editable, output, helpers):
                 nodes = TypeTreeNode.from_list(schema)
                 tree = obj.read_typetree(nodes)
             else:
-                tree, nodes = typed_tree(obj, rel, loaded, source)
+                tree, nodes = typed_tree(obj, rel, loaded, source, schema_context=schema_context)
             updated = copy.deepcopy(tree)
             if record['type'] == 'TextAsset':
                 updated['m_Script'] = render_text_asset(tree['m_Script'], record['binding'], updates)
@@ -986,12 +1004,14 @@ def roundtrip(work, helpers):
     with tempfile.TemporaryDirectory(prefix='pinhao-unity-roundtrip-', dir=work.parent) as temporary:
         output = Path(temporary) / 'data'
         build(work, work / 'technical/row-baseline', output, helpers)
+        objectless = set(metadata.get('objectlessCarriers', []))
         for rel, expected in metadata['nativeFilesSha256'].items():
             if helpers.digest_file(destination(output, rel)) != expected:
                 raise helpers.WorkerError('ROUNDTRIP_MISMATCH', 'Unity no-change resource readback differs: ' + rel)
             _, top = load_carrier(destination(output, rel))
-            if not objects(top):
-                raise helpers.WorkerError('ROUNDTRIP_MISMATCH', 'Unity serialized objects are missing: ' + rel)
+            # A media-only bundle may be empty at both reads; every carrier must still match its own baseline.
+            if bool(objects(top)) != (rel not in objectless):
+                raise helpers.WorkerError('ROUNDTRIP_MISMATCH', 'Unity serialized object presence changed: ' + rel)
     return {'engine': ENGINE, 'files': len(metadata['nativeFilesSha256']), 'units': len(manifest['units']),
             'byteIdentical': True, 'status': 'nochange_byte_identical', 'runtimeVerified': False}
 

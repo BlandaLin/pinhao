@@ -126,11 +126,24 @@ def run(arguments):
     return json.loads(result.stdout)
 
 
+def managed_root(carrier, metadata=None):
+    root = PurePosixPath(carrier).parts[0]
+    if root.casefold().endswith('_data'):
+        return root
+    roots = (metadata or {}).get('dataRoots', [])
+    if root.casefold() == 'assetbundles' and len(roots) == 1:
+        candidate = roots[0]
+        if Path(candidate).name == candidate and candidate.casefold().endswith('_data'):
+            return candidate
+    return None
+
+
 def inspect_fields(source, metadata, carrier, script):
     name = script.get('assembly', '')
     if name and not name.lower().endswith('.dll'):
         name += '.dll'
-    relative = (PurePosixPath(carrier).parts[0] + '/Managed/' + name) if name and Path(name).name == name else ''
+    root = managed_root(carrier, metadata)
+    relative = root + '/Managed/' + name if root and name and Path(name).name == name else ''
     expected = metadata.get('assemblyFilesSha256', {}).get(relative)
     if not expected:
         return {'available': False, 'detail': 'Field-use evidence requires the source managed assembly', 'fields': []}
@@ -155,8 +168,8 @@ def metadata_fields(source, metadata, carrier, script):
     name = script.get('assembly', script.get('m_AssemblyName', ''))
     if name and not name.lower().endswith('.dll'):
         name += '.dll'
-    root = PurePosixPath(carrier).parts[0]
-    relative = root + '/Managed/' + name if name and Path(name).name == name else ''
+    root = managed_root(carrier, metadata)
+    relative = root + '/Managed/' + name if root and name and Path(name).name == name else ''
     hashes = metadata.get('assemblyFilesSha256', {})
     expected = hashes.get(relative)
     if not expected:
