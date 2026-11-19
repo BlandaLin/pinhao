@@ -41,18 +41,39 @@ def archives(game):
 
 def unpack_source(game, output, exe, helpers):
     output.mkdir(parents=True)
-    inputs = []
-    # Some Pro keys are discovered from static executable/resource metadata.
-    # These files are copied for inspection; only UberWolfCli is ever executed.
-    for name in ('Game.exe', 'GamePro.exe'):
-        if (game / name).is_file():
-            shutil.copyfile(game / name, output / name)
-    for path in archives(game):
-        relative = path.relative_to(game).as_posix()
-        target = destination(output, relative)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(path, target)
-        inputs.append(target)
+    packed = archives(game)
+    # UberWolf skips a whole archive when its target directory already exists.
+    # Decode the main archives first, then Data subarchives in a fresh directory.
+    for parent in (game, game / 'Data'):
+        group = [path for path in packed if path.parent == parent]
+        if not group:
+            continue
+        with tempfile.TemporaryDirectory(prefix='wolf-archives-', dir=output.parent) as scratch:
+            stage = Path(scratch)
+            for name in ('Game.exe', 'GamePro.exe'):
+                if (game / name).is_file():
+                    shutil.copyfile(game / name, stage / name)
+            inputs = []
+            for path in group:
+                target = stage / path.relative_to(game)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, target)
+                inputs.append(target)
+            # Keep argv[0] ASCII for the codec's subprocess on Windows.
+            result = subprocess.run([exe.name, *map(str, inputs)], executable=str(exe), cwd=stage,
+                                    capture_output=True, timeout=900,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if result.returncode:
+                detail = (result.stderr or result.stdout).decode('utf-8', errors='replace')[-1200:]
+                raise ValueError('UberWolf archive decoding failed: ' + detail)
+            for archive in inputs:
+                decoded = archive.with_suffix('')
+                if not decoded.is_dir() or helpers.linked(decoded):
+                    raise ValueError('UberWolf did not decode archive: ' + archive.name)
+                for _, path in helpers.files_in(decoded):
+                    target = destination(output, path.relative_to(stage).as_posix())
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    path.replace(target)
     # Existing loose overrides remain authoritative in a previously unpacked edition.
     if (game / 'Data').is_dir():
         for rel, path in helpers.files_in(game / 'Data'):
@@ -61,21 +82,6 @@ def unpack_source(game, output, exe, helpers):
             target = destination(output / 'Data', rel)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-    # Upstream's self-spawn converts argv[0] with the active ANSI locale. Keep it
-    # ASCII while CreateProcessW receives the full Unicode executable separately.
-    result = subprocess.run([exe.name, *map(str, inputs)], executable=str(exe), cwd=output,
-                            capture_output=True, timeout=900,
-                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if result.returncode:
-        detail = (result.stderr or result.stdout).decode('utf-8', errors='replace')[-1200:]
-        raise ValueError('UberWolf archive decoding failed: ' + detail)
-    for path in inputs:
-        if not path.with_suffix('').is_dir():
-            raise ValueError('UberWolf did not decode archive: ' + path.name)
-        # These are private copies created above, never the original archives.
-        if not path.resolve().is_relative_to(output.resolve()):
-            raise ValueError('Archive staging path escaped the working directory')
-        path.unlink()
     for _ in helpers.files_in(output):
         pass
     if not (output / 'Data' / 'BasicData' / 'Game.dat').is_file():
@@ -99,12 +105,79 @@ def tool(exe, data, output, mode):
         raise ValueError('WolfTL did not produce native patched Data')
 
 
-def resources(game):
-    data = Path(game) / 'Data'
-    for folder, suffixes in (('BasicData', ('.dat', '.project')), ('MapData', ('.mps',))):
-        for path in sorted((data / folder).glob('*')):
-            if path.is_file() and path.suffix.lower() in suffixes:
-                yield path.relative_to(game).as_posix(), path
+def resources(data, helpers):
+    if data.is_dir():
+        for rel, path in helpers.files_in(data):
+            if helpers.excluded('Data/' + rel):
+                continue
+            if path.suffix.lower() == '.mps' or (path.parent == data / 'BasicData'
+                                                  and path.suffix.lower() in ('.dat', '.project')):
+                yield 'Data/' + rel, path
+
+
+def map_projection(exe, data, output, mode, helpers):
+    """WolfTL reads maps recursively, but identifies map JSON only by basename."""
+    inputs = list(resources(data, helpers))
+    maps = sorted(path.relative_to(data) for _, path in inputs if path.suffix.lower() == '.mps')
+    # In the codec view, every map has an independent name regardless of its original folder.
+    with tempfile.TemporaryDirectory(prefix='wolf-map-view-', dir=output.parent) as scratch:
+        root = Path(scratch)
+        view, codec_work = root / 'Data', root / 'codec'
+        (view / 'BasicData').mkdir(parents=True)
+        for _, path in inputs:
+            if path.suffix.lower() != '.mps':
+                shutil.copyfile(path, view / 'BasicData' / path.name)
+        aliases = {rel: f'map-{index}.mps' for index, rel in enumerate(maps)}
+        (view / 'MapData').mkdir()
+        omitted = set()
+        if mode == 'patch':
+            source = output / 'dump'
+            dump = codec_work / 'dump'
+            shutil.copytree(source, dump, ignore=lambda folder, _: ['mps'] if Path(folder) == source else [])
+            for section in ('db', 'common', 'mps'):
+                (dump / section).mkdir(parents=True, exist_ok=True)
+            for rel, alias in aliases.items():
+                projected = source / 'mps' / rel.with_suffix('.json')
+                if projected.is_file():
+                    shutil.copyfile(projected, dump / 'mps' / Path(alias).with_suffix('.json'))
+                else:
+                    omitted.add(rel)
+        for rel, alias in aliases.items():
+            if rel not in omitted:
+                shutil.copyfile(data / rel, view / 'MapData' / alias)
+        tool(exe, view, codec_work, mode)
+        if mode == 'create':
+            dump = codec_work / 'dump'
+            indexed = root / 'indexed'
+            # Keep the map's stable physical path in the workbench, never the private codec id.
+            if (dump / 'mps').is_dir():
+                (dump / 'mps').rename(indexed)
+            for rel, alias in aliases.items():
+                original = indexed / Path(alias).with_suffix('.json')
+                if not original.is_file():
+                    # The codec can skip an unreadable map while reporting success.
+                    omitted.add(rel)
+                    continue
+                target = dump / 'mps' / rel.with_suffix('.json')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                original.replace(target)
+            output.mkdir(parents=True, exist_ok=True)
+            dump.rename(output / 'dump')
+        else:
+            patched = codec_work / 'patched' / 'data'
+            indexed = root / 'indexed'
+            if (patched / 'MapData').is_dir():
+                (patched / 'MapData').rename(indexed)
+            for rel, alias in aliases.items():
+                target = patched / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if rel in omitted:
+                    shutil.copyfile(data / rel, target)
+                else:
+                    (indexed / alias).replace(target)
+            (output / 'patched').mkdir(parents=True)
+            patched.rename(output / 'patched' / 'data')
+        return sorted('Data/' + rel.as_posix() for rel in omitted)
 
 
 def add_database(collector, file, doc):
@@ -131,7 +204,7 @@ def add_database(collector, file, doc):
 
 def extract(game, work, exe, helpers, batch_size=120):
     game, work = Path(game), Path(work)
-    source_files = {rel: helpers.digest_file(path) for rel, path in resources(game)}
+    source_files = {rel: helpers.digest_file(path) for rel, path in resources(game / 'Data', helpers)}
     packed = archives(game)
     for path in packed:
         source_files[path.relative_to(game).as_posix()] = helpers.digest_file(path)
@@ -145,8 +218,11 @@ def extract(game, work, exe, helpers, batch_size=120):
                 raise ValueError('UberWolf archive codec is required')
             source = unpack_source(game, Path(temp) / 'native-source', unpacker, helpers)
         exported = Path(temp) / 'export'
-        tool(exe, source / 'Data', exported, 'create')
+        missing_maps = map_projection(exe, source / 'Data', exported, 'create', helpers)
         collector = text_formats.Collector(exported / 'dump', 'WOLF', 'json', batch_size)
+        collector.review.extend({'file': rel, 'kind': 'wolf_map_unreadable',
+                                 'message': 'WOLF 地图未能解析，需继续检查地图事件中的对白。'}
+                                for rel in missing_maps)
         for path in sorted((exported / 'dump').rglob('*.json')):
             file, doc = collector.document(path)
             text_formats.wolf_entries(doc, collector, file)
@@ -157,18 +233,19 @@ def extract(game, work, exe, helpers, batch_size=120):
                     if isinstance(doc.get(key), str):
                         collector.add(file, [key], doc[key], 'system_text', {'field': key}, 'wolf')
                 collector.review.append({'file': file, 'field': 'Title', 'kind': 'game_title_save_identity', 'editable': False})
-        report = collector.finish(work)
+        report = collector.finish(work, allow_empty=bool(missing_maps))
         if packed:
             saved_source = work / 'native-source'
             if not source.resolve().is_relative_to(Path(temp).resolve()) or not saved_source.resolve().is_relative_to(work.resolve()):
                 raise ValueError('Invalid native staging move')
             shutil.move(str(source), str(saved_source))
             source = saved_source
-    native_files = {rel: helpers.digest_file(path) for rel, path in resources(source)}
-    for rel, path in resources(source):
+    native_files = {}
+    for rel, path in resources(source / 'Data', helpers):
         dest = destination(work / 'native-baseline', rel)
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
+        native_files[rel] = helpers.digest_file(dest)
     fingerprint = native.sha(native.serialized(source_files))
     metadata = {'schema': 'pinhao-native-source-v1', 'engine': 'WOLF', 'root': '.',
                 'sourceFiles': source_files, 'sourceFingerprint': fingerprint, 'packed': bool(packed),
@@ -244,10 +321,10 @@ def native_projection(work, editable, folder, exe, helpers, font=None):
         game = native.read(dump / 'Game.json')
         game['MainFont'] = helpers.font_family(font)
         helpers.json_write(dump / 'Game.json', game)
-    tool(exe, work / 'native-baseline' / 'Data', patch_root, 'patch')
+    map_projection(exe, work / 'native-baseline' / 'Data', patch_root, 'patch', helpers)
     patched = patch_root / 'patched' / 'data'
     verified = folder / 'verified'
-    tool(exe, patched, verified, 'create')
+    map_projection(exe, patched, verified, 'create', helpers)
     verify_dump(dump, verified / 'dump')
     return patched, report
 
@@ -293,15 +370,15 @@ def install_font(game_root, built, exe, font, helpers, inventory):
     # temporary export, then verify every exported field before replacing that file.
     with tempfile.TemporaryDirectory(prefix='pinhao-wolf-font-', dir=game_root.parent) as temp:
         patch_root = Path(temp) / 'patch'
-        tool(exe, game_root / 'Data', patch_root, 'create')
+        map_projection(exe, game_root / 'Data', patch_root, 'create', helpers)
         game = native.read(patch_root / 'dump' / 'Game.json')
         family = helpers.font_family(font)
         game['MainFont'] = family
         helpers.json_write(patch_root / 'dump' / 'Game.json', game)
-        tool(exe, game_root / 'Data', patch_root, 'patch')
+        map_projection(exe, game_root / 'Data', patch_root, 'patch', helpers)
         patched = patch_root / 'patched' / 'data'
         verified = Path(temp) / 'verified'
-        tool(exe, patched, verified, 'create')
+        map_projection(exe, patched, verified, 'create', helpers)
         verify_dump(patch_root / 'dump', verified / 'dump')
         shutil.copyfile(patched / 'BasicData' / 'Game.dat', game_root / 'Data' / 'BasicData' / 'Game.dat')
     target = game_root / ('PinHaoChinese' + font.suffix.lower())
