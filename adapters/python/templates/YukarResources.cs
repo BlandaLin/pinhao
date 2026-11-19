@@ -198,10 +198,29 @@ internal static class YukarResources
             var parameters = method.GetParameters();
             return parameters.Length >= 2 && parameters[0].ParameterType == typeof(Stream) && (parameters[1].ParameterType == typeof(bool) || parameters[1].ParameterType.IsEnum);
         });
-        if (load == null) throw new InvalidDataException("Native Catalog.load(Stream) API is unavailable");
+        if (load == null) throw new MissingMethodException("Native Catalog.load(Stream) API is unavailable");
         var args = load.GetParameters().Select(parameter => parameter.ParameterType.IsEnum ? Enum.ToObject(parameter.ParameterType, 0) : parameter.ParameterType == typeof(bool) ? (object)false : null).ToArray();
         using (var stream = File.OpenRead(path)) { args[0] = stream; load.Invoke(catalog, args); }
         return catalog;
+    }
+
+    private static object ReadCatalog(Type type, byte[] original, string path, out HashSet<string> ids, out string issue)
+    {
+        ids = null;
+        issue = null;
+        try
+        {
+            ids = RecordIds(original);
+            return Load(type, path);
+        }
+        catch (Exception exception)
+        {
+            var cause = exception.GetBaseException();
+            if (!(cause is InvalidDataException || cause is EndOfStreamException || cause is FormatException ||
+                  exception is TargetInvocationException && (cause is ArgumentException || cause is OverflowException))) throw;
+            issue = cause.GetType().Name + ": " + cause.Message;
+            return null;
+        }
     }
 
     private static byte[] SaveItem(object item)
@@ -303,18 +322,28 @@ internal static class YukarResources
         if (layoutSignature != null) LayoutSignature = Convert.ToInt16(layoutSignature.GetValue(null));
         if (SettingsPath != null)
         {
-            var settingsCatalog = Load(type, SettingsPath);
+            HashSet<string> ignoredIds;
+            string ignoredIssue;
+            var settingsCatalog = ReadCatalog(type, File.ReadAllBytes(SettingsPath), SettingsPath, out ignoredIds, out ignoredIssue);
             var settings = type.GetField("gameSettings", Flags);
-            if (settings != null) TemplateSettings = settings.GetValue(settingsCatalog);
+            if (settings != null && settingsCatalog != null) TemplateSettings = settings.GetValue(settingsCatalog);
         }
         var results = new List<object>();
         foreach (Dictionary<string, object> resource in (IEnumerable)job["resources"])
         {
             var path = (string)resource["file"];
             File.WriteAllText(output + ".progress", Path.GetFileName(path), Encoding.UTF8);
-            var catalog = Load(type, path);
             var original = File.ReadAllBytes(path);
-            var slots = Collect(catalog, RecordIds(original));
+            HashSet<string> ids;
+            string issue;
+            var catalog = ReadCatalog(type, original, path, out ids, out issue);
+            if (issue != null)
+            {
+                if (resource.ContainsKey("updates")) throw new InvalidDataException("Accepted native catalog is unreadable: " + resource["name"] + ": " + issue);
+                results.Add(new { file = resource["name"], readError = issue });
+                continue;
+            }
+            var slots = Collect(catalog, ids);
             var writable = new HashSet<string>(slots.Select(slot => slot.Item));
             var rejected = new Dictionary<string, string>();
             var roundtrip = Rewrite(catalog, original, writable, false, rejected);

@@ -194,6 +194,45 @@ class CatalogTests(unittest.TestCase):
     def test_bakin_native_game_pipeline(self):
         self.run_native(adapter.ENGINES[1])
 
+    def check_partial_edition(self, engine, suffix):
+        archive_name, entries = self.make_game(engine)
+        game_pack = self.game / archive_name
+        layout, _ = adapter.read_archive(game_pack.read_bytes(), engine)
+        good = 'map/Ferry' + suffix
+        bad = 'map/Island' + suffix
+
+        def episode(message):
+            return resource(2, '55555555-5555-5555-5555-555555555555', 'FerryScene',
+                            struct.pack('<II', 1, 0) + string(message))
+
+        # One edition has a truncated catalog frame. The other is framed correctly
+        # but its native message command is missing its operand.
+        invalid = (episode('Lost chapter')[:30] if engine == adapter.ENGINES[0] else
+                   resource(2, '66666666-6666-6666-6666-666666666666', 'Island', struct.pack('<II', 1, 0)))
+        rows = entries + [(bad, invalid, None), (good, episode('The ferry is ready.'), None)]
+        game_pack.write_bytes(adapter.write_archive(layout, rows, engine))
+        original = game_pack.read_bytes()
+        work, built, output = (self.root / name for name in ('work', 'built', 'output'))
+        report = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(work)})
+        unit = next(row for row in report['units'] if row['source'] == 'The ferry is ready.')
+        gaps = [item['file'] for item in report['reviewItems'] if item['kind'] == 'native_catalog_unreadable']
+        self.assertEqual(gaps, [bad])
+        self.assertEqual(worker.native.read(work / 'review-required.json'), report['reviewItems'])
+        worker.roundtrip({'workspaceDir': str(work)})
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': unit['id'], 'translation': '渡船已到。'}]})
+        worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
+        _, delivered = adapter.read_archive((output / archive_name).read_bytes(), engine)
+        self.assertEqual({key: raw for key, raw, _ in delivered},
+                         {key: episode('渡船已到。') if key == good else raw for key, raw, _ in rows})
+        self.assertEqual(game_pack.read_bytes(), original)
+
+    def test_sgb_unreadable_chapter_keeps_other_native_dialogue(self):
+        self.check_partial_edition(adapter.ENGINES[0], '.sgr')
+
+    def test_bakin_unreadable_chapter_keeps_other_native_dialogue(self):
+        self.check_partial_edition(adapter.ENGINES[1], '.rbr')
+
     def test_authored_layout_uses_lossless_loader_and_preserves_geometry(self):
         self.make_game(adapter.ENGINES[1])
         work, built = self.root / 'work', self.root / 'built'

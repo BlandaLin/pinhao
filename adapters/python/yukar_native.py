@@ -143,6 +143,11 @@ def extract(game, work, info, helpers, args):
     record_map = {}
     review_items = []
     for record in records:
+        if record.get('readError'):
+            review_items.append({'kind': 'native_catalog_unreadable', 'category': 'extraction-failure',
+                                 'file': record['file'], 'detail': record['readError'], 'status': 'pending',
+                                 'originalPreserved': True})
+            continue
         for pending in record.get('unsupportedRecords', []):
             review_items.append({'kind': 'native_record_roundtrip_failed', 'category': 'extraction-failure',
                                  'file': record['file'], 'object': pending['item'], 'status': 'pending',
@@ -162,6 +167,7 @@ def extract(game, work, info, helpers, args):
                           {'resource': record['file'], 'item': entry['item'], 'field': entry['path'], 'command': entry['command']}, 'yukar')
     if not collector.units and args.get('allowEmpty') is not True:
         raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', 'Native catalog contains no supported display fields')
+    collector.review.extend(review_items)
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)
     manifest, sheets = core.load_work(work)
     files = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(game)
@@ -171,7 +177,7 @@ def extract(game, work, info, helpers, args):
                 'sourceFiles': files, 'sourceFingerprint': fingerprint, 'packed': info['packed'],
                 'nativeSource': str(source), 'archives': info['archives'], 'recordMap': record_map,
                 'assembly': assembly.relative_to(source).as_posix(), 'cache': str(cache),
-                'nochangeNativeFiles': len(records), 'archiveMembers': archive_members,
+                'nochangeNativeFiles': len(record_map), 'archiveMembers': archive_members,
                 'reviewItems': review_items,
                 'nativeFilesSha256': {rel: helpers.digest_file(path) for rel, path in helpers.files_in(source)
                                       if path.suffix.lower() in ('.dll', '.sgr', '.rbr')}}
