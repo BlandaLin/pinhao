@@ -8,6 +8,21 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import re
+from godot_scene_bindings import LOOKUP, node_path, scene_mounts
+
+
+TEXT_CONTROLS = {'Label', 'RichTextLabel', 'Button', 'LineEdit', 'TextEdit'}
+TOOLTIP_CONTROLS = TEXT_CONTROLS | {'Control', 'PanelContainer'}
+
+
+def display_property(kind, field):
+    if field in ('tooltip_text', 'hint_tooltip'):
+        return kind in TOOLTIP_CONTROLS
+    if field == 'text':
+        return kind in TEXT_CONTROLS
+    if field == 'title':
+        return kind in ('Window', 'AcceptDialog')
+    return field == 'placeholder_text' and kind in ('LineEdit', 'TextEdit')
 
 
 @dataclass(frozen=True)
@@ -21,6 +36,8 @@ class Trace:
         self.documents = {file: text for _, file, text in documents}
         self.scan, self.value_at = scan, value_at
         self.lexed = {file: scan(text) for file, text in self.documents.items() if file.endswith('.gd')}
+        self.mounts = scene_mounts(self.documents, self.lexed)
+        self.scene_aliases = {}
         self.display, self.calls = display, calls
         self.roots, self.uses, self.hints = {}, {}, []
         self.functions, self.typed, self.dead_maps, self.globals, self.memo = {}, {}, {}, {}, {}
@@ -99,9 +116,11 @@ class Trace:
     def resolve(self, ref):
         return [leaf for value in self.values(ref) for leaf in self.leaves(value)]
 
-    def mark(self, refs, kind, file, offset):
+    def mark(self, refs, kind, file, offset, binding=None):
         evidence = {'file': file, 'line': self.documents[file].count('\n', 0, offset) + 1,
                     'kind': kind, 'offset': offset}
+        if isinstance(binding, dict):
+            evidence.update(binding)
         for ref in refs:
             for value in self.values(ref):
                 precision = 'value' if isinstance(value, tuple) else 'container'
@@ -132,6 +151,25 @@ class Trace:
             parameters.extend((param, *scopes[-1]) for param in params)
         self.functions[file] = {name: values[0] for name, values in functions.items() if len(values) == 1}
         self.typed[file] = []
+        self.scene_aliases[file] = []
+        if file in self.mounts:
+            # Runtime changes to receiver identity require more than serialized scene evidence.
+            if (re.search(r'\b(?:replace_by|reparent|remove_child|set_name|set_script)\s*\('
+                          r'|\.(?:name|script)\s*=(?!=)|\.set\s*\(\s*\x00', code)
+                    or re.search(r'\b(?:free|queue_free)\s*\(', code) and re.search(r'\badd_child\s*\(', code)):
+                del self.mounts[file]
+            else:
+                pattern = rf'(?m)^[ \t]*(?:(?:@?onready)\s+)?var\s+(\w+)\s*(?::\s*\w+\s*)?:?=\s*({LOOKUP})[ \t]*(?:#[^\n]*)?\r?$'
+                for match in re.finditer(pattern, text):
+                    if not code[match.start():match.start(1)].strip():
+                        continue
+                    scope = next(((a, b) for a, b in scopes if a <= match.start() < b), (0, len(text)))
+                    name, lookup = match.group(1, 2)
+                    writes = re.findall(r'(?<![\w.])(?:self\.)?' + re.escape(name)
+                                        + r'\s*(?::\s*\w+\s*)?:?=(?!=)', code[scope[0]:scope[1]])
+                    declarations = re.findall(r'\bvar\s+' + re.escape(name) + r'\b', code)
+                    if len(writes) == 1 and len(declarations) == 1:
+                        self.scene_aliases[file].append((name, *scope, lookup))
         controls = r'Label|RichTextLabel|Button|LineEdit|TextEdit|Window|AcceptDialog|Control|PanelContainer'
         for match in re.finditer(r'\bvar\s+(\w+)\s*(?::\s*(' + controls + r')\b|:?\s*=\s*(' + controls + r')\.new\s*\()', code):
             scope = next(((start, end) for start, end in scopes if start <= match.start() < end), (0, len(text)))
@@ -139,7 +177,8 @@ class Trace:
         self.shadowed[file] = parameters
         for match in re.finditer(r'\bvar\s+(\w+)\b', code):
             scope = next(((start, end) for start, end in scopes if start <= match.start() < end), (0, len(text)))
-            if not any(name == match[1] and (begin, end) == scope for name, begin, end, _ in self.typed[file]):
+            if not any(name == match[1] and (begin, end) == scope
+                       for name, begin, end, _ in self.typed[file] + self.scene_aliases[file]):
                 self.shadowed[file].append((match[1], *scope))
         for match in re.finditer(r'\b(\w+)\.(' + self.display + r')\s*=(?!=)\s*([^\n]+)', text):
             if not self.receiver(file, match[1], match.start(), match[2]) or code[match.start()] != text[match.start()]:
@@ -258,7 +297,8 @@ class Trace:
             raw = line[0]
             stripped = raw.strip()
             indent = len(raw) - len(raw.lstrip())
-            if not stripped or stripped.startswith('#'):
+            if (not stripped or stripped.startswith('#')
+                    or self.lexed[file][1][line.start() + indent] != raw[indent]):
                 cursor += 1
                 continue
             if top_only and re.match(r'(?:static\s+)?func\b', stripped):
@@ -280,7 +320,8 @@ class Trace:
                 env[loop[1]] = {Ref(ref.root, ref.path + ('*',)) for ref in refs}
                 cursor += 1
                 continue
-            assignment = re.match(r'\s*(?:(?:const|var)\s+)?([\w.$]+(?:\[[^\n]*?\])?)\s*(?::\s*[^=\n]+)?\s*:?=(?!=)\s*', raw)
+            assignment = re.match(rf'\s*(?:(?:const|var)\s+)?((?:{LOOKUP})\.\w+|[\w.$]+(?:\[[^\n]*?\])?)'
+                                  r'\s*(?::\s*[^=\n]+)?\s*:?=(?!=)\s*', raw)
             if assignment:
                 start = line.start() + assignment.end()
                 end = line.end()
@@ -298,9 +339,10 @@ class Trace:
                             expr = text[start:end]
                 refs = self.expression(expr, file, start, env)
                 target = assignment[1]
-                sink = re.fullmatch(r'(?:self\.)?(\w+)\.(' + self.display + ')', target)
-                if sink and self.receiver(file, sink[1], line.start(), sink[2]):
-                    self.mark(refs, 'display_property:' + sink[2], file, line.start())
+                sink = re.fullmatch(rf'((?:self\.)?\w+|{LOOKUP})\.(' + self.display + ')', target)
+                binding = sink and self.receiver(file, sink[1], line.start(), sink[2])
+                if binding:
+                    self.mark(refs, 'display_property:' + sink[2], file, line.start(), binding)
                 elif re.fullmatch(r'\w+', target):
                     # A second assignment merges possible values instead of
                     # silently selecting a branch or later writer.
@@ -346,7 +388,31 @@ class Trace:
                    for use in self.uses.get((file, start, end), []))
 
     def receiver(self, file, name, offset, property_name):
+        member = name.startswith('self.') and not name.startswith('self.get_node(')
+        identifier = name.removeprefix('self.')
+        if file in self.mounts:
+            lookup = name if re.fullmatch(LOOKUP, name) else None
+            for alias, begin, end, path in self.scene_aliases[file]:
+                if member and (begin, end) != (0, len(self.documents[file])):
+                    continue
+                if identifier == alias and begin <= offset < end and not any(
+                        shadow == identifier and begin <= a <= offset < b <= end for shadow, a, b in self.shadowed[file]):
+                    lookup = path
+                    break
+            if lookup:
+                child = node_path(lookup)
+                if not child:
+                    return False
+                locations = self.mounts[file]
+                for scene, mount, nodes in locations:
+                    target = mount + '/' + child if mount else child
+                    if not display_property(nodes.get(target), property_name):
+                        return False
+                return {'scene': scene, 'node': target, 'control': nodes[target], 'mountCount': len(locations)}
+        name = identifier
         for label, begin, end, kind in self.typed[file]:
+            if member and (begin, end) != (0, len(self.documents[file])):
+                continue
             if name == label and begin <= offset < end:
                 if any(shadow == name and a <= offset < b and (a > begin or b < end or (a, b) == (begin, end))
                        for shadow, a, b in self.shadowed[file]):
@@ -355,9 +421,9 @@ class Trace:
                 # Type evidence is valid only while every local write still
                 # constructs the same built-in control. Branches, aliases and
                 # unknown factories must not keep an earlier .new() authority.
-                writes = list(re.finditer(r'(?m)^[ \t]*(?:var\s+)?(?:self\.)?' + re.escape(name)
+                writes = list(re.finditer(r'(?m)^[ \t]*(?:@?onready\s+)?(?:var\s+)?(?:self\.)?' + re.escape(name)
                                           + r'\s*(?::[^=\n]*)?\s*:?=(?!=)\s*([^\n]*)', code))
-                if any(not re.match(re.escape(kind) + r'\.new\s*\(\s*\)\s*(?:#.*)?$', write[1].strip()) for write in writes):
+                if not writes or any(not re.match(re.escape(kind) + r'\.new\s*\(\s*\)\s*(?:#.*)?$', write[1].strip()) for write in writes):
                     return False
                 aliases = {name}
                 for _ in range(4):
@@ -369,13 +435,7 @@ class Trace:
                 if any(re.search(r'\b' + re.escape(alias) + r'(?:\.set_script\s*\(|\.script\s*=|\.set\s*\(\s*\0)', code)
                        for alias in aliases):
                     return False
-                if property_name in ('tooltip_text', 'hint_tooltip'):
-                    return True
-                if property_name == 'text' and kind in ('Label', 'RichTextLabel', 'Button', 'LineEdit', 'TextEdit'):
-                    return True
-                if property_name == 'title' and kind in ('Window', 'AcceptDialog'):
-                    return True
-                if property_name == 'placeholder_text' and kind in ('LineEdit', 'TextEdit'):
+                if property_name in ('tooltip_text', 'hint_tooltip') or display_property(kind, property_name):
                     return True
         return False
 

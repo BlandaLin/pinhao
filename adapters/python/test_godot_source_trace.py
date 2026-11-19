@@ -75,6 +75,68 @@ class GodotSourceTrace(unittest.TestCase):
         collector, _, _ = self.extract({'main.gd': script, 'one.json': content, 'two.json': content})
         self.assertEqual(collector.rows, [])
 
+    def scene_fixture(self, write, second_scene=None):
+        scene = ('[gd_scene format=3]\n[ext_resource type="Script" path="board.gd" id="1_code"]\n'
+                 '[node name="Root" type="Node"]\n[node name="Card" type="Control" parent="."]\n'
+                 'script = ExtResource("1_code")\n[node name="Frame" type="Panel" parent="Card"]\n'
+                 '[node name="Notice" type="Label" parent="Card/Frame"]\n')
+        script = ('extends Control\nfunc _ready():\n'
+                  '\tvar day = JSON.parse_string(FileAccess.get_file_as_string("res://daily.json"))\n' + write)
+        sources = {'ui/card.tscn': scene, 'ui/board.gd': script,
+                   'daily.json': '{"note":"Last train has departed.","ticket":"The ticket number."}'}
+        if second_scene is not None:
+            sources['ui/second.tscn'] = second_scene(scene)
+        return self.extract(sources)
+
+    def test_relative_scene_control_receives_json_from_its_attached_script(self):
+        for receiver in ('$Frame/Notice', '$"Frame/Notice"', 'get_node("Frame/Notice")',
+                         'self.get_node("Frame/Notice")', 'caption'):
+            declaration = '\tvar caption: Label = $Frame/Notice\n' if receiver == 'caption' else ''
+            write = declaration + f'\t{receiver}.text = day["note"]\n\tlookup_ticket(day["ticket"])\n'
+            with self.subTest(receiver=receiver):
+                collector, _, _ = self.scene_fixture(write)
+                self.assertEqual([row['source_preview'] for row in collector.rows], ['Last train has departed.'])
+                use = collector.rows[0]['context']['consumers'][0]
+                self.assertEqual((use['scene'], use['node'], use['control']),
+                                 ('ui/card.tscn', 'Card/Frame/Notice', 'Label'))
+
+    def test_shared_scene_script_requires_consistent_receivers_at_every_mount(self):
+        write = '\t$Frame/Notice.text = day["note"]\n'
+        variants = [lambda s: s.replace('type="Label"', 'type="Node"'),
+                    lambda s: s.replace('name="Notice"', 'name="Elsewhere"'),
+                    lambda s: s + 'script = SubResource("custom")\n',
+                    lambda s: s.replace('type="Label"', 'instance=ExtResource("other")')]
+        for variant in variants:
+            collector, _, candidates = self.scene_fixture(write, variant)
+            self.assertEqual(collector.rows, [])
+            self.assertTrue(any(item.get('source') == 'Last train has departed.' for item in candidates))
+
+    def test_scene_receiver_still_rejects_logic_use_runtime_rebinding_and_fake_writes(self):
+        cases = ['\t$Frame/Notice.text = day["note"]\n\tlookup_ticket(day["note"])\n',
+                 '\tvar c: Label = $Frame/Notice\n\tc = other\n\tc.text = day["note"]\n',
+                 '\t$Frame/Notice.set_script(other)\n\t$Frame/Notice.text = day["note"]\n',
+                 '\tvar help = """\n\t$Frame/Notice.text = day["note"]\n\t"""\n']
+        for write in cases:
+            with self.subTest(write=write):
+                collector, _, _ = self.scene_fixture(write)
+                self.assertNotIn('Last train has departed.', [row['source_preview'] for row in collector.rows])
+
+    def test_onready_member_requires_an_actual_attached_scene(self):
+        script = ('extends Control\n@onready var label: Label = $Story\nfunc _ready():\n'
+                  '\tvar data = JSON.parse_string(FileAccess.get_file_as_string("res://day.json"))\n'
+                  '\tself.label.text = data["note"]\n')
+        sources = {'screen.gd': script, 'day.json': '{"note":"A storm is approaching."}'}
+        collector, _, _ = self.extract(sources)
+        self.assertEqual(collector.rows, [])
+        sources['scene.tscn'] = ('[gd_scene format=3]\n[ext_resource type="Script" path="res://screen.gd" id="1"]\n'
+                                 '[node name="Root" type="Control"]\nscript = ExtResource("1")\n'
+                                 '[node name="Story" type="Label" parent="."]\n')
+        collector, _, _ = self.extract(sources)
+        self.assertEqual([row['source_preview'] for row in collector.rows], ['A storm is approaching.'])
+        sources['factory.gd'] = 'func make():\n\treturn preload("res://screen.gd").new()\n'
+        collector, _, _ = self.extract(sources)
+        self.assertEqual(collector.rows, [])
+
     def test_local_return_and_alias_keep_complete_semantic_value(self):
         script = ('const MENU = ["A complete label"]\n'
                   'func caption(value):\n\tvar alias = value[0]\n\treturn alias\n'
