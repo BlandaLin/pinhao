@@ -19,6 +19,8 @@ import text_formats as formats
 from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
+import godot_canvas_lines
+import godot_canvas_text
 import godot_chapter_scene_build
 import godot_csv_chapters
 import godot_direct_scene
@@ -933,7 +935,7 @@ def prose_value(value):
                                      or bool(re.search(r'\b[A-Za-z]+\s+[A-Za-z]+\b', value)))
 
 
-def script_entries(text, collector, file, messages, wrappers=None, provenance=None):
+def script_entries(text, collector, file, messages, wrappers=None, provenance=None, canvas_sites=None):
     literals, masked = script_literals(text)
     selected, catalog_spans = {}, set()
 
@@ -1018,10 +1020,24 @@ def script_entries(text, collector, file, messages, wrappers=None, provenance=No
         for start, end, source, uses in provenance.accepted(file):
             if display_value(source) and (start, end) not in catalog_spans:
                 selected.setdefault((start, end), (source, {'kind': 'display_source_trace', 'consumers': uses}))
-    for (start, end), (source, evidence) in sorted(selected.items()):
-        collector.add(file, formats.span(start, end, 'quoted'), source, 'script_display',
-                      {'line': text.count('\n', 0, start) + 1, 'evidence': evidence}, 'renpy')
     candidates = []
+    if canvas_sites:
+        canvas, candidates = godot_canvas_text.entries(file, text, (literals, masked), canvas_sites,
+                                                      call_arguments, core.sha(collector.files[file]))
+        selected.update(canvas)
+    else:
+        canvas = {}
+    paint_pairs = godot_canvas_text.paint_pairs(masked, canvas, call_arguments)
+    fills = set(paint_pairs.values())
+    for (start, end), (source, evidence) in sorted(selected.items()):
+        if (start, end) in fills:
+            continue
+        fill = paint_pairs.get((start, end))
+        syntax = 'godot_plain' if (start, end) in canvas else 'renpy'
+        ident = collector.add(file, formats.span(start, end, 'quoted'), source, 'script_display',
+                              {'line': text.count('\n', 0, start) + 1, 'evidence': evidence}, syntax)
+        if ident and fill:
+            collector.link_span(ident, formats.span(*fill, 'quoted'))
     for start, end, value in literals:
         if (start, end) not in selected and (start, end) not in catalog_spans and prose_value(value):
             if re.match(r'\s*:', masked[end:]):
@@ -1298,9 +1314,25 @@ def _extract(game, work, info, helpers, args, attempt):
         documents.append((path, file, text))
     wrappers = display_wrappers([text for path, _, text in documents if path.suffix.lower() == '.gd'])
     provenance = godot_source_trace.analyze(documents, script_literals, value_at, DISPLAY, DISPLAY_CALLS)
+    canvas_sites = {}
+    if index['version'][0] == 4:
+        translation_calls = any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values())
+        chapter_reads = any(re.search(r'\.\s*get_csv_line\s*\(', code) for _, code in provenance.lexed.values())
+        canvas_calls = any(godot_canvas_text.DRAW_METHOD.search(code) for _, code in provenance.lexed.values())
+        if translation_calls or chapter_reads or canvas_calls:
+            bindings = dict(provenance.documents)
+            for file in provenance.lexed:
+                uid_file = helpers.clean_path(source / (file + '.uid'))
+                if uid_file.is_file() and uid_file.stat().st_size <= 128:
+                    bindings[file + '.uid'] = uid_file.read_bytes().decode('ascii', errors='replace')
+            scene_nodes = {} if canvas_calls else None
+            startup, main, scenes, edges = translation_scenes(config_text, bindings, provenance, collector.review,
+                                                              chapter_owners=chapter_by_member, scene_nodes=scene_nodes)
+            if canvas_calls:
+                canvas_sites = godot_canvas_text.sites(scene_nodes, provenance.lexed, call_arguments)
     for path, file, text in documents:
         if path.suffix.lower() == '.gd':
-            candidates.extend(script_entries(text, collector, file, messages, wrappers, provenance))
+            candidates.extend(script_entries(text, collector, file, messages, wrappers, provenance, canvas_sites.get(file)))
         elif path.suffix.lower() == '.json':
             try:
                 candidates.extend(json_display_entries(text, collector, file, provenance))
@@ -1314,6 +1346,8 @@ def _extract(game, work, info, helpers, args, attempt):
         compiled_csv, recovered_keys = godot_spreadsheet.spreadsheet_sources(source, helpers)
         def read_table(rel):
             return csv_sources.read(rel, compiled_csv, chapters, chapter_by_member)
+        if canvas_sites:
+            godot_canvas_lines.record(candidates, provenance, scene_nodes, collector, read_table)
         identities = {(key, '') for key in recovered_keys} | {identity[:2] for identity in messages}
         def prepare_catalog(rel):
             if rel not in chapter_catalogs:
@@ -1329,25 +1363,15 @@ def _extract(game, work, info, helpers, args, attempt):
             chapters.setdefault(archive, []).append(rel)
             chapter_by_member[rel] = archive
 
-        translation_calls = any(godot_gettext.TRANSLATION_CALL.search(code) for _, code in provenance.lexed.values())
-        chapter_reads = any(re.search(r'\.\s*get_csv_line\s*\(', code) for _, code in provenance.lexed.values())
-        if translation_calls or chapter_reads:
-            bindings = dict(provenance.documents)
-            for file in provenance.lexed:
-                uid_file = helpers.clean_path(source / (file + '.uid'))
-                if uid_file.is_file() and uid_file.stat().st_size <= 128:
-                    bindings[file + '.uid'] = uid_file.read_bytes().decode('ascii', errors='replace')
-            startup, main, scenes, edges = translation_scenes(config_text, bindings, provenance, collector.review,
-                                                              chapter_owners=chapter_by_member)
-            if chapter_reads:
-                import godot_csv_readers
-                mounted = startup.union(*scenes.values())
-                readers = godot_csv_readers.contracts(provenance, mounted)
-                csv_sources.prepare(reader['relativePath'] for reader in readers if reader['displayQualified'])
-                found = godot_csv_chapters.collect(collector, readers, read_table)
-                csv_sources.resolve_reviews(found, chapter_by_member, chapter_issues)
-                candidates = [item for item in candidates if not
-                              (item['kind'] == 'godot_missing_resource' and item.get('resource') in found)]
+        if chapter_reads:
+            import godot_csv_readers
+            mounted = startup.union(*scenes.values())
+            readers = godot_csv_readers.contracts(provenance, mounted)
+            csv_sources.prepare(reader['relativePath'] for reader in readers if reader['displayQualified'])
+            found = godot_csv_chapters.collect(collector, readers, read_table)
+            csv_sources.resolve_reviews(found, chapter_by_member, chapter_issues)
+            candidates = [item for item in candidates if not
+                          (item['kind'] == 'godot_missing_resource' and item.get('resource') in found)]
         if translation_calls:
             native_messages, fallback_locales = godot_gettext.collect_scenes(
                 config_text, collector, helpers, provenance.lexed, provenance.documents, startup, main, scenes, edges,
@@ -1425,7 +1449,8 @@ def _extract(game, work, info, helpers, args, attempt):
                    or rel + '.remap' in original_paths or rel in aliases)]
     helpers.json_write(work / 'image-inventory.json', images)
     resources = []
-    unresolved = [item for item in candidates if item.get('classification', 'display_unresolved') == 'display_unresolved']
+    unresolved = [item for item in candidates
+                  if item.get('classification', 'display_unresolved') in ('display_unresolved', 'adapter_required')]
     candidate_files = {item['file'] for item in unresolved}
     image_files = {item['file'] for item in images}
     direct_files = set(scene_by_editable) | {scene['original'] for scene in direct_scenes}
@@ -1768,8 +1793,11 @@ def assemble(args, helpers):
             shutil.copyfile(built / rel, target)
             Path(str(target) + '.remap').unlink(missing_ok=True)
             changed.add('res://' + rel)
+        line_targets = {row['file'] for row in args.get('adapterOverlayFiles', ())
+                        if isinstance(row, dict) and 'allowedLineSpans' in row and isinstance(row.get('file'), str)}
+        line_sources = godot_canvas_lines.verified_sources(work, manifest, helpers, line_targets) if line_targets else {}
         adapted = adapter_overlay.apply(stage, args, helpers, inventory, baseline_root=built,
-                                        allow_recovered_source=True)
+                                        allow_recovered_source=True, line_sources=line_sources)
         for rel in adapted:
             Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
             changed.add('res://' + rel)

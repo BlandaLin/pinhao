@@ -288,7 +288,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       runtimeVerifier,
       representationSourceFor: async input => {
         const project = reviewProject(input), roots = [...new Set([input.gameDir, ...technicalReadRoots(project)])];
-        return { root: await (await sourceOriginsFor({ input, roots, project })).resolveRoot({ files: input.candidate.manifest.scope.files }) };
+        return { root: await (await sourceOriginsFor({ input, roots, project })).resolveRoot({ files: input.files ?? input.candidate.manifest.scope.files }),
+          nativeManifestPath: project.inventory?.nativeManifestPath };
       },
       displayVerifier: displayVerifier ?? (await import('../technical/adaptation/display-review.mjs')).createDisplayVerifier({
         projectFor: reviewProject,

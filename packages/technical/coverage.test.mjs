@@ -30,6 +30,45 @@ async function fixture(t) {
   return { root, known: { id: 'known', source: 'Known scene.', context: { file: 'known.json' }, locator: { file: 'known.json', pointer: '/text' } } };
 }
 
+test('Godot Canvas hands the technical task exact expression bytes in the recovered script', async t => {
+  const { root } = await fixture(t);
+  const work = path.join(root, 'work'), original = path.join(root, 'original'), recovered = path.join(root, 'recovered');
+  for (const directory of [path.join(work, 'technical'), original, recovered]) await mkdir(directory, { recursive: true });
+  const file = 'board.gd', source = 'caption_for(page)', gd = '# 船🛶\nfunc _draw():\n\tdraw_string(font, Vector2(1, 2), ' + source + ')\n';
+  const raw = Buffer.from('\uFEFF' + gd);
+  for (const dir of [original, recovered]) await writeFile(path.join(dir, file), raw);
+  const manifest = JSON.stringify({ schema: 'rpgmaker-ai-work-v1', files: { [file]: { sha256: hash(raw) } }, units: {} });
+  const nativeManifestPath = path.join(work, 'manifest.json');
+  await writeFile(nativeManifestPath, manifest);
+  await writeFile(path.join(work, 'technical', 'manifest.sha256'), hash(manifest));
+  await writeFile(path.join(work, 'technical', 'product-source.json'), JSON.stringify({
+    schema: 'pinhao-native-source-v1', engine: 'Godot', nativeSource: recovered,
+  }));
+  const point = word => [...gd.slice(0, gd.indexOf(word))].length;
+  const target = { start: point(source), end: point(source) + source.length, render: 'expression' };
+  const site = { file, line: 3, call: 'draw_string', start: point('draw_string'), end: [...gd.trimEnd()].length };
+  const item = { file, source, sourceHash: hash(raw), target, kind: 'godot_canvas_display_expression',
+    classification: 'adapter_required', context: { line: 3, displaySite: site } };
+  const scan = candidate => scanCoverage({ rootDir: original, sourceRoots: [recovered], inventory: {
+    nativeManifestPath, unitCount: 1, dynamicCandidates: [candidate],
+  } });
+  const report = await scan(item);
+  assert.equal(report.summary.unresolvedExpressions, 1);
+  assert.equal(report.summary.unresolvedCandidates, 0);
+  const [expression] = report.classifiedCandidates;
+  assert.equal(expression.sourceIndex, 1);
+  assert.equal(expression.kind, 'script_display_expression_candidate');
+  assert.equal(raw.subarray(expression.byteStart, expression.byteEnd).toString(), source);
+  assert.equal(report.displaySites[0].id, expression.id);
+  assert.deepEqual(planAdaptationJobs(report, { partition: true }).map(job => job.files), [[file]]);
+  assert.equal((await scan({ ...item, target: { ...target, start: target.start + 1 } })).summary.unresolvedExpressions, 0);
+  await writeFile(path.join(recovered, file), Buffer.from('\uFEFF' + gd.replace('caption_for', 'message_for')));
+  const stale = await scan(item);
+  assert.equal(stale.summary.unresolvedExpressions, 0);
+  assert.equal(stale.extractionIssues[0].file, file);
+  assert.equal(stale.needsAdaptation, true);
+});
+
 test('Godot CSV display proof binds only the exact live scene, script, table column and submitted cells', async t => {
   const { root } = await fixture(t), game = path.join(root, 'game'), copy = path.join(root, 'copy');
   const table = 'chapters/route.csv', script = 'ferry.gd', scene = 'Ferry.tscn';

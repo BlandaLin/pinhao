@@ -187,6 +187,9 @@ async function mergeResources(item, nativeRoot, outputRoot, signal, previous = n
       translations: item.translations?.filter(record => ids.has(record.id)), representationContracts: item.representationContracts, outputFile, signal });
     const initialHash = previous.get(file)?.sourceHash ?? merged.hashes.native;
     const row = { file, sha256: merged.hashes.output, sourceHash: initialHash, outputFile: merged.outputFile, merge: merged.merged };
+    if (Object.hasOwn(item.verificationPlan?.godotLineSources ?? {}, file)) {
+      row.allowedLineSpans = [...(previous.get(file)?.allowedLineSpans ?? []), ...units.map(unit => [unit.locator.byteStart, unit.locator.byteEnd])];
+    }
     previous.set(file, row); rows.push(row);
   }
   return rows;
@@ -319,7 +322,8 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
         await copyFile(row.outputFile, target);
       }
       nativeArgs.adapterOverlayDir = finalRoot;
-      nativeArgs.adapterOverlayFiles = [...merged.values()].map(({ file, sha256, sourceHash }) => ({ file, sha256, sourceHash }));
+      nativeArgs.adapterOverlayFiles = [...merged.values()].map(({ file, sha256, sourceHash, allowedLineSpans }) =>
+        ({ file, sha256, sourceHash, ...(allowedLineSpans ? {allowedLineSpans} : {}) }));
     }
     const native = await baseWorker();
     if (native?.ok === false) return native;

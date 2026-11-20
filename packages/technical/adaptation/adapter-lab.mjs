@@ -16,7 +16,8 @@ import { createWorkspaceExecution } from './workspace-execution.mjs';
 import { assertJsonFieldWritable, JSON_FIELD_POLICY_VERSION } from '../json-field-policy.mjs';
 import { embeddedText, replaceEmbeddedText } from '../embedded-text.mjs';
 import { EMBEDDED_CONTRACT_PROTOCOL, qualifyEmbeddedContracts, assertEmbeddedContractsFresh, encodeEmbeddedTarget } from '../embedded-command-contract.mjs';
-import { createFormatCapabilities, formatFailure } from './format-capabilities.mjs';
+import { createFormatCapabilities, formatFailure, needsGodotLineSource } from './format-capabilities.mjs';
+import { godotLineSources, verifyGodotLines } from './godot-line-source.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
 import { decodeGameJson } from '../game-json.mjs';
 import { assertScriptFieldsWritable, SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
@@ -223,7 +224,10 @@ async function verifyResourceStructure({ candidate, gameDir, outputDir, units, t
       }
       chunks.push(before.subarray(cursor));
       if (!Buffer.concat(chunks).equals(after)) throw new Error(`回写改变了文字定位之外的字节：${file}`);
-      const result = structuralVerifier
+      const lineSource = verificationPlan?.godotLineSources?.[file];
+      const result = lineSource
+        ? { valid: verifyGodotLines({ file, source: lineSource, before, units: located, translations }) }
+        : structuralVerifier
         ? await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal })
         : verifyTextStructure({ file, before, after, units: located, translations });
       if (result?.valid !== true) throw new Error(result?.message || `可信格式结构校验未通过：${file}`);
@@ -425,6 +429,13 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     producerHints:candidate.producerHints ?? [],
     projectId: executionContext.getStore()?.projectId, requestContext: executionContext.getStore()?.requestContext,
     workspaceDir: executionContext.getStore()?.workDir ?? workspaceDir ?? root });
+  const lineSourcesFor = async (candidate, units, gameDir, signal) => {
+    if (!representationSourceFor || candidate.manifest.engine !== 'Godot') return {};
+    const files = [...new Set(units.filter(needsGodotLineSource).map(unit => unit.locator.file))];
+    if (!files.length) return {};
+    const source = await representationSourceFor({ ...displayInput(candidate, gameDir, signal), files });
+    return source?.nativeManifestPath ? godotLineSources({ manifestPath: source.nativeManifestPath, sourceRoot: source.root, files, signal }) : {};
+  };
   const dependencyIdentity = { protocol: VALIDATION_PROTOCOL, python: { protocol: PYTHON_ADAPTER_PROTOCOL, driver: hash(PYTHON_ADAPTER_DRIVER) }, display: displayVerifier ? hash([String(displayVerifier), String(displayVerifier.isFresh)]) : 'not-configured', jsonFieldPolicy: JSON_FIELD_POLICY_VERSION, scriptFieldPolicy: SCRIPT_FIELD_POLICY_VERSION, sandbox: 'quickjs-emscripten@0.31.0', limits: { ...DEFAULT_LIMITS, ...limits }, checker: structuralVerifier ? verificationVersions.structuralVerifierDigest ?? `legacy-instance:${callbackEpoch}` : 'builtin-json-utf8-v3', runtime: runtimeVerifier ? verificationVersions.runtimeVerifierDigest ?? `legacy-instance:${callbackEpoch}` : 'pending', samplePlan: 'first-second-middle-last-combined-v2', versions: verificationVersions,
     tools: Object.fromEntries(Object.entries(toolCatalog).map(([name, item]) => [name, { version: item.version ?? '1', capabilities: item.capabilities ?? null }])) };
   const completeNegativeReview = validation => validation?.passed === false && validation.error?.code === 'ADAPTER_DISPLAY_REVIEW_FAILED'
@@ -436,6 +447,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     if ((!validation?.passed && !negative) || validation.candidateId !== candidate.candidateId || validation.codeHash !== candidate.codeHash
         || validation.gameDir !== path.resolve(gameDir) || !isDeepStrictEqual(validation.dependencies?.identity, dependencyIdentity)) return false;
     try {
+      if (validation.verificationPlan?.godotLineSources && !isDeepStrictEqual(validation.verificationPlan.godotLineSources,
+          await lineSourcesFor(candidate, validation.extraction.units, gameDir, signal))) return false;
       await assertEmbeddedContractsFresh(validation.representationContracts, gameDir);
       if(representationSourceFor&&Object.values(validation.representationContracts??{}).some(contract=>contract.sourceBinding)){
         const source=await representationSourceFor({gameDir,candidate,projectId:executionContext.getStore()?.projectId,signal});
@@ -964,7 +977,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (hash(extracted.units) !== hash(second.units)) throw new Error('提取结果或稳定 ID 在重复运行时变化');
         record.checks.stableIds = 'passed';
         record.extraction = extracted;
-        record.verificationPlan = await formatCatalog.plan({ units: extracted.units, manifest: candidate.manifest }).catch(error => { if (!structuralVerifier) throw error; return undefined; });
+        const lineSources = await lineSourcesFor(candidate, extracted.units, gameDir, signal);
+        record.verificationPlan = await formatCatalog.plan({ units: extracted.units, manifest: candidate.manifest, godotLineSources: lineSources }).catch(error => { if (!structuralVerifier) throw error; return undefined; });
         for (const unit of extracted.units) {
           const binding = record.verificationPlan?.unitBindings?.find(item => item.id === unit.id);
           if (binding) unit.context.formatBinding = binding;

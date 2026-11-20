@@ -336,6 +336,45 @@ function originalValueMatches(unit, value) {
 
 const jsonPointer = parts => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
 
+async function registerCanvasExpressions(pending, inventory, contextFiles, documents, classified, displaySites, reviews, signal) {
+  if (!pending.length) return;
+  const manifestPath = inventory.nativeManifestPath ?? inventory.manifestPath;
+  const manifest = await readNativeTargetManifest({ manifestPath, signal });
+  let nativeSource;
+  if (manifest) {
+    try {
+      const info = JSON.parse(await readFile(path.join(path.dirname(manifestPath), 'technical', 'product-source.json'), { encoding: 'utf8', signal }));
+      if (info.engine === 'Godot' && info.schema === 'pinhao-native-source-v1' && typeof info.nativeSource === 'string') nativeSource = await realpath(info.nativeSource);
+    } catch (error) { if (!(error instanceof SyntaxError) && !['ENOENT', 'EACCES', 'EPERM'].includes(error.code)) throw error; }
+  }
+  const files = new Map(contextFiles.filter(entry => nativeSource && entry.file.endsWith('.gd')
+    && path.join(nativeSource, entry.file) === entry.target).map(entry => [entry.file, entry]));
+  for (const item of pending) {
+    abort(signal);
+    const { file, target, source, sourceHash } = item, site = item.context?.displaySite;
+    const entry = files.get(file);
+    if (entry && target?.render === 'expression' && site?.file === file && Number.isSafeInteger(site.line) && site.line > 0
+        && [site.start, target.start, target.end, site.end].every(Number.isSafeInteger)
+        && site.start >= 0 && site.start < target.start && target.start < target.end && target.end < site.end
+        && /^draw_(?:multiline_)?string(?:_outline)?$/.test(site.call) && typeof source === 'string' && source.length
+        && entry.size <= 4 * 1024 * 1024 && manifest.files[file]?.sha256 === sourceHash && await documents.hash(entry.target) === sourceHash) {
+      const doc = await documents.byteOffsets(entry.target);
+      const byteStart = doc.offsets[target.start], byteEnd = doc.offsets[target.end];
+      if (doc.valid && site.end <= doc.count && doc.bytes.toString('utf8', byteStart, byteEnd) === source) {
+        const sourceIndex = entry.sourceIndex;
+        const id = 'script-expression:' + coverageDigest([file, sourceIndex, target]).slice(0, 24);
+        const evidenceHash = coverageDigest([sourceHash, sourceIndex, target, source, site]);
+        const location = { id, evidenceHash, sourceIndex, byteStart, byteEnd, requiresAdapter: true, status: 'unresolved' };
+        classified.push({ ...item, ...location, kind: 'script_display_expression_candidate', classification: 'adapter_required' });
+        displaySites.push({ ...site, ...location, source });
+        continue;
+      }
+    }
+    reviews.push({ file, line: site?.line, kind: 'godot_canvas_source_missing', category: 'extraction-failure',
+      message: '自绘对白的来源与提取时不一致，需在当前脚本中重新定位。' });
+  }
+}
+
 async function bindGodotCsvExpressions(candidates, displaySites, inventory, units, contextFiles, documents, signal) {
   const scripts = candidates.filter(item => item.file?.endsWith('.gd'));
   if (!scripts.length) return;
@@ -452,9 +491,10 @@ async function nativeTargetUnits(inventory, units, roots, signal, readBytes = re
     const file = resourcePath(unit.file);
     if (!file || file.split('/').includes('..') || path.isAbsolute(file)) continue;
     const parts = (unit.initial_value ?? unit.source)?.split(/\{\{LINE\d{4}\}\}/).map(part => part.replace(/\{\{CTRL\d{4}\}\}/g, token => unit.controls?.[token] ?? token));
-    if (!parts || parts.length !== unit.targets.length && !(unit.kind === 'choice' && parts.length === 1)) continue;
+    const sharedValue = unit.kind === 'choice' || unit.shared_value === true;
+    if (!parts || parts.length !== unit.targets.length && !(sharedValue && parts.length === 1)) continue;
     const entries = groups.get(file) ?? [];
-    unit.targets.forEach((target, index) => entries.push({ id, unit, target, value: parts[unit.kind === 'choice' ? 0 : index] }));
+    unit.targets.forEach((target, index) => entries.push({ id, unit, target, value: parts[sharedValue ? 0 : index] }));
     groups.set(file, entries);
   }
   for (const [file, entries] of groups) for (const root of roots) {
@@ -668,7 +708,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const processed = new Set();
   const unitLocations = new Set(evidenceUnits.filter(unit => Number.isSafeInteger(unit.locator?.start ?? unit.context?.start))
     .map(unit => JSON.stringify([resourcePath(unit.context?.file ?? unit.locator?.file ?? unit.file), unit.source, unit.locator?.start ?? unit.context?.start])));
-  const classifiedCandidates = await classifyCandidates(inventory.dynamicCandidates ?? [], roots, signal, documents);
+  const nativeCandidates = inventory.dynamicCandidates ?? [];
+  const canvasExpressions = nativeCandidates.filter(item => item.kind === 'godot_canvas_display_expression');
+  const classifiedCandidates = await classifyCandidates(canvasExpressions.length ? nativeCandidates.filter(item => item.kind !== 'godot_canvas_display_expression') : nativeCandidates, roots, signal, documents);
   const byteMatches = await resolveByteCandidates(classifiedCandidates, evidenceUnits, roots, signal, documents);
   const jsonMatches = await resolveJsonCandidates(classifiedCandidates, evidenceUnits, roots, signal, documents);
   const exactMatches = new Map([...byteMatches, ...jsonMatches]);
@@ -692,6 +734,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     if (Number.isSafeInteger(start)) legacyPositions.set(JSON.stringify([file, start]), unit);
   }
   const representedCandidateFiles = new Set(classifiedCandidates.map(item => resourcePath(item.file ?? item.context?.file ?? item.locator?.file)));
+  for (const item of canvasExpressions) representedCandidateFiles.add(item.file);
   const dynamicCandidates = classifiedCandidates.filter(item => {
     if (['extracted', 'resolved', 'ignored'].includes(item.status)) return false;
     if (item.requiresAdapter || item.classification && item.classification !== 'display_unresolved') return false;
@@ -925,6 +968,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     index.want(target, info, { h: hash });
     return hash;
   };
+  const reviewItems = (inventory.reviewItems ?? []).map(item => ({ ...item }));
+  await registerCanvasExpressions(canvasExpressions, inventory, contextFiles, documents, classifiedCandidates, displaySites, reviewItems, signal);
   const expressionCandidates = classifiedCandidates.filter(item => item.kind === 'script_display_expression_candidate' && item.id && item.evidenceHash);
   await bindGodotCsvExpressions(expressionCandidates, displaySites, inventory, units, contextFiles, documents, signal);
   const resourceCandidates = resources.filter(resource => resource.reviewKind === 'resource-file');
@@ -1040,7 +1085,6 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
       break;
     }
   }
-  const reviewItems = (inventory.reviewItems ?? []).map(item => ({ ...item }));
   const contextualReviewItems = [], textCache = new Map();
   let cacheBytes = 0;
   const sourceLine = async item => {

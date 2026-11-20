@@ -113,6 +113,15 @@ class Collector:
                           'source_preview': source, 'tokens': tokens, 'context': context, 'notes': ''})
         return ident
 
+    def link_span(self, ident, target):
+        """Apply one translation to another rendering of the same source text."""
+        unit = self.units[ident]
+        key = (unit['file'], (target['start'], target['end']))
+        if key in self.targets: raise ValueError('Repeated source target')
+        self.targets.add(key)
+        unit['targets'].append(target)
+        unit['shared_value'] = True
+
     def finish(self, output, allow_empty=False):
         output = core.fresh(output, (self.root,))
         if not self.units and not allow_empty: raise ValueError('No supported display text; inspect plan/review instead')
@@ -599,7 +608,9 @@ def build_spans(work, manifest, values, *, baseline_files=None):
     for ident, unit in manifest['units'].items():
         parts = values[ident]
         if parts == core.restore(unit.get('initial_value', unit['source']), unit): continue
-        if len(parts) != 1 or len(unit['targets']) != 1: raise ValueError('Span profile requires one whole text target')
+        targets = unit['targets']
+        if len(parts) != 1 or not targets or len(targets) > 1 and not unit.get('shared_value'):
+            raise ValueError('Span profile requires one whole text value per binding')
         file = unit['file']
         if manifest['files'][file].get('format') in ('godot_optimized', 'godot_translation'):
             slot, = unit['targets'][0]
@@ -609,10 +620,11 @@ def build_spans(work, manifest, values, *, baseline_files=None):
             row, form = unit['targets'][0]
             patches[file].append((row, form, parts[0]))
             continue
-        target = dict(unit['targets'][0])
-        if unit['syntax'] == 'ks' and target['render'] == 'plain': target['ks_guard'] = True
-        replacement = render(parts[0], target)
-        patches[unit['file']].append((target['start'], target['end'], replacement))
+        for position in targets:
+            target = dict(position)
+            if unit['syntax'] == 'ks' and target['render'] == 'plain': target['ks_guard'] = True
+            replacement = render(parts[0], target)
+            patches[file].append((target['start'], target['end'], replacement))
     result = {}
     for file, meta in manifest['files'].items():
         raw = (baseline_files[file] if baseline_files is not None else

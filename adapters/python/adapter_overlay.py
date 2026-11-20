@@ -54,7 +54,41 @@ def same_json_layout(before, after):
     return isinstance(before, str) or before == after
 
 
-def entries(args, helpers, *, json_sources=None):
+def check_line_overlay(original, translated, spans, name, helpers):
+    def lines(raw):
+        bom = raw.startswith(b'\xef\xbb\xbf')
+        text = raw[3:] if bom else raw
+        try:
+            text.decode('utf-8')
+        except UnicodeError:
+            raise helpers.WorkerError('ADAPTER_OVERLAY', 'Line chapter must retain UTF-8: ' + name) from None
+        if re.search(rb'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)', text):
+            raise helpers.WorkerError('ADAPTER_OVERLAY', 'Line chapter contains unsupported controls: ' + name)
+        return bom, re.split(rb'(\r?\n)', text)
+
+    bom, before = lines(original)
+    next_bom, after = lines(translated)
+    if bom != next_bom or before[1::2] != after[1::2]:
+        raise helpers.WorkerError('ADAPTER_OVERLAY', 'Line chapter separators changed: ' + name)
+    if (not isinstance(spans, list) or not spans or any(not isinstance(pair, list) or len(pair) != 2
+            or any(type(n) is not int for n in pair) for pair in spans)):
+        raise helpers.WorkerError('ADAPTER_OVERLAY', 'Expected verified line byte ranges: ' + name)
+    allowed = {tuple(pair) for pair in spans}
+    if len(allowed) != len(spans):
+        raise helpers.WorkerError('ADAPTER_OVERLAY', 'Repeated line range: ' + name)
+    offset = 3 if bom else 0
+    for i, chunk in enumerate(before):
+        end = offset + len(chunk)
+        if i % 2 == 0 and chunk and (offset, end) in allowed:
+            allowed.remove((offset, end))
+        elif chunk != after[i]:
+            raise helpers.WorkerError('ADAPTER_OVERLAY', 'Changed an unselected chapter line: ' + name)
+        offset = end
+    if allowed:
+        raise helpers.WorkerError('ADAPTER_OVERLAY', 'Selected range is not a complete chapter line: ' + name)
+
+
+def entries(args, helpers, *, json_sources=None, line_sources=None):
     rows = args.get('adapterOverlayFiles', [])
     if not isinstance(rows, list):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlays require resource records')
@@ -63,19 +97,28 @@ def entries(args, helpers, *, json_sources=None):
     root = helpers.clean_path(helpers.path_arg(args, 'adapterOverlayDir'))
     planned, seen = [], set()
     for row in rows:
-        if (not isinstance(row, dict) or set(row) != {'file', 'sha256', 'sourceHash'}
+        keys = {'file', 'sha256', 'sourceHash'}
+        if (not isinstance(row, dict) or set(row) not in (keys, keys | {'allowedLineSpans'})
                 or not isinstance(row['file'], str)
                 or any(not isinstance(row[key], str) or not HASH.fullmatch(row[key]) for key in ('sha256', 'sourceHash'))):
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs file, sha256 and sourceHash')
         name = helpers.safe_member(row['file'])
         json_source = (json_sources or {}).get(name)
-        if not (json_source or Path(name).suffix.lower() in TEXT_EXTENSIONS) or name.casefold() in seen:
+        line_source = (line_sources or {}).get(name)
+        if ('allowedLineSpans' in row) != bool(line_source):
+            raise helpers.WorkerError('ADAPTER_OVERLAY', 'Missing verified line source: ' + name)
+        if not (line_source or json_source or Path(name).suffix.lower() in TEXT_EXTENSIONS) or name.casefold() in seen:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs unique supported text resources')
         seen.add(name.casefold())
         path = helpers.clean_path(destination(root, name))
         if not path.is_file() or helpers.digest_file(path) != row['sha256']:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay changed: ' + name)
-        if json_source:
+        if line_source:
+            original_path, original_hash = line_source
+            if original_hash != row['sourceHash'] or helpers.digest_file(original_path) != original_hash:
+                raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded line chapter baseline changed: ' + name)
+            check_line_overlay(original_path.read_bytes(), path.read_bytes(), row['allowedLineSpans'], name, helpers)
+        elif json_source:
             original_path, original_hash = json_source
             if original_hash != row['sourceHash'] or helpers.digest_file(original_path) != original_hash:
                 raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded JSON chapter baseline changed: ' + name)
@@ -94,9 +137,10 @@ def check_baseline(args, name, digest, helpers):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Current native resource differs from the adapter baseline: ' + name)
 
 
-def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_source=False, json_sources=None):
+def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_source=False, json_sources=None,
+          line_sources=None):
     """sourceHash describes native-built logical bytes, then the current staged resource."""
-    planned = entries(args, helpers, json_sources=json_sources)
+    planned = entries(args, helpers, json_sources=json_sources, line_sources=line_sources)
     targets = []
     for name, source in planned:
         target = helpers.clean_path(destination(root, name))

@@ -191,7 +191,8 @@ def _button_destination(script, method, trace):
     return unresolved
 
 
-def translation_scenes(config, documents, trace=None, review=None, *, pack_requests=None, chapter_owners=None):
+def translation_scenes(config, documents, trace=None, review=None, *, pack_requests=None, chapter_owners=None,
+                       scene_nodes=None):
     """Find mounted scripts at startup and across authored button transitions in the active scene tree."""
     uids = {}
     for file, text in documents.items():
@@ -276,6 +277,8 @@ def translation_scenes(config, documents, trace=None, review=None, *, pack_reque
                 visiting.clear()
                 continue
             startup.update(node.script for node in attached.values() if node.script and node.script.endswith('.gd'))
+            if scene_nodes is not None:
+                scene_nodes[file] = attached
             if section == 'application':
                 main = file
     pending = [main] if main and trace is not None else []
@@ -285,6 +288,8 @@ def translation_scenes(config, documents, trace=None, review=None, *, pack_reque
         if scene in scenes:
             continue
         nodes, connections = mounted(scene)
+        if scene_nodes is not None:
+            scene_nodes[scene] = nodes
         scenes[scene] = {n.script for n in nodes.values() if n.script and n.script.endswith('.gd')}
         edges[scene] = set()
         for sender, receiver, method in connections:
