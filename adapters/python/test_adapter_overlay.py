@@ -92,6 +92,43 @@ class AdapterOverlayTests(unittest.TestCase):
         adapter_overlay.apply(self.stage, self.args([row]), worker, {}, baseline_root=self.built)
         self.assertIn(b'After', (self.stage / row['file']).read_bytes())
 
+    def test_checked_utf8_overlay_needs_the_sealed_file_plan_and_checks_both_byte_streams(self):
+        name = 'story.cards'
+        work = self.root / 'work'
+        (work / 'technical').mkdir(parents=True)
+        (work / 'composite-manifests').mkdir()
+        metadata = work / 'technical/product-source.json'
+        metadata.write_text('{"godot":{"version":[4,4,1]}}', encoding='utf-8')
+        plan = {'capabilityRefs': [{'capabilityId': 'builtin-checked-utf8-span',
+                                     'limits': {'minimumPrintableRatio': 0.5}}], 'checkedUtf8Files': [name]}
+        snapshot = json.dumps({'adapters': [{'files': [name], 'verificationPlan': plan}]}).encode()
+        digest = hashlib.sha256(snapshot).hexdigest()
+        file = 'composite-manifests/' + digest + '.json'
+        (work / file).write_bytes(snapshot)
+        ref = {'format': 'pinhao-composite-manifest-ref-1', 'file': file, 'sha256': digest}
+
+        def apply(row):
+            args = {**self.args([{**row, 'checkedUtf8': True}]), 'workspaceDir': str(work), 'compositeManifestRef': ref}
+            return adapter_overlay.apply(self.stage, args, worker, {'engine': 'Godot'}, baseline_root=self.built)
+
+        valid = b'\xef\xbb\xbfkey=hello\r\n'
+        for field in ('before', 'after'):
+            for bad, code in [(b'\x81\x60', 'FORMAT_UTF8_INVALID'), (b'hi\x00', 'FORMAT_TEXT_NUL'),
+                              (b'hi\x7f', 'FORMAT_TEXT_CONTROL'), (b'A\t\t\t', 'FORMAT_TEXT_PRINTABLE_RATIO')]:
+                with self.subTest(field=field, code=code), self.assertRaises(worker.WorkerError) as failure:
+                    apply(self.row(name, bad if field == 'before' else valid, bad if field == 'after' else valid))
+                self.assertEqual(failure.exception.code, code)
+                self.assertIn(field, str(failure.exception))
+        for forbidden in ('cards.csv', 'game.exe', 'another.dlg'):
+            with self.subTest(file=forbidden), self.assertRaises(worker.WorkerError) as failure:
+                apply(self.row(forbidden, valid, valid))
+            self.assertEqual(failure.exception.code, 'FORMAT_CHECKED_UTF8_SCOPE')
+        self.assertEqual(apply(self.row(name, valid, 'key=你好\r\n'.encode())), [name])
+        metadata.write_text('{"godot":{"version":[3,5,0]}}', encoding='utf-8')
+        with self.assertRaises(worker.WorkerError) as failure:
+            apply(self.row(name, valid, valid))
+        self.assertEqual(failure.exception.code, 'FORMAT_ENGINE_MISMATCH')
+
     def test_mz_native_translation_and_supplemental_text_share_one_resource(self):
         game = self.root / 'game'
         json_game(game, 'MZ', nested=False)

@@ -1,26 +1,29 @@
 import { createHash } from 'node:crypto';
+import { relativeFile } from './paths.mjs';
 
 const clone = value => structuredClone(value);
 const canonical = value => Array.isArray(value) ? value.map(canonical) : value && typeof value === 'object'
   ? Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)])) : value;
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
-const resourcePath = value => {
-  const file = String(value ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
-  if (!file || file.startsWith('/') || file.includes(':') || file.split('/').some(part => !part || part === '..')) throw new Error('Work item needs a relative resource path');
-  return file;
-};
+export const workItemPath = value => relativeFile(typeof value === 'string'
+  ? value.replaceAll('\\', '/').replace(/^res:\/\//, '').replace(/^(?:\.\/)+/, '') : value);
 const resourceOf = resource => {
   if (!resource?.originId || !resource.baselineHash) throw new Error('Work item needs a stable origin and source baseline');
-  return { ...clone(resource), path: resourcePath(resource.path ?? resource.relativeFile), root: resource.root ?? 'source' };
+  return { ...clone(resource), path: workItemPath(resource.path ?? resource.relativeFile), root: resource.root ?? 'source' };
 };
 const locatorOf = (locator, file) => {
   if (!locator || !Object.keys(locator).length) return null;
   const result = Object.fromEntries(['pointer', 'byteStart', 'byteEnd', 'nativePath', 'path', 'target', 'segment', 'formatPath'].filter(key => locator[key] !== undefined).map(key => [key, clone(locator[key])]));
-  return Object.keys(result).length ? canonical({ ...result, file: resourcePath(locator.file ?? file) }) : null;
+  return Object.keys(result).length ? canonical({ ...result, file: workItemPath(locator.file ?? file) }) : null;
 };
 const referenceId = ref => typeof ref === 'string' ? ref : ref?.receiptId;
 const unique = values => [...new Map(values.map(value => [JSON.stringify(value), value])).values()];
-const closed = status => ['accepted', 'closed_non_display', 'stale'].includes(status);
+export const closedWorkItem = status => ['accepted', 'closed_non_display', 'closed_observation', 'stale'].includes(status);
+export const observationOnly = item => !item.locator && !item.claim && !item.selection && !item.selectionRef
+  && !item.blockers?.length && !item.proposedNextAction && !item.sourceEvidenceRefs?.length && !item.consumerEvidenceRefs?.length;
+export const hasOpenFindings = (items, files) => Object.values(items ?? {}).some(item =>
+  (!files || files.includes(item.resource.path)) && !closedWorkItem(item.status) && !observationOnly(item));
+const closed = closedWorkItem;
 const extend = item => ({ ...item,
   owner: item.owner ?? { ownerId: item.ownerJobId ?? null, assignmentRevision: item.ownerScopeRevision ?? 0 },
   readiness: item.readiness ?? { status: item.blockers?.length ? 'blocked' : item.status === 'ready_for_attempt' ? 'ready_for_attempt' : 'investigating', blockerIds: (item.blockers ?? []).map(value => value.code).filter(Boolean) },
@@ -101,6 +104,7 @@ export function applyWorkItemEvent(items, event) {
   if (event.type === 'candidate_written') {
     item.attempts.writer++; artifacts.candidateIds = unique([...artifacts.candidateIds, event.candidateId]);
     if (event.candidateId && !item.candidateRefs.some(value => value.candidateId === event.candidateId)) item.candidateRefs.push({ candidateId: event.candidateId, targetItemIds: unique(event.targetItemIds ?? [item.itemId]), validationIds: [] });
+    if (event.selectedUnit) item.candidateRefs.find(value => value.candidateId === event.candidateId).selectedUnit = clone(event.selectedUnit);
     if (!closed(item.status)) { item.status = 'candidate_saved'; item.proof = undefined; }
   } else if (event.type === 'validation_completed') {
     item.attempts.validate++;
@@ -109,9 +113,17 @@ export function applyWorkItemEvent(items, event) {
     if (candidate && event.validationId) candidate.validationIds = unique([...candidate.validationIds, event.validationId]);
     if (!closed(item.status) && event.passed === true && event.fresh !== false && artifacts.candidateIds.includes(event.candidateId) && event.receiptId) {
       item.status = 'validated'; item.proof = { candidateId: event.candidateId, validationId: event.validationId, receiptId: event.receiptId };
+      item.blockers = item.blockers.filter(blocker => {
+        // Earlier checkpoints used this two-field marker without a tool identifier.
+        if (blocker.code === 'validation-failed' && artifacts.validationIds.includes(blocker.validationId)
+            && Object.keys(blocker).every(key => key === 'code' || key === 'validationId')) return false;
+        const validationFailure = blocker.tool === 'validate_adapter' && blocker.causeKey
+          && blocker.itemId === item.itemId && blocker.sourceEpoch === item.sourceEpoch;
+        return !validationFailure || (blocker.checkId && ![true, 'passed'].includes(event.checks?.[blocker.checkId]));
+      });
     } else if (!closed(item.status) && event.passed === false) {
       item.status = 'candidate_saved'; item.proof = undefined;
-      item.blockers = clone(event.blockers ?? [{ code: 'validation-failed', validationId: event.validationId }]);
+      item.blockers = unique([...item.blockers, ...clone(event.blockers ?? [{ code: 'validation-failed', validationId: event.validationId }])]);
     }
   } else if (event.type === 'recipe_accepted' && event.receiptId && event.fresh !== false && event.passed !== false) {
     item.attempts.submit++; item.status = 'accepted';
@@ -121,6 +133,9 @@ export function applyWorkItemEvent(items, event) {
   } else if (event.type === 'coverage_resolved' && event.receiptId && event.fresh !== false && event.passed !== false) {
     item.status = event.resolution === 'non-display' || event.resolution === 'non-linguistic' ? 'closed_non_display' : 'accepted';
     item.proof = { receiptId: event.receiptId, resolution: event.resolution }; item.blockers = [];
+  } else if (event.type === 'observation_finished' && observationOnly(item) && event.receiptId) {
+    item.status = 'closed_observation';
+    item.proof = { receiptId: event.receiptId, resolution: 'investigation-finished' };
   } else if (event.type === 'work_item_transferred') {
     if (event.expectedRevision !== undefined && event.expectedRevision !== previous.revision) throw new Error('Work item transfer revision conflict');
     item.ownerJobId = event.ownerJobId; item.ownerScopeRevision = event.ownerScopeRevision;
@@ -134,7 +149,14 @@ export function applyWorkItemEvent(items, event) {
   } else if (event.type === 'owner_served' && Number.isSafeInteger(event.sequence)) {
     item.scheduling.lastServedSeq = Math.max(item.scheduling.lastServedSeq ?? -1, event.sequence);
   } else if (event.type === 'tool_failed') {
-    item.blockers = unique([...item.blockers, event.failure]);
+    const failure = event.failure;
+    const blocker = failure.tool === 'submit_recipe' && failure.code === 'INTEGRATION_PENDING'
+      ? { ...failure, failedReceiptId: event.receiptId } : failure;
+    item.blockers = unique([...item.blockers, blocker]);
+  } else if (event.type === 'failure_resolved' && event.failedReceiptId) {
+    item.blockers = item.blockers.filter(blocker => !(blocker.tool === 'submit_recipe' && blocker.code === 'INTEGRATION_PENDING'
+      && blocker.causeKey === event.causeKey && blocker.attemptSignature === event.attemptSignature
+      && (!blocker.failedReceiptId || blocker.failedReceiptId === event.failedReceiptId)));
   }
   item.readiness = { status: item.blockers.length ? 'blocked' : item.status === 'ready_for_attempt' ? 'ready_for_attempt' : 'investigating', blockerIds: item.blockers.map(value => value.id ?? value.code).filter(Boolean) };
   result[event.itemId] = item;
@@ -142,7 +164,7 @@ export function applyWorkItemEvent(items, event) {
 }
 
 export function reconcileDependencies(items, currentResources = []) {
-  const result = { ...items }, byKey = new Map(currentResources.map(ref => [JSON.stringify([ref.originId, resourcePath(ref.path)]), ref]));
+  const result = { ...items }, byKey = new Map(currentResources.map(ref => [JSON.stringify([ref.originId, workItemPath(ref.path)]), ref]));
   for (const previous of Object.values(items)) {
     const source = byKey.get(JSON.stringify([previous.resource.originId, previous.resource.path]));
     const missing = ref => ref?.missing === true || ref?.deleted === true || ref?.exists === false;
@@ -174,18 +196,24 @@ export function projectWorkItems(items, { files, status, limit = 20, cursor } = 
 }
 
 /** Read navigation does not grant write scope; only a changed canonical write set requests transfer. */
-export function normalizeScopeRequest(input, { assignment, items = {}, physicalWriteKey = file => file } = {}) {
+export function normalizeScopeRequest(input, { assignment, items = {}, scopedCoverageIds = new Set(), physicalWriteKey = file => file } = {}) {
   if (!assignment?.id || !Array.isArray(assignment.files)) throw new Error('A scope request needs the current host assignment');
-  const requestedWriteFiles = unique((input.requestedWriteFiles ?? input.files ?? []).map(resourcePath)).sort();
-  const readDependencyFiles = unique((input.readDependencyFiles ?? []).map(resourcePath)).sort();
-  const affectedItemIds = unique(input.affectedItemIds ?? []).sort();
-  if (affectedItemIds.some(id => !items[id] || !assignment.files.includes(items[id].resource.path))) throw new Error('Scope request contains an item outside the current assignment');
-  const currentFiles = unique(assignment.files.map(resourcePath)), canonicalWriteSet = unique([...currentFiles, ...requestedWriteFiles]).sort();
+  const requestedWriteFiles = unique((input.requestedWriteFiles ?? input.files ?? []).map(workItemPath)).sort();
+  const readDependencyFiles = unique((input.readDependencyFiles ?? []).map(workItemPath)).sort();
+  const currentFiles = unique(assignment.files.map(workItemPath)), canonicalWriteSet = unique([...currentFiles, ...requestedWriteFiles]).sort();
+  const ownerId = assignment.ownerId ?? assignment.id, assignmentRevision = assignment.assignmentRevision ?? 0;
+  const affectedItemIds = [], evidenceIds = new Set(input.evidenceIds ?? []);
+  for (const id of unique(input.affectedItemIds ?? []).sort()) {
+    const item = Object.hasOwn(items, id) ? items[id] : undefined;
+    const owner = item?.owner?.ownerId ?? item?.ownerJobId;
+    if (item && currentFiles.includes(item.resource.path) && (!owner || owner === ownerId || owner === assignment.id)) affectedItemIds.push(id);
+    else if (!item && scopedCoverageIds.has(id)) evidenceIds.add(id);
+    else throw new Error('Scope request contains an item outside the current assignment');
+  }
   const domains = new Set(currentFiles.map(physicalWriteKey));
   const effectiveAssignmentChange = canonicalWriteSet.some(file => !currentFiles.includes(file) || !domains.has(physicalWriteKey(file)));
-  const ownerId = assignment.ownerId ?? assignment.id, assignmentRevision = assignment.assignmentRevision ?? 0;
   const requestId = `scope-${digest([ownerId, assignmentRevision, canonicalWriteSet, readDependencyFiles, affectedItemIds]).slice(0, 40)}`;
   return { requestId, files: canonicalWriteSet, canonicalWriteSet, requestedWriteFiles, readDependencyFiles,
-    affectedItemIds, evidenceIds: unique(input.evidenceIds ?? []), ownerId, originJobId: assignment.id, assignmentRevision,
+    affectedItemIds, evidenceIds: [...evidenceIds], ownerId, originJobId: assignment.id, assignmentRevision,
     reason: String(input.reason ?? ''), effectiveAssignmentChange };
 }

@@ -116,7 +116,7 @@ function textAdapter(specifications, segmentText, utf16Files) {
 }
 
 /** Select exact host candidates; the ordinary lab still validates and promotes the result. */
-export async function createTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, container, id }) {
+export async function createTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, container, id, onSelection }) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > 2000) throw new Error('请选择本任务的显示文字候选');
   const documents = new Map(), specifications = [], locations = new Set(), producerHints = [];
   const sameCarrier = existingUnits.filter(unit => unit.context?.carrier === container?.file);
@@ -171,6 +171,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     if (owned.has(identity)) throw new Error('该文字定位已经由现有提取器处理');
     if (locator.pointer && ownedContainers.has(JSON.stringify([file, locator.pointer]))) throw new Error('该 JSON 容器已有文字写入定位，请联合修正而非新增重叠片段');
     const unitId = `text:${hash(container ? [container.file, locator] : locator)}`;
+    onSelection?.(candidate.selection, locator, unitId);
     locations.add(identity); specifications.push({ ...specification, ...(candidate.reason ? { reason: candidate.reason } : {}), id: unitId });
     if (candidate.consumerHints) producerHints.push({unitId,selector:{file,...(pointer?{pointer}:{text:candidate.source})},hints:candidate.consumerHints});
   }
@@ -186,7 +187,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
 }
 
 /** The agent selects proven display text; the host owns its protected container boundaries. */
-export async function createEmbeddedSelections({ selections, gameDir, engine, existingUnits = [], assignment, id }) {
+export async function createEmbeddedSelections({ selections, gameDir, engine, existingUnits = [], assignment, id, onSelection }) {
   if (!Array.isArray(selections) || !selections.length || selections.length > 2000) throw new Error('请选择 1..2000 处命令容器内的完整显示正文');
   const documents = new Map(), candidates = [];
   for (const selection of selections) {
@@ -198,13 +199,13 @@ export async function createEmbeddedSelections({ selections, gameDir, engine, ex
       documents.set(file, decodeGameJson(await readFile(source)).value);
     }
     const locator = selectEmbeddedText({ file, document: documents.get(file), pointer: selection.pointer, text: selection.text, reason: selection.reason });
-    candidates.push({ file, source: selection.text, reason: selection.reason, ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), locator, classification: 'display_unresolved' });
+    candidates.push({ selection, file, source: selection.text, reason: selection.reason, ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), locator, classification: 'display_unresolved' });
   }
-  return createTextAdapter({ candidates, gameDir, engine, existingUnits, assignment, id });
+  return createTextAdapter({ candidates, gameDir, engine, existingUnits, assignment, id, onSelection });
 }
 
 /** Agent selects literal meaning; the host supplies exact existing adapter bindings, not new permissions. */
-export async function createLiteralSelections({ selections, gameDir, engine, existingUnits = [], assignment, id }) {
+export async function createLiteralSelections({ selections, gameDir, engine, existingUnits = [], assignment, id, onSelection }) {
   if (!Array.isArray(selections) || !selections.length || selections.length > 2000) throw new Error('请选择 1..2000 处有用途依据的原文字句 text');
   const documents = new Map(), candidates = [];
   for (const [selectionIndex, selection] of selections.entries()) {
@@ -244,7 +245,7 @@ export async function createLiteralSelections({ selections, gameDir, engine, exi
       offsets.set(position, { scalar, byte });
     }
     const bindings = document.selections.map(({ selection, decoded, start, end }, index) => {
-      candidates.push({ file, source: decoded.value, reason: selection.reason.trim(), ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), classification: 'display_unresolved',
+      candidates.push({ selection, file, source: decoded.value, reason: selection.reason.trim(), ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), classification: 'display_unresolved',
         target: { start: offsets.get(start).scalar, end: offsets.get(end).scalar, render: 'quoted' } });
       return { id: `selected:${index}`, rawSource: decoded.body, locator: { file,
         byteStart: offsets.get(start + decoded.quoteBytes).byte, byteEnd: offsets.get(end - decoded.quoteBytes).byte } };
@@ -252,5 +253,5 @@ export async function createLiteralSelections({ selections, gameDir, engine, exi
     // No-change verification rejects comments, embedded expressions and unsupported quote boundaries.
     verifyTextStructure({ file, before: document.bytes, after: document.bytes, units: bindings });
   }
-  return createTextAdapter({ candidates, gameDir, engine, existingUnits, assignment, id });
+  return createTextAdapter({ candidates, gameDir, engine, existingUnits, assignment, id, onSelection });
 }

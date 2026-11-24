@@ -4,6 +4,7 @@ import path from 'node:path';
 import { migrateControl, reduceControl } from './control-state.mjs';
 import { migrateWorkItems, applyWorkItemEvent } from './work-items.mjs';
 import { createEvidenceStore } from './evidence.mjs';
+import { checkpointFiles } from './checkpoint-files.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const clone = value => structuredClone(value);
@@ -11,15 +12,15 @@ const union = (left = [], right = []) => [...new Map([...left, ...right].map(val
 const error = (code, message) => Object.assign(new Error(message), { code });
 async function readSource(statePath) {
   let failure;
-  for (const file of [statePath, `${statePath}.previous`]) {
+  for (const file of checkpointFiles(statePath)) {
     try {
       const raw = await readFile(file, 'utf8'); let value;
       try { value = JSON.parse(raw); } catch { throw error('TRANSFER_STATE_CORRUPT', 'Invalid transfer checkpoint JSON'); }
       if (value?.format !== 'pinhao-adaptation-task-1' || !value.id) throw error('TRANSFER_STATE_VERSION', 'Unsupported transfer checkpoint');
-      return { value, recoveredPrevious: file !== statePath };
+      return { value, recoveredPrevious: file === `${statePath}.previous` };
     } catch (cause) {
       if (cause.code === 'TRANSFER_STATE_VERSION') throw cause;
-      failure ??= cause;
+      if (!failure || failure.code === 'ENOENT') failure = cause;
     }
   }
   throw error(failure?.code === 'ENOENT' ? 'TRANSFER_STATE_MISSING' : 'TRANSFER_STATE_CORRUPT', 'No valid source checkpoint for transfer');

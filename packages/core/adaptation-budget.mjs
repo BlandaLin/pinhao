@@ -3,6 +3,7 @@ import { lstat, readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 const SCHEMA = 'pinhao-adaptation-budget-1';
+export const MAX_MALFORMED_RESPONSE_RETRIES = 3;
 const copy = value => structuredClone(value);
 const tokenKeys = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens'];
 const identity = (value, name) => {
@@ -102,6 +103,14 @@ export function createAdaptationBudget({ readProject, patchProject, transaction,
     };
     return {
       snapshot: () => copy(snapshotOf(read())),
+      tryReserveMalformedResponseRetry() {
+        return change(state => {
+          const used = state.malformedResponseRetries ?? 0;
+          if (state.closedAt || used >= MAX_MALFORMED_RESPONSE_RETRIES) return false;
+          state.malformedResponseRetries = used + 1;
+          return true;
+        });
+      },
       recoveryAttempts: () => copy(Object.values(read().attempts).filter(value => value.outcome !== 'not-sent' && !active.has(value.httpAttemptId)
         && (value.state !== 'settled' || !value.usage || [...tokenKeys, 'cost'].some(key => value.usage[key] === null)))),
       openWindow({ windowId }) {

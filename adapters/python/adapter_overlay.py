@@ -1,8 +1,10 @@
 """Verified text overlays enter native assembly after its immutable build stage."""
+import hashlib
 import json
 from pathlib import Path
 import re
 import shutil
+import unicodedata
 
 from rgss_archive import destination
 
@@ -88,7 +90,54 @@ def check_line_overlay(original, translated, spans, name, helpers):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Selected range is not a complete chapter line: ' + name)
 
 
-def entries(args, helpers, *, json_sources=None, line_sources=None):
+def checked_utf8_limits(args, helpers):
+    work = helpers.clean_path(helpers.path_arg(args, 'workspaceDir', 'workDir'))
+    metadata = helpers.native.read(work / 'technical/product-source.json')
+    if metadata.get('godot', {}).get('version', [])[:1] != [4]:
+        raise helpers.WorkerError('FORMAT_ENGINE_MISMATCH', 'product-source.godot.version requires Godot 4 for checked UTF-8')
+    ref = args.get('compositeManifestRef')
+    digest = ref.get('sha256') if isinstance(ref, dict) else None
+    if (not isinstance(digest, str) or not HASH.fullmatch(digest) or ref.get('format') != 'pinhao-composite-manifest-ref-1'
+            or ref.get('file') != 'composite-manifests/' + digest + '.json'):
+        raise helpers.WorkerError('FORMAT_CHECKED_UTF8_SCOPE', 'compositeManifestRef must identify the verified resource plan')
+    snapshot = helpers.clean_path(work / ref['file'])
+    raw = snapshot.read_bytes() if snapshot.is_file() else None
+    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+        raise helpers.WorkerError('FORMAT_SOURCE_STALE', 'compositeManifestRef.sha256 differs from the verified resource plan')
+    limits = {}
+    for adapter in json.loads(raw)['adapters']:
+        plan = adapter.get('verificationPlan') or {}
+        for capability in plan.get('capabilityRefs', []):
+            if capability['capabilityId'] == 'builtin-checked-utf8-span':
+                for name in plan.get('checkedUtf8Files', []):
+                    if name in adapter['files']:
+                        limits[name] = capability['limits']['minimumPrintableRatio']
+    return limits
+
+
+def checked_utf8_bytes(data, name, field, minimum_ratio, helpers):
+    where = name + ' (' + field + ')'
+    detail = {'field': field, 'file': name}
+    if b'\0' in data:
+        raise helpers.WorkerError('FORMAT_TEXT_NUL', where + ' contains a NUL byte', diagnostic=detail)
+    try:
+        text = data.decode('utf-8-sig').replace('\r\n', '\n')
+    except UnicodeError:
+        raise helpers.WorkerError('FORMAT_UTF8_INVALID', where + ' must decode as strict UTF-8', diagnostic=detail) from None
+    printable = 0
+    for char in text:
+        if char in '\t\r\n':
+            continue
+        category = unicodedata.category(char)
+        if category == 'Cc':
+            raise helpers.WorkerError('FORMAT_TEXT_CONTROL', where + ' contains a forbidden control character', diagnostic=detail)
+        if category[0] in 'LMNPS' or category == 'Zs':
+            printable += 1
+    if not text or printable < len(text) * minimum_ratio:
+        raise helpers.WorkerError('FORMAT_TEXT_PRINTABLE_RATIO', where + ' has too few printable characters', diagnostic=detail)
+
+
+def entries(args, helpers, *, json_sources=None, line_sources=None, utf8_limits=None):
     rows = args.get('adapterOverlayFiles', [])
     if not isinstance(rows, list):
         raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlays require resource records')
@@ -98,7 +147,7 @@ def entries(args, helpers, *, json_sources=None, line_sources=None):
     planned, seen = [], set()
     for row in rows:
         keys = {'file', 'sha256', 'sourceHash'}
-        if (not isinstance(row, dict) or set(row) not in (keys, keys | {'allowedLineSpans'})
+        if (not isinstance(row, dict) or set(row) not in (keys, keys | {'allowedLineSpans'}, keys | {'checkedUtf8'})
                 or not isinstance(row['file'], str)
                 or any(not isinstance(row[key], str) or not HASH.fullmatch(row[key]) for key in ('sha256', 'sourceHash'))):
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs file, sha256 and sourceHash')
@@ -107,7 +156,9 @@ def entries(args, helpers, *, json_sources=None, line_sources=None):
         line_source = (line_sources or {}).get(name)
         if ('allowedLineSpans' in row) != bool(line_source):
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Missing verified line source: ' + name)
-        if not (line_source or json_source or Path(name).suffix.lower() in TEXT_EXTENSIONS) or name.casefold() in seen:
+        if 'checkedUtf8' in row and (name not in (utf8_limits or {}) or row['checkedUtf8'] is not True):
+            raise helpers.WorkerError('FORMAT_CHECKED_UTF8_SCOPE', 'adapterOverlayFiles.checkedUtf8 requires a verified Godot 4 resource: ' + name)
+        if not (line_source or json_source or row.get('checkedUtf8') or Path(name).suffix.lower() in TEXT_EXTENSIONS) or name.casefold() in seen:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay needs unique supported text resources')
         seen.add(name.casefold())
         path = helpers.clean_path(destination(root, name))
@@ -124,6 +175,8 @@ def entries(args, helpers, *, json_sources=None, line_sources=None):
                 raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded JSON chapter baseline changed: ' + name)
             if not same_json_layout(json_chapter(original_path, name, helpers), json_chapter(path, name, helpers)):
                 raise helpers.WorkerError('ADAPTER_OVERLAY', 'Recorded chapter structure changed: ' + name)
+        elif row.get('checkedUtf8'):
+            checked_utf8_bytes(path.read_bytes(), name, 'after', utf8_limits[name], helpers)
         else:
             text_bytes(path.read_bytes(), name, helpers)
         planned.append((name, path))
@@ -140,7 +193,12 @@ def check_baseline(args, name, digest, helpers):
 def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_source=False, json_sources=None,
           line_sources=None):
     """sourceHash describes native-built logical bytes, then the current staged resource."""
-    planned = entries(args, helpers, json_sources=json_sources, line_sources=line_sources)
+    utf8_limits = {}
+    rows = args.get('adapterOverlayFiles')
+    if inventory.get('engine') == 'Godot' and isinstance(rows, list) and any(
+            isinstance(row, dict) and 'checkedUtf8' in row for row in rows):
+        utf8_limits = checked_utf8_limits(args, helpers)
+    planned = entries(args, helpers, json_sources=json_sources, line_sources=line_sources, utf8_limits=utf8_limits)
     targets = []
     for name, source in planned:
         target = helpers.clean_path(destination(root, name))
@@ -152,6 +210,8 @@ def apply(root, args, helpers, inventory, baseline_root=None, allow_recovered_so
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Adapter overlay requires an independent native assembly')
         digest = helpers.digest_file(baseline)
         check_baseline(args, name, digest, helpers)
+        if name in utf8_limits:
+            checked_utf8_bytes(baseline.read_bytes(), name, 'before', utf8_limits[name], helpers)
         if target.is_file() and helpers.digest_file(target) != digest:
             raise helpers.WorkerError('ADAPTER_OVERLAY', 'Native assembly resource changed before adapter overlay: ' + name)
         targets.append((source, target))

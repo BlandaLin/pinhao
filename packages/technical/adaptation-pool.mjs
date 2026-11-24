@@ -160,7 +160,7 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
     const jobCoverage = scopeAdaptationCoverage(args.coverage, job.files);
     // Classify existing coverage before any progress event, not when the queue cursor reaches it.
     // Unresolved expressions, adapter attempts and coordinated repairs still require an executor.
-    if (job.files && job.kind !== 'build-repair' && !jobCoverage?.needsAdaptation && !jobCoverage?.summary?.adapterCandidates && !job.files.some(file => adapterFiles.has(file))) {
+    if (job.files && !['build-repair', 'incremental-recheck'].includes(job.kind) && !jobCoverage?.needsAdaptation && !jobCoverage?.summary?.adapterCandidates && !job.files.some(file => adapterFiles.has(file))) {
       const result = { status: 'resolved', reused: true, reason: '当前资源已具有完整提取定位' };
       results.set(job.id, result);
       states.set(job.id, { ...states.get(job.id), status: 'resolved', phase: 'finished', reason: result.reason, reused: true });
@@ -275,7 +275,14 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   // final record shows what the deterministic prefilter settled without asking the model.
   const coverage = merged ? { ...merged, summary: { ...merged.summary, ...prefilteredSummary(merged) } } : merged;
   const native = ordered.find(item => item?.nativeExtraction);
-  const complete = Boolean(native) || (ordered.every(item => ['verified', 'resolved'].includes(item?.status)) && !coverage?.needsAdaptation);
+  // A supplemental clue pass owns only the files its clues hit. Resources that were
+  // deliberately deferred before continueAvailableText must not keep that pass open
+  // after its own files are settled; the full coverage still stays on the project.
+  const clueOnly = jobs.length > 0 && jobs.every(job => job.kind === 'incremental-recheck' && job.files?.length);
+  const completionCoverage = clueOnly
+    ? scopeAdaptationCoverage(coverage, [...new Set(jobs.flatMap(job => job.files))])
+    : coverage;
+  const complete = Boolean(native) || (ordered.every(item => ['verified', 'resolved'].includes(item?.status)) && !completionCoverage?.needsAdaptation);
   const first = ordered[0];
   const pending = ordered.filter(item => !['verified', 'resolved'].includes(item?.status));
   const reason = complete ? undefined : pending.find(item => item?.reason)?.reason ?? pending.find(item => item?.error?.message)?.error.message ?? '继续处理剩余资源';

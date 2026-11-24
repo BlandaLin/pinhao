@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, appendFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
+import { godotLineSources } from './adaptation/godot-line-source.mjs';
 import { runSandbox } from './adaptation/sandbox.mjs';
 
 const manifest = { schemaVersion: 1, id: 'fixture-dialogue', version: '1.0.0', engine: 'Fixture', scope: { files: ['data/dialogue.json'] }, license: 'GPL-3.0-or-later', sources: [] };
@@ -501,6 +503,134 @@ test('UTF-8 span adapter preserves all non-text bytes through length-changing tr
   await lab.extractRecipe({ ...recipe, gameDir, workspaceDir });
   await lab.dispatch('build', { workspaceDir, outputDir: path.join(root, 'span-build'), translations: [{ id: 'row:1', translation: '这是长度不同的中文。' }] });
   assert.equal(await readFile(path.join(root, 'span-build/dialogue.txt'), 'utf8'), '# fixture header\n这是长度不同的中文。\nBeta\n# fixture footer');
+});
+
+const cardManifest = { ...manifest, scope: { files: ['deck.cards'] }, engine: 'Godot 4.4' };
+const cardCode = String.raw`({
+  detect(){ return true; },
+  extract(host) {
+    const text = host.readText('deck.cards'), start = text.indexOf('=') + 1, end = text.indexOf('\t');
+    const size = s => encodeURIComponent(s).replace(/%[\da-f]{2}|./gi, 'x').length;
+    return { units: [{ id: 'card:caption', source: text.slice(start, end),
+      locator: { file: 'deck.cards', byteStart: size(text.slice(0, start)), byteEnd: size(text.slice(0, end)) } }] };
+  },
+  roundtrip(host){ host.writeBytes('deck.cards', host.readBytes('deck.cards')); return {}; },
+  validate(){ return true; },
+  build(host, input) {
+    const text = host.readText('deck.cards'), start = text.indexOf('=') + 1, end = text.indexOf('\t');
+    const target = input.translations['card:caption'] ?? text.slice(start, end);
+    host.writeText('deck.cards', text.slice(0, start) + target + text.slice(end)); return {};
+  },
+  assemble(){ return {}; }
+})`;
+
+test('checked UTF-8 samples re-extract Chinese at shorter, equal and longer byte lengths', async t => {
+  const { lab, gameDir } = await fixture(t);
+  const prefix = '\uFEFF甲=', suffix = '\tend\r\n', source = 'Open door';
+  const original = Buffer.from(prefix + source + suffix);
+  await writeFile(path.join(gameDir, 'deck.cards'), original);
+  const candidate = await lab.writeAdapter({ manifest: cardManifest, code: cardCode });
+  assert.equal(candidate.manifest.engine, 'Godot');
+  const validation = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(validation.passed, true, validation.error?.message);
+  const runDir = path.dirname(validation.sample.path);
+  const expected = validation.evidence.filter(row => row.action === 'extract' && row.source === 'sample').map(row => row.result.units[0].source);
+  assert.equal(expected.length, 3);
+  for (const [index, [subdir, sign]] of [['sample', 1], ['sample-shorter', -1], ['sample-equal', 0]].entries()) {
+    assert.match(expected[index], /\p{Script=Han}/u);
+    assert.equal(Math.sign(Buffer.byteLength(expected[index]) - Buffer.byteLength(source)), sign);
+    assert.deepEqual(await readFile(path.join(runDir, subdir, 'deck.cards')), Buffer.from(prefix + expected[index] + suffix));
+  }
+  assert.deepEqual(await readFile(path.join(runDir, 'roundtrip', 'deck.cards')), original);
+  const recipe = await lab.submitRecipe({ ...candidate, validationId: validation.validationId });
+  assert.deepEqual((await lab.listRecipes({ engine: 'godot 4.4.1' })).map(item => item.recipeId), [recipe.recipeId]);
+  assert.deepEqual((await lab.listRecipes({ engine: 'Godot 4' })).map(item => item.recipeId), [recipe.recipeId]);
+  assert.deepEqual(await lab.listRecipes({ engine: 'Godot 3.5' }), []);
+});
+
+test('checked UTF-8 tiny labels exercise shrinking and equal-byte edits from a verified longer sample', async t => {
+  const { lab, gameDir } = await fixture(t);
+  const original = 'id=X\tend';
+  await writeFile(path.join(gameDir, 'deck.cards'), original);
+  const candidate = await lab.writeAdapter({ manifest: cardManifest, code: cardCode });
+  const validation = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(validation.passed, true, validation.error?.message);
+  const runs = path.dirname(validation.sample.path);
+  const size = async dir => (await readFile(path.join(runs, dir, 'deck.cards'))).length;
+  assert.ok(await size('sample-shorter') < await size('length-baseline'));
+  assert.equal(await size('sample-equal'), await size('length-baseline'));
+  assert.equal(await readFile(path.join(gameDir, 'deck.cards'), 'utf8'), original);
+});
+
+test('checked UTF-8 rejects a broken short writer and a stale re-extracted span even with a host callback', async t => {
+  const { lab, gameDir } = await fixture(t, { structuralVerifier: async () => ({ valid: true }) });
+  await writeFile(path.join(gameDir, 'deck.cards'), '序=Open door\tend');
+  const shortCorrupt = cardCode.replace('target + text.slice(end)', "target + (target === '译译aa' ? '!' : '') + text.slice(end)");
+  const stale = cardCode.replace('byteEnd: size(text.slice(0, end))', "byteEnd: size(text.slice(0, start)) + 9");
+  for (const [code, expectedCode, field] of [
+    [shortCorrupt, 'FORMAT_NON_TARGET_BYTES_CHANGED', 'after'],
+    [stale, 'ADAPTER_LOCATOR_READBACK', 'extract.units[].locator'],
+  ]) {
+    const candidate = await lab.writeAdapter({ manifest: cardManifest, code });
+    const validation = await lab.validateAdapter({ ...candidate, gameDir });
+    assert.equal(validation.passed, false);
+    assert.equal(validation.error.code, expectedCode);
+    assert.equal(validation.error.evidence.field, field);
+  }
+});
+
+test('checked UTF-8 proof yields to newly sealed Godot display lines and reports a mismatched manifest engine', async t => {
+  let sealed;
+  const { lab, root, gameDir } = await fixture(t, { representationSourceFor: async () => sealed });
+  const file = 'deck.cards', script = 'reader.gd', scene = 'main.tscn', native = path.join(root, 'native');
+  const bytes = { [file]: 'id=Open door\tend', [script]: '# reader', [scene]: '[gd_scene]' };
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  for (const [name, content] of Object.entries(bytes)) await writeFile(path.join(gameDir, name), content);
+  const files = Object.fromEntries(Object.entries(bytes).map(([name, content]) => [name, { sha256: digest(content) }]));
+  files[script].godotCanvasLineSources = [{ file, scene, sha256: files[file].sha256, sceneHash: files[scene].sha256, scriptHash: files[script].sha256,
+    displaySite: { file: script, call: 'draw_string' } }];
+  const candidate = await lab.writeAdapter({ manifest: cardManifest, code: cardCode });
+  const passed = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(passed.passed, true, passed.error?.message);
+  await mkdir(path.join(native, 'technical'), { recursive: true });
+  const serialized = JSON.stringify({ schema: 'rpgmaker-ai-work-v1', files });
+  await writeFile(path.join(native, 'manifest.json'), serialized);
+  await writeFile(path.join(native, 'technical', 'manifest.sha256'), digest(serialized));
+  await writeFile(path.join(native, 'technical', 'product-source.json'), JSON.stringify({ schema: 'pinhao-native-source-v1', engine: 'Godot', nativeSource: gameDir }));
+  sealed = { root: gameDir, nativeManifestPath: path.join(native, 'manifest.json') };
+  const failed = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(failed.verificationPlan.capabilityRefs[0].capabilityId, 'builtin-godot-display-lines');
+  assert.equal(failed.passed, false, 'sub-line spans do not satisfy the sealed whole-line reader');
+  const wrong = await lab.writeAdapter({ manifest: { ...cardManifest, engine: 'Other' }, code: cardCode });
+  const mismatch = await lab.validateAdapter({ ...wrong, gameDir });
+  assert.equal(mismatch.error.code, 'FORMAT_ENGINE_MISMATCH');
+  assert.equal(mismatch.error.evidence.field, 'manifest.engine');
+  let alias;
+  if (process.platform === 'win32' && fs.existsSync(path.join(gameDir, 'DECK.CARDS'))) {
+    alias = await lab.writeAdapter({ manifest: { ...cardManifest, scope: { files: ['DECK.CARDS'] } }, code: cardCode.replaceAll(file, 'DECK.CARDS') });
+    const check = await lab.validateAdapter({ ...alias, gameDir });
+    assert.equal(check.verificationPlan.capabilityRefs[0].capabilityId, 'builtin-godot-display-lines');
+    assert.equal(check.passed, false);
+  }
+  for (const [name, field] of [[script, 'scriptHash'], [scene, 'sceneHash'], [file, 'sha256']]) {
+    await appendFile(path.join(gameDir, name), '#changed');
+    const check = await lab.validateAdapter({ ...(alias ?? candidate), gameDir });
+    assert.equal(check.error?.code, 'FORMAT_SOURCE_STALE');
+    assert.equal(check.error.evidence.field, field);
+    assert.equal(check.error.evidence.file, alias ? 'DECK.CARDS' : file);
+    await writeFile(path.join(gameDir, name), bytes[name]);
+  }
+  await writeFile(path.join(native, 'technical', 'manifest.sha256'), '0'.repeat(64));
+  const stale = await lab.validateAdapter({ ...candidate, gameDir });
+  assert.equal(stale.error.code, 'FORMAT_SOURCE_STALE');
+  assert.equal(stale.error.evidence.field, 'nativeManifestPath');
+  const other = path.join(root, 'other');
+  await mkdir(other);
+  await writeFile(path.join(other, file), bytes[file]);
+  assert.deepEqual(await godotLineSources({ manifestPath: sealed.nativeManifestPath, sourceRoot: other, files: [file] }), {});
+  await writeFile(path.join(native, 'technical', 'manifest.sha256'), digest(serialized));
+  await rm(path.join(native, 'technical', 'product-source.json'));
+  assert.deepEqual(await godotLineSources({ manifestPath: sealed.nativeManifestPath, sourceRoot: gameDir, files: ['unrelated.dlg'] }), {});
 });
 
 test('recipe journal resumes from complete records after an interrupted trailing write', async t => {

@@ -2,19 +2,21 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { checkedPath, describeReadSources, readSlice } from './paths.mjs';
 import { migrateControl, normalizeObservation, normalizeFailure, reduceControl, decideContinuation } from './control-state.mjs';
-import { migrateWorkItems, normalizeFinding, applyWorkItemEvent, reconcileDependencies, projectWorkItems } from './work-items.mjs';
+import { closedWorkItem, observationOnly, migrateWorkItems, normalizeFinding, applyWorkItemEvent, reconcileDependencies, projectWorkItems, workItemPath } from './work-items.mjs';
 import { createDisplayFactStore, normalizeDisplaySubject } from './display-facts.mjs';
 import { decodeGameJson } from '../game-json.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stamp = () => new Date().toISOString();
 const failed = output => Boolean(output?.error || output?.passed === false || output?.exitCode != null && output.exitCode !== 0);
-const writer = name => /^write_(?:text|literal|embedded_text|python)?_?adapter$/.test(name) || name === 'patch_adapter';
+const writer = name => /^write_(?:text|literal|embedded_text|table|python)?_?adapter$/.test(name) || name === 'patch_adapter';
 
 /** Small occurrence receipts feed the existing snapshot, not a second task scheduler. */
-export function createSessionControl({ state, project, assignment, readDir, readRoots = [], gameDir, workspaceDir, evidence, persist, budget, limits, inspectCandidate, acceptedUnitsForRecipe, sanitize = value => value, isReadOnly = () => false }) {
+export function createSessionControl({ state, project, assignment, readDir, readRoots = [], gameDir, workspaceDir, evidence, persist, budget, limits, inspectCandidate, acceptedExtractionForRecipe,
+  acceptedExtractions = () => [], sanitize = value => value, isReadOnly = () => false }) {
   state.control = migrateControl(state.control, { legacy: Boolean(state.events?.length) });
   state.workItems = migrateWorkItems(state.workItems);
   state.pendingOperations ??= {};
@@ -85,15 +87,218 @@ export function createSessionControl({ state, project, assignment, readDir, read
   const owner = () => ({ ownerId: assignment?.ownerId ?? assignment?.id ?? null, assignmentRevision: assignment?.assignmentRevision ?? 0 });
   const itemFor = (ref, details = {}) => normalizeFinding({ resource: ref, ...details },
     { projectId: project.id, owner: owner(), sequence: state.control.logicalSteps, at: stamp() });
-  const workEvents = async (tool, input, output, operation) => {
-    const events = [], refs = [], itemIds = [], items = [];
+  const snapshotSources = async directory => {
+    if (!directory || !gameDir || !readDir || origin(directory) !== origin(gameDir) || origin(readDir) === origin(gameDir)) return;
+    // The service records which original supplied each file in the technical copy.
+    const files = new Map();
+    try {
+      const snapshot = JSON.parse(await readFile(await checkedPath(path.dirname(gameDir), path.basename(gameDir) + '.snapshot.json'), 'utf8'));
+      const sources = snapshot.sourceRoots ?? [snapshot.source];
+      for (const row of snapshot.files) {
+        const root = sources[row.sourceIndex ?? 0];
+        if (root) files.set(row.relative, { originId: origin(root), baselineHash: row.sha256 });
+      }
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return files;
+  };
+  const unitLocator = unit => unit?.locator ?? unit?.context?.adaptationLocator;
+  const byteLocator = locator => Number.isSafeInteger(locator?.byteStart) && Number.isSafeInteger(locator?.byteEnd) && locator.byteEnd >= locator.byteStart;
+  const sameLocatorFields = (itemLocator = {}, unitLocator = {}) => Object.entries(itemLocator)
+    .every(([key, value]) => ['file', 'byteStart', 'byteEnd'].includes(key) || isDeepStrictEqual(value, unitLocator[key]));
+  const resourceHash = (hashes, file) => hashes?.[file] ?? Object.entries(hashes ?? {})
+    .find(([key]) => workItemPath(key) === file)?.[1];
+  const unitRecordsFor = async extraction => {
+    if (!extraction) return [];
+    const binding = extraction.binding, directory = binding?.sourceView?.originalGameDir ?? binding?.gameDir;
+    const sourceFiles = await snapshotSources(directory);
+    return (extraction.units ?? []).map(unit => {
+      const locator = unitLocator(unit) ?? null, rawFile = locator?.file ?? unit.context?.file ?? unit.context?.carrier;
+      const file = rawFile ? workItemPath(rawFile) : null;
+      const baselineHash = unit.context?.carrierHash ?? resourceHash(binding?.resourceHashes, file);
+      const hasSnapshot = Boolean(sourceFiles?.size), source = hasSnapshot ? sourceFiles.get(file) : undefined;
+      return { unit, locator, file, unitId: unit.id ?? unit.legacyId, baselineHash,
+        originId: hasSnapshot ? source?.originId : directory && origin(directory),
+        sourceMatches: !hasSnapshot || Boolean(source) && source.baselineHash === baselineHash };
+    });
+  };
+  const itemMatchesUnit = (item, unit) => item.resource.path === unit.file && Boolean(unit.baselineHash)
+    && item.resource.baselineHash === unit.baselineHash && (!unit.originId || item.resource.originId === unit.originId) && unit.sourceMatches;
+  const blankBytes = bytes => bytes.every(byte => [0x09, 0x0a, 0x0d, 0x20].includes(byte));
+  const blankRange = async (item, start, end) => {
+    if (end <= start) return true;
+    if (end - start > 4096) return false;
+    try {
+      roots ??= await describeReadSources(readDir, readRoots);
+      const current = await resource(item.resource.path, item.resource.sourceIndex, false, item.resource.originId);
+      if (!current) return false;
+      const page = await readSlice(roots[current.sourceIndex].directory, current.path, { offset: start, length: end - start, encoding: 'base64' });
+      return blankBytes(Buffer.from(page.content, 'base64'));
+    } catch { return false; }
+  };
+  // A work item may include a trailing line break (or the newlines between two lines) that an
+  // accepted unit deliberately excludes from its replacement span. Treat only whitespace gaps as covered.
+  const locatorSettled = async (item, units) => {
+    const locator = item.locator;
+    if (!locator) return false;
+    if (!byteLocator(locator)) return units.some(unit => Object.entries(locator)
+      .every(([key, value]) => isDeepStrictEqual(value, unit.locator?.[key])));
+    const intervals = units.filter(unit => byteLocator(unit.locator) && sameLocatorFields(locator, unit.locator))
+      .map(unit => [unit.locator.byteStart, unit.locator.byteEnd])
+      .filter(([start, end]) => end > locator.byteStart && start < locator.byteEnd)
+      .sort((left, right) => left[0] - right[0] || left[1] - right[1]);
+    if (!intervals.length) return false;
+    let cursor = locator.byteStart;
+    for (const [start, end] of intervals) {
+      if (start > cursor && !(await blankRange(item, cursor, start))) return false;
+      cursor = Math.max(cursor, end);
+      if (cursor >= locator.byteEnd) return true;
+    }
+    return cursor < locator.byteEnd && await blankRange(item, cursor, locator.byteEnd);
+  };
+  const mentionsPath = (text, file) => {
+    const pattern = file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return text.includes(`res://${file}`) || new RegExp(`(^|[^\\w./-])${pattern}($|[^\\w./-])`).test(text);
+  };
+  const linkedTo = (item, file) => {
+    if (item.dependencies?.some(dependency => dependency.path === file)) return true;
+    const text = [item.claim, item.proposedNextAction, item.selection?.reason, item.nextAction]
+      .filter(value => typeof value === 'string').join('\n');
+    return text ? mentionsPath(text, file) : false;
+  };
+  const remainingReason = item => {
+    if (item.blockers?.length) return `仍有阻塞：${item.blockers.slice(0, 3).map(blocker => blocker.code ?? blocker.message ?? String(blocker)).join('、')}`;
+    if (item.artifacts?.recipeIds?.length) return '已有接受配方，但定位未与本轮结清单元对齐';
+    if (observationOnly(item)) return '仅有调查观察，尚未绑定已接受成果';
+    if (item.status === 'needs_evidence') return item.locator ? '定位存在，但尚未与已接受单元/候选对齐' : '缺少可核销证据或定位';
+    if (item.status === 'ready_for_attempt') return '尚未提交通过验证的配方';
+    if (item.status === 'candidate_saved') return '候选已保存，尚未通过验证并入库';
+    if (item.status === 'validated') return '候选已验证，尚未成功入库';
+    return `状态 ${item.status} 尚未结清`;
+  };
+  const prepareDelivery = async (tool, input, output, previousReceipt) => {
+    if (!output?.accepted || !['submit_recipe', 'record_coverage_decisions'].includes(tool)) return;
+    const events = [];
+    let projectedItems = state.workItems;
+    if (tool === 'submit_recipe' && previousReceipt?.phase === 'failed' && previousReceipt.tool === tool) {
+      // The host just replayed this accepted batch and received its integration acknowledgement.
+      for (const { type, itemId, sourceEpoch, failure } of previousReceipt.hostEventPayload?.events ?? []) {
+        if (type !== 'tool_failed' || !itemId || failure?.tool !== tool || failure.code !== 'INTEGRATION_PENDING') continue;
+        const resolved = { type: 'failure_resolved', itemId, sourceEpoch, failedReceiptId: previousReceipt.receiptId,
+          causeKey: failure.causeKey, attemptSignature: failure.attemptSignature };
+        projectedItems = applyWorkItemEvent(projectedItems, resolved);
+        resolved.causeKeys = projectedItems[itemId]?.blockers.some(blocker => blocker.causeKey === failure.causeKey) ? [] : [failure.causeKey];
+        events.push(resolved);
+      }
+    }
+    const pending = Object.values(projectedItems).filter(item =>
+      !closedWorkItem(item.status) && (!assignment?.files || assignment.files.includes(item.resource.path)));
+    const byFile = Map.groupBy(pending, item => item.resource.path);
+    const closed = new Map();
+    if (tool === 'submit_recipe') {
+      const extraction = acceptedExtractionForRecipe?.(output.recipeId);
+      const units = await unitRecordsFor(extraction);
+      const boundIds = new Set([...(input.itemIds ?? []), ...(input.metadata?.itemIds ?? []), ...(state.candidateItems?.[input.candidateId] ?? [])]);
+      const isBound = item => boundIds.has(item.itemId) || item.candidateRefs?.some(ref => ref.candidateId === input.candidateId);
+      for (const item of pending) {
+        if (closed.has(item.itemId)) continue;
+        const sameFile = units.filter(unit => itemMatchesUnit(item, unit));
+        const selected = item.candidateRefs?.find(ref => ref.candidateId === input.candidateId)?.selectedUnit;
+        const writerBound = selected && item.selection && sameFile.some(unit => selected.unitId === unit.unitId
+          && selected.selectionHash === hash(item.selection));
+        if (item.locator) {
+          // Exact pointer/native locators still match by equality; byte spans also accept the
+          // trailing newline (or inter-line newlines) that the accepted unit intentionally excludes.
+          if (sameFile.length && await locatorSettled(item, sameFile)) {
+            closed.set(item.itemId, { type: 'recipe_accepted', itemId: item.itemId, sourceEpoch: item.sourceEpoch, recipeId: output.recipeId,
+              acceptedBatchId: output.acceptedBatchId, extractionReceiptId: output.extractionReceiptId, candidateId: input.candidateId,
+              passed: true, fresh: true, key: hash([project.id, item.sourceEpoch, item.locator, sameFile.map(unit => unit.unit.source)]) });
+          }
+          continue;
+        }
+        // A file-level item explicitly bound to this accepted candidate settles with its
+        // same-file units even when its claim/next action makes it more than a bare observation.
+        // Unbound items, or candidates without an accepted same-file unit, still wait.
+        if (sameFile.length && (writerBound || isBound(item) || (observationOnly(item) && output.taskComplete))) {
+          closed.set(item.itemId, { type: 'recipe_accepted', itemId: item.itemId, sourceEpoch: item.sourceEpoch, recipeId: output.recipeId,
+            acceptedBatchId: output.acceptedBatchId, extractionReceiptId: output.extractionReceiptId, candidateId: input.candidateId,
+            passed: true, fresh: true, key: hash([project.id, item.sourceEpoch, sameFile.map(unit => unit.unitId)]) });
+          continue;
+        }
+        // A consumer/pre-work item on another file closes only when its dependencies or written
+        // next action point at a target file whose units this accepted recipe now covers.
+        if (units.some(unit => unit.file !== item.resource.path && linkedTo(item, unit.file))) {
+          closed.set(item.itemId, { type: 'recipe_accepted', itemId: item.itemId, sourceEpoch: item.sourceEpoch, recipeId: output.recipeId,
+            acceptedBatchId: output.acceptedBatchId, extractionReceiptId: output.extractionReceiptId, candidateId: input.candidateId,
+            passed: true, fresh: true, key: hash([project.id, item.itemId, output.recipeId]) });
+        }
+      }
+    } else {
+      const accepted = acceptedExtractions?.() ?? [];
+      for (const decision of (output.decisions ?? []).filter(row => row.disposition !== 'display')) {
+        const decisionFile = typeof decision.file === 'string' && decision.file.trim() ? workItemPath(decision.file) : null;
+        const details = { type: 'coverage_resolved', key: hash([project.id, decision.id, decision.evidenceHash, decision.disposition]),
+          resolution: decision.disposition, passed: true, fresh: true };
+        events.push(details);
+        const boundUnits = [];
+        for (const extraction of accepted) {
+          const records = await unitRecordsFor(extraction);
+          if (decision.unitIds?.length) {
+            const ids = new Set(decision.unitIds);
+            boundUnits.push(...records.filter(record => ids.has(record.unitId)));
+          } else if (decision.kind === 'resource-file' && decisionFile) {
+            boundUnits.push(...records.filter(record => record.file === decisionFile
+              && (!decision.sourceHash || record.baselineHash === decision.sourceHash)
+              && (decision.sourceIndex == null || extraction.binding?.sourceIndex == null || extraction.binding.sourceIndex === decision.sourceIndex)));
+          }
+        }
+        for (const item of (decisionFile ? byFile.get(decisionFile) : null) ?? []) {
+          if (closed.has(item.itemId)) continue;
+          if (decision.sourceHash && item.resource.baselineHash !== decision.sourceHash
+              || decision.sourceIndex != null && item.resource.sourceIndex !== decision.sourceIndex) continue;
+          const observedResource = output.taskComplete && decision.kind === 'display-expression' && decision.sourceHash && observationOnly(item);
+          if (decision.kind === 'resource-file' && !item.locator || item.selection?.candidateId === decision.id || observedResource)
+            closed.set(item.itemId, { ...details, itemId: item.itemId, sourceEpoch: item.sourceEpoch });
+        }
+        for (const item of pending) {
+          if (closed.has(item.itemId)) continue;
+          const matching = boundUnits.filter(unit => itemMatchesUnit(item, unit));
+          if (item.locator) {
+            if (matching.length && await locatorSettled(item, matching))
+              closed.set(item.itemId, { ...details, itemId: item.itemId, sourceEpoch: item.sourceEpoch });
+            continue;
+          }
+          const linkedUnit = boundUnits.find(unit => unit.file !== item.resource.path && linkedTo(item, unit.file));
+          if (linkedUnit) closed.set(item.itemId, { ...details, itemId: item.itemId, sourceEpoch: item.sourceEpoch });
+        }
+      }
+    }
+    let remaining = pending.filter(item => !closed.has(item.itemId));
+    const taskComplete = output.taskComplete && remaining.every(observationOnly);
+    if (taskComplete) {
+      for (const item of remaining) closed.set(item.itemId, { type: 'observation_finished', itemId: item.itemId, sourceEpoch: item.sourceEpoch });
+      remaining = [];
+    }
+    const nextAction = taskComplete ? '本轮已无剩余待办，可直接结束适配。'
+      : output.nextAction ?? (output.remainingCoverage?.needsAdaptation ? '按 remainingCoverage 核对尚未解决的覆盖项。'
+        : remaining.length ? '核对剩余工作项。' : '继续处理本轮尚未完成的返修或批次。');
+    return { events: [...events, ...closed.values()], output: { workItemSettlement: { autoClosedItemIds: [...closed.keys()],
+      remainingCount: remaining.length, remainingItemIds: remaining.slice(0, 12).map(item => item.itemId),
+      remainingItems: remaining.slice(0, 12).map(item => ({ itemId: item.itemId, file: item.resource.path, status: item.status,
+        ...(item.locator ? { locator: item.locator } : {}), reason: remainingReason(item),
+        ...(item.proposedNextAction ? { nextAction: item.proposedNextAction } : {}) })) }, ...output, taskComplete, nextAction,
+      ...(output.taskComplete && !taskComplete ? { nextCall: { tool: 'manage_work_items', input: { action: 'list', limit: 12 } } } : {}) } };
+  };
+  const workEvents = async (tool, input, output, operation, deliveryEvents) => {
+    const events = [], refs = [], itemIds = [], items = [], selectedUnits = new Map();
     const savedCandidate = writer(tool) && output?.candidateId && inspectCandidate ? await inspectCandidate(output.candidateId) : null;
+    const bindings = output?.candidateId && !failed(output) ? operation.writerSelections ?? [] : [];
+    const sources = bindings.length ? await snapshotSources(gameDir) : undefined;
     const files = [...new Set([...(tool === 'read_resource' ? [input.file] : []), ...(input.manifest?.scope?.files ?? []), input.manifest?.container?.file,
       ...(savedCandidate?.manifest?.container ? [savedCandidate.manifest.container.file] : savedCandidate?.manifest?.scope?.files ?? []),
-      ...(input.selections ?? []).map(row => row.file)].filter(Boolean))];
+      ...bindings.map(row => row.locator.file)].filter(Boolean))];
     for (const id of input.itemIds ?? []) if (state.workItems[id]) itemIds.push(id);
     for (const file of files) {
-      const ref = input.root === 'work' ? null : await resource(file, output?.sourceIndex ?? input.sourceIndex);
+      const ref = input.root === 'work' ? null : await resource(file, output?.sourceIndex ?? input.sourceIndex, true, sources?.get(file)?.originId);
       if (!ref) continue;
       if (tool === 'read_resource' && !failed(output) && typeof output?.content === 'string' && Number.isSafeInteger(output.returnedBytes)) {
         const observed = await readSlice(roots[ref.sourceIndex].directory, file,
@@ -105,18 +310,24 @@ export function createSessionControl({ state, project, assignment, readDir, read
       }
       refs.push(ref);
       if (assignment?.files && !assignment.files.includes(ref.path)) continue;
-      const selected = (input.selections ?? []).filter(row => row.file === file);
-      for (const selection of selected.length ? selected : [null]) {
-        const finding = itemFor(ref, selection ? { claimKind: 'display-text', locator: selection.pointer ? { file, pointer: selection.pointer } : null,
-          claim: selection.reason, selection } : {});
+      const selected = bindings.filter(row => row.locator.file === file);
+      for (const binding of selected.length ? selected : [null]) {
+        const finding = itemFor(ref, binding ? { claimKind: 'display-text', locator: binding.locator,
+          claim: sanitize(binding.selection.reason), selection: sanitize(binding.selection) } : {});
         items.push(finding); itemIds.push(finding.itemId);
-        events.push({ type: 'finding_recorded', finding });
+        if (binding || !state.workItems[finding.itemId]) events.push({ type: 'finding_recorded', finding });
+        if (binding) {
+          const selectedUnit = { unitId: binding.unitId, selectionHash: hash(finding.selection) };
+          selectedUnits.set(finding.itemId, selectedUnit);
+          if (binding.requestedItemId) selectedUnits.set(binding.requestedItemId, selectedUnit);
+        }
       }
     }
     const attached = output?.candidateId && state.candidateItems[output.candidateId] || input.candidateId && state.candidateItems[input.candidateId];
     for (const id of attached ?? []) if (!itemIds.includes(id)) itemIds.push(id);
     const itemEvents = (type, details) => {
-      for (const itemId of itemIds) events.push({ type, itemId, sourceEpoch: (items.find(item => item.itemId === itemId) ?? state.workItems[itemId])?.sourceEpoch, ...details });
+      for (const itemId of new Set(itemIds)) events.push({ type, itemId, sourceEpoch: (items.find(item => item.itemId === itemId) ?? state.workItems[itemId])?.sourceEpoch,
+        ...(selectedUnits.has(itemId) ? { selectedUnit: selectedUnits.get(itemId) } : {}), ...details });
     };
     if (writer(tool) && output?.candidateId && !failed(output)) {
       state.candidateItems[output.candidateId] = itemIds;
@@ -124,40 +335,11 @@ export function createSessionControl({ state, project, assignment, readDir, read
     }
     if (tool === 'validate_adapter') itemEvents('validation_completed', { candidateId: input.candidateId,
       validationId: output?.validationId, checks: output?.checks, passed: output?.passed === true, fresh: true });
-    if (tool === 'submit_recipe' && output?.accepted === true) {
-      const units = acceptedUnitsForRecipe?.(output.recipeId);
-      if (units) {
-        for (const unit of units) for (const itemId of itemIds) {
-          const item = state.workItems[itemId], locator = unit.locator ?? unit.context?.adaptationLocator;
-          if (!item || item.resource.path !== (locator?.file ?? unit.context?.file)) continue;
-          if (!item.locator) {
-            if (output.taskComplete !== true) continue;
-          } else {
-            const position = item.locator;
-            if (position.pointer !== undefined && position.pointer !== locator?.pointer
-                || position.byteStart !== undefined && (position.byteStart !== locator?.byteStart || position.byteEnd !== locator?.byteEnd)
-                || position.nativePath !== undefined && hash(position.nativePath) !== hash(locator?.nativePath)
-                || item.selection?.text && item.selection.text !== (unit.rawSource ?? unit.source)) continue;
-          }
-          events.push({ type: 'recipe_accepted', itemId, sourceEpoch: item.sourceEpoch, recipeId: output.recipeId,
-            acceptedBatchId: output.acceptedBatchId, extractionReceiptId: output.extractionReceiptId,
-            candidateId: input.candidateId, passed: true, fresh: true, key: hash([project.id, item.sourceEpoch, locator, unit.source]) });
-        }
-      } else itemEvents('recipe_accepted', { candidateId: input.candidateId, recipeId: output.recipeId, acceptedBatchId: output.acceptedBatchId,
-        extractionReceiptId: output.extractionReceiptId, passed: true, fresh: true });
+    for (const event of deliveryEvents ?? (await prepareDelivery(tool, input, output))?.events ?? []) {
+      events.push(event);
+      if (event.itemId && !itemIds.includes(event.itemId)) itemIds.push(event.itemId);
     }
-    if (tool === 'record_coverage_decisions' && output?.accepted === true && Array.isArray(output.decisions)) {
-      for (const decision of output.decisions.filter(row => row.disposition !== 'display')) {
-        const details = { type: 'coverage_resolved', key: hash([project.id, decision.id, decision.evidenceHash, decision.disposition]),
-          resolution: decision.disposition, passed: true, fresh: true };
-        events.push(details);
-        for (const item of Object.values(state.workItems)) if (item.resource.path === decision.file
-          && (!decision.sourceHash || item.resource.baselineHash === decision.sourceHash)
-          && (decision.kind === 'resource-file' && !item.locator || item.selection?.candidateId === decision.id)) {
-          events.push({ ...details, itemId: item.itemId, sourceEpoch: item.sourceEpoch });
-        }
-      }
-    } else if (tool === 'run_tool' && (output?.nativeReviewReceiptId || output?.acceptedNativeResultId) && !failed(output)) {
+    if (tool === 'run_tool' && (output?.nativeReviewReceiptId || output?.acceptedNativeResultId) && !failed(output)) {
       events.push({ type: 'coverage_resolved', key: hash([tool, output.nativeReviewReceiptId, output.acceptedNativeResultId]), passed: true, fresh: true });
     }
     if (tool === 'list_files' || tool === 'search_files') {
@@ -239,9 +421,10 @@ export function createSessionControl({ state, project, assignment, readDir, read
         return { operationId, tool, inputEvidenceId: inputReceipt.evidenceId, receiptId: receipt.receiptId };
       });
     },
-    finish(operation, input, output, outputEvidenceId, phase = 'completed') {
+    prepareDelivery,
+    finish(operation, input, output, outputEvidenceId, phase = 'completed', deliveryEvents) {
       return commit(async () => {
-        const details = await workEvents(operation.tool, input, output, operation);
+        const details = await workEvents(operation.tool, input, output, operation, deliveryEvents);
         return record({ ...operation, phase, outputEvidenceId, resourceRefs: details.resourceRefs, itemIds: details.itemIds,
           ...(output?.runId ? { run: { runId: output.runId } } : {}), hostEventPayload: { events: details.events } });
       });
@@ -332,7 +515,11 @@ export function createSessionControl({ state, project, assignment, readDir, read
         details: { tool: 'manage_work_items', input: { action: 'list', limit: 12 } } };
     },
     async recordFinding(finding, operationRefs = []) {
-      const ref = await resource(finding.file ?? finding.resource?.path, finding.sourceIndex);
+      const file = workItemPath(finding.file ?? finding.resource?.path);
+      const selection = finding.selection?.file === undefined ? finding.selection : { ...finding.selection, file: workItemPath(finding.selection.file) };
+      if (selection?.file && selection.file !== file || finding.locator?.file !== undefined && workItemPath(finding.locator.file) !== file
+          || selection?.pointer && selection.pointer !== finding.locator?.pointer) throw new Error('发现定位和writer选择必须指向同一来源');
+      const ref = await resource(file, finding.sourceIndex);
       if (!ref) throw new Error('发现记录需要实际存在的来源文件');
       const expected = finding.resource?.baselineHash ?? finding.sourceRef?.baselineHash ?? finding.sourceHash;
       if (expected && expected !== ref.baselineHash) throw Object.assign(new Error('发现工件对应的源文件已改变'), { code: 'FINDING_SOURCE_CHANGED' });
@@ -358,8 +545,7 @@ export function createSessionControl({ state, project, assignment, readDir, read
           }
         } catch {}
       }
-      if (finding.selection?.file && finding.selection.file !== ref.path || finding.selection?.pointer && finding.selection.pointer !== finding.locator?.pointer) throw new Error('发现定位和writer选择必须指向同一来源');
-      const normalized = normalizeFinding({ ...finding, resource: ref, sourceEpoch: ref.baselineHash, dependencies,
+      const normalized = normalizeFinding({ ...finding, selection, resource: ref, sourceEpoch: ref.baselineHash, dependencies,
         ownerJobId: assignment?.id }, { projectId: project.id, owner: owner(), sequence: state.control.logicalSteps, sourceVerified: locatorVerified,
         scopeAuthorized: !assignment?.files || assignment.files.includes(ref.path), validReceiptIds, at: stamp() });
       await commit(() => record({ operationId: `finding:${randomUUID()}`, tool: 'manage_work_items', phase: 'completed',
@@ -371,10 +557,10 @@ export function createSessionControl({ state, project, assignment, readDir, read
         await displayFacts.challengeSubject({ subjectKey, evidenceRefs: consumerReceipts,
           verifyEvidence: async ({ proof, evidenceRefs }) => proof.subjectKey === subjectKey && evidenceRefs.every(row => validReceiptIds.includes(row.receiptId)) });
       }
-      return normalized;
+      return state.workItems[normalized.itemId];
     },
     async importFindings(file, expectedHash) {
-      const bytes = await readFile(await checkedPath(workspaceDir, file));
+      const bytes = await readFile(await checkedPath(workspaceDir, workItemPath(file)));
       if (createHash('sha256').update(bytes).digest('hex') !== expectedHash) throw new Error('发现工件已改变，请读取当前哈希');
       const document = JSON.parse(bytes.toString('utf8'));
       if (document.format !== 'pinhao-investigation-findings-1' || !Array.isArray(document.findings) || document.findings.length > 2000) throw new Error('发现工件格式无效');

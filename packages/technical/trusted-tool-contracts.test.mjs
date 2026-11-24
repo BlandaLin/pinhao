@@ -139,7 +139,7 @@ test('typed native calls delegate once through the existing validation, evidence
 
 test('typed native interfaces are exposed only for those exact registered capabilities', async () => {
   for (const names of [[], ['native_review'], ['native_review_decide'], ['native_probe']]) {
-    const session = adaptationTools({ project: { id: 'neutral' }, inventory: {}, gameDir: 'unused', workspaceDir: 'unused',
+    const session = adaptationTools({ project: { id: 'neutral', engine: 'Unity' }, inventory: {}, gameDir: 'unused', workspaceDir: 'unused',
       state: { status: 'running', failures: {}, events: [] }, lab: {}, trustedToolNames: names });
     assert.equal(Boolean(session.tools.native_review), names.includes('native_review'));
     assert.equal(Boolean(session.tools.native_review_decide), names.includes('native_review_decide'));

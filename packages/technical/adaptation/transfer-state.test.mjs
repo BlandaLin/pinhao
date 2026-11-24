@@ -34,7 +34,7 @@ test('quiet scope joins preserve accepted recipes, independent namespaces and ca
   const snapshot = structuredClone(state);
   assert.equal((await inheritAdaptationStates(state, args)).unchanged, 1); assert.deepEqual(state, snapshot);
   source.control.failuresByCause.cause.occurrences = 4; source.control.failuresByCause.cause.attemptsBySignature.attempt = 4;
-  await writeFile(file, JSON.stringify(source)); await inheritAdaptationStates(state, args);
+  await writeFile(`${file}.recovery`, JSON.stringify(source)); await inheritAdaptationStates(state, args);
   assert.equal(state.control.failuresByCause.cause.occurrences, 4); assert.equal(state.control.acceptedSerial, 1);
 });
 

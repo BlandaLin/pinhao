@@ -35,11 +35,17 @@ const manuals = new Map([
   ["bakin", "bakin", ["RPG Developer Bakin","Bakin"], bakin],
 ].flatMap(([id, family, aliases, render]) => aliases.map(alias => [alias, { id, family, render }])));
 
-/** Select one manual without narrowing the Agent's registered capabilities. */
+export function normalizedEngine(engine) {
+  const name = typeof engine === 'string' ? engine.trim() : '';
+  return /^godot(?:\s+4(?:\.\d+){0,2})?$/i.test(name) ? 'Godot' : name;
+}
+
+export const engineManualId = engine => manuals.get(normalizedEngine(engine))?.id;
+
 export function engineOperations(engine = '', tools) {
   const registered = tools === undefined ? undefined : new Set(tools.map(item => typeof item === 'string' ? item : item.name));
   const has = name => registered === undefined || registered.has(name);
-  const manual = manuals.get(engine);
+  const manual = manuals.get(normalizedEngine(engine));
   const ambiguousLcf = engine === 'RPG Maker 2000/2003';
   const sections = [{
   "id": "evidence",

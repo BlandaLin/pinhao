@@ -113,6 +113,27 @@ test('CSV and TSV require explicit table cells and preserve columns and unselect
   }
 });
 
+test('Godot .tres resources keep escaped quotes, dictionary fields and longer Chinese text', () => {
+  const before = '[gd_resource type="Resource" format=3]\r\n; don\'t localize this resource header\r\n\r\n[resource]\r\nlines = [{\r\n"id": "0",\r\n"text": "He said \\"Wait\\" and left.",\r\n"tags": ["calm"]\r\n}]\r\n';
+  const rawSource = 'He said \\"Wait\\" and left.';
+  assert.deepEqual(verifyTextStructure(fixture('dialogue.tres', before, rawSource, '他说\\"等一等\\"，然后离开了。')), { valid: true, format: 'godot-resource' });
+  const broken = fixture('dialogue.tres', before, rawSource, '他说"等一等"，然后离开了。');
+  assert.throws(() => verifyTextStructure(broken), error => {
+    assert.match(error.message, /代码结构|字符串边界/);
+    assert.equal(error.evidence.format, 'pinhao-structure-diagnostic-1');
+    assert.equal(error.evidence.file, 'dialogue.tres');
+    assert.ok(Number.isSafeInteger(error.evidence.first.line));
+    assert.ok(Number.isSafeInteger(error.evidence.first.byteOffset));
+    assert.match(error.evidence.first.reason, /字符串|引号|边界/);
+    assert.ok(typeof error.evidence.first.context.before === 'string');
+    assert.ok(typeof error.evidence.first.context.after === 'string');
+    return true;
+  });
+  const nonTarget = fixture('dialogue.tres', before, rawSource, rawSource);
+  nonTarget.after = Buffer.from(before.replace('"tags": ["calm"]', '"tags": ["changed"]'));
+  assert.throws(() => verifyTextStructure(nonTarget), /代码结构|字符串边界/);
+});
+
 test('unimplemented code formats require a trusted structure checker', () => {
   for (const file of ['script.tjs', 'script.ks', 'script.rb', 'script.ts', 'page.html', 'data.bin']) {
     assert.throws(() => verifyTextStructure(fixture(file, 'Safe text', 'Safe text', '中文')), /可信格式校验器/);

@@ -200,6 +200,36 @@ test('distinct validation messages keep separate fingerprints while identical co
   assert.equal(commands[3].paused, undefined);
 });
 
+test('a failed adapter validation returns one compact diagnostics summary instead of the full plan', async () => {
+  const huge = 'x'.repeat(200_000);
+  const lab = fakeLab({ validate: () => ({
+    validationId: 'bad-1', passed: false, checks: { stableIds: 'passed', structure: 'failed' },
+    error: { code: 'ADAPTER_VALIDATION_FAILED', message: '文字回写改变了代码结构或字符串边界：dialogue.tres；请使用可信格式校验器' },
+    diagnostics: { totalFailures: 3, first: { file: 'dialogue.tres', line: 29, byteOffset: 812, reason: '译文包含未转义引号，关闭了字符串边界',
+      context: { before: '前文约120字符', after: '后文约120字符' } },
+      failures: [{ file: 'dialogue.tres', line: 29 }, { file: 'dialogue.tres', line: 31 }, { file: 'dialogue.tres', line: 44 }] },
+    verificationPlan: { unitBindings: huge }, dependencies: { files: huge },
+  }) });
+  const outputs = [];
+  await runAdaptation({ ...base(lab), generate: async ({ tools }) => {
+    const candidate = await write(tools);
+    outputs.push(await tools.validate_adapter.execute({ candidateId: candidate.candidateId }));
+  } });
+  const output = outputs[0];
+  assert.equal(output.passed, false);
+  assert.equal(output.error.code, 'ADAPTER_VALIDATION_FAILED');
+  assert.equal(output.diagnostics.totalFailures, 3);
+  assert.equal(output.diagnostics.first.file, 'dialogue.tres');
+  assert.equal(output.diagnostics.first.line, 29);
+  assert.equal(output.diagnostics.first.byteOffset, 812);
+  assert.match(output.diagnostics.first.reason, /引号|字符串/);
+  assert.equal(typeof output.diagnostics.first.context.before, 'string');
+  assert.equal(typeof output.diagnostics.first.context.after, 'string');
+  assert.equal(output.verificationPlan, undefined, 'the failure receipt must not repeat a 100 KiB plan');
+  assert.equal(output.dependencies, undefined);
+  assert.ok(JSON.stringify(output).length < 30_000, `failure receipt remained ${JSON.stringify(output).length} bytes`);
+});
+
 test('retry and changed plans preserve cumulative failures and candidate attempts', () => temporary(async directory => {
   const statePath = path.join(directory, 'task.jsonl'), lab = fakeLab({ validate: () => ({ passed: false, error: { code: 'HEADER', message: 'Same header error' } }) });
   const stopped = await runAdaptation({ ...base(lab), statePath, generate: async ({ tools }) => {

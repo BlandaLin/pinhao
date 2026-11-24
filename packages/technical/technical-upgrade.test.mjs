@@ -232,7 +232,7 @@ test('coverage discovery pages source-bound clusters within the assignment witho
     assert.ok(context.coverage.unknownClusters.length > 0 && context.coverage.unknownClusters.length <= 40);
     assert.ok(context.coverage.unknownClusters.every(item => item.read.input.pointer.startsWith('/coverage/unknownClusters/')));
     assert.equal(context.entrypoints, undefined);
-    assert.ok(session.tools.native_review, 'the tool remains registered; only a misleading recommendation disappears');
+    assert.equal(session.tools.native_review, undefined, 'VX assignments omit the Unity review tool');
     const seen = [];
     for (let offset = 0; offset !== null;) {
       const page = await session.tools.inspect_coverage.execute({ offset, limit: 30 });
@@ -289,8 +289,39 @@ test('an Agent can select an investigated script literal without hand-writing an
     assert.equal(result.passed, true, JSON.stringify(result.error));
     assert.equal(result.checks.roundtrip, 'passed');
     assert.equal(result.checks.sample, 'passed');
+    const submitted = await session.tools.submit_recipe.execute(result.nextCall.input);
+    assert.equal(submitted.taskComplete, true);
+    assert.equal(submitted.workItemSettlement.remainingCount, 0);
+    assert.equal(session.done(), true);
     assert.ok(session.tools.write_adapter && session.tools.run_workspace, 'general code and managed execution remain available');
   } finally { await session.close(); await session.flush(); }
+});
+
+test('a literal writer settles the selected occurrence and keeps a separately recorded same-text occurrence open', async t => {
+  const f = await fixture(t), file = 'caption.js', state = { events: [], failures: {} };
+  await writeFile(path.join(f.gameDir, file), 'drawText("Buy"); drawText("Buy");');
+  const session = adaptationTools({ project: { id: 'literal-occurrences', engine: 'Fixture' }, inventory: {}, lab: f.lab,
+    gameDir: f.gameDir, workspaceDir: path.join(f.root, 'literal-occurrences'), state, assignment: { id: 'captions', files: [file] } });
+  t.after(() => session.close());
+  const selection = { file, text: 'Buy', reason: 'Read the caption passed to drawText.', occurrence: 0 };
+  const first = await session.tools.manage_work_items.execute({ action: 'record', finding: { file, selection, claim: 'First caption still pending' } });
+  const accept = async input => {
+    const candidate = await session.tools.write_literal_adapter.execute(input);
+    assert.ok(candidate.candidateId, JSON.stringify(candidate.error));
+    const validation = await session.tools.validate_adapter.execute({ candidateId: candidate.candidateId });
+    assert.equal(validation.passed, true, JSON.stringify(validation.error));
+    return session.tools.submit_recipe.execute(validation.nextCall.input);
+  };
+  const second = await accept({ selections: [{ ...selection, occurrence: 1 }] });
+  assert.equal(second.taskComplete, false);
+  assert.deepEqual(second.workItemSettlement.remainingItemIds, [first.itemId]);
+  const [selectedId] = second.workItemSettlement.autoClosedItemIds;
+  assert.equal(state.workItems[selectedId].locator.byteStart, 27);
+  const final = await accept({ itemIds: [first.itemId] });
+  assert.equal(final.taskComplete, true, JSON.stringify(final.error));
+  assert.ok(final.workItemSettlement.autoClosedItemIds.includes(first.itemId));
+  assert.equal(final.workItemSettlement.remainingCount, 0);
+  assert.equal(session.done(), true);
 });
 
 test('literal tool accepts text without quote wrappers and rejects the obsolete literal protocol', async t => {

@@ -92,6 +92,37 @@ test('deleting during preparation waits for cancellation and removes all project
   assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'original');
 });
 
+test('prepareProject retry preserves human confirmation, notes origin and committed review records', async t => {
+  const f = await fixture(t);
+  const { id: projectId } = await f.service.beginProject({ gameDir: f.gameDir });
+  await eventually(async () => (await f.service.getProject({ projectId })).status === 'ready');
+  const [first, second] = (await f.service.listText({ projectId })).units;
+  await f.service.saveText({ projectId, unitId: second.id, expectedRevision: second.revision, translation: '待校对译文' });
+  await f.service.startProject({ projectId, mode: 'proofreading' });
+  await complete(f.service, projectId);
+  await f.service.saveText({ projectId, unitId: first.id, expectedRevision: first.revision,
+    translation: '人工定稿。', notes: '保留这条人工备注', action: 'confirm' });
+  const before = (await f.service.listText({ projectId })).units;
+  assert.equal(before[0].confirmation.source, 'human');
+  assert.equal(before[0].notesOrigin, 'human');
+  assert.equal(before[0].status, 'proofread');
+  assert.ok(before[1].review.reviewId);
+  for (const field of ['confirmation', 'notesOrigin', 'review']) assert.equal(Object.hasOwn(before[2], field), false);
+
+  const store = createStore(f.dataDir);
+  try { store.patchProject(projectId, { prepared: false }); } finally { store.close(); }
+  assert.equal((await f.service.startProject({ projectId })).status, 'ready');
+  assert.equal(f.commands.filter(command => command === 'extract').length, 2);
+  const after = (await f.service.listText({ projectId })).units;
+  assert.deepEqual(after.map(unit => unit.id), before.map(unit => unit.id));
+  for (const [index, unit] of before.entries()) {
+    for (const field of ['translation', 'notes', 'revision', 'status', 'confirmation', 'notesOrigin', 'review']) {
+      assert.equal(Object.hasOwn(after[index], field), Object.hasOwn(unit, field), field);
+      assert.deepEqual(after[index][field], unit[field], field);
+    }
+  }
+});
+
 test('cancel waits for model cancellation and retains accepted revisions', async (t) => {
   const entered = deferred(); let settled = false;
   const f = await fixture(t, { provider: async ({ signal }) => {

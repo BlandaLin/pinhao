@@ -63,8 +63,11 @@ test('collector replays host source-copy display proof against authorized origin
   const binding = { format: 'pinhao-adapter-binding', version: 1, candidateId, validationId: validation.validationId, units };
   const bindingBytes = JSON.stringify(binding), bindingFile = path.join(bindingDirectory, 'pinhao-adapter-binding.json');
   await writeFile(bindingFile, bindingBytes);
+  await writeFile(path.join(workspaceDir, 'progress.jsonl'), '{"status":"running"}');
+  await writeFile(path.join(workspaceDir, 'progress.jsonl.recovery'), '{"status":"verified"}');
   const collect = () => collectArtifacts({ config, dataDir, workspaceDir, database: { project, tasks: [], units: [] } });
   const initial = await collect();
+  assert.deepEqual(initial.artifacts.checkpoints.map(artifact => JSON.parse(artifact.text).status), ['verified']);
   assert.equal(initial.artifacts.candidates.length, 1, 'the candidate metadata remains counted once');
   assert.equal(initial.artifacts.bindings.length, 1, 'a binding nested under candidates is not another candidate with the same ID');
   assert.equal(initial.artifacts.bindings[0].path, bindingFile);

@@ -201,7 +201,7 @@ export interface DesktopApi {
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;
   startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
   continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
-  retryAdaptation(input: { projectId: string }): Promise<ProjectDetail>;
+  retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean }): Promise<ProjectDetail>;
   setWorkspaceExecution(input: { projectId: string; granted: boolean }): Promise<ProjectDetail>;
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;
   cancelProject(input: { projectId: string }): Promise<ProjectDetail>;

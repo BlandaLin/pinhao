@@ -18,6 +18,18 @@ async function fixture(t) {
 const options = (http = 3, windows = 2) => ({ historyCoverage: 'complete', limits: { maxHttpAttempts: http, maxWindows: windows } });
 const reserve = (owner, id, windowId = 'window-1') => owner.reserve({ httpAttemptId: id, jobId: `job-${id}`, windowId, purpose: 'adaptation' });
 
+test('malformed-response retries share a three-retry limit across request owners and reopen', async t => {
+  const db = await fixture(t);
+  const firstJob = db.factory().forRequest('first', 'request-1');
+  const secondJob = db.factory().forRequest('first', 'request-1', { enforceLimits: false });
+  assert.equal(firstJob.tryReserveMalformedResponseRetry(), true);
+  assert.equal(secondJob.tryReserveMalformedResponseRetry(), true);
+  assert.equal(firstJob.tryReserveMalformedResponseRetry(), true);
+  const reopened = db.reopen();
+  assert.equal(reopened.forRequest('first', 'request-1').tryReserveMalformedResponseRetry(), false);
+  assert.equal(reopened.forRequest('first', 'request-2').tryReserveMalformedResponseRetry(), true);
+});
+
 test('ordinary metering does not inherit an exhausted hidden allowance or erase unknown history', async t => {
   const db = await fixture(t), limited = db.factory().forRequest('first', 'request-1', options(1, 1));
   limited.openWindow({ windowId: 'window-1' }); reserve(limited, 'http-1'); limited.markSent('http-1');

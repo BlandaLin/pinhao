@@ -70,7 +70,7 @@ test('explicit empty target/source columns keep source and untouched target byte
 test('catalog claims table schema not plain span, and parsed resource view yields trustworthy raw field offsets', async t => {
   const catalog = await createFormatCapabilities();
   assert.equal(catalog.describe().find(item => item.capabilityId === 'builtin-utf8-span').limits.extensions.includes('.csv'), false);
-  await assert.rejects(catalog.plan({ units: [{ id: 'u', source: 'Welcome', locator: { file: 'a.csv', byteStart: 0, byteEnd: 7 } }], manifest: { scope: { files: ['a.csv'] } } }), { code: 'FORMAT_UNSUPPORTED' });
+  await assert.rejects(catalog.plan({ units: [{ id: 'u', source: 'Welcome', locator: { file: 'a.csv', byteStart: 0, byteEnd: 7 } }], manifest: { scope: { files: ['a.csv'] } } }), { code: 'FORMAT_SPAN_EXTENSION_UNSUPPORTED' });
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-table-reader-')); t.after(() => rm(root, { recursive: true, force: true }));
   const gameDir = path.join(root, 'game'); await mkdir(gameDir); await writeFile(path.join(gameDir, 'a.csv'), '\ufeffkey,text\nintro,"Welcome"\n');
   const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
@@ -100,7 +100,7 @@ test('explicit qualified custom grammar may own a CSV suffix without standard ta
   assert.deepEqual(plan.capabilityRefs.map(ref => ref.capabilityId), ['fixture-custom-tail']);
   const receipts = await verifyFormatGroups({ catalog, plan, candidate: { candidateId: 'fixture-custom', codeHash: 'd'.repeat(64) }, gameDir: before, outputDir: after, units: [unit], translations: { caption: '欢迎,朋友' }, purpose: 'build' });
   assert.equal(receipts[0].claims.preservation, 'passed');
-  await assert.rejects(catalog.plan({ units: [{ ...unit, locator: { file, byteStart: prefix.length, byteEnd: prefix.length + unit.source.length } }], manifest }), { code: 'FORMAT_UNSUPPORTED' });
+  await assert.rejects(catalog.plan({ units: [{ ...unit, locator: { file, byteStart: prefix.length, byteEnd: prefix.length + unit.source.length } }], manifest }), { code: 'FORMAT_SPAN_EXTENSION_UNSUPPORTED' });
   await assert.rejects(catalog.plan({ units: [{ ...unit, locator: { file, format: 'table-cell' } }], manifest }), { code: 'FORMAT_TABLE_SCHEMA_REQUIRED' });
 });
 

@@ -18,17 +18,79 @@ const response = () => new Response(JSON.stringify({ id: 'completion', model, ch
 const send = (relay, body = {}, token = relay.apiKey) => fetch(`${relay.baseUrl}/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Investigate the source.' }], stream: false, ...body }) });
 
 test('SDK context-clamped output is rejected locally for compaction, never charged', async t => {
-  let sent = 0;
+  const sent = [];
   const relay = await createDshModelRelay({ connection, capacity: { maxTokens: 4096 },
-    fetchImpl: async () => { sent++; return response(); } });
+    fetchImpl: async (_url, input) => { sent.push(JSON.parse(input.body)); return response(); } });
   t.after(() => relay.close());
   const rejected = await send(relay, { max_tokens: 1 });
   assert.equal(rejected.status, 400);
   assert.equal((await rejected.json()).error.code, 'context_length_exceeded');
-  assert.equal(sent, 0);
+  assert.equal(sent.length, 0);
   assert.equal(relay.failure(), undefined);
   assert.equal((await send(relay, { max_tokens: 4096 })).status, 200);
-  assert.equal(sent, 1);
+  assert.equal((await send(relay, { max_completion_tokens: 8192 })).status, 200);
+  assert.deepEqual(sent.map(body => body.max_tokens ?? body.max_completion_tokens), [4096, 4096]);
+});
+
+for (const field of ['max_tokens', 'max_completion_tokens']) {
+  test(`DSH negotiates and remembers the ${field} limit across relay jobs`, async t => {
+    const config = { ...connection, baseUrl: `https://output-limit.invalid/${field}` };
+    const context = owner(6), attempts = [], presented = [];
+    const options = { connection: config, capacity: { maxTokens: 16384 }, requestContext: context,
+      onModelPresented: event => presented.push(event.modelRequestId),
+      fetchImpl: async (_url, input) => {
+        const body = JSON.parse(input.body);
+        attempts.push(body);
+        if (body[field] > 4096) {
+          const error = field === 'max_tokens' ? { message: 'Provider returned error', metadata: {
+            raw: JSON.stringify({ error: { message: 'Invalid max_tokens value, the valid range of max_tokens is [1, 4,096]' } }) } }
+            : { param: field, message: 'Integer above maximum value.' };
+          return Response.json({ error }, { status: 400 });
+        }
+        return response();
+      } };
+    const first = await createDshModelRelay(options);
+    try {
+      // Exercise the relay default as well as a limit explicitly supplied by the SDK.
+      const limit = field === 'max_tokens' ? {} : { [field]: 16384 };
+      const result = await send(first, { ...limit, stream: true });
+      assert.equal(result.status, 200); assert.match(await result.text(), /\[DONE\]/);
+      assert.equal(first.failure(), undefined);
+    } finally { await first.close(); }
+    const next = await createDshModelRelay(options);
+    t.after(() => next.close());
+    for (const limit of [16384, 2048, 8192]) {
+      const result = await send(next, { [field]: limit });
+      assert.equal(result.status, 200); await result.text();
+    }
+    await next.flush();
+    const negotiation = field === 'max_tokens' ? [16384, 4096] : [16384, 8192, 4096];
+    assert.deepEqual(attempts.map(body => body[field]), [...negotiation, 4096, 2048, 4096]);
+    const otherField = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+    assert.ok(attempts.every(body => !(otherField in body)));
+    assert.equal(context.owner.snapshot().httpUsed, attempts.length);
+    assert.equal(presented.length, 4);
+  });
+}
+
+test('an output downgrade respects the remaining HTTP allowance and caches only an accepted limit', async t => {
+  const config = { ...connection, baseUrl: 'https://unconfirmed-output-limit.invalid/v1' };
+  const context = owner(1), attempts = [];
+  const fetchImpl = async (_url, input) => {
+    attempts.push(JSON.parse(input.body).max_tokens);
+    return attempts.length === 1 ? new Response('max_tokens must be <= 4096', { status: 400 }) : response();
+  };
+  const limited = await createDshModelRelay({ connection: config, requestContext: context, fetchImpl });
+  try {
+    const result = await send(limited, { max_tokens: 16384 });
+    assert.equal(result.status, 429); assert.equal((await result.json()).error.code, 'ADAPTATION_BUDGET_EXHAUSTED');
+    assert.equal(context.owner.snapshot().httpUsed, 1);
+  } finally { await limited.close(); }
+  const next = await createDshModelRelay({ connection: config, requestContext: owner(1), fetchImpl });
+  t.after(() => next.close());
+  const result = await send(next, { max_tokens: 16384 });
+  assert.equal(result.status, 200); await result.text();
+  assert.deepEqual(attempts, [16384, 16384]);
 });
 
 test('actual loopback route preserves completion and host budget without exposing provider credentials', async t => {

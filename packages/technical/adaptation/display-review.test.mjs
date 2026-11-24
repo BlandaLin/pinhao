@@ -28,6 +28,15 @@ async function decide({ tools, prompt }, status = 'display-supported') {
   await tools.finish_review.execute({ decisions });
 }
 
+test('the production review prompt keeps first and later reachable entries of one display container supported without weakening non-display guards', async t => {
+  const input = await fixture(t, 1); let instructions;
+  const verify = createDisplayVerifier({ connectionFor: () => connection,
+    generate: async value => { instructions = value.instructions; await decide(value); } });
+  assert.equal((await verify(input)).status, 'passed');
+  for (const phrase of ['首帧初始态对应的条目', '后续切换可达的条目均属于display-supported']) assert.ok(instructions.includes(phrase), phrase);
+  for (const phrase of ['纯日志', '调试输出', '内部标识符', '真正不可达']) assert.ok(instructions.includes(phrase), phrase);
+});
+
 test('completed request metadata is read once across cumulative flushes and concurrent checkpoints', async t => {
   const input = await fixture(t, 1), references = [], expected = [];
   for (let index = 0; index < 32; index++) {

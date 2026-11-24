@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { existsSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { mkdtemp, mkdir, writeFile, readFile, rm, readdir, cp, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
+import { createTextAdapter } from './adaptation/text-adapter.mjs';
 import { createAdaptationBudget } from '../core/adaptation-budget.mjs';
 import { createStore } from '../core/store.mjs';
 import { createAcceptanceLedger, readAcceptedBatch } from '../core/accepted-batches.mjs';
@@ -15,7 +17,28 @@ import { runDshAdaptation } from './dsh-runner.mjs';
 const pythonPath = path.resolve(process.env.PINHAO_TEST_PYTHON ?? 'local/runtime/python/python.exe');
 const model = 'pinhao-runtime-local-fixture';
 const selectedRuntime = process.env.PINHAO_DSH_TEST_RUNTIME;
-const runtimeCheck = { skip: !selectedRuntime && !existsSync(new URL('../../local/upstream/deepseek-harness/packages/sdk/client/src/index.ts', import.meta.url)) };
+function runtimeSkipReason(localDir, override) {
+  if (override || existsSync(path.join(localDir, 'dsh-runtime/pinhao-runtime-provenance.json'))) return false;
+  const sdk = path.join(localDir, 'upstream/deepseek-harness/packages/sdk/client');
+  if (existsSync(path.join(sdk, 'src/index.ts')) || existsSync(path.join(sdk, 'lib/index.js'))) return false;
+  return 'Neither a packaged DSH runtime nor a local SDK checkout is available';
+}
+const runtimeCheck = { skip: runtimeSkipReason(fileURLToPath(new URL('../../local/', import.meta.url)), selectedRuntime) };
+
+test('runtime integration runs with a packaged runtime, SDK checkout or explicit override', async t => {
+  const local = await mkdtemp(path.join(os.tmpdir(), 'dsh-discovery-'));
+  t.after(() => rm(local, { recursive: true, force: true }));
+  assert.match(runtimeSkipReason(local), /DSH runtime/);
+  assert.equal(runtimeSkipReason(local, 'explicit-runtime'), false);
+  for (const marker of ['dsh-runtime/pinhao-runtime-provenance.json', 'upstream/deepseek-harness/packages/sdk/client/src/index.ts',
+    'upstream/deepseek-harness/packages/sdk/client/lib/index.js']) {
+    const entry = path.join(local, marker);
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, '');
+    assert.equal(runtimeSkipReason(local), false, marker);
+    await unlink(entry);
+  }
+});
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function completion(message, index, body) {
   const { _finishReason, ...content } = message;
@@ -138,8 +161,14 @@ test('T01: SDK completes SSE tool calls before upstream EOF without being mistak
   assert.notEqual(result.status, 'verified');
 });
 
-for (const scenario of ['JavaScript', 'truncated JavaScript', 'Python v2', 'Python v2 UTF-16BE']) {
-test(`L2: actual SDK validates and submits a ${scenario} adapter into an accepted SQLite publication`, { ...runtimeCheck, timeout: 120000 }, async t => {
+function malformedCall(name, index) {
+  return { content: null, tool_calls: [{ id: `bad-${index}`, type: 'function', function: { name, arguments: '{"unfinished":"value' } }] };
+}
+
+for (const scenario of ['JavaScript', 'truncated JavaScript', 'malformed JavaScript', 'Python v2', 'Python v2 UTF-16BE']) {
+const malformedFirst = scenario === 'malformed JavaScript';
+test(malformedFirst ? 'L2: actual SDK recovers from malformed tool JSON and publishes the corrected adapter once'
+  : `L2: actual SDK validates and submits a ${scenario} adapter into an accepted SQLite publication`, { ...runtimeCheck, timeout: 120000 }, async t => {
   const truncateFirst = scenario === 'truncated JavaScript';
   const python = scenario.startsWith('Python v2');
   const utf16 = scenario.endsWith('UTF-16BE');
@@ -177,13 +206,20 @@ def assemble(host,input): return {}
     }
     businessCalls++;
     if (truncateFirst && businessCalls === 1) return { _finishReason: 'length', content: 'Incomplete tool plan' };
+    if (malformedFirst && businessCalls === 1) return malformedCall('write_adapter', 1);
+    if (malformedFirst && businessCalls === 2) {
+      const users = body.messages.filter(message => message.role === 'user');
+      assert.match(JSON.stringify(users[0].content), /objective/);
+      assert.match(JSON.stringify(users.at(-1).content), /write_adapter call with concise, valid JSON/);
+      assert.ok(!body.messages.some(message => message.tool_call_id === 'bad-1'));
+    }
     if (utf16 && businessCalls === 1) return tool('read_resource', { root: 'source', file: 'story.json' }, 'inspect-json');
     if (utf16 && businessCalls === 2) {
       const source = resultFor(body, 'inspect-json');
       assert.equal(source.textEncoding, 'utf-16be');
       assert.equal(JSON.parse(source.content).text, 'A complete neutral story.');
     }
-    const index = businessCalls - (truncateFirst || utf16 ? 1 : 0);
+    const index = businessCalls - (truncateFirst || malformedFirst || utf16 ? 1 : 0);
     if (index === 1) return tool(python ? 'write_python_adapter' : 'write_adapter', { manifest, code }, 'write-neutral-caption');
     if (index === 2) {
       written = resultFor(body, 'write-neutral-caption');
@@ -202,7 +238,8 @@ def assemble(host,input): return {}
     }
     return { content: 'No additional changes are proposed.' };
   });
-  const f = await fixture(t, local.baseUrl, { maxHttp: truncateFirst ? 8 : utf16 ? 5 : 4, name: 'sdk-acceptance-closure' });
+  const maxHttp = truncateFirst ? 8 : utf16 || malformedFirst ? 5 : 4;
+  const f = await fixture(t, local.baseUrl, { maxHttp, name: 'sdk-acceptance-closure' });
   if (utf16) {
     const file = path.join(f.gameDir, 'story.json');
     const text = await readFile(file, 'utf8');
@@ -228,7 +265,7 @@ def assemble(host,input): return {}
       accepted = { record, extraction };
     } });
     assert.ok(validated && accepted, JSON.stringify({ status: result.status, error: result.error }));
-    assert.ok(local.requests.length >= 3 && local.requests.length <= (truncateFirst ? 7 : utf16 ? 5 : 4), 'allow recovery and a legitimate final SDK request, not repeated acceptance');
+    assert.ok(local.requests.length >= 3 && local.requests.length <= (truncateFirst ? 7 : maxHttp), 'allow recovery and a legitimate final SDK request, not repeated acceptance');
     assert.equal(f.owner.snapshot().httpSentKnown, local.requests.length);
     assert.equal(publications, 1);
     assert.equal(store.units(f.project.id).length, 1);
@@ -242,6 +279,44 @@ def assemble(host,input): return {}
   } finally { store.close(); }
 });
 }
+
+test('a published extraction repair ends at the last coverage decision without another model request', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const cluster = { file: 'notes.json', id: 'cluster-note', field: 'note', evidenceHash: 'a'.repeat(64) };
+  const decision = { id: cluster.id, evidenceHash: cluster.evidenceHash, disposition: 'non-display', reason: 'Internal author note.' };
+  let submission;
+  const local = await provider(t, async (body, index) => {
+    if (index === 1) return tool('submit_recipe', submission, 'submit');
+    if (index === 2) {
+      const receipt = JSON.parse(body.messages.find(message => message.tool_call_id === 'submit').content);
+      assert.equal(receipt.accepted, true);
+      assert.equal(receipt.taskComplete, false);
+      return tool('read_resource', { root: 'source', file: cluster.file }, 'read-note');
+    }
+    if (index === 3) return tool('record_coverage_decisions', { decisions: [decision] }, 'classify-note');
+    assert.fail(`Unexpected model turn after coverage decision: ${body.messages.findLast(message => message.role === 'tool')?.content}`);
+  });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 6 });
+  await writeFile(path.join(f.gameDir, cluster.file), '{"note":"internal build tag"}');
+  const input = { projectId: f.project.id, gameDir: f.gameDir, workDir: f.workspaceDir };
+  const adapter = await createTextAdapter({ ...input, engine: f.project.engine, candidates: [
+    { file: 'story.json', source: 'A complete neutral story.', locator: { file: 'story.json', pointer: '/text' } },
+  ] });
+  const candidate = await f.lab.writeAdapter({ ...input, ...adapter });
+  const validation = await f.lab.validateAdapter({ ...input, ...candidate, workspaceDir: f.workspaceDir });
+  assert.equal(validation.passed, true, JSON.stringify(validation.error));
+  submission = { candidateId: candidate.candidateId, validationId: validation.validationId, metadata: {} };
+  const coverage = { sourceContextHash: 'c'.repeat(64), needsAdaptation: true, unknownClusters: [cluster] };
+  const batches = [];
+  const result = await runDshAdaptation({ ...f.options, coverage, failure: { repairBundle: { phase: 'extract' } },
+    onAcceptedBatch: async record => { batches.push(record.id); return { addedUnits: 1 }; },
+    verifyCoverage: async ({ coverageDecisions = [] }) => ({ ...coverage, coverageDecisions, needsAdaptation: !coverageDecisions.length }),
+  });
+  assert.equal(result.status, 'verified', JSON.stringify(result.error));
+  assert.equal(result.coverage.needsAdaptation, false);
+  assert.equal(result.units.length, 1);
+  assert.equal(batches.length, 1);
+  assert.equal(local.requests.length, 3);
+});
 
 test('T16: actual pinned SDK can execute Python in a long Chinese project job directory', { ...runtimeCheck, timeout: 120000 }, async t => {
   const code = "from pathlib import Path\np=Path('long-path-output.txt')\np.write_text('long-workspace-python-ok', encoding='utf-8')\nprint('long-workspace-python-ok',flush=True)";
@@ -470,13 +545,14 @@ for (const failSummary of [false, true]) {
   });
 }
 
-test('default 32K SDK profile compacts large host reads and advances durable logical progress', { ...runtimeCheck, timeout: 180000 }, async t => {
+async function verifyAdapterCapacity(t, smallWindow) {
   let reads = 0, summaries = 0, candidateId, validationId;
   const manifest = { schemaVersion: 1, id: 'default-capacity-caption', version: '1.0.0', engine: 'Godot',
     license: 'GPL-3.0-or-later', scope: { files: ['story.json'] } };
   const code = `({detect(){return true},extract(host){return {units:[{id:'caption',source:JSON.parse(host.readText('story.json')).text,locator:{file:'story.json',pointer:'/text'}}]}},validate(){return true},roundtrip(host){host.writeBytes('story.json',host.readBytes('story.json'));return {}},build(host,input){const value=JSON.parse(host.readText('story.json'));value.text=input.translations.caption??value.text;host.writeText('story.json',JSON.stringify(value));return {}},assemble(){return {}}})`;
   const local = await provider(t, async body => {
     assert.ok(body.max_tokens >= 1024, 'no clamped single-token request reaches the upstream');
+    if (!reads) assert.equal(body.max_tokens, smallWindow ? 4096 : 16384);
     if (JSON.stringify(body.messages).includes('You are now acting as a compaction engine')) {
       summaries++;
       return { content: '## Critical Context\nLarge source evidence was read. No candidate has been accepted. Use saved evidence references and do not repeat the same reads.' };
@@ -488,19 +564,28 @@ test('default 32K SDK profile compacts large host reads and advances durable log
     };
     candidateId ??= readResult('capacity-write')?.candidateId;
     validationId ??= readResult('capacity-validate')?.validationId;
-    if (!candidateId) return tool('write_adapter', { manifest, code }, 'capacity-write');
+    if (!candidateId) {
+      const source = smallWindow ? code : `/*${' schema field;'.repeat(1600)}*/\n${code}`;
+      const write = tool('write_adapter', { manifest, code: source }, 'capacity-write');
+      if (!smallWindow) {
+        const completionTokens = Math.ceil(Buffer.byteLength(JSON.stringify(write)) / 3);
+        assert.ok(completionTokens > 4096 && completionTokens <= body.max_tokens, 'the actual writer request must admit the long completion');
+      }
+      return write;
+    }
     if (!validationId) return tool('validate_adapter', { candidateId }, 'capacity-validate');
     return tool('submit_recipe', { candidateId, validationId, metadata: {} }, 'capacity-submit');
   });
   const f = await fixture(t, local.baseUrl, { maxHttp: 12, name: 'default-capacity' });
   await writeFile(path.join(f.gameDir, 'capacity.txt'), 'SOURCE_FACT\n' + 'large neutral evidence row\n'.repeat(10000));
   const { contextWindow, maxOutputTokens, ...connection } = f.options.connection;
+  if (smallWindow) Object.assign(connection, { contextWindow: 32768, maxOutputTokens: 4096 });
   const result = await runDshAdaptation({ ...f.options, connection });
   const state = await readAdaptationState(f.options.statePath);
-  assert.equal(state.backend.capacity.contextWindow, 32768);
+  assert.equal(state.backend.capacity.contextWindow, smallWindow ? 32768 : 131072);
   assert.ok(state.control.logicalSteps > 0);
-  assert.ok(summaries > 0, JSON.stringify({ result, reads, requests: local.requests.length }));
-  assert.equal(reads, 3, 'compaction must recover enough context to execute the third host read');
+  assert.equal(summaries > 0, smallWindow, JSON.stringify({ stopReason: result.stopReason, reads, requests: local.requests.length }));
+  assert.equal(reads, 3);
   assert.ok(local.requests.some(body => body.messages.some(message => message.role === 'tool' && message.tool_call_id === 'capacity-3')),
     'a subsequent real HTTP request must consume the third tool receipt');
   assert.notEqual(result.stopReason, 'CONTEXT_WINDOW_EXCEEDED', 'a summary attempt alone is not recovery');
@@ -509,8 +594,13 @@ test('default 32K SDK profile compacts large host reads and advances durable log
   assert.equal(result.units.length, 1);
   assert.equal(state.acceptedBatches.length, 1);
   const events = (await readFile(path.join(state.backend.runtimeHome, 'events.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-  assert.ok(events.some(row => row.event?.type === 'compaction/end'), 'summary recovery must be durably committed, not merely requested');
-});
+  assert.equal(events.some(row => row.event?.type === 'compaction/end'), smallWindow);
+}
+
+test('explicit 32K SDK profile compacts large reads and submits an adapter', { ...runtimeCheck, timeout: 180000 },
+  t => verifyAdapterCapacity(t, true));
+test('default 128K SDK profile submits an adapter above the old output limit without early compaction', { ...runtimeCheck, timeout: 180000 },
+  t => verifyAdapterCapacity(t, false));
 
 test('actual SDK output truncation is consumed once then stops unchanged retries with receipts retained', { ...runtimeCheck, timeout: 180000 }, async t => {
   let summaries = 0;
@@ -584,3 +674,21 @@ test('F04: actual SDK survives a 400 context overflow, persists compaction and r
   const events = (await readFile(path.join(state.backend.runtimeHome, 'events.jsonl'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
   assert.ok(events.some(row => row.event?.type === 'compaction/end'));
 });
+
+for (const [scenario, successfulRead, expectedRequests] of [['consecutive', false, 3], ['cumulative across steps', true, 5]]) {
+  test(`malformed tool JSON stops at the ${scenario} retry limit`, { ...runtimeCheck, timeout: 120000 }, async t => {
+    const local = await provider(t, async (_body, index) => {
+      if (successfulRead && index === 3) return tool('read_resource', { root: 'source', file: 'story.json' }, 'corrected');
+      return malformedCall('read_resource', index);
+    });
+    const f = await fixture(t, local.baseUrl, { maxHttp: 8 });
+    const result = await runDshAdaptation(f.options);
+    assert.equal(result.stopReason, 'MALFORMED_RESPONSE', JSON.stringify(result.error));
+    assert.match(result.error.message, /Tool call "read_resource": Unterminated string/);
+    assert.equal(local.requests.length, expectedRequests);
+    assert.equal(f.owner.snapshot().httpSentKnown, expectedRequests);
+    const messages = local.requests.at(-1).messages;
+    assert.equal(messages.filter(row => row.role === 'user' && JSON.stringify(row.content).includes('concise, valid JSON')).length, successfulRead ? 3 : 2);
+    assert.equal(messages.some(row => row.role === 'tool' && row.tool_call_id === 'corrected'), successfulRead);
+  });
+}

@@ -31,7 +31,55 @@ test('local execution context maps virtual file roots to the actual current job 
   assert.match(system, /PINHAO_SOURCE_DIR/);
   assert.match(system, /PINHAO_WORK_DIR/);
   assert.equal(context.originalGameDir, undefined);
-  assert.match(context.coverage.candidateInterfaces.embedded, /write_embedded_text_adapter/);
+  assert.equal(context.coverage.candidateInterfaces.embedded, undefined);
+  assert.doesNotMatch(system, /write_embedded_text_adapter/);
+}));
+
+test('incremental rechecks deliver every missing clue in the first and resumed SDK prompts and tool context', () => temporary(async directory => {
+  const args = fixture(directory);
+  const missingClues = ['The archive bell is quiet.', 'Dock sign on the second floor'];
+  args.project.adaptationRequest = { id: 'recheck', kind: 'incremental-recheck', missingClues };
+  args.lab.listTools = async () => [{ name: 'native_extract' }, { name: 'native_accept' }];
+  args.lab.tryRecipes = async () => assert.fail('a cached recipe cannot complete a new investigation');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let initial, context;
+    await runAdaptation({ ...args, coverage: { needsAdaptation: false }, generate: async ({ prompt, tools }) => {
+      initial = JSON.parse(prompt);
+      context = await tools.inspect_context.execute({});
+    } });
+    assert.deepEqual(initial.missingClues, missingClues);
+    assert.deepEqual(context.missingClues, missingClues);
+    assert.deepEqual(context.tools.trusted.map(tool => tool.name), ['native_extract']);
+  }
+}));
+
+test('incremental completion resumes only the published final recipe of the same request', () => temporary(async directory => {
+  const args = fixture(directory);
+  args.project.adaptationRequest = { id: 'chapter-a', kind: 'incremental-recheck' };
+  args.requestContext = { adaptationRequestId: 'chapter-a' };
+  args.coverage = { needsAdaptation: false };
+  args.verifyCoverage = async () => args.coverage;
+  const recipe = { recipeId: 'chapter-recipe' };
+  args.lab.listRecipes = async () => [recipe];
+  args.lab.submitRecipe = async () => recipe;
+  args.lab.extractRecipe = async () => ({ binding: recipe, workspaceDir: args.workspaceDir,
+    units: [{ id: 'deck', source: 'Welcome aboard.', locator: { file: 'deck.json', pointer: '/line' } }] });
+  let deliveries = 0, requests = 0;
+  args.onAcceptedBatch = async () => { deliveries++; return { addedUnits: 1 }; };
+  const initial = await runAdaptation({ ...args, generate: async ({ tools }) => {
+    requests++;
+    await tools.submit_recipe.execute({ candidateId: 'deck', validationId: 'proof', metadata: {} });
+  } });
+  assert.equal(initial.status, 'verified');
+  const resumed = await runAdaptation({ ...args, generate: async () => { requests++; } });
+  assert.equal(resumed.status, 'verified');
+  assert.equal(resumed.reused, true);
+  assert.equal(deliveries, 1);
+  assert.equal(requests, 1);
+  args.project.adaptationRequest.id = args.requestContext.adaptationRequestId = 'chapter-b';
+  const next = await runAdaptation({ ...args, generate: async () => { requests++; } });
+  assert.equal(next.status, 'needs-review');
+  assert.equal(requests, 2);
 }));
 
 test('existing units default to the assigned carrier and allow explicit related-resource reads without changing locators', () => temporary(async directory => {

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, cp } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { createFormatCapabilities, formatDigest } from './format-capabilities.mjs';
+import { createFormatCapabilities, formatDigest, verifyCheckedUtf8Spans } from './format-capabilities.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
 import { createAdapterLab } from './adapter-lab.mjs';
 import { applySupplementalText, prepareSupplement, readSupplementManifest, registerSupplement, createAdaptiveWorker, createAdaptationSource } from '../../core/adaptive-worker.mjs';
@@ -11,6 +11,12 @@ import { adaptationLocationKey, selectSupplementalUnits } from '../../core/adapt
 
 const rootFor = async t => { const root = await mkdtemp(path.join(os.tmpdir(),'pinhao-capability-')); t.after(() => rm(root,{recursive:true,force:true,maxRetries:3})); return root; };
 const unit = { id:'caption', source:'Hello', rawSource:'Hello', locator:{file:'body.neutral',formatPath:{family:'mechanism-fixture',path:['caption']}} };
+const expectedFailure = (code, file, field) => error => {
+  assert.equal(error.code, code);
+  assert.partialDeepStrictEqual(error.evidence, { file, field });
+  assert.ok(error.message.includes(file));
+  return true;
+};
 const profile = qualified => ({ capabilityId:'fixture-group', profileFamily:'mechanism-fixture', contentRef:{implementationDigest:'a'.repeat(64),configurationDigest:'b'.repeat(64),dependencyLockDigest:'c'.repeat(64)}, qualificationRef:'host-fixture-independent-oracle', claims:['structure','targets','preservation','derivedFields'], integrationModes:['independent','exclusive-resource-group'], identity: locator => locator.formatPath?.path.join('/'), isQualified:qualified,
   match: ({units}) => units.every(item => item.locator.formatPath?.family === 'mechanism-fixture') ? {writeSet:['body.neutral','index.neutral'],unitIds:units.map(item => item.id)} : null,
   verify: ({before,after,translations}) => {
@@ -20,12 +26,15 @@ const profile = qualified => ({ capabilityId:'fixture-group', profileFamily:'mec
   } });
 test('default lab exposes actual builtins and unsupported data is typed, not silently trusted', async t => {
   const root = await rootFor(t), lab = await createAdapterLab({dataDir:path.join(root,'lab')}), described = lab.describeVerificationCapabilities();
-  assert.equal(described.capabilities.length,5);
+  assert.equal(described.capabilities.length,7);
   assert.ok(described.capabilities.some(item => item.capabilityId === 'builtin-table-cells'));
+  assert.ok(described.capabilities.some(item => item.capabilityId === 'builtin-godot-display-lines'));
+  assert.ok(described.capabilities.some(item => item.capabilityId === 'builtin-checked-utf8-span'));
   const catalog = await createFormatCapabilities();
   const json = await catalog.plan({units:[{...unit,locator:{file:'data.dat',pointer:'/text'}}],manifest:{scope:{files:['data.dat']}}});
   assert.equal(json.capabilityRefs[0].capabilityId,'builtin-json-pointer');
-  await assert.rejects(catalog.plan({units:[{...unit,locator:{file:'data.dat',byteStart:0,byteEnd:5}}],manifest:{scope:{files:['data.dat']}}}),{code:'FORMAT_UNSUPPORTED'});
+  const dat = await catalog.plan({units:[{...unit,locator:{file:'data.dat',byteStart:0,byteEnd:5}}],manifest:{scope:{files:['data.dat']}}});
+  assert.deepEqual(dat.checkedUtf8Files, ['data.dat']);
   await assert.rejects(catalog.plan({units:[unit],manifest:{scope:{files:['body.neutral']}}}),{code:'FORMAT_LOCATOR_UNSUPPORTED'});
   await assert.rejects(createFormatCapabilities({profiles:[{...profile(() => true),claims:['structure']}]}),/完整目标/);
   const source=path.join(root,'source');await mkdir(source);await writeFile(path.join(source,'fields.dat'),'{"text":"Caption","count":7}');
@@ -33,6 +42,133 @@ test('default lab exposes actual builtins and unsupported data is typed, not sil
   assert.equal(view.content.text,'Caption'); assert.equal(view.sourceRef.baselineHash,formatDigest(await readFile(path.join(source,'fields.dat'))));
   const raw=await lab.readFormatView({gameDir:source,file:'fields.dat',view:'raw',offset:2,length:4});
   assert.equal(Buffer.from(raw.content,'base64').toString(),'text');
+});
+
+test('checked UTF-8 is the last choice for an unknown suffix and a plain byte span', async () => {
+  const catalog = await createFormatCapabilities();
+  async function plan(file, locator = {}, godotLineSources = {}) {
+    return catalog.plan({ units: [{ ...unit, locator: { file, byteStart: 0, byteEnd: 5, ...locator } }],
+      manifest: { scope: { files: [file] } }, godotLineSources });
+  }
+  for (const file of ['deck.CARDS', 'chapter.dlg', 'route.story']) {
+    const result = await plan(file);
+    assert.deepEqual(result.capabilityRefs.map(ref => ref.capabilityId), ['builtin-checked-utf8-span']);
+    assert.deepEqual(result.checkedUtf8Files, [file]);
+  }
+  for (const file of ['a.txt', 'a.js', 'a.gd', 'a.tscn']) {
+    assert.deepEqual((await plan(file)).capabilityRefs.map(ref => ref.capabilityId), ['builtin-utf8-span']);
+  }
+  const godot = await plan('deck.cards', {}, { 'deck.cards': { sha256: 'a'.repeat(64) } });
+  assert.deepEqual(godot.capabilityRefs.map(ref => ref.capabilityId), ['builtin-godot-display-lines']);
+  assert.equal(godot.checkedUtf8Files?.length ?? 0, 0);
+  const json = await plan('deck.cards', { pointer: '/caption' });
+  assert.deepEqual(json.capabilityRefs.map(ref => ref.capabilityId), ['builtin-json-pointer']);
+  const embedded = await plan('deck.cards', { pointer: '/command', segment: { prefix: 'Show ' } });
+  assert.deepEqual(embedded.capabilityRefs.map(ref => ref.capabilityId), ['builtin-mv-command356']);
+  for (const file of ['a.json', 'a.csv', 'a.tsv', 'a.xp3', 'a.png', 'a.pck', 'a.exe', 'a.bin', 'a.css',
+    'launch.cmd', 'launch.ps1', 'launch.sh', 'a.csv ', 'README']) {
+    await assert.rejects(plan(file), expectedFailure('FORMAT_SPAN_EXTENSION_UNSUPPORTED', file, 'locator.file'));
+  }
+  for (const contract of [{ nativePath: ['text'] }, { member: 'body.txt' }, { format: 'other-grammar' }]) {
+    await assert.rejects(plan('deck.cards', contract), { code: 'FORMAT_SPAN_CONTRACT_UNSUPPORTED' });
+  }
+  const file = 'deck.cards';
+  await assert.rejects(catalog.plan({ units: [{ ...unit, locator: { file, pointer: '/text' } },
+    { ...unit, id: 'other', locator: { file, byteStart: 0, byteEnd: 5 } }], manifest: { scope: { files: [file] } } }),
+    expectedFailure('FORMAT_SPAN_CONTRACT_UNSUPPORTED', file, 'locator'));
+});
+
+test('checked UTF-8 accepts short CRLF dialogue and preserves the JSON pointer requirement for renamed documents', () => {
+  const file = 'chapter.dlg', units = [{ id: 'caption', rawSource: 'Harbor', locator: { file, byteStart: 0, byteEnd: 6 } }];
+  verifyCheckedUtf8Spans({ file, before: Buffer.from('Harbor\r\n'), after: Buffer.from('港\r\n'), units, translations: { caption: '港' } });
+  for (const raw of ['\ufeff {"key":"Harbor"}', '["Harbor"]']) {
+    const before = Buffer.from(raw), byteStart = before.indexOf('Harbor');
+    assert.throws(() => verifyCheckedUtf8Spans({ file, before, units: [
+      { ...units[0], locator: { file, byteStart, byteEnd: byteStart + 6 } },
+    ] }), expectedFailure('FORMAT_SPAN_CONTRACT_UNSUPPORTED', file, 'locator'));
+  }
+});
+
+test('checked UTF-8 rejects binary data, invalid UTF-8, controls and low printable content on either side', () => {
+  const file = 'data.dat', units = [{ ...unit, locator: { file, byteStart: 0, byteEnd: 5 } }];
+  const clean = Buffer.from(unit.source);
+  const cases = [
+    [Buffer.from([0]), 'FORMAT_TEXT_NUL'],
+    [Buffer.from([0xc0, 0xaf]), 'FORMAT_UTF8_INVALID'],
+    [Buffer.from([0xe6, 0xb8]), 'FORMAT_UTF8_INVALID'],
+    [Buffer.from([0x1b]), 'FORMAT_TEXT_CONTROL'],
+    [Buffer.from('\u0085'), 'FORMAT_TEXT_CONTROL'],
+    [Buffer.from('\t\r\n'.repeat(32)), 'FORMAT_TEXT_PRINTABLE_RATIO'],
+  ];
+  for (const [suffix, code] of cases) {
+    const invalid = Buffer.concat([clean, suffix]);
+    for (const field of ['before', 'after']) {
+      assert.throws(() => verifyCheckedUtf8Spans({ file, before: clean, after: clean, [field]: invalid, units }),
+        expectedFailure(code, file, field));
+    }
+  }
+});
+
+test('checked UTF-8 failure details survive adapter validation alongside a legacy verifier', async t => {
+  const root = await rootFor(t), gameDir = path.join(root, 'source');
+  await mkdir(gameDir);
+  const file = 'fields.dat';
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab'), structuralVerifier: async () => ({ valid: true }) });
+  const manifest = { schemaVersion: 1, id: 'checked-dat', version: '1.0.0', engine: 'Neutral', license: 'MIT', scope: { files: [file] } };
+  const code = `({
+    detect(){ return true; },
+    extract(){ return { units: [{ id: 'caption', source: 'Hello', locator: { file: 'fields.dat', byteStart: 0, byteEnd: 5 } }] }; },
+    validate(){ return true; },
+    roundtrip(host){ host.writeBytes('fields.dat', host.readBytes('fields.dat')); return {}; },
+    build(){ return {}; }, assemble(){ return {}; }
+  })`;
+  const candidate = await lab.writeAdapter({ manifest, code });
+  for (const [tail, reason] of [[Buffer.from([0xff]), 'FORMAT_UTF8_INVALID'], [Buffer.from([0]), 'FORMAT_TEXT_NUL']]) {
+    await writeFile(path.join(gameDir, file), Buffer.concat([Buffer.from('Hello'), tail]));
+    const result = await lab.validateAdapter({ ...candidate, gameDir });
+    assert.equal(result.passed, false);
+    assert.partialDeepStrictEqual(result.error, { code: reason, evidence: { file, field: 'before' } });
+    assert.match(result.error.message, /fields\.dat/);
+  }
+});
+
+test('checked UTF-8 protects BOM, CRLF and every gap around variable-width Chinese replacements', () => {
+  const file = 'deck.cards', prefix = '\ufeffid=7|', gap = '|flag=保留\r\nnext=', tail = '|end\r\n';
+  const before = Buffer.from(prefix + 'Harbor' + gap + 'Harbor' + tail);
+  const at = Buffer.byteLength(prefix), next = at + 6 + Buffer.byteLength(gap);
+  const makeUnit = (id, start) => ({ id, rawSource: 'Harbor', locator: { file, byteStart: start, byteEnd: start + 6 } });
+  const units = [makeUnit('second', next), makeUnit('first', at)];
+  const check = (after, translations) => verifyCheckedUtf8Spans({ file, before, after, units, translations });
+  check(Buffer.from(before), {});
+  for (const [value, width] of [['港', 3], ['码头', 6], ['到达新码头', 15]]) {
+    const translations = { first: value, second: '航线' };
+    const bytes = Buffer.from(prefix + value + gap + translations.second + tail);
+    assert.equal(Buffer.byteLength(value), width);
+    check(bytes, translations);
+    for (const index of [3, at + width, bytes.length - 1]) {
+      const changed = Buffer.from(bytes);
+      changed[index] = 0x21;
+      assert.throws(() => check(changed, translations), expectedFailure('FORMAT_NON_TARGET_BYTES_CHANGED', file, 'after'));
+    }
+    const other = Buffer.from(prefix + value + gap + '旁白' + tail);
+    assert.throws(() => check(other, translations), { code: 'FORMAT_SPAN_TARGET_MISMATCH' });
+  }
+});
+
+test('checked UTF-8 reports the exact locator or source field for invalid and overlapping spans', () => {
+  const file = 'chapter.dlg', before = Buffer.from('\ufeffabcdef');
+  const first = { id: 'first', rawSource: 'abc', locator: { file, byteStart: 3, byteEnd: 6 } };
+  const check = (units, code, field) => assert.throws(() => verifyCheckedUtf8Spans({ file, before, units }),
+    expectedFailure(code, file, field));
+  for (const start of [-1, 1, 3.5]) {
+    check([{ ...first, locator: { ...first.locator, byteStart: start } }], 'FORMAT_SPAN_RANGE', 'locator.byteStart');
+  }
+  for (const end of [2, 10]) {
+    check([{ ...first, locator: { ...first.locator, byteEnd: end } }], 'FORMAT_SPAN_RANGE', 'locator.byteEnd');
+  }
+  check([first, { id: 'second', rawSource: 'cde', locator: { file, byteStart: 5, byteEnd: 8 } }],
+    'FORMAT_SPAN_OVERLAP', 'locator.byteStart');
+  check([{ ...first, rawSource: 'ABC' }], 'FORMAT_SPAN_SOURCE_MISMATCH', 'rawSource');
 });
 test('same function text with different closure configuration cannot reuse old structural proof',async t=>{
   const root=await rootFor(t),gameDir=path.join(root,'source');await mkdir(gameDir);await writeFile(path.join(gameDir,'story.txt'),'Hello');

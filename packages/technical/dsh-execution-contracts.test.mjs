@@ -14,8 +14,11 @@ async function runnerFixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-dsh-contract-')); cleanup(t, root);
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, 'work');
   await mkdir(gameDir); await mkdir(workspaceDir); await writeFile(path.join(gameDir, 'story.txt'), 'A complete sentence.');
-  const launches = [], sessions = [];
-  const session = id => ({ run: async () => ({ events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'FIXTURE_STOP', message: 'Stop this local contract fixture' } } } }] }) });
+  const launches = [], sessions = [], prompts = [];
+  const session = id => ({ run: async prompt => {
+    prompts.push(prompt);
+    return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'FIXTURE_STOP', message: 'Stop this local contract fixture' } } } }] };
+  } });
   const options = { project: { id: 'project', engine: 'KAG', sourceFingerprint: 'source-identity', workspaceDir: root },
     connection: { baseUrl: 'https://not-used.invalid/v1', model: 'model-a', apiKey: 'local-fixture-only' },
     gameDir, workspaceDir, statePath: path.join(workspaceDir, 'progress.jsonl'), coverage: { needsAdaptation: true },
@@ -26,17 +29,48 @@ async function runnerFixture(t) {
         session: id => { sessions.push({ method: 'new', id }); return session(id); },
         resumeSession: async id => { sessions.push({ method: 'resume', id }); return session(id); } };
     }, relayFactory: async () => ({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'job-token', model: 'model-a', failure: () => null, close: async () => {} }) } };
-  return { options, launches, sessions };
+  return { options, launches, sessions, prompts };
 }
 
+test('DSH investigates incremental clues despite settled coverage and includes them again on continuation', async t => {
+  const f = await runnerFixture(t);
+  const missingClues = ['The archive bell is quiet.', 'Dock sign on the second floor'];
+  f.options.project.adaptationRequest = { id: 'request', kind: 'incremental-recheck', missingClues };
+  f.options.coverage = { needsAdaptation: false };
+  f.options.lab.tryRecipes = async () => assert.fail('a cached recipe cannot complete a new investigation');
+  await runDshAdaptation(f.options);
+  await runDshAdaptation(f.options);
+  assert.equal(f.prompts.length, 2);
+  assert.deepEqual(JSON.parse(f.prompts[0]).missingClues, missingClues);
+  assert.deepEqual(JSON.parse(f.prompts[1].split('\n').at(-1)).missingClues, missingClues);
+});
+
 test('model capacity is explicit or labelled conservative, never an assumed one-million-token model', () => {
-  assert.deepEqual(dshModelCapacity({}), { contextWindow: 32768, maxTokens: 4096,
+  assert.deepEqual(dshModelCapacity({}), { contextWindow: 131072, maxTokens: 16384,
     capacitySource: { contextWindow: 'conservative-default', maxOutputTokens: 'conservative-default' } });
   const configured = dshModelCapacity({ contextWindow: 1048576, maxOutputTokens: 65536 });
   assert.equal(configured.maxTokens, 65536); assert.equal(configured.contextWindow, 1048576);
   assert.equal(configured.capacitySource.maxOutputTokens, 'configured');
   assert.throws(() => dshModelCapacity({ contextWindow: 2048, maxOutputTokens: 4096 }), { code: 'TECHNICAL_CONFIGURATION_ERROR' });
   assert.throws(() => dshModelCapacity({ maxOutputTokens: 1 }), { code: 'TECHNICAL_CONFIGURATION_ERROR' });
+});
+
+test('DSH output defaults follow reasoning mode and explicit capacity takes precedence', () => {
+  for (const reasoning of ['auto', 'enabled', 'disabled']) {
+    const connection = { reasoning };
+    assert.equal(dshModelCapacity(connection).maxTokens, reasoning === 'disabled' ? 8192 : 16384);
+    assert.equal(dshModelCapacity({ ...connection, contextWindow: 24576 }).maxTokens, 6144);
+  }
+  const configured = dshModelCapacity({ contextWindow: 131072, maxOutputTokens: 4096 }, { contextWindow: 24576, maxTokens: 7000 });
+  assert.deepEqual(configured, { contextWindow: 24576, maxTokens: 7000,
+    capacitySource: { contextWindow: 'configured', maxOutputTokens: 'configured' } });
+  assert.equal(dshModelCapacity({}, { contextWindow: 8192 }).maxTokens, 2048);
+  const narrow = dshModelCapacity({ contextWindow: 5000 });
+  const compaction = dshCompactionConfig(narrow);
+  const messageBudget = narrow.contextWindow - narrow.maxTokens;
+  assert.ok(narrow.maxTokens <= Math.floor(narrow.contextWindow / 4));
+  assert.ok(Math.floor(messageBudget * compaction.retainRatio) < messageBudget - compaction.headroomTokens);
+  assert.throws(() => dshModelCapacity({ contextWindow: 4096 }), { code: 'TECHNICAL_CONFIGURATION_ERROR' });
 });
 
 test('default compaction reserves output plus SDK headroom without a negative pressure budget', () => {

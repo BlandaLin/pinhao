@@ -9,6 +9,11 @@ import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
 import { runAdaptation } from '../technical/adaptation.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
+import { productWorker } from '../../apps/desktop/electron/host.mjs';
+
 const secrets = { encrypt: value => `test:${Buffer.from(value).toString('base64')}`, decrypt: value => Buffer.from(value.slice(5), 'base64').toString() };
 const sourceText = JSON.stringify({ lines: ['A complete hidden scene.'], resource: 'keep.png' });
 const file = 'data/story.json';
@@ -142,4 +147,95 @@ test('zero-unit native roundtrip failure keeps the native preparation flag unset
   assert.equal(record.prepared, false); assert.notEqual(record.nativePrepared, true);
   assert.equal(f.calls.model, 0); assert.equal(f.calls.assemble, 0);
   assert.equal(await readFile(path.join(f.gameDir, 'game.pck'), 'utf8'), 'neutral original pack');
+});
+
+const gdre = process.env.PINHAO_GDRE || path.resolve('local/dependencies/gdre/gdre_tools.exe');
+const available = await access(gdre).then(() => true, () => false);
+
+// The fixture grammar keeps the ID, separator, and CRLF outside its one translatable span.
+function captionAdapter(files) {
+  return {
+    detect() { return true; },
+    extract(host) {
+      return { units: files.map(file => {
+        const source = host.readText(file).slice(3, -2);
+        const length = encodeURIComponent(source).replace(/%[0-9A-F]{2}/g, 'x').length;
+        return { id: file, kind: 'message', source, locator: { file, byteStart: 3, byteEnd: 3 + length } };
+      }) };
+    },
+    validate() { return true; },
+    roundtrip(host) { for (const file of files) host.writeBytes(file, host.readBytes(file)); return {}; },
+    build(host, input) {
+      for (const file of files) {
+        const original = host.readText(file);
+        host.writeText(file, original.slice(0, 3) + (input.translations[file] ?? original.slice(3, -2)) + original.slice(-2));
+      }
+      return {};
+    },
+    assemble() { return {}; },
+  };
+}
+
+test('beginProject and submit_recipe publish checked .cards and .dlg in a Godot 4 pack', {
+  skip: available ? false : 'GDRETools is required to assemble a real Godot PCK', timeout: 120000,
+}, async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-g4-custom-'));
+  let service;
+  t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true, maxRetries: 4 }); });
+  const gameDir = path.join(root, 'game'), sources = path.join(root, 'sources'), pack = path.join(gameDir, 'Game.pck');
+  await mkdir(gameDir); await mkdir(sources);
+  const captions = { 'deck.cards': 'Raise the sail.', 'night.dlg': 'Wait for the bell.' };
+  const translations = { 'Raise the sail.': '升帆。', 'Wait for the bell.': '请在甲板上等到第二声钟响。' };
+  await writeFile(path.join(sources, 'project.godot'), 'config_version=5\n[application]\nconfig/features=PackedStringArray("4.4")\n');
+  for (const [file, source] of Object.entries(captions)) await writeFile(path.join(sources, file), '01|' + source + '\r\n');
+  await writeFile(path.join(gameDir, 'Game.exe'), 'Synthetic launcher marker');
+  await promisify(execFile)(gdre, ['--headless', '--pck-create=' + sources, '--output=' + pack,
+    '--pck-version=2', '--pck-engine-version=4.4.1'], { windowsHide: true });
+  const original = await readFile(pack);
+  const bundled = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON || await access(bundled).then(() => bundled, () => process.platform === 'win32' ? 'python' : 'python3');
+  const worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'),
+    toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies') });
+  const submitted = new Set();
+  const displayVerifier = async ({ units }) => ({
+    status: units.every(unit => captions[unit.locator.file] === unit.source) ? 'passed' : 'failed',
+  });
+  displayVerifier.isFresh = async review => review.status === 'passed';
+  service = await createService({ dataDir: path.join(root, 'profile'), worker, scriptTools: null, imageTools: null,
+    displayVerifier,
+    provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => ({ id: unit.id, translation: translations[unit.source] })) }),
+    adaptationProvider: args => runAdaptation({ ...args, generate: async ({ tools }) => {
+      const files = Object.keys(captions);
+      const manifest = { schemaVersion: 1, id: 'checked-chapters', version: '1.0.0', engine: 'Godot 4.4', scope: { files }, license: 'MIT' };
+      const saved = await tools.write_adapter.execute({ manifest, code: '(' + captionAdapter + ')(' + JSON.stringify(files) + ')' });
+      const checked = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
+      assert.equal(checked.passed, true, JSON.stringify(checked.error));
+      const result = await tools.submit_recipe.execute({ candidateId: saved.candidateId, validationId: checked.validationId, metadata: {} });
+      assert.equal(result.accepted, true, JSON.stringify(result));
+      files.forEach(file => submitted.add(file));
+    } }),
+  });
+  await service.saveSettings({ ...defaultSettings(), assistEnabled: false, concurrency: 1, proofreading: false, processImages: false,
+    connection: { baseUrl: 'http://127.0.0.1:1/v1', model: 'synthetic-fixture' } });
+  let project = await service.beginProject({ gameDir });
+  const deadline = Date.now() + 90000;
+  while (project.status === 'preparing' && Date.now() < deadline) {
+    await delay(40); project = await service.getProject({ projectId: project.id });
+  }
+  assert.equal(project.adaptationPending, true, project.lastError);
+  await service.startProject({ projectId: project.id });
+  do {
+    await delay(40); project = await service.getProject({ projectId: project.id });
+    assert.ok(!['failed', 'paused'].includes(project.status), JSON.stringify({ error: project.lastError, issues: project.issues }));
+  } while (project.status !== 'completed' && Date.now() < deadline);
+  assert.equal(project.status, 'completed');
+  assert.deepEqual([...submitted].sort(), Object.keys(captions).sort());
+  const build = await service.buildProject({ projectId: project.id });
+  const readback = path.join(root, 'readback');
+  await worker('native_unpack', { format: 'pck', archive: path.join(build.path, 'Game.pck'), outputDir: readback, files: Object.keys(captions) });
+  for (const [file, source] of Object.entries(captions)) {
+    assert.deepEqual(await readFile(path.join(readback, file)), Buffer.from('01|' + translations[source] + '\r\n'));
+    await assert.rejects(access(path.join(build.path, file)), { code: 'ENOENT' });
+  }
+  assert.deepEqual(await readFile(pack), original);
 });

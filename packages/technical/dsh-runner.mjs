@@ -2,18 +2,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { access, appendFile, mkdir, open, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { closedWorkItem, hasOpenFindings } from './adaptation/work-items.mjs';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { adaptationInstructions, createAdaptationStateWriter, finishAdaptationBusinessResult,
-  readAdaptationState, sanitizeTechnicalData } from './adaptation.mjs';
+import { adaptationInstructions, createAdaptationStateWriter, finishAdaptationBusinessResult, incrementalRecheckContext,
+  readAdaptationState, restoredFinalRecheck, extractionRepairSatisfied, sanitizeTechnicalData } from './adaptation.mjs';
 import { accumulateVerifiedExtractions } from './adaptation/verified-batches.mjs';
 import { inheritAdaptationStates } from './adaptation/transfer-state.mjs';
 import { engineOperations, renderEngineOperations } from './engine-operations.mjs';
 import { createDshToolBridge, isDshReadOnlyTool } from './dsh-tool-bridge.mjs';
 import { createDshRuntimeBridgeServer } from './dsh-runtime-bridge-server.mjs';
 import { createDshModelRelay } from './dsh-model-relay.mjs';
+import { dshModelCapacity, dshCompactionConfig } from './dsh-capacity.mjs';
 import { reasoningPreference } from '../core/model-reasoning.mjs';
+import { MAX_MALFORMED_RESPONSE_RETRIES } from '../core/adaptation-budget.mjs';
 
+export { dshModelCapacity, dshCompactionConfig };
 export const DSH_BACKEND_VERSION = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
 export const DSH_PROFILE = 'sdk-minimal';
 const patchFile = fileURLToPath(new URL('./dsh-profile.patch.yml', import.meta.url));
@@ -131,25 +135,6 @@ export async function verifiedDshRuntime({ sourceRoot } = {}) {
   catch (error) { if (runtimeInspections.get(key) === pending) runtimeInspections.delete(key); throw error; }
 }
 
-export function dshModelCapacity(connection, overrides = {}) {
-  const contextWindow = overrides.contextWindow ?? connection.contextWindow ?? 32768;
-  const maxTokens = overrides.maxTokens ?? connection.maxOutputTokens ?? Math.min(4096, Math.floor(contextWindow / 4));
-  if (!Number.isSafeInteger(contextWindow) || contextWindow < 1 || !Number.isSafeInteger(maxTokens) || maxTokens <= 1 || maxTokens >= contextWindow) {
-    throw fault('TECHNICAL_CONFIGURATION_ERROR', '请填写有效模型容量：上下文容量必须大于单次输出上限');
-  }
-  return { contextWindow, maxTokens, capacitySource: { contextWindow: overrides.contextWindow != null || connection.contextWindow != null ? 'configured' : 'conservative-default',
-    maxOutputTokens: overrides.maxTokens != null || connection.maxOutputTokens != null ? 'configured' : 'conservative-default' } };
-}
-
-export function dshCompactionConfig({ contextWindow, maxTokens }) {
-  // pi-ai reserves 4096 tokens itself; keep that space out of pressure admission.
-  const headroomTokens = 4096;
-  if (contextWindow - maxTokens - headroomTokens < 1) {
-    throw fault('TECHNICAL_CONFIGURATION_ERROR', '模型容量不足以同时保留输出和运行器安全空间，请核对上下文与输出配置');
-  }
-  return { headroomTokens, maxTokens: Math.min(8192, maxTokens) };
-}
-
 export async function createFixedDshHarness(launch, config = {}) {
   const runtime = config.runtime ?? await inspectDshRuntime(config);
   const { sourceRoot } = runtime;
@@ -232,6 +217,7 @@ export async function runDshAdaptation(options) {
   if (!connection?.model || !connection?.baseUrl || !connection?.apiKey) throw fault('TECHNICAL_CONNECTION_REQUIRED', 'Configure the technical model before starting');
   const jobId = assignment?.id ?? requestContext?.jobId ?? 'coordinator', requestId = requestContext?.adaptationRequestId ?? 'local';
   const jobKey = hash([project.id, requestId, jobId]);
+  const recheck = incrementalRecheckContext(project.adaptationRequest);
   if (activeJobs.has(jobKey)) throw fault('DSH_RUNTIME_OCCUPIED', 'This job already has an active runner');
   activeJobs.add(jobKey);
   const controller = new AbortController(), signal = AbortSignal.any([controller.signal, userSignal].filter(Boolean));
@@ -331,8 +317,8 @@ export async function runDshAdaptation(options) {
         recipeId: batch.recipeId, gameDir, workspaceDir: path.join(workspaceDir, 'restored', batch.recipeId), signal, requestContext });
       restored = accumulateVerifiedExtractions(restored, [extraction]);
     }
-    if (!previous) {
-      const reused = failure?.repairBundle ? null : await boundLab.tryRecipes({ projectId: project.id, workDir: workspaceDir,
+    if (!previous && !failure?.repairBundle && !recheck) {
+      const reused = await boundLab.tryRecipes({ projectId: project.id, workDir: workspaceDir,
         gameDir, workspaceDir: path.join(workspaceDir, 'reused'), engine: project.engine, files: assignment?.files,
         evaluateCoverage: verifyCoverage ? extraction => verifyCoverage({ ...extraction, preview: true, coverageDecisions: state.coverageDecisions }) : undefined,
         signal, requestContext });
@@ -369,7 +355,8 @@ export async function runDshAdaptation(options) {
       await onProgress({ status: 'running', phase: 'runtime-reconfigured', reason: '模型或运行环境已更新，保留成果并建立新的技术会话' });
     }
     coverage = bridge.session.coverage();
-    if (coverage && coverage.needsAdaptation === false && !adapterPending(coverage) && !failure?.repairBundle) {
+    if (coverage && coverage.needsAdaptation === false && !adapterPending(coverage) && !hasOpenFindings(state.workItems, assignment?.files) && extractionRepairSatisfied(failure, state, restored)
+        && (!recheck || bridge.session.result() || restoredFinalRecheck(project, state, restored))) {
       return await finish(bridge.session.result() ?? { status: 'verified', kind: 'coverage-review', reused: restored.length > 0,
         extractions: restored, units: restored.flatMap(item => item.units), coverage });
     }
@@ -380,7 +367,7 @@ export async function runDshAdaptation(options) {
       signal, diagnostics, requestTimeoutMs, onFailure: stopRuntime,
       onWait: details => onProgress({ status: 'running', phase: details.phase, ...details }),
       onModelPresented: async details => { await bridge.session.control.modelPresented(details); await server.modelPresented(details); } });
-    const instructions = `${adaptationInstructions()}\n\nOnly host acceptance receipts establish completion. Ordinary final text is not a verified result. You may investigate across files, write scripts and use all registered business tools.\n\n${renderEngineOperations(engineOperations(project.engine, trustedCatalog))}`;
+    const instructions = `${adaptationInstructions(bridge.session.tools)}\n\nOnly host acceptance receipts establish completion. Ordinary final text is not a verified result. You may investigate across files, write scripts and use all registered business tools.\n\n${renderEngineOperations(engineOperations(project.engine, trustedCatalog))}`;
     const env = runtimeEnvironment({ relay, server, sessionId: binding.sessionId, instructions, contextWindow, maxTokens,
       pendingPromptDigest: state.backend.pendingPrompt?.settled === false ? state.backend.pendingPrompt.digest : undefined });
     const pluginPatch = path.join(state.backend.runtimeHome, 'pinhao-plugin.patch.json');
@@ -429,11 +416,12 @@ export async function runDshAdaptation(options) {
       ? `A new runtime execution continues this same business task after ${rotation}. Existing evidence, candidate and acceptance receipts remain authoritative. Inspect the saved context before doing new work; do not rerun completed scripts or resubmit accepted text.\n${JSON.stringify({ candidateId: state.candidateId, validationId: state.validationId, previousSessionId: oldBackend?.sessionId })}`
       : previous
       ? 'Continue this same technical job from its durable session and business receipts. Reconcile pending operations first. Do not rerun completed scripts or resubmit accepted text.'
-      : JSON.stringify(clean({ task: '自主修复游戏提取与原生回写适配', project: { name: project.name, engine: project.engine }, assignment,
+      : JSON.stringify(clean({ task: '自主修复游戏提取与原生回写适配', ...recheck, project: { name: project.name, engine: project.engine }, assignment,
         failure: failure ? { ...failure, ...(failure.repairBundle ? { repairBundle: {
           available: true, phase: failure.repairBundle.phase, error: failure.repairBundle.error, nextAction: 'read_failure',
         } } : {}) } : null, sourceContext: { sourceDir: gameDir, workDir: workspaceDir },
         objective: 'Find the real display text source, deliver a safe adapter or evidence-based coverage disposition, and use the host validation and acceptance tools.' }));
+    if (previous && recheck) prompt += `\n${JSON.stringify(clean(recheck))}`;
     if (state.backend.pendingPrompt && !state.backend.pendingPrompt.settled) {
       const restored = state.backend.restoredSession;
       if (restored?.source !== 'resume' || restored.pendingPromptDigest !== state.backend.pendingPrompt.digest) {
@@ -458,6 +446,22 @@ export async function runDshAdaptation(options) {
       signal.throwIfAborted();
       if (relay.failure()) throw relay.failure();
       const turnError = interval.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error')?.data.reason.error;
+      // One SDK run can finish several valid model steps before a later step fails.
+      // A malformed step emits assistant/attempt, without an assistant/message.
+      const recovery = state.malformedResponseRecovery;
+      if (recovery && interval.events?.some(event => event.type === 'assistant/message')) recovery.consecutive = 0;
+      if (turnError?.code === 'MALFORMED_RESPONSE') {
+        if (bridge.session.done()) break;
+        const retries = state.malformedResponseRecovery ??= { consecutive: 0, total: 0 };
+        if (retries.consecutive < 2 && retries.total < MAX_MALFORMED_RESPONSE_RETRIES
+            && (requestContext?.owner?.tryReserveMalformedResponseRetry?.() ?? true)) {
+          retries.consecutive++;
+          retries.total++;
+          const toolName = /^Tool call "([\w-]{1,64})":/.exec(turnError.message)?.[1];
+          prompt = `Resend only the failed ${toolName ?? 'tool'} call with concise, valid JSON arguments. Close all strings and objects. Preserve completed tool results.`;
+          continue;
+        }
+      }
       if (turnError) throw fault(turnError.code ?? 'DSH_MODEL_FAILED', turnError.message ?? 'Runtime model turn failed');
       if (bridge.session.done()) break;
       const truncated = interval.events?.some(event => event.type === 'turn/end' && event.data?.reason?.kind === 'max-tokens');
@@ -489,7 +493,7 @@ export async function runDshAdaptation(options) {
       while (server.hasPendingRuns() && !notices.length) {
         signal.throwIfAborted(); notices = await server.completedRuns({ wait: true });
       }
-      const openItems = Object.values(state.workItems ?? {}).filter(item => !['accepted', 'closed_non_display', 'stale'].includes(item.status));
+      const openItems = Object.values(state.workItems ?? {}).filter(item => !closedWorkItem(item.status));
       if (!server.hasPendingRuns() && !state.candidateId && openItems.length && openItems.every(item =>
         item.readiness?.status === 'blocked' && item.sourceEvidenceRefs?.length && !item.unverifiedEvidenceRefs?.length
           && item.blockers?.length && item.blockers.every(blocker => typeof blocker.code === 'string' && blocker.code.trim()

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createRequestArtifact } from '../core/request-artifacts.mjs';
-import { rejectsStream, rejectsCeiling, fieldRejected, markFieldRejected, modelCompatibilityKey, modelConnectionKey, sharedCooldown, acquireModelRequestSlot } from '../core/provider.mjs';
+import { rejectsStream, fieldRejected, markFieldRejected, modelCompatibilityKey, modelConnectionKey, sharedCooldown, acquireModelRequestSlot } from '../core/provider.mjs';
 import { providerCapacityFailure } from '../core/request-recovery.mjs';
 import { recordUsage } from '../core/usage.mjs';
 import { applyModelReasoning } from '../core/model-reasoning.mjs';
@@ -9,27 +9,49 @@ import { applyModelReasoning } from '../core/model-reasoning.mjs';
 const stamp = () => new Date().toISOString();
 const isJson = response => /^application\/(?:[^;]+\+)?json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '');
 
-// A fuse, not a cost knob: adapter code inside tool-call arguments makes step length unpredictable,
-// so this only stops a step stuck generating forever and never shapes a real one. Hosts that refuse
-// the field are remembered per endpoint/model, shared with the translation path.
+// Other technical channels retain their existing fuse. DSH supplies its effective model capacity.
 const OUTPUT_TOKEN_LIMIT = 65536;
 const BACKOFF_STATUS = [429, 500, 502, 503, 504];
+const confirmedOutputLimits = new Map();
+const outputTiers = [32768, 16384, 8192, 4096, 2048, 1024];
+const unsupportedCeiling = /\b(?:unsupported|unknown|unrecognized|unexpected)\s+(?:(?:request|keyword)\s+)?(?:(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*)?['"]?max_tokens\b|\bmax_tokens\b['"]?(?:\s+(?:field|parameter))?\s+(?:is\s+)?(?:unsupported|not (?:supported|allowed|permitted))\b|\bdoes not support\s+['"]?max_tokens\b/i;
 
-// Chat requests get an explicit fuse; other bodies (and callers that already declared one) pass through.
-// Only an explicit user choice changes reasoning; default requests retain the model's behavior.
-function withOutputCeiling(input, host, connection) {
-  const plain = { input, ceiling: false };
-  if (typeof input?.body !== 'string') return plain;
-  let body;
-  try { body = JSON.parse(input.body); } catch { return plain; }
-  if (!body || typeof body !== 'object' || Array.isArray(body) || !Array.isArray(body.messages)) return plain;
+function providerError(raw) {
+  try { const parsed = JSON.parse(raw); return parsed?.error ?? parsed; } catch { return raw; }
+}
+
+function lowerOutputLimit(error, field, current) {
+  if (!Number.isSafeInteger(current) || current < 2) return;
+  const message = typeof error === 'string' ? error : String(error?.message ?? '');
+  if (error?.param ? error.param !== field : !message.toLowerCase().includes(field)) return;
+  // Prompt + completion overflows belong to SDK compaction, never to the model capability cache.
+  if (/context[_ -](?:length|window|limit|size)|(?:input|prompt)[_ -](?:length|too[_ -]long)|上下文|输入.{0,8}(?:太长|过长)/i.test(message + ' ' + (error?.code ?? ''))) return;
+  const bound = message.match(/(?:at most|up to|limited to|less than or equal to|(?:cannot|must not) be (?:greater|higher|more) than|<=|≤)\s*(\d[\d,]*)/i)
+    ?? message.match(/\bmaximum(?: allowed)?(?: (?:output|completion) tokens| value)?(?: is| of)?\s*[:=]?\s*(\d[\d,]*)/i)
+    ?? message.match(/(?:最大(?:允许)?(?:输出)?(?:值|长度|数量)?|上限)\s*(?:为|是)?\s*[:：]?\s*(\d[\d,]*)/)
+    ?? message.match(/(?:\[\s*\d+\s*,|\bbetween\s+\d+\s+and)\s*(\d[\d,]*)/i);
+  if (bound) {
+    const limit = Number(bound[1].replaceAll(',', ''));
+    return Number.isSafeInteger(limit) && limit > 1 && limit < current ? limit : undefined;
+  }
+  if (/\b(?:too (?:large|high)|exceeds?|exceeded|above (?:the )?maximum|upper limit|greater than (?:the )?(?:allowed|maximum)|over (?:the )?(?:maximum|limit)|too many (?:output|completion) tokens)\b|(?:超出|超过).{0,20}(?:上限|限制|最大)|(?:值|输出).{0,4}过大/i.test(message)) {
+    return outputTiers.find(limit => limit < current);
+  }
+}
+
+// Preserve the original bytes when the caller already supplies a supported request.
+function withOutputCeiling(input, body, host, connection, defaultOutputTokens) {
+  if (!Array.isArray(body?.messages)) return { input, body };
   const next = applyModelReasoning({ ...body }, connection);
   let ceiling = false;
   if (next.max_tokens === undefined && next.max_completion_tokens === undefined && !fieldRejected(host, 'ceiling')) {
-    next.max_tokens = OUTPUT_TOKEN_LIMIT; ceiling = true;
+    next.max_tokens = defaultOutputTokens; ceiling = true;
   }
-  if (!ceiling && next.reasoning === body.reasoning && next.thinking === body.thinking) return plain;
-  return { input: { ...input, body: JSON.stringify(next) }, ceiling };
+  const field = next.max_tokens != null ? 'max_tokens' : 'max_completion_tokens';
+  const limit = confirmedOutputLimits.get(host);
+  if (Number.isSafeInteger(next[field]) && next[field] > limit) next[field] = limit;
+  const changed = next[field] !== body[field] || next.reasoning !== body.reasoning || next.thinking !== body.thinking;
+  return { input: changed ? { ...input, body: JSON.stringify(next) } : input, body: next, ceiling, field };
 }
 
 async function abortable(operation, signal) {
@@ -49,7 +71,7 @@ async function abortable(operation, signal) {
 // Observed technical requests need ~130s of silence-tolerant waiting; a 120s idle window killed them
 // just before they answered. The idle window is the deadlock guard, the total caps one stream.
 export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetch,
-  role = 'technical', model, onWait, onModelPresented, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
+  role = 'technical', model, onWait, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
   let lastFailure, persistenceError;
@@ -226,34 +248,37 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
   };
   const request = async (url, input = {}) => {
     let material; try { material = JSON.parse(input.body); } catch {}
-    const host = modelCompatibilityKey({ baseUrl: connection?.baseUrl ?? url, model: material?.model ?? connection?.model ?? model });
+    const host = modelCompatibilityKey({ url, model: material?.model ?? connection?.model ?? model });
     const key = modelConnectionKey({ url, model: material?.model ?? model, apiKey: secrets[0] });
     // The same backoff the translation channel obeys: a technical or recollection request waits
     // behind a 429 that any channel on this connection already recorded.
-    let prepared = withOutputCeiling(input, host, connection);
-    let sent = await send(url, prepared.input, key), response = sent.response;
-    // An endpoint/model may refuse the fuse: drop it, remember that identity, and retry
-    // exactly as provider.mjs does.
-    for (let removed = 0; removed < 1 && [400, 422].includes(response.status); removed++) {
-      const text = await response.clone().text();
-      const rejected = prepared.ceiling && rejectsCeiling(text) ? 'ceiling' : undefined;
-      if (!rejected) break;
-      markFieldRejected(host, rejected);
-      prepared = withOutputCeiling(input, host, connection);
-      sent = await send(url, prepared.input, key, sent.httpAttemptId); response = sent.response;
+    const prepared = withOutputCeiling(input, material, host, connection, defaultOutputTokens);
+    let body = prepared.body, sent = await send(url, prepared.input, key), response = sent.response;
+    let negotiated, reductions = 0;
+    while ([400, 422].includes(response.status)) {
+      const raw = await response.clone().text();
+      const error = providerError(raw);
+      const upstream = error?.metadata?.raw ? providerError(error.metadata.raw) : error;
+      const field = prepared.field;
+      const lower = response.status === 400 && field && reductions < outputTiers.length ? lowerOutputLimit(upstream, field, body[field]) : undefined;
+      const message = typeof upstream === 'string' ? upstream : String(upstream?.message ?? '');
+      if (lower !== undefined) {
+        negotiated = lower; reductions++;
+        body = { ...body, [field]: lower };
+      } else if (prepared.ceiling && body.max_tokens !== undefined && unsupportedCeiling.test(message)) {
+        markFieldRejected(host, 'ceiling');
+        body = { ...body }; delete body.max_tokens; negotiated = undefined;
+      } else if (body?.stream && rejectsStream(raw)) {
+        body = { ...body, stream: false }; delete body.stream_options;
+      } else break;
+      sent = await send(url, { ...input, body: JSON.stringify(body) }, key, sent.httpAttemptId); response = sent.response;
     }
+    if (response.ok && negotiated !== undefined) confirmedOutputLimits.set(host, Math.min(confirmedOutputLimits.get(host) ?? Infinity, negotiated));
     if (response.status === 402) {
       const failure = providerCapacityFailure({ statusCode: response.status, responseHeaders: response.headers, body: await response.clone().text() });
       if (failure) { lastFailure = failure; sharedCooldown.defer(key, failure); }
     }
     if (BACKOFF_STATUS.includes(response.status)) sharedCooldown.defer(key, { responseHeaders: new Headers(response.headers) });
-    if (material?.stream && [400, 422].includes(response.status)) {
-      const text = await response.text();
-      if (rejectsStream(text)) {
-        const fallback = { ...material, stream: false }; delete fallback.stream_options;
-        sent = await send(url, withOutputCeiling({ ...input, body: JSON.stringify(fallback) }, host, connection).input, key, sent.httpAttemptId); response = sent.response;
-      } else response = new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers });
-    }
     // A compatible server may return its successful JSON completion despite stream:true.
     // Reuse that response rather than issuing the model request a second time.
     if (material?.stream && response.ok && isJson(response)) {

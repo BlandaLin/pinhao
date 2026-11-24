@@ -10,6 +10,58 @@ import { createRequestArtifact, readRequestArtifact } from '../core/request-arti
 import { setTimeout as delay } from 'node:timers/promises';
 import { configureRequestSlots, acquireRequestSlot, liveRequestSlots } from '../core/provider.mjs';
 
+test('output limit negotiation isolates endpoints and models and preserves unrelated provider errors', async () => {
+  const attempts = [];
+  let reject;
+  const transport = createTechnicalTransport({ fetchImpl: async (_url, input) => {
+    const { max_tokens } = JSON.parse(input.body);
+    attempts.push(max_tokens);
+    if (reject) return Response.json({ error: reject }, { status: 400 });
+    if (max_tokens > 8192) return Response.json({ error: { message: 'max_tokens is too large for this model' } }, { status: 400 });
+    return Response.json({ choices: [] });
+  } });
+  const send = async (route, model) => {
+    const result = await transport.fetch(`https://limits.invalid/${route}/chat/completions`, {
+      body: JSON.stringify({ model, messages: [], max_tokens: 16384 }) });
+    return { status: result.status, body: await result.json() };
+  };
+  for (reject of [
+    { message: "This model's maximum context length is 8192 tokens, including the requested max_tokens" },
+    { message: 'max_tokens 与输入合计超过模型上下文上限 8192' },
+    { message: 'max_tokens cannot be less than 32768' },
+    { message: 'max_tokens must be an integer' },
+    { message: 'Unsupported parameter: max_tokens' },
+  ]) {
+    assert.deepEqual(await send('one', 'a'), { status: 400, body: { error: reject } });
+  }
+  assert.deepEqual(attempts.splice(0), Array(5).fill(16384));
+  reject = undefined;
+  for (const [route, model] of [['one', 'a'], ['one', 'a'], ['two', 'a'], ['one', 'b']]) {
+    assert.equal((await send(route, model)).status, 200);
+  }
+  assert.deepEqual(attempts, [16384, 8192, 8192, 16384, 8192, 16384, 8192]);
+  await transport.flush();
+});
+
+test('output limit negotiation accepts explicit provider bounds in English and Chinese', async () => {
+  for (const [index, message] of [
+    'max_tokens must be <= 6144',
+    'max_tokens cannot be greater than 6144',
+    'Invalid max_tokens: the maximum output tokens is 6144',
+    'max_tokens 超出模型允许的最大值 6144',
+  ].entries()) {
+    const attempts = [];
+    const transport = createTechnicalTransport({ fetchImpl: async (_url, input) => {
+      const limit = JSON.parse(input.body).max_tokens; attempts.push(limit);
+      return limit > 6144 ? Response.json({ error: { message } }, { status: 400 }) : Response.json({ choices: [] });
+    } });
+    const result = await transport.fetch('https://output-bound.invalid', {
+      body: JSON.stringify({ model: `bound-${index}`, messages: [], max_tokens: 16384 }) });
+    assert.equal(result.status, 200); await result.text(); await transport.flush();
+    assert.deepEqual(attempts, [16384, 6144], message);
+  }
+});
+
 test('technical capacity cooldown waits outside response timers, exposes waiting and cancels without holding a slot', async () => {
   let calls = 0;
   const notices = [], controller = new AbortController();

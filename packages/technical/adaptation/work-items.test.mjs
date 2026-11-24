@@ -41,6 +41,39 @@ test('different candidate checks cannot combine into validation and accepted wor
   assert.equal(Object.hasOwn(items[item.itemId], 'integrated'), false);
 });
 
+test('a fresh repaired validation retires only its resolved host blockers on the same work item', () => {
+  const manual = { code: 'validation-failed', message: 'Still need the original consumer.' };
+  const item = finding({ blockers: [manual] });
+  let items = applyWorkItemEvent({}, { type: 'finding_recorded', finding: item });
+  items = apply(items, item, { type: 'candidate_written', candidateId: 'broken' });
+  items = apply(items, item, { type: 'validation_completed', candidateId: 'broken', validationId: 'failed', passed: false, receiptId: 'bad' });
+  const failure = { tool: 'validate_adapter', itemId: item.itemId, sourceEpoch: item.sourceEpoch, causeKey: 'roundtrip', checkId: 'roundtrip' };
+  const otherCheck = { ...failure, causeKey: 'runtime', checkId: 'runtime' };
+  const otherTool = { ...failure, causeKey: 'missing', tool: 'read_resource' };
+  for (const detail of [failure, otherCheck, otherTool]) items = apply(items, item, { type: 'tool_failed', failure: detail });
+  items = migrateWorkItems(JSON.parse(JSON.stringify(items)));
+  items = apply(items, item, { type: 'candidate_written', candidateId: 'repair' });
+  const pass = { type: 'validation_completed', candidateId: 'repair', validationId: 'passed', passed: true, checks: { roundtrip: 'passed' }, receiptId: 'good' };
+  items = apply(items, item, { ...pass, fresh: false });
+  assert.equal(items[item.itemId].blockers.length, 5);
+  items = apply(items, item, pass);
+  assert.deepEqual(items[item.itemId].blockers, [manual, otherCheck, otherTool]);
+  assert.equal(items[item.itemId].readiness.status, 'blocked');
+});
+
+test('recovering an integration acknowledgement clears only the matching failed submission on replay', () => {
+  const manual = { code: 'INTEGRATION_PENDING', message: 'Confirm the other publication.' };
+  const item = finding({ blockers: [manual] });
+  let items = applyWorkItemEvent({}, { type: 'finding_recorded', finding: item });
+  const failure = { code: 'INTEGRATION_PENDING', tool: 'submit_recipe', causeKey: 'same-cause', attemptSignature: 'same-input' };
+  for (const receiptId of ['failed-first', 'failed-second']) items = apply(items, item, { type: 'tool_failed', failure, receiptId });
+  const recovered = { type: 'failure_resolved', failedReceiptId: 'failed-first', causeKey: 'same-cause', attemptSignature: 'same-input' };
+  items = apply(items, item, { ...recovered, sourceEpoch: 'obsolete' });
+  assert.equal(items[item.itemId].blockers.length, 3);
+  items = apply(items, item, recovered);
+  assert.deepEqual(items[item.itemId].blockers, [manual, { ...failure, failedReceiptId: 'failed-second' }]);
+});
+
 test('consumer changes retain item identity and attempts, source changes stale the old item and link its replacement', () => {
   const dependency = { originId: 'origin', path: 'ui.js', baselineHash: 'b'.repeat(64) }, item = finding({ dependencies: [dependency] });
   let items = applyWorkItemEvent({}, { type: 'finding_recorded', finding: item });
@@ -122,4 +155,11 @@ test('read-only consumers do not acquire write ownership; real requests include 
   const repeated = normalizeScopeRequest({ requestedWriteFiles: ['b.json'], reason: 'different prose' }, { assignment });
   assert.equal(repeated.requestId, write.requestId);
   assert.throws(() => normalizeScopeRequest({ affectedItemIds: ['unowned'] }, { assignment }), /outside/);
+});
+
+test('an unrelated registered owner cannot be claimed through a matching coverage reference', () => {
+  const item = finding({}, { owner: { ownerId: 'other', assignmentRevision: 1 } });
+  const input = { requestedWriteFiles: ['consumer.js'], affectedItemIds: [item.itemId] };
+  assert.throws(() => normalizeScopeRequest(input, { assignment: { id: 'current', files: [item.resource.path] },
+    items: { [item.itemId]: item }, scopedCoverageIds: new Set([item.itemId]) }), /outside the current assignment/);
 });

@@ -78,14 +78,25 @@ export async function createDshToolBridge(options) {
       if (accepted.length > 1) throw fault('DSH_ACCEPTANCE_CONFLICT', 'One operation has conflicting accepted receipts');
       if (accepted.length) {
         const extraction = await readAcceptedBatch({ directory, record: accepted[0] });
-        const output = await session.recoverAcceptedBatch(accepted[0], extraction);
-        const started = receipts.find(item => item.phase === 'started');
-        if (started && !terminal) {
-          const input = (await evidence.load(started.inputEvidenceId)).value;
-          const saved = await evidence.save(output, { source: 'dsh-accepted-reconciliation' });
-          await session.control.finish({ operationId, tool: started.tool, toolCallId: started.toolCallId,
-            inputEvidenceId: started.inputEvidenceId }, input, output, saved.evidenceId);
+        const input = await argumentsFor(row);
+        const delivery = await session.recoverAcceptedBatch(accepted[0], extraction, input, terminal);
+        let output = delivery.output;
+        // A failed integration already has its own terminal receipt. Journal the later successful delivery independently.
+        const deliveryId = terminal && terminal.phase !== 'completed' ? `${operationId}:integration` : operationId;
+        const deliveryReceipts = deliveryId === operationId ? receipts : await receiptsFor(deliveryId);
+        const completed = deliveryReceipts.find(item => item.phase === 'completed');
+        if (completed) {
+          const saved = (await evidence.load(completed.outputEvidenceId)).value;
+          output = { ...saved, recovered: true, evidenceId: completed.outputEvidenceId, receiptId: completed.receiptId };
+        } else {
+          const started = deliveryReceipts.find(item => item.phase === 'started')
+            ?? await session.control.begin(row.toolName, input, { operationId: deliveryId, toolCallId: row.toolCallId });
+          const saved = await evidence.save(delivery.output, { source: 'dsh-accepted-reconciliation' });
+          const operation = { operationId: deliveryId, tool: row.toolName, toolCallId: row.toolCallId, inputEvidenceId: started.inputEvidenceId };
+          const receipt = await session.control.finish(operation, input, delivery.output, saved.evidenceId, 'completed', delivery.events);
+          output = { ...delivery.output, ...saved, receiptId: receipt.receiptId };
         }
+        output = projectOutput(output);
         await saveResult(row, output, 'reconciled');
         return { status: 'reconciled', output };
       }

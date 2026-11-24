@@ -186,16 +186,23 @@ export async function runTechnicalService(config, { apiKey, resume, adaptationPr
     report.freeze.originalBefore ??= asManifest(await tree(config.gameDir));
     await save();
     ({ normalizeUsage } = await loadSource(config.sourceRoot, 'packages/core/usage.mjs'));
-    const { productWorker } = await loadSource(config.sourceRoot, 'apps/desktop/electron/host.mjs');
+    const { productWorker, seedDefaultFont } = await loadSource(config.sourceRoot, 'apps/desktop/electron/host.mjs');
     const { createService, defaultSettings } = await loadSource(config.sourceRoot, 'packages/core/service.mjs');
+    const { runDshAdaptation } = await loadSource(config.sourceRoot, 'packages/technical/dsh-runner.mjs');
+    const dshRuntimeRoot = path.join(config.sourceRoot, 'local/dsh-runtime');
+    const bundledFontDir = path.join(config.sourceRoot, 'local/runtime/fonts');
+    const defaultFont = await fs.access(bundledFontDir).then(() => seedDefaultFont({ dataDir, bundledFontDir }), () => ({ fontPath: '' }));
+    const technicalProvider = adaptationProvider ?? (options => runDshAdaptation({ ...options, dsh: { sourceRoot: dshRuntimeRoot } }));
     worker = productWorker({ pythonPath: config.pythonPath, dependencyDir: config.dependencyDir,
-      workerPath: path.join(config.sourceRoot, 'adapters/python/worker.py'), toolkitPath: path.join(config.sourceRoot, 'kits/workbench-tutorial/toolkit') });
-    service = await createService({ dataDir, worker, adaptationProvider, adaptationLimits: { maxHttpAttempts: config.limits.maxHttp, maxWindows: config.limits.maxWindows },
+      workerPath: path.join(config.sourceRoot, 'adapters/python/worker.py'), toolkitPath: path.join(config.sourceRoot, 'kits/workbench-tutorial/toolkit'),
+      defaultFontPath: defaultFont.fontPath, fontLicensePath: defaultFont.licensePath, fonts: defaultFont.fonts });
+    service = await createService({ dataDir, worker, defaultFontPath: defaultFont.fontPath, adaptationProvider: technicalProvider, adaptationLimits: { maxHttpAttempts: config.limits.maxHttp, maxWindows: config.limits.maxWindows },
       secrets: { encrypt: async value => { const token = `eval-${randomUUID()}`; tokens.set(token, value); return token; },
         decrypt: async token => { if (!tokens.has(token)) throw new Error('An isolated credential must be supplied again on resume.'); return tokens.get(token); } } });
     const settings = defaultSettings();
     settings.connection = { ...settings.connection, baseUrl: config.baseUrl, model: config.model, reasoning: config.reasoning, apiKey };
     settings.concurrency = config.concurrency; settings.proofreading = true; settings.processImages = false;
+    settings.fontPath = defaultFont.fontPath || '';
     await service.saveSettings(settings);
     const initial = projectId ? await service.getProject({ projectId }) : await service.createProject({ gameDir: config.gameDir, workspaceParent, outputDir: productParent });
     projectId = initial.id; workspaceDir = initial.workspaceDir;

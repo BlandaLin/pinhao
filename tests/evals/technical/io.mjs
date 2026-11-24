@@ -4,6 +4,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { artifactRecord, digest, uniqueToolCalls } from './events.mjs';
+import { checkpointFiles } from '../../../packages/technical/adaptation/checkpoint-files.mjs';
 
 export const loadSource = (root, file) => import(pathToFileURL(path.join(root, file)));
 export const within = (root, file) => { const relative = path.relative(path.resolve(root), path.resolve(file));
@@ -83,15 +84,19 @@ export async function readArtifact(file) {
 export async function collectArtifacts({ config, dataDir, workspaceDir, database, build }) {
   const artifacts = { candidates: [], validations: [], recipes: [], bindings: [], resolutions: [], checkpoints: [], acceptedReceipts: [], acceptedExtractions: [] }, seen = new Set();
   for (const root of [dataDir, workspaceDir]) {
-    for (const file of await tree(root, { hashes: false })) {
+    const files = await tree(root, { hashes: false });
+    const present = new Set(files.map(file => file.path));
+    for (const file of files) {
       const normalized = file.path.replaceAll('\\', '/');
-      const kind = /\/accepted-receipts\/[a-f0-9]{64}\.receipt\.json$/.test(`/${normalized}`) ? 'acceptedReceipts'
+      const checkpoint = /^((?:.*\/)?progress\.jsonl)(?:\.(?:recovery|previous))?$/.exec(normalized)?.[1];
+      if (checkpoint && checkpointFiles(checkpoint).find(name => present.has(name)) !== normalized) continue;
+      const kind = checkpoint ? 'checkpoints' : /\/accepted-receipts\/[a-f0-9]{64}\.receipt\.json$/.test(`/${normalized}`) ? 'acceptedReceipts'
         : /\/accepted-receipts\/[a-f0-9]{64}\.extraction\.json$/.test(`/${normalized}`) ? 'acceptedExtractions'
         : normalized.endsWith('pinhao-adapter-binding.json') ? 'bindings'
         : /\/(?:recipe-)?candidates\//.test(`/${normalized}`) ? 'candidates'
         : /\/validations\//.test(`/${normalized}`) ? 'validations' : /\/recipes\//.test(`/${normalized}`) ? 'recipes'
-          : normalized.endsWith('/progress.jsonl') ? 'checkpoints' : undefined;
-      if (!kind || !/\.jsonl?$/.test(normalized)) continue;
+          : undefined;
+      if (!kind || !checkpoint && !/\.jsonl?$/.test(normalized)) continue;
       const artifact = await readArtifact(path.join(root, file.path)), record = artifactRecord(artifact);
       const id = record?.candidateId && kind === 'candidates' ? record.candidateId : record?.validationId && kind === 'validations'
         ? record.validationId : record?.recipeId && kind === 'recipes' ? record.recipeId : artifact.sha256;
@@ -103,7 +108,7 @@ export async function collectArtifacts({ config, dataDir, workspaceDir, database
   const { listFiles, checkedPath } = await loadSource(config.sourceRoot, 'packages/technical/adaptation/paths.mjs');
   const { createDisplaySourceResolver } = await loadSource(config.sourceRoot, 'packages/technical/adaptation/source-origins.mjs');
   const { isPrivateGamePath } = await loadSource(config.sourceRoot, 'packages/core/private-paths.mjs');
-  const display = createDisplayVerifier({ connectionFor: async () => ({ baseUrl: config.baseUrl, model: config.model }), projectFor: async () => project, readRootsFor: async () => roots,
+  const display = createDisplayVerifier({ connectionFor: async () => ({ baseUrl: config.baseUrl, model: config.model, ...(config.reasoning ? { reasoning: config.reasoning } : {}) }), projectFor: async () => project, readRootsFor: async () => roots,
     sourceResolverFor: async ({ input, roots: reviewRoots }) => {
       const technical = path.join(workspaceDir, 'technical'), relative = path.relative(technical, path.resolve(input.gameDir));
       const parts = relative.split(path.sep); let sourceCopyPath;

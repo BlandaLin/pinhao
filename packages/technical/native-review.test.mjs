@@ -45,7 +45,7 @@ async function fixture(t, { receipt = receiptFor(), resolverError, verify = asyn
     } } : {}),
   };
   const session = adaptationTools({
-    project: { id: 'neutral-game', name: 'Neutral game', engine: 'neutral-native' }, inventory: { unitCount: 1 },
+    project: { id: 'neutral-game', name: 'Neutral game', engine: 'Unity' }, inventory: { unitCount: 1 },
     gameDir, workspaceDir, state, lab, assignment: { id: 'carrier-dialogue', files: [file] },
     trustedToolNames: ['native_review', 'native_review_decide'],
     initialExtractions: [accepted], coverage: coverageFor(2),

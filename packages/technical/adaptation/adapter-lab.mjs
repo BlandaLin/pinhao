@@ -8,7 +8,7 @@ import path from 'node:path';
 import { runSandbox, DEFAULT_LIMITS } from './sandbox.mjs';
 import { checkedPath, ensureRoot, independentRoot, inspectReadSources, listFiles, readJson, readSourceSlice, relativeFile } from './paths.mjs';
 import { validateTranslation } from '../../exchange/index.mjs';
-import { verifyTextStructure } from './literal-structure.mjs';
+import { structureFailure, verifyTextStructure } from './literal-structure.mjs';
 import { parse } from 'acorn';
 import { isPrivateGamePath } from '../../core/private-paths.mjs';
 import { DISPLAY_DISPOSITION_PROTOCOL, hasCoverageDecisionProof } from '../coverage-decisions.mjs';
@@ -16,8 +16,9 @@ import { createWorkspaceExecution } from './workspace-execution.mjs';
 import { assertJsonFieldWritable, JSON_FIELD_POLICY_VERSION } from '../json-field-policy.mjs';
 import { embeddedText, replaceEmbeddedText } from '../embedded-text.mjs';
 import { EMBEDDED_CONTRACT_PROTOCOL, qualifyEmbeddedContracts, assertEmbeddedContractsFresh, encodeEmbeddedTarget } from '../embedded-command-contract.mjs';
-import { createFormatCapabilities, formatFailure, needsGodotLineSource } from './format-capabilities.mjs';
+import { createFormatCapabilities, formatFailure, needsGodotLineSource, verifyCheckedUtf8Spans } from './format-capabilities.mjs';
 import { godotLineSources, verifyGodotLines } from './godot-line-source.mjs';
+import { normalizedEngine } from '../engine-operations.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
 import { decodeGameJson } from '../game-json.mjs';
 import { assertScriptFieldsWritable, SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
@@ -107,7 +108,8 @@ async function appendRecord(file, value) {
 }
 
 function manifestRecord(value) {
-  if (!value || ![1,2].includes(value.schemaVersion) || !/^[a-z][a-z0-9-]{1,79}$/.test(value.id) || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(value.version ?? '') || typeof value.engine !== 'string' || !value.engine.trim() || typeof value.license !== 'string' || !value.license.trim()) throw new Error('适配清单需要版本、引擎和来源许可证');
+  if (typeof value?.engine !== 'string' || !value.engine.trim()) throw formatFailure('FORMAT_ENGINE_INVALID', 'manifest.engine 需要非空的引擎名称', { field: 'manifest.engine' });
+  if (![1,2].includes(value.schemaVersion) || !/^[a-z][a-z0-9-]{1,79}$/.test(value.id) || !/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(value.version ?? '') || typeof value.license !== 'string' || !value.license.trim()) throw new Error('适配清单需要版本、引擎和来源许可证');
   if (!Array.isArray(value.scope?.files) || !value.scope.files.length || value.scope.files.length > 20000) throw new Error('适配清单需要明确的资源文件范围');
   const files = [...new Set(value.scope.files.map(file => relativeFile(file)))].sort();
   if (files.some(file => isPrivateGamePath(file))) throw new Error('适配范围不能包含存档或私人配置');
@@ -134,7 +136,10 @@ function protectUnits(result, scope) {
     const file = raw.locator?.file ?? raw.context?.file ?? raw.file;
     if (!scope.includes(file) || !raw.locator || Object.keys(raw.locator).length < 2) throw new Error(`文字缺少可回写定位：${raw.id}`);
     const locatorKey = JSON.stringify(raw.locator);
-    if (locators.has(locatorKey)) throw new Error(`文字存在重复回写定位：${raw.id}`);
+    if (locators.has(locatorKey)) {
+      const span = Number.isSafeInteger(raw.locator.byteStart) && Number.isSafeInteger(raw.locator.byteEnd);
+      throw formatFailure(span ? 'FORMAT_SPAN_OVERLAP' : 'FORMAT_LOCATOR_DUPLICATE', `文字存在重复回写定位：${raw.id}`, { field: 'locator', file, unitId: raw.id });
+    }
     locators.add(locatorKey);
     const controls = {}, tokens = [];
     const source = raw.source.replace(controlPattern(file, raw.locator), text => {
@@ -181,7 +186,8 @@ function jsonWritebackPair(before, after, file) {
 async function verifyResourceStructure({ candidate, gameDir, outputDir, units, translations, structuralVerifier, representationContracts = {}, formatCatalog, verificationPlan, purpose = 'build', signal }) {
   const groupReceipts = await verifyFormatGroups({ catalog: formatCatalog, plan: verificationPlan, candidate, gameDir, outputDir, units, translations, purpose, signal });
   const groupFiles = new Set(groupReceipts.flatMap(receipt => Object.keys(receipt.outputHashes)));
-  const byFile = new Map();
+  const checkedFiles = new Set(verificationPlan?.checkedUtf8Files);
+  const byFile = new Map(), outputSpans = new Map();
   for (const unit of units) {
     const located = byFile.get(unit.locator.file) ?? [];
     located.push(unit); byFile.set(unit.locator.file, located);
@@ -193,10 +199,17 @@ async function verifyResourceStructure({ candidate, gameDir, outputDir, units, t
     const after = await readFile(await checkedPath(outputDir, file));
     const located = byFile.get(file) ?? [];
     if (!located.length) {
-      if (!before.equals(after)) throw new Error(`非文字资源发生变化：${file}`);
+      if (!before.equals(after)) throw formatFailure('FORMAT_NON_TARGET_BYTES_CHANGED', `非文字资源发生变化：${file}`, { field: 'after', file });
       continue;
     }
-    if (located.every(unit => typeof unit.locator.pointer === 'string')) {
+    if (checkedFiles.has(file)) {
+      const checked = verifyCheckedUtf8Spans({ file, before, after, units: located, translations });
+      for (const [id, span] of checked.outputSpans) outputSpans.set(id, span);
+      if (structuralVerifier) {
+        const result = await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal });
+        if (result?.valid !== true) throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `宿主结构检查拒收自定义文本：${file}`, { field: 'output', file });
+      }
+    } else if (located.every(unit => typeof unit.locator.pointer === 'string')) {
       const [original, actual] = jsonWritebackPair(before, after, file);
       for (const unit of located) {
         const { parent, key } = jsonTarget(original, unit.locator.pointer);
@@ -218,26 +231,38 @@ async function verifyResourceStructure({ candidate, gameDir, outputDir, units, t
       const chunks = []; let cursor = 0;
       for (const unit of spans) {
         const { byteStart, byteEnd } = unit.locator;
-        if (byteStart < cursor || byteEnd < byteStart || byteEnd > before.length || !before.subarray(byteStart, byteEnd).equals(Buffer.from(unit.rawSource, 'utf8'))) throw new Error(`文字字节定位重叠或原文不一致：${unit.id}`);
+        if (byteStart < cursor || byteEnd < byteStart || byteEnd > before.length || !before.subarray(byteStart, byteEnd).equals(Buffer.from(unit.rawSource, 'utf8'))) {
+          throw structureFailure(file, { reason: byteStart < cursor
+            ? `文字字节定位与前一文字重叠：${unit.id}`
+            : `文字字节定位越界，或 rawSource 与定位处的原文不一致：${unit.id}`,
+            byteOffset: byteStart, text: before.toString('utf8'), unitId: unit.id });
+        }
         chunks.push(before.subarray(cursor, byteStart), Buffer.from(Object.hasOwn(translations, unit.id) ? translations[unit.id] : unit.rawSource, 'utf8'));
         cursor = byteEnd;
       }
       chunks.push(before.subarray(cursor));
-      if (!Buffer.concat(chunks).equals(after)) throw new Error(`回写改变了文字定位之外的字节：${file}`);
+      const expected = Buffer.concat(chunks);
+      if (!expected.equals(after)) {
+        let mismatch = 0;
+        const limit = Math.min(expected.length, after.length);
+        while (mismatch < limit && expected[mismatch] === after[mismatch]) mismatch++;
+        throw structureFailure(file, { reason: '回写改变了文字定位之外的字节，或写出的译文字节与预期不一致',
+          byteOffset: mismatch, text: after.toString('utf8') });
+      }
       const lineSource = verificationPlan?.godotLineSources?.[file];
       const result = lineSource
         ? { valid: verifyGodotLines({ file, source: lineSource, before, units: located, translations }) }
         : structuralVerifier
         ? await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal })
         : verifyTextStructure({ file, before, after, units: located, translations });
-      if (result?.valid !== true) throw new Error(result?.message || `可信格式结构校验未通过：${file}`);
+      if (result?.valid !== true) throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `可信格式结构校验未通过：${file}`, { field: 'locator', file });
     } else {
       if (!structuralVerifier) throw formatFailure('FORMAT_LOCATOR_UNSUPPORTED', `资源定位需要可信格式校验器：${file}；可保留候选并补充格式能力后重验`);
       const result = await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal });
       if (result?.valid !== true) throw new Error(result?.message || `可信格式结构校验未通过：${file}`);
     }
   }
-  return groupReceipts;
+  return { groupReceipts, outputSpans };
 }
 
 function rawTranslations(units, input = {}) {
@@ -247,10 +272,56 @@ function rawTranslations(units, input = {}) {
   for (const record of records) {
     const unit = index.get(record.id);
     if (!unit || seen.has(record.id)) throw new Error('译文包含未知或重复 ID');
-    seen.add(record.id); validateTranslation(unit, record.translation);
+    seen.add(record.id);
+    try { validateTranslation(unit, record.translation); }
+    catch (cause) { throw formatFailure('ADAPTER_TRANSLATION_INVALID', cause.message, { field: 'translations', unitId: unit.id, file: unit.locator.file }); }
     result[unit.id] = record.translation.replace(/\{\{CTRL\d{4}\}\}/g, token => unit.controls[token]);
   }
   return result;
+}
+
+const editableBytes = unit => Buffer.byteLength(unit.source.replace(/\{\{CTRL\d{4}\}\}/g, ''));
+
+// Use three-byte Han characters and ASCII padding for an exact UTF-8 byte length.
+function checkedSampleText(unit, length) {
+  const controls = unit.tokens.join('');
+  const fill = char => char.repeat(Math.floor(length / 3)) + 'a'.repeat(length % 3) + controls;
+  const text = fill('译');
+  return text === unit.source ? fill('文') : text;
+}
+
+/**
+ * Keep the model-facing failure receipt small. The full validation record stays on
+ * disk; the first return only needs the count, the first offending location and a
+ * bounded context so the model repairs the adapter instead of paging evidence.
+ */
+function validationDiagnostics(error, candidate) {
+  const evidence = error?.evidence;
+  const structure = evidence?.format === 'pinhao-structure-diagnostic-1';
+  const source = structure ? evidence.first ?? {} : {};
+  const file = source.file ?? evidence?.file ?? candidate?.manifest?.scope?.files?.[0];
+  const first = {
+    ...(file ? { file } : {}),
+    ...(Number.isSafeInteger(source.line) ? { line: source.line } : {}),
+    ...(Number.isSafeInteger(source.byteOffset) ? { byteOffset: source.byteOffset } : {}),
+    reason: source.reason ?? error?.message ?? '适配器验证未通过',
+    ...(source.unitId ? { unitId: source.unitId } : {}),
+    context: {
+      before: typeof source.context?.before === 'string' ? source.context.before : '',
+      after: typeof source.context?.after === 'string' ? source.context.after : '',
+    },
+  };
+  return {
+    totalFailures: structure && Number.isSafeInteger(evidence.failureCount) ? evidence.failureCount : 1,
+    first,
+    ...(structure && Array.isArray(evidence.failures) ? { failures: evidence.failures.slice(0, 8) } : {}),
+  };
+}
+
+function validationRejection(validation, message) {
+  const error = validation.error;
+  return formatFailure(error?.code ?? 'ADAPTER_PROOF_REQUIRED', error?.message ? `${message}：${error.message}` : message,
+    { field: 'validation.checks', validationId: validation.validationId, ...error?.evidence });
 }
 
 function reusableCoverageDecision(decision) {
@@ -430,12 +501,20 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     projectId: executionContext.getStore()?.projectId, requestContext: executionContext.getStore()?.requestContext,
     workspaceDir: executionContext.getStore()?.workDir ?? workspaceDir ?? root });
   const lineSourcesFor = async (candidate, units, gameDir, signal) => {
-    if (!representationSourceFor || candidate.manifest.engine !== 'Godot') return {};
-    const files = [...new Set(units.filter(needsGodotLineSource).map(unit => unit.locator.file))];
+    if (!representationSourceFor) return {};
+    const files = [...new Set(units.filter(unit => needsGodotLineSource(unit) && !unit.locator.member && !unit.locator.table).map(unit => unit.locator.file))];
     if (!files.length) return {};
     const source = await representationSourceFor({ ...displayInput(candidate, gameDir, signal), files });
-    return source?.nativeManifestPath ? godotLineSources({ manifestPath: source.nativeManifestPath, sourceRoot: source.root, files, signal }) : {};
+    const sources = source?.nativeManifestPath ? await godotLineSources({ manifestPath: source.nativeManifestPath, sourceRoot: source.root, files, signal }) : {};
+    if (Object.keys(sources).length && normalizedEngine(candidate.manifest.engine) !== 'Godot') {
+      throw formatFailure('FORMAT_ENGINE_MISMATCH', `manifest.engine 为 ${candidate.manifest.engine}，宿主已确认这些资源由 Godot 显示行读取器使用`, {
+        field: 'manifest.engine', expected: 'Godot', actual: candidate.manifest.engine, files: Object.keys(sources),
+      });
+    }
+    return sources;
   };
+  const planFor = async (candidate, units, gameDir, signal) => formatCatalog.plan({ units, manifest: candidate.manifest,
+    godotLineSources: await lineSourcesFor(candidate, units, gameDir, signal), allowLegacyLocators: Boolean(structuralVerifier) });
   const dependencyIdentity = { protocol: VALIDATION_PROTOCOL, python: { protocol: PYTHON_ADAPTER_PROTOCOL, driver: hash(PYTHON_ADAPTER_DRIVER) }, display: displayVerifier ? hash([String(displayVerifier), String(displayVerifier.isFresh)]) : 'not-configured', jsonFieldPolicy: JSON_FIELD_POLICY_VERSION, scriptFieldPolicy: SCRIPT_FIELD_POLICY_VERSION, sandbox: 'quickjs-emscripten@0.31.0', limits: { ...DEFAULT_LIMITS, ...limits }, checker: structuralVerifier ? verificationVersions.structuralVerifierDigest ?? `legacy-instance:${callbackEpoch}` : 'builtin-json-utf8-v3', runtime: runtimeVerifier ? verificationVersions.runtimeVerifierDigest ?? `legacy-instance:${callbackEpoch}` : 'pending', samplePlan: 'first-second-middle-last-combined-v2', versions: verificationVersions,
     tools: Object.fromEntries(Object.entries(toolCatalog).map(([name, item]) => [name, { version: item.version ?? '1', capabilities: item.capabilities ?? null }])) };
   const completeNegativeReview = validation => validation?.passed === false && validation.error?.code === 'ADAPTER_DISPLAY_REVIEW_FAILED'
@@ -447,7 +526,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     if ((!validation?.passed && !negative) || validation.candidateId !== candidate.candidateId || validation.codeHash !== candidate.codeHash
         || validation.gameDir !== path.resolve(gameDir) || !isDeepStrictEqual(validation.dependencies?.identity, dependencyIdentity)) return false;
     try {
-      if (validation.verificationPlan?.godotLineSources && !isDeepStrictEqual(validation.verificationPlan.godotLineSources,
+      if ((validation.verificationPlan?.godotLineSources || validation.verificationPlan?.checkedUtf8Files) && !isDeepStrictEqual(validation.verificationPlan.godotLineSources ?? {},
           await lineSourcesFor(candidate, validation.extraction.units, gameDir, signal))) return false;
       await assertEmbeddedContractsFresh(validation.representationContracts, gameDir);
       if(representationSourceFor&&Object.values(validation.representationContracts??{}).some(contract=>contract.sourceBinding)){
@@ -518,8 +597,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       const detection = (await run(candidate, 'detect', { gameDir, signal, auxiliarySourceDir })).result;
       if (typeof detection !== 'boolean' && typeof detection?.matched !== 'boolean') throw Object.assign(
         new Error('detect 返回格式无效：请返回 true/false 或 {matched: true/false}；detected、status 不是识别结果字段。请修正 detect，不必重新猜测已经读取成功的资源。'),
-        { code: 'ADAPTER_DETECT_CONTRACT', evidence: { expected: 'boolean | {matched:boolean}', actual: detection } });
-      if (detection !== true && detection?.matched !== true) throw new Error('适配配方与当前游戏资源特征不符');
+        { code: 'ADAPTER_DETECT_CONTRACT', evidence: { field: 'detect.matched', expected: 'boolean | {matched:boolean}', actual: detection } });
+      if (detection !== true && detection?.matched !== true) throw formatFailure('ADAPTER_DETECT_MISMATCH', '适配配方与当前游戏资源特征不符', { field: 'detect.matched' });
     }
     const result = (await run(candidate, 'extract', { gameDir, signal, auxiliarySourceDir })).result;
     const units = protectUnits(result, candidate.manifest.scope.files);
@@ -549,13 +628,14 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
 
   async function validateBuild(candidate, gameDir, units, translations, outputDir, signal, representationContracts = trace.getStore()?.representationContracts ?? {}, verificationPlan = trace.getStore()?.verificationPlan, hostSampleRoot) {
     const raw = rawTranslations(units, translations);
-    await assertEmbeddedContractsFresh(representationContracts, gameDir);
+    const auxiliarySourceDir = trace.getStore()?.gameDir ?? gameDir;
+    await assertEmbeddedContractsFresh(representationContracts, auxiliarySourceDir);
     for (const unit of units.filter(item => item.locator.segment)) if (Object.hasOwn(raw, unit.id)) encodeEmbeddedTarget({ before: unit.locator.segment.prefix + unit.rawSource + unit.locator.segment.suffix, source: unit.rawSource, target: raw[unit.id], contract: representationContracts[unit.id] });
-    verificationPlan ??= await formatCatalog.plan({ units, manifest: candidate.manifest }).catch(error => { if (!structuralVerifier) throw error; return undefined; });
+    verificationPlan ??= await planFor(candidate, units, gameDir, signal);
     const input = { units: units.map(unit => ({ ...unit, source: unit.rawSource })), translations: raw, representationContracts: guestContracts(representationContracts), verificationPlan };
-    const adapterValidation = (await run(candidate, 'validate', { gameDir, input, signal })).result;
-    if (adapterValidation === false || adapterValidation?.valid === false) throw new Error(adapterValidation?.message || '适配器结构校验未通过');
-    await run(candidate, 'build', { gameDir, outputDir, input, signal });
+    const adapterValidation = (await run(candidate, 'validate', { gameDir, input, signal, auxiliarySourceDir })).result;
+    if (adapterValidation === false || adapterValidation?.valid === false) throw formatFailure('ADAPTER_WRITER_REJECTED', adapterValidation?.message || '适配器结构校验未通过', { field: 'validate.valid' });
+    await run(candidate, 'build', { gameDir, outputDir, input, signal, auxiliarySourceDir });
     // Copy unchanged scoped files only. Re-extraction sees exactly the resources emitted for this build.
     for (const file of candidate.manifest.scope.files) {
       let target;
@@ -567,14 +647,20 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         await copyFile(await checkedPath(gameDir, file), target);
       }
     }
-    const groupReceipts = await verifyResourceStructure({ candidate, gameDir, outputDir, units, translations: raw, structuralVerifier, representationContracts, formatCatalog, verificationPlan, purpose: trace.getStore() ? 'candidate-sample' : 'build', signal });
-    const actual = await extract(candidate, outputDir, signal, false, gameDir);
+    const { groupReceipts, outputSpans } = await verifyResourceStructure({ candidate, gameDir, outputDir, units, translations: raw, structuralVerifier, representationContracts, formatCatalog, verificationPlan, purpose: trace.getStore() ? 'candidate-sample' : 'build', signal });
+    const actual = await extract(candidate, outputDir, signal, false, auxiliarySourceDir);
     const byId = new Map(actual.units.map(unit => [unit.id, unit]));
-    if (byId.size !== units.length) throw new Error('改文回读后的文字单元数量改变');
+    if (byId.size !== units.length) throw formatFailure('ADAPTER_READBACK_COUNT', '改文回读后的文字单元数量改变', { field: 'extract.units', expected: units.length, actual: byId.size });
     for (const unit of units) {
       const next = byId.get(unit.id);
+      const span = outputSpans.get(unit.id);
       const locatorChanged = unit.locator.pointer !== undefined ? JSON.stringify(next?.locator) !== JSON.stringify(unit.locator) : next?.locator.file !== unit.locator.file;
-      if (!next || next.rawSource !== (Object.hasOwn(raw, unit.id) ? raw[unit.id] : unit.rawSource) || locatorChanged) throw new Error(`改文回读定位或文字不一致：${unit.id}`);
+      if (!next || locatorChanged || span && (next.locator.byteStart !== span.byteStart || next.locator.byteEnd !== span.byteEnd)) {
+        throw formatFailure('ADAPTER_LOCATOR_READBACK', `改文回读定位不一致：${unit.id}`, { field: 'extract.units[].locator', file: unit.locator.file, unitId: unit.id, expected: span ?? unit.locator, actual: next?.locator });
+      }
+      if (next.rawSource !== (Object.hasOwn(raw, unit.id) ? raw[unit.id] : unit.rawSource)) {
+        throw formatFailure('ADAPTER_TEXT_READBACK', `改文回读文字不一致：${unit.id}`, { field: 'extract.units[].source', file: unit.locator.file, unitId: unit.id });
+      }
     }
     const result = { buildDir: outputDir, files: candidate.manifest.scope.files, resourceHashes: await resourceHashes(outputDir, candidate.manifest.scope.files, { signal, maxFileBytes: limits.maxFileBytes }), unitCount: units.length, changed: Object.keys(raw).length, ...(Object.keys(representationContracts).length ? { representationContracts } : {}), verificationPlan, groupReceipts, checks: { structure: 'passed', textReadback: 'passed', controls: 'passed' } };
     const buildReceiptId = `build-${hash([candidate.candidateId,path.resolve(outputDir),result.resourceHashes,raw]).slice(0,40)}`;
@@ -925,6 +1011,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     },
     async writeAdapter({ manifest, code, workDir, producerHints = [], expectedArchiveHash }) {
       const normalized = manifestRecord(manifest);
+      normalized.engine = normalizedEngine(normalized.engine);
       if (typeof code !== 'string' || !code.trim() || Buffer.byteLength(code) > 512 * 1024) throw new Error('请提交适配代码正文');
       if (!normalized.execution) {
       try { parse(`(${code})`, { ecmaVersion: 'latest' }); }
@@ -977,16 +1064,24 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (hash(extracted.units) !== hash(second.units)) throw new Error('提取结果或稳定 ID 在重复运行时变化');
         record.checks.stableIds = 'passed';
         record.extraction = extracted;
-        const lineSources = await lineSourcesFor(candidate, extracted.units, gameDir, signal);
-        record.verificationPlan = await formatCatalog.plan({ units: extracted.units, manifest: candidate.manifest, godotLineSources: lineSources }).catch(error => { if (!structuralVerifier) throw error; return undefined; });
+        record.verificationPlan = await planFor(candidate, extracted.units, gameDir, signal);
+        const checkedFiles = new Set(record.verificationPlan.checkedUtf8Files);
+        const checkedUnits = Map.groupBy(extracted.units.filter(unit => checkedFiles.has(unit.locator.file)), unit => unit.locator.file);
+        for (const [file, units] of checkedUnits) {
+          verifyCheckedUtf8Spans({ file, before: await readFile(await checkedPath(gameDir, file), { signal }), units });
+        }
         for (const unit of extracted.units) {
           const binding = record.verificationPlan?.unitBindings?.find(item => item.id === unit.id);
           if (binding) unit.context.formatBinding = binding;
         }
         const roundtripDir = await ensureRoot(path.join(directory, 'roundtrip'));
         const returned = await run(candidate, 'roundtrip', { gameDir, outputDir: roundtripDir, input: { units: extracted.units.map(unit => ({ ...unit, source: unit.rawSource })) }, signal });
+        const emitted = new Set(returned.writes);
+        const missing = candidate.manifest.scope.files.find(file => !emitted.has(file));
+        if (missing) throw formatFailure('FORMAT_ROUNDTRIP_MISSING', `原样往返遗漏资源：${missing}`, { field: 'roundtrip.writes', file: missing });
         const roundtripHashes = await resourceHashes(roundtripDir, candidate.manifest.scope.files, { signal, maxFileBytes: limits.maxFileBytes });
-        if (JSON.stringify(record.resourceHashes) !== JSON.stringify(roundtripHashes) || returned.writes.length !== candidate.manifest.scope.files.length) throw new Error('原样往返未保留全部资源字节');
+        const changed = candidate.manifest.scope.files.find(file => record.resourceHashes[file] !== roundtripHashes[file]);
+        if (changed) throw formatFailure('FORMAT_ROUNDTRIP_CHANGED', `原样往返未保留全部资源字节：${changed}`, { field: 'roundtrip.output', file: changed });
         record.checks.roundtrip = 'passed';
         record.extraction = extracted;
         if (extracted.units.some(unit => unit.locator.segment)) {
@@ -1004,11 +1099,37 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (!editable.length) throw new Error('请提供可改文的小样');
         const representatives = editable.length <= 16 ? editable : [...new Map([editable[0], editable[1], editable[Math.floor(editable.length / 2)], editable.at(-1),
           ...candidate.manifest.scope.files.map(file => editable.find(unit => unit.locator.file === file)).filter(Boolean)].slice(0, 16).map(unit => [unit.id, unit])).values()];
-        const sampleTranslations = Object.fromEntries(representatives.map((unit, index) => [unit.id, `${unit.source}〔拼好校验${index + 1}：变长中文〕`]));
+        const checkedSamples = [...checkedUnits.values()].map(units => units.find(unit => editableBytes(unit) >= 4) ?? units[0]);
+        const longUnits = [...new Map([...representatives, ...checkedSamples].map(unit => [unit.id, unit])).values()];
+        const sampleTranslations = Object.fromEntries(longUnits.map((unit, index) => [unit.id, `${unit.source}〔拼好校验${index + 1}：变长中文〕`]));
         const sampleDir = await ensureRoot(path.join(directory, 'sample'));
         await validateBuild(candidate, gameDir, extracted.units, sampleTranslations, sampleDir, signal, undefined, undefined, sampleDir);
+        if (checkedSamples.length) {
+          let baselineDir = gameDir, baselineUnits = extracted.units;
+          const staged = new Set(checkedSamples.filter(unit => editableBytes(unit) < 4).map(unit => unit.locator.file));
+          // A three-byte Han character cannot shrink a one-byte label. Exercise these
+          // files from the verified longer sample, keeping all other baselines exact.
+          if (staged.size) {
+            baselineDir = await ensureRoot(path.join(directory, 'length-baseline'));
+            for (const file of candidate.manifest.scope.files) {
+              const output = await checkedPath(baselineDir, file, { write: true });
+              await mkdir(path.dirname(output), { recursive: true });
+              await copyFile(await checkedPath(staged.has(file) ? sampleDir : gameDir, file), output);
+            }
+            baselineUnits = (await extract(candidate, baselineDir, signal, false, gameDir)).units;
+          }
+          const selectedIds = new Set(checkedSamples.map(unit => unit.id));
+          const selected = baselineUnits.filter(unit => selectedIds.has(unit.id));
+          if (selected.length !== selectedIds.size) throw formatFailure('ADAPTER_LOCATOR_READBACK', '变长后的小样缺少原有单元', { field: 'extract.units[].id' });
+          for (const [label, delta] of [['shorter', -1], ['equal', 0]]) {
+            const translations = Object.fromEntries(selected.map(unit => [unit.id, checkedSampleText(unit, editableBytes(unit) + delta)]));
+            const targetDir = await ensureRoot(path.join(directory, `sample-${label}`));
+            await validateBuild(candidate, baselineDir, baselineUnits, translations, targetDir, signal, undefined, undefined, targetDir);
+          }
+          record.checks.utf8ByteLengths = ['shorter', 'equal', 'longer'];
+        }
         record.checks.sample = 'passed'; record.checks.structure = 'passed';
-        record.sample = { id: representatives[0].id, ids: representatives.map(unit => unit.id), expectedHash: hash(sampleTranslations), path: sampleDir, plan: dependencyIdentity.samplePlan };
+        record.sample = { id: representatives[0].id, ids: longUnits.map(unit => unit.id), expectedHash: hash(sampleTranslations), path: sampleDir, plan: dependencyIdentity.samplePlan };
         record.extraction = extracted;
         if (displayVerifier && !record.displayReview) {
           record.displayReview = await verifyDisplay(displayVerifier, { ...displayInput(candidate, gameDir, signal, workspaceDir), units: extracted.units }, { candidateId, validationId });
@@ -1032,6 +1153,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (error.hostFailure) hostError = error;
         record.passed = false;
         record.failureDiagnostic = { stack: error.stack ?? null };
+        record.diagnostics = validationDiagnostics(error, candidate);
         if (error.code === 'ADAPTER_STRUCTURE_PENDING' || typeof error.code === 'string' && error.code.startsWith('FORMAT_') && /UNSUPPORTED|MISSING|REQUIRED|REVOKED|STALE/.test(error.code)) record.checks.structure = 'pending';
         if (error.code === 'EMBEDDED_REPRESENTATION_PENDING') { record.checks.representation = 'pending'; record.checks.sample ??= 'not-run'; }
         if (/^FORMAT_.*(?:UNSUPPORTED|MISSING|REQUIRED|REVOKED|STALE)$|^EMBEDDED_REPRESENTATION_PENDING$/.test(error.code ?? '')) record.blockedNeeds = [{ requirementRef: `requirement-${hash([record.resourceHashes,record.extraction?.units.map(unit => [unit.locator,unit.rawSource]),error.code,error.evidence?.unitId ?? null]).slice(0,40)}`, kind: error.code, missingEvidence: error.evidence ?? {}, nextActions: error.evidence?.nextActions ?? ['补充对应来源或宿主验证能力后，对原candidateId重新validate_adapter'], satisfiedBy: null }];
@@ -1058,7 +1180,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     async submitRecipe({ candidateId, validationId, metadata = {} }) {
       const candidate = await readCandidate(candidateId);
       const validation = await readJson(fileFor('validations', validationId));
-      if (validation.candidateId !== candidateId || validation.codeHash !== candidate.codeHash || !validation.passed || ['stableIds', 'roundtrip', 'sample', 'structure'].some(key => validation.checks[key] !== 'passed')) throw new Error('配方晋升需要主机记录的原样往返和改文小样通过结果');
+      if (validation.candidateId !== candidateId || validation.codeHash !== candidate.codeHash) throw formatFailure('ADAPTER_PROOF_MISMATCH', '配方晋升需要属于本候选的验证记录', { field: 'validationId' });
+      if (!validation.passed || ['stableIds', 'roundtrip', 'sample', 'structure'].some(key => validation.checks[key] !== 'passed')) throw validationRejection(validation, '配方晋升需要主机记录的原样往返和改文小样通过结果');
       if (!await proofMatches(validation, candidate, validation.gameDir)) throw new Error('适配依赖或验证协议已变化，请重新验证配方');
       const recipeId = `recipe-${hash({ candidateId, scope: candidate.manifest.scope }).slice(0, 40)}`;
       const record = { recipeId, candidateId, codeHash: candidate.codeHash, manifest: candidate.manifest, validationId, structuralStatus: 'passed', runtime: validation.runtime, createdAt: timestamp(), toolVersions: { sandbox: 'quickjs-emscripten@0.31.0', protocol: 1 }, metadata: { summary: typeof metadata.summary === 'string' ? metadata.summary.slice(0, 3000) : '', testCases: Array.isArray(metadata.testCases) ? metadata.testCases.filter(item => typeof item === 'string').slice(0, 50) : [] } };
@@ -1070,7 +1193,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       const records = [];
       for (const file of (await readdir(path.join(root, 'recipes'))).filter(file => file.endsWith('.json')).sort()) {
         const record = await readJson(path.join(root, 'recipes', file));
-        if ((!engine || record.manifest.engine === engine) && (!files || (record.manifest.container ? files.includes(record.manifest.container.file) : record.manifest.scope.files.every(file => files.includes(file))))) records.push(record);
+        if ((!engine || normalizedEngine(record.manifest.engine) === normalizedEngine(engine)) && (!files || (record.manifest.container ? files.includes(record.manifest.container.file) : record.manifest.scope.files.every(file => files.includes(file))))) records.push(record);
       }
       return records;
     },
@@ -1117,7 +1240,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       const candidate = await readCandidate(recipe.candidateId);
       // A reusable scope still receives the same real validation on every new resource baseline.
       const validation = await lab.validateAdapter({ candidateId: candidate.candidateId, gameDir, workspaceDir, signal });
-      if (!validation.passed) throw new Error(validation.error?.message ?? '配方在当前游戏中验证未通过');
+      if (!validation.passed) throw validationRejection(validation, '配方在当前游戏中验证未通过');
       return bindExtraction(recipe, candidate, validation, gameDir, workspaceDir, signal);
     },
     async tryRecipes({ gameDir, workspaceDir, engine, files, preferredRecipeIds = [], skipRecipeIds = [], evaluateCoverage, signal }) {
@@ -1165,12 +1288,12 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         await assertEmbeddedContractsFresh(binding.representationContracts, binding.gameDir);
         for (const unit of binding.units.filter(item => item.locator.segment)) if (Object.hasOwn(raw, unit.id)) encodeEmbeddedTarget({ before: unit.locator.segment.prefix + unit.rawSource + unit.locator.segment.suffix, source: unit.rawSource, target: raw[unit.id], contract: binding.representationContracts?.[unit.id] });
         const result = (await run(candidate, 'validate', { gameDir: binding.gameDir, input: { units: binding.units.map(unit => ({ ...unit, source: unit.rawSource })), translations: raw, representationContracts: guestContracts(binding.representationContracts) }, signal })).result;
-        if (result === false || result?.valid === false) throw new Error(result?.message || '适配器结构校验未通过');
+        if (result === false || result?.valid === false) throw formatFailure('ADAPTER_WRITER_REJECTED', result?.message || '适配器结构校验未通过', { field: 'validate.valid' });
         return { valid: true, unitCount: binding.units.length };
       }
       if (command === 'roundtrip') {
         const validation = await lab.validateAdapter({ candidateId: binding.candidateId, gameDir: binding.sourceView?.originalGameDir ?? binding.gameDir, signal });
-        if (!validation.passed) throw new Error(validation.error?.message || '原样往返验证未通过');
+        if (!validation.passed) throw validationRejection(validation, '原样往返验证未通过');
         return { passed: true, ...validation.checks, runtime: validation.runtime };
       }
       if (command === 'build') {

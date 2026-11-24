@@ -70,7 +70,7 @@ test('host rejects code/comment locations, wrong member offsets, changed media a
 
 test('binary archives cannot pass by merely claiming UTF8 byte spans or adding an arbitrary member grammar', async t => {
   const f = await fixture(t), { member, format, ...flat } = f.unit.locator;
-  await assert.rejects(f.catalog.plan({ units: [{ ...f.unit, locator: flat }], manifest: f.candidate.manifest }), { code: 'FORMAT_UNSUPPORTED' });
+  await assert.rejects(f.catalog.plan({ units: [{ ...f.unit, locator: flat }], manifest: f.candidate.manifest }), { code: 'FORMAT_SPAN_EXTENSION_UNSUPPORTED' });
   await writeFile(path.join(f.outputDir, 'data.xp3'), archive(f.files));
   const bad = { ...f.unit, locator: { ...f.unit.locator, format: 'anything' } };
   const plan = await f.catalog.plan({ units: [bad], manifest: f.candidate.manifest });

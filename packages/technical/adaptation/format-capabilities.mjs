@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resourceRoute } from '../resource-routing.mjs';
 import { xp3TextProfile } from './xp3-format.mjs';
 import { tableProfile } from './table-format.mjs';
 
@@ -11,6 +12,100 @@ const canonical = value => Array.isArray(value) ? value.map(canonical) : value &
 export const formatDigest = value => createHash('sha256').update(typeof value === 'string' || Buffer.isBuffer(value) ? value : JSON.stringify(canonical(value))).digest('hex');
 export const formatFailure = (code, message, details = {}) => Object.assign(new Error(message), { code, evidence: { format: 'pinhao-capability-gap-1', status: /UNSUPPORTED|MISSING|REQUIRED|REVOKED|STALE/.test(code) ? 'unsupported' : 'failed', ...details } });
 const spans = new Set(['.txt','.js','.mjs','.cjs','.gd','.py','.rpy','.rb','.tscn','.tres']);
+export const CHECKED_UTF8_CAPABILITY = 'builtin-checked-utf8-span';
+const minimumPrintableRatio = 0.5;
+// Some known structured or binary suffixes do not have a discovery route yet.
+const reservedExtensions = new Set([
+  '.bin', '.db', '.css', '.gdshader', '.twee', '.tw', '.jsonc', '.ts', '.tsx', '.jsx',
+  '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.vbs', '.vbe', '.wsf', '.hta', '.sh', '.bash', '.zsh', '.command',
+]);
+export function isCheckedUtf8File(file) {
+  const extension = path.extname(file).toLowerCase();
+  return extension.length > 1 && !/[. ]$/.test(extension) && resourceRoute(file) === 'unknown' && !reservedExtensions.has(extension);
+}
+
+const checkedFailure = (code, file, field, message, details) =>
+  formatFailure(code, `${file}（${field}）：${message}`, { file, field, reasonCode: code, ...details });
+
+export function assertCheckedUtf8Text(bytes, file, field) {
+  const nul = bytes.indexOf(0);
+  if (nul !== -1) throw checkedFailure('FORMAT_TEXT_NUL', file, field, '含 NUL 字节', { byteOffset: nul });
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+  catch { throw checkedFailure('FORMAT_UTF8_INVALID', file, field, '资源不能严格解码为 UTF-8'); }
+  let printable = 0, total = 0, previousCR = false;
+  for (const char of text) {
+    if (!(previousCR && char === '\n')) total++;
+    previousCR = char === '\r';
+    const code = char.codePointAt(0);
+    if (char === '\t' || char === '\r' || char === '\n') continue;
+    if (code < 32 || (code >= 0x7f && code <= 0x9f)) {
+      throw checkedFailure('FORMAT_TEXT_CONTROL', file, field, '含非法控制字符', { codePoint: code, logicalIndex: total - 1 });
+    }
+    if (code < 0x7f || /[\p{L}\p{M}\p{N}\p{P}\p{S}\p{Zs}]/u.test(char)) printable++;
+  }
+  if (!total || printable < total * minimumPrintableRatio) {
+    throw checkedFailure('FORMAT_TEXT_PRINTABLE_RATIO', file, field, '可打印字符比例不足 50%（CRLF 计一次换行）', { printable, total, minimumPrintableRatio });
+  }
+  return text;
+}
+
+function isStructuredJson(text) {
+  const first = text.trimStart()[0];
+  if (first !== '{' && first !== '[') return false;
+  try { JSON.parse(text); return true; }
+  catch { return false; }
+}
+
+export function verifyCheckedUtf8Spans({ file, before, after, units, translations = {} }) {
+  if (isStructuredJson(assertCheckedUtf8Text(before, file, 'before'))) {
+    throw checkedFailure('FORMAT_SPAN_CONTRACT_UNSUPPORTED', file, 'locator', '原件是完整 JSON 对象或数组，需要使用 JSON pointer 定位可写字段', { requiredLocator: 'json-pointer' });
+  }
+  if (after !== undefined) assertCheckedUtf8Text(after, file, 'after');
+  const bomBytes = before.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : 0;
+  const outputSpans = new Map();
+  let sourceCursor = 0, outputCursor = 0;
+  const checkUntouched = end => {
+    const length = end - sourceCursor;
+    if (!before.subarray(sourceCursor, end).equals(after.subarray(outputCursor, outputCursor + length))) {
+      throw checkedFailure('FORMAT_NON_TARGET_BYTES_CHANGED', file, 'after', '写回改变了目标 span 之外的字节', { byteStart: sourceCursor, byteEnd: end });
+    }
+    outputCursor += length;
+  };
+  for (const { id, locator, rawSource, source } of [...units].sort((a, b) => a.locator.byteStart - b.locator.byteStart)) {
+    const { byteStart, byteEnd } = locator;
+    if (!Number.isSafeInteger(byteStart) || byteStart < bomBytes || byteStart >= before.length) {
+      throw checkedFailure('FORMAT_SPAN_RANGE', file, 'locator.byteStart', '起始字节越界或覆盖 UTF-8 BOM', { unitId: id, byteStart });
+    }
+    if (!Number.isSafeInteger(byteEnd) || byteEnd <= byteStart || byteEnd > before.length) {
+      throw checkedFailure('FORMAT_SPAN_RANGE', file, 'locator.byteEnd', '结束字节越界或 span 为空', { unitId: id, byteEnd });
+    }
+    if (byteStart < sourceCursor) throw checkedFailure('FORMAT_SPAN_OVERLAP', file, 'locator.byteStart', '与前一文字 span 重叠', { unitId: id, byteStart, previousEnd: sourceCursor });
+    const original = rawSource ?? source;
+    if (typeof original !== 'string' || !original.isWellFormed() || !before.subarray(byteStart, byteEnd).equals(Buffer.from(original))) {
+      throw checkedFailure('FORMAT_SPAN_SOURCE_MISMATCH', file, 'rawSource', '原文字节与定位的 UTF-8 内容不一致', { unitId: id });
+    }
+    if (after !== undefined) {
+      checkUntouched(byteStart);
+      const replacement = Object.hasOwn(translations, id) ? translations[id] : original;
+      if (typeof replacement !== 'string' || !replacement.isWellFormed()) {
+        throw checkedFailure('FORMAT_SPAN_TARGET_MISMATCH', file, 'translations', '译文须为有效 Unicode 字符串', { unitId: id });
+      }
+      const expected = Buffer.from(replacement);
+      if (!after.subarray(outputCursor, outputCursor + expected.length).equals(expected)) {
+        throw checkedFailure('FORMAT_SPAN_TARGET_MISMATCH', file, 'translations', '写回 span 与期望译文字节不一致', { unitId: id });
+      }
+      outputSpans.set(id, { byteStart: outputCursor, byteEnd: outputCursor + expected.length });
+      outputCursor += expected.length;
+    }
+    sourceCursor = byteEnd;
+  }
+  if (after !== undefined) {
+    checkUntouched(before.length);
+    if (outputCursor !== after.length) throw checkedFailure('FORMAT_NON_TARGET_BYTES_CHANGED', file, 'after', '写回在资源末尾增加了非目标字节', { byteOffset: outputCursor });
+  }
+  return { valid: true, outputSpans };
+}
 export const needsGodotLineSource = unit => Number.isSafeInteger(unit.locator?.byteStart) && Number.isSafeInteger(unit.locator?.byteEnd)
   && !spans.has(path.extname(unit.locator.file).toLowerCase());
 const requiredClaims = Object.freeze(['structure', 'targets', 'preservation']);
@@ -22,8 +117,18 @@ const freeze = value => {
 const locatorType = locator => typeof locator?.pointer === 'string' ? 'json-pointer'
   : Number.isSafeInteger(locator?.byteStart) && Number.isSafeInteger(locator?.byteEnd) ? 'utf8-span'
   : Array.isArray(locator?.nativePath) ? 'native-path' : 'unknown';
+const spanFields = new Set(['file', 'byteStart', 'byteEnd', 'format', 'encoding']);
 
-export const FORMAT_KERNEL_FILES = ['literal-structure.mjs', 'godot-line-source.mjs', 'adapter-lab.mjs', '../embedded-command-contract.mjs',
+function checkedSpanLocator(unit) {
+  const locator = unit.locator;
+  const field = Object.keys(locator).find(key => !spanFields.has(key))
+    ?? (locator.format !== undefined && locator.format !== 'utf8-span' ? 'format' : undefined)
+    ?? (locator.encoding !== undefined && !/^utf-?8$/i.test(locator.encoding) ? 'encoding' : undefined);
+  if (field) throw checkedFailure('FORMAT_SPAN_CONTRACT_UNSUPPORTED', locator.file, `locator.${field}`,
+    '自定义 UTF-8 字节定位与声明的结构定位或编码不一致', { unitId: unit.id });
+}
+
+export const FORMAT_KERNEL_FILES = ['literal-structure.mjs', 'godot-line-source.mjs', 'adapter-lab.mjs', '../resource-routing.mjs', '../embedded-command-contract.mjs',
   '../embedded-consumer-chain.mjs', 'format-capabilities.mjs', 'format-verification.mjs', 'xp3-format.mjs', 'table-format.mjs',
   'table-adapter.mjs', '../native-embedded.mjs', '../embedded-text.mjs', '../game-json.mjs', '../../runtime/rpgmaker-plugins.mjs'];
 
@@ -48,6 +153,9 @@ export async function createFormatCapabilities({ profiles = [] } = {}) {
     { capabilityId: 'builtin-mv-command356', profileFamily: 'mv-command356', locatorContracts: ['json-pointer'], claims: requiredClaims, integrationModes: ['independent', 'json-pointer'], limits: { mapping: ['one-argument','joined-range-before-tail'], qualifiedActiveConsumersRequired: true }, contentRef: { implementationDigest: content['../embedded-command-contract.mjs'] } },
     xp3TextProfile({ implementationDigest: content['xp3-format.mjs'] }),
     tableProfile({ implementationDigest: content['table-format.mjs'] }),
+    { capabilityId: CHECKED_UTF8_CAPABILITY, profileFamily: 'checked-utf8-text', locatorContracts: ['utf8-span'], claims: requiredClaims,
+      integrationModes: ['independent', 'utf8-span'], limits: { scope: 'unknown custom suffix', encoding: 'strict UTF-8, optional BOM', minimumPrintableRatio, preservedBytes: 'all bytes outside selected spans' },
+      contentRef: { implementationDigest: content['format-capabilities.mjs'] } },
   ].map(item => freeze({ ...item, contentRef:{...item.contentRef,hostKernelDigest}, protocolVersion: FORMAT_CAPABILITY_PROTOCOL, qualificationRef: `host-builtin:${item.capabilityId}:${hostKernelDigest.slice(0,24)}` }));
   const extensions = profiles.map(profile => {
     if (!profile || typeof profile.match !== 'function' || typeof profile.verify !== 'function' || typeof profile.identity !== 'function'
@@ -67,7 +175,7 @@ export async function createFormatCapabilities({ profiles = [] } = {}) {
     const profile = entries.get(ref.capabilityId), descriptor = refs.get(ref.capabilityId);
     return !!descriptor && descriptor.capabilityRef === ref.capabilityRef && (!profile.isQualified || await profile.isQualified(profile.qualificationRef));
   };
-  const plan = async ({ units, manifest, godotLineSources = {}, purpose = 'candidate-sample', integrationMode = 'independent' }) => {
+  const plan = async ({ units, manifest, godotLineSources = {}, purpose = 'candidate-sample', integrationMode = 'independent', allowLegacyLocators = false }) => {
     const selected = [], groups = [];
     for (const profile of [...builtins.filter(item => item.match), ...extensions]) {
       const matched = await profile.match({ units, manifest, integrationMode });
@@ -85,17 +193,44 @@ export async function createFormatCapabilities({ profiles = [] } = {}) {
       groups.push({ capabilityId: profile.capabilityId, writeSet, unitIds: ids, bindings, integrationMode: profile.integrationModes.includes('exclusive-resource-group') ? 'exclusive-resource-group' : integrationMode, groupId: formatDigest([profile.capabilityId,writeSet,bindings]) });
     }
     const grouped = new Set(groups.flatMap(group => group.unitIds));
+    const groupFiles = groups.flatMap(group => group.writeSet);
+    const otherFiles = new Set(groupFiles), checkedFiles = new Set();
     for (const unit of units.filter(item => !grouped.has(item.id))) {
-      const type = locatorType(unit.locator), extension = path.extname(unit.locator?.file ?? '').toLowerCase();
+      const locator = unit.locator ?? {}, type = locatorType(locator), file = locator.file ?? '';
+      const extension = path.extname(file).toLowerCase();
+      const hasSpan = Object.hasOwn(locator, 'byteStart') || Object.hasOwn(locator, 'byteEnd') || locator.format === 'utf8-span';
+      if (hasSpan && type !== 'json-pointer') {
+        for (const key of ['byteStart', 'byteEnd']) {
+          if (!Number.isSafeInteger(locator[key])) throw checkedFailure('FORMAT_SPAN_RANGE', file, `locator.${key}`, '字节偏移必须是安全整数', { unitId: unit.id });
+        }
+      }
       const id = type === 'json-pointer' ? unit.locator.segment ? 'builtin-mv-command356' : 'builtin-json-pointer'
         : type === 'utf8-span' && spans.has(extension) ? 'builtin-utf8-span'
-        : type === 'utf8-span' && Object.hasOwn(godotLineSources, unit.locator.file) ? 'builtin-godot-display-lines' : null;
-      if (!id) throw formatFailure(type === 'unknown' ? 'FORMAT_LOCATOR_UNSUPPORTED' : 'FORMAT_UNSUPPORTED', `缺少 ${unit.locator?.file ?? '该资源'} 的定位/结构验证能力；保留候选，可补充宿主格式能力后重验`, { unitId: unit.id, locatorType: type, nextActions: ['为此格式安装已资格化的 reader/locator/structure/integration profile', '保留原 candidateId 后重新运行 validate_adapter'] });
+        : type === 'utf8-span' && Object.hasOwn(godotLineSources, file) ? 'builtin-godot-display-lines'
+        : type === 'utf8-span' && isCheckedUtf8File(file) ? CHECKED_UTF8_CAPABILITY : null;
+      if (id === CHECKED_UTF8_CAPABILITY) {
+        checkedSpanLocator(unit);
+        if (!refs.get(id).integrationModes.includes(integrationMode)) throw checkedFailure('FORMAT_INTEGRATION_UNSUPPORTED', file, 'integrationMode', '当前接入方式不能验证普通字节定位', { unitId: unit.id, integrationMode });
+        checkedFiles.add(file);
+      } else {
+        otherFiles.add(file);
+      }
+      if (!id) {
+        if (type === 'utf8-span') throw checkedFailure('FORMAT_SPAN_EXTENSION_UNSUPPORTED', file, 'locator.file',
+          '该后缀需要专用格式定位，普通 UTF-8 span 仅适用于未知自定义文本后缀', { unitId: unit.id, extension });
+        const hasContract = ['pointer', 'segment', 'member', 'formatPath', 'format', 'table'].some(key => Object.hasOwn(locator, key));
+        if (allowLegacyLocators && !hasSpan && !hasContract) continue;
+        throw checkedFailure('FORMAT_LOCATOR_UNSUPPORTED', file, 'locator', '缺少与此文字定位匹配的宿主格式能力', { unitId: unit.id, locatorType: type,
+          nextActions: ['为此格式安装已资格化的 reader/locator/structure/integration profile', '保留原 candidateId 后重新运行 validate_adapter'] });
+      }
       selected.push(refs.get(id));
     }
-    const groupFiles = groups.flatMap(group => group.writeSet);
+    for (const file of checkedFiles) {
+      if (otherFiles.has(file)) throw checkedFailure('FORMAT_SPAN_CONTRACT_UNSUPPORTED', file, 'locator', '同一文件不能混用自定义 UTF-8 span 与其他结构定位');
+    }
     if (new Set(groupFiles).size !== groupFiles.length) throw formatFailure('FORMAT_SCOPE_CONFLICT', '不同格式写入组不能分别拥有同一物理文件');
-    const body = { protocol: FORMAT_PLAN_PROTOCOL, purpose, capabilityRefs: [...new Map(selected.map(item => [item.capabilityId,item])).values()], writeGroups: groups, unitBindings: groups.flatMap(group => group.bindings), unitIds: units.map(unit => unit.id), ...(Object.keys(godotLineSources).length ? {godotLineSources} : {}) };
+    const body = { protocol: FORMAT_PLAN_PROTOCOL, purpose, capabilityRefs: [...new Map(selected.map(item => [item.capabilityId,item])).values()], writeGroups: groups, unitBindings: groups.flatMap(group => group.bindings), unitIds: units.map(unit => unit.id), ...(Object.keys(godotLineSources).length ? {godotLineSources} : {}),
+      ...(checkedFiles.size ? { checkedUtf8Files: [...checkedFiles].sort() } : {}) };
     return { ...body, planTemplateRef: formatDigest(body) };
   };
   return Object.freeze({ describe, plan, fresh, get: id => entries.get(id), fingerprint: formatDigest(describe()) });

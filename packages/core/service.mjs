@@ -15,7 +15,8 @@ import { scanTerminology, terminologyUpdates, terminologyHints, terminologyRevie
 import { removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
-import { planAdaptationJobs, runAdaptationPool } from '../technical/adaptation-pool.mjs';
+import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
+import { findCheckpointFile } from '../technical/adaptation/checkpoint-files.mjs';
 import { createCoverageBatcher } from '../technical/coverage-batcher.mjs';
 import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from '../technical/adaptation/paths.mjs';
 import { createDisplaySourceResolver } from '../technical/adaptation/source-origins.mjs';
@@ -32,6 +33,7 @@ import { retainBuildArtifacts } from './build-repair.mjs';
 import { estimateProgress, progressLine, translationTaskCredit } from './progress.mjs';
 import { buildCompletionReport, completionReportText } from './completion-report.mjs';
 import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, semanticReuseRecords, createReadReceipt } from './semantic-state.mjs';
+import { findMissingClueFiles } from './missing-clues.mjs';
 import { materializePartialReviewResponse } from './review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { resolveEvidenceRequests } from './semantic-tools.mjs';
@@ -183,6 +185,20 @@ function extractionCoverageFailure(coverage, repairBundle) {
   if (!coverage.needsAdaptation && !(coverage.summary?.adapterCandidates > 0)) return;
   return { code: 'EXTRACTION_COVERAGE', message: coverage.needsAdaptation ? '资源覆盖记录发现显示文字缺口' : '资源覆盖记录发现需要外部适配器的显示文字',
     triggers: coverage.triggers, ...(repairBundle ? { repairBundle } : {}) };
+}
+
+function normalizeMissingClues(input) {
+  if (input === undefined) return;
+  const values = Array.isArray(input) ? input : [input];
+  if (!values.length || values.length > 16) throw new Error('漏句线索须提供 1 至 16 条');
+  const clues = new Set();
+  for (const value of values) {
+    if (typeof value !== 'string') throw new Error('每条漏句线索须为文字');
+    const clue = value.trim();
+    if (!clue || clue.length > 512) throw new Error('每条漏句线索去除首尾空白后长度须为 1 至 512');
+    clues.add(clue);
+  }
+  return [...clues];
 }
 
 export function createRunScope(scopeUnitIds) {
@@ -1903,7 +1919,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
 
   async function executeAdaptation(initial, signal) {
     const projectId = initial.projectId;
-    const task = { ...initial, status: 'running', attempts: initial.attempts + 1 };
+    let project = requiredProject(projectId);
+    const task = { ...initial, status: 'running', attempts: initial.attempts + 1,
+      ...(project.adaptationRequest?.missingClues ? { missingClues: project.adaptationRequest.missingClues } : {}) };
     if (!initial.reconciliationOnly) store.putTask(projectId, task);
     // Coverage is settled when the ledger itself reports a terminal state; a ledger that still lists
     // a trigger or an unresolved candidate keeps adapting whatever the per-job outcomes say.
@@ -1916,7 +1934,6 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     // hide an unresolved expression. They buy one planned attempt instead of owed coverage: this widens only
     // "should a job be planned", never "is the project settled", so an unsolvable adapter cannot pin a stage.
     const adapterAttemptPending = coverage => (coverage?.summary?.adapterCandidates ?? 0) > 0;
-    let project = requiredProject(projectId);
     const reservations = new Set();
     const acquireSlot = ({ worker: slot, signal: admissionSignal }) => {
       if (slot === 0) { admissionSignal.throwIfAborted(); return () => {}; }
@@ -1941,6 +1958,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     };
     let nativeWorkDir;
     const repairRequired = project.adaptationRequest?.kind === 'build-repair';
+    const incrementalRecheck = project.adaptationRequest?.kind === 'incremental-recheck';
     let commit = Promise.resolve(), roundAdded = 0, writerReplaced = false, budgetOwner;
     try {
       budgetOwner = budgetFor(project);
@@ -1952,7 +1970,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       const sourceRoot = project.prepared || project.nativePrepared ? (project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.')) : project.gameDir;
       const sourceRoots = [...new Set([sourceRoot, path.resolve(project.gameDir, project.resourceRoot ?? '.'), ...(project.technicalSourceRoots ?? [])])];
       const sourceCopyPath = path.join(technicalDir, 'source');
-      const resourceJobs = repairRequired ? [] : planAdaptationJobs(project.coverage, { partition: Boolean(project.prepared || project.nativePrepared),
+      const resourceJobs = repairRequired || incrementalRecheck ? [] : planAdaptationJobs(project.coverage, { partition: Boolean(project.prepared || project.nativePrepared),
         scopeRequests: project.adaptationRequest.scopeRequests ?? [] });
       const files = resourceJobs.length && resourceJobs.every(job => job.files?.length)
         ? [...new Set(resourceJobs.flatMap(job => job.files))] : undefined;
@@ -2352,6 +2370,15 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       const jobsFor = coverage => {
         const request = requiredProject(projectId).adaptationRequest;
         if (request.kind === 'build-repair') return [{ id: `build-repair-${request.id}`, kind: 'build-repair', files: null }];
+        // A reported line can live outside every file flagged by the coverage scanner.
+        // Clue-hit files go first (and become the assignment's write scope) so the
+        // agent does not spread its budget across unrelated resources.
+        if (incrementalRecheck) {
+          const missingClueFiles = request.missingClueFiles ?? [];
+          return [{ id: 'coordinator', kind: 'incremental-recheck', files: missingClueFiles.length ? missingClueFiles : null,
+            ...(missingClueFiles.length ? { priorityFiles: missingClueFiles } : {}),
+            summary: missingClueFiles.length ? `优先补提漏句线索命中资源：${missingClueFiles.join('、')}` : '按漏句线索复查尚未接入的显示文字' }];
+        }
         const scopeRequests = [...(request.scopeRequests ?? []), ...(request.jobs ?? []).filter(job => job.files?.length > 1)];
         const requested = coverageSettled(coverage) && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
         if (scopeRequests.length || requested.some(job => !job.files)) return requested;
@@ -2378,8 +2405,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const transfers = [];
         for (const old of previousJobs) if (old.files && old.id !== job.id && old.files.some(file => job.files.includes(file))) {
           const statePath = path.join(technicalDir, 'jobs', old.id, 'progress.jsonl');
-          try { await stat(statePath); }
-          catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+          if (!await findCheckpointFile(statePath)) continue;
           transfers.push({ transferId: sha256([project.adaptationRequest.id, old.id, job.id]), statePath,
             workspaceDir: path.join(technicalDir, 'adapter-workbench', 'jobs', old.id), jobId: old.id, files: old.files });
         }
@@ -2450,6 +2476,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       delete task.admissionCompletedJobs;
       servedInWindow.clear();
       if (result.nativeExtraction) {
+        if (incrementalRecheck) throw new Error('本轮补提须提交增量文字与回写定位，现有工作台保留');
         const prepared = await prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId, undefined,
           { probe: result.nativeProbe, extraction: result.nativeExtraction, allowAdditional: true });
         const accepted = requiredProject(projectId);
@@ -2469,7 +2496,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const current = requiredProject(projectId);
         updateProject(projectId, { adaptationRequest: { ...current.adaptationRequest, scopeRequests: result.scopeRequests } });
       }
-      if (!repairRequired && coverageSettled(coverage) && (requiredProject(projectId).prepared || requiredProject(projectId).nativePrepared)) result.status = 'verified';
+      if (!repairRequired && !incrementalRecheck && coverageSettled(coverage) && (requiredProject(projectId).prepared || requiredProject(projectId).nativePrepared)) result.status = 'verified';
       if (result.status === 'verified' || store.counts(projectId).total === beforeCount && !result.scopeRequests?.length || round === 1) break;
       if (round === 0 && result.status !== 'verified' && store.tasks(projectId, { statuses: ['queued'] }).some(item => ['translation', 'proofreading'].includes(item.role))) {
         store.putTask(projectId, { ...task, status: 'queued', admissionWindowId: windowId, admissionPass: 1, admissionCompletedJobs: [] });
@@ -2526,9 +2553,26 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         error.code = 'ADAPTATION_PENDING'; throw error;
       }
       const activeWorkbench = requiredProject(projectId);
+      const normalizeFile = value => String(value ?? '').replace(/^res:\/\//, '').replaceAll('\\', '/');
+      const clueFiles = (activeWorkbench.adaptationRequest.missingClueFiles ?? []).map(normalizeFile);
+      const integratedIds = activeWorkbench.adaptationRequest.integratedUnitIds ?? [];
+      const integratedClueUnits = clueFiles.length ? integratedIds.filter(id => {
+        const unit = store.unit(projectId, id);
+        const file = normalizeFile(unit?.file ?? unit?.context?.file ?? unit?.locator?.file);
+        return Boolean(file && clueFiles.includes(file));
+      }) : integratedIds;
+      if (incrementalRecheck && activeWorkbench.adaptationRequest.missingClues?.length && !integratedClueUnits.length) {
+        throw new Error('本轮尚未接入漏句线索对应的新文字，已保留工单供继续核查');
+      }
       if (!(activeWorkbench.prepared || activeWorkbench.nativePrepared) || !store.counts(projectId).total) throw new Error('资源核对已完成，文字提取仍需要已接入的工作台和有效定位');
       await workerCall('roundtrip', { projectId, workspaceDir: activeWorkbench.workbenchDir }, signal);
-      if (!coverageSettled(requiredProject(projectId).coverage)) {
+      // A reported line is a supplemental pass over deferred coverage. Judge completion
+      // against the clue-hit files so unrelated deferred resources do not reopen the
+      // whole old request or block the new text from being integrated.
+      const completionCoverage = incrementalRecheck && clueFiles.length
+        ? scopeAdaptationCoverage(requiredProject(projectId).coverage, clueFiles)
+        : requiredProject(projectId).coverage;
+      if (!coverageSettled(completionCoverage)) {
         if (!settings.pauseOnLocalFailure) {
           await deferRemainingAdaptation(projectId, signal);
           store.putTask(projectId, { ...task, status: 'succeeded', finishedAt: now(), partial: true });
@@ -2790,7 +2834,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         store.transaction(id, () => {
           units.forEach((unit, index) => {
             const old = store.unit(id, unit.id);
-            const next = old ? { ...unit, translation: old.translation, notes: old.notes, revision: old.revision, status: old.status } : unit;
+            const next = old ? { ...unit, translation: old.translation, notes: old.notes, revision: old.revision, status: old.status,
+              ...(old.confirmation !== undefined ? { confirmation: old.confirmation } : {}),
+              ...(old.notesOrigin !== undefined ? { notesOrigin: old.notesOrigin } : {}),
+              ...(old.review !== undefined ? { review: old.review } : {}) } : unit;
             validateTranslation(next, next.translation); store.putUnit(id, next, index);
             if (!old) store.addRevision(id, next);
           });
@@ -2985,33 +3032,82 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       await deferRemainingAdaptation(projectId);
       return api.startProject({ projectId, mode });
     },
-    async retryAdaptation({ projectId }) {
+    async retryAdaptation({ projectId, missingClues, recheck = false }) {
+      const clues = normalizeMissingClues(missingClues);
+      if (typeof recheck !== 'boolean') throw new Error('重查选项 recheck 须为布尔值');
       let project = availableProject(projectId);
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再补充剩余资源');
       project = await refreshVerificationCapabilities(project);
-      assertAdaptationAllowance(project);
-      if (!project.adaptationRequest) {
-        if (project.engine !== 'Unity' || !(project.prepared || project.nativePrepared) || !project.nativeStage?.path || !project.workbenchDir) throw new Error('当前资源适配已完成');
+      // continueAvailableText leaves the old technical request attached while the user
+      // finishes and exports with the text already available. A real-machine missing
+      // line must be able to reopen that request; it is a deliberate supplemental pass,
+      // not an attempt to add clues to an ordinary in-progress project.
+      const deferredAfterContinue = Boolean(clues && project.engine !== 'Unity' && project.adaptationDeferred === true
+        && project.adaptationRequest && (project.status === 'completed' || store.all('builds', projectId).length > 0));
+      if (clues && (project.engine === 'Unity'
+          || project.adaptationRequest && !deferredAfterContinue && sha256(clues) !== sha256(project.adaptationRequest.missingClues ?? []))) {
+        throw new Error('新漏句线索适用于已结案的非 Unity 工程');
+      }
+      const locateClueFiles = async target => {
+        try { return await findMissingClueFiles({ roots: technicalReadRoots(target), clues }); }
+        catch (error) { if (error?.name === 'AbortError') throw error; return []; }
+      };
+      if (deferredAfterContinue) {
+        const missingClueFiles = await locateClueFiles(project);
+        // The old request may have exhausted its own HTTP/window accounting. Start a
+        // fresh supplemental request so the reported lines get a real recheck budget.
+        store.transaction(projectId, () => {
+          updateProject(projectId, {
+            adaptationRequest: { id: randomUUID(), nativeRevision, kind: 'incremental-recheck', missingClues: clues,
+              ...(missingClueFiles.length ? { missingClueFiles } : {}),
+              failure: { code: 'INCREMENTAL_RECHECK', message: '请按漏句线索补充尚未接入的显示文字', triggers: project.coverage?.triggers ?? [] } },
+            adaptationProgress: { status: 'needs-review', retryable: true, blocked: false, reason: '准备重查遗漏文字' },
+            adaptationDeferred: false, lastError: undefined,
+          });
+        });
+        project = requiredProject(projectId);
+      } else if (!project.adaptationRequest) {
+        assertAdaptationAllowance(project);
         const workbenchDir = project.workbenchDir;
-        const projected = await workerCall('native_review', { projectId, workspaceDir: workbenchDir, acceptedOnly: true, coverageOnly: true });
-        if (!Array.isArray(projected?.reviewItems)) throw new Error('原生显示覆盖检查需要返回完整待处理清单');
-        const inventory = { ...project.inventory, reviewItems: compactReviewItems(projected.reviewItems) };
+        const incrementalRecheck = project.engine !== 'Unity' && (recheck || Boolean(clues));
+        let inventory = project.inventory, projected;
+        if (incrementalRecheck) {
+          if (!project.prepared || !workbenchDir) throw new Error('请先完成工作台准备，再重查遗漏文字');
+        } else {
+          if (project.engine !== 'Unity' || !(project.prepared || project.nativePrepared) || !project.nativeStage?.path || !workbenchDir) throw new Error('当前资源适配已完成');
+          projected = await workerCall('native_review', { projectId, workspaceDir: workbenchDir, acceptedOnly: true, coverageOnly: true });
+          if (!Array.isArray(projected?.reviewItems)) throw new Error('原生显示覆盖检查需要返回完整待处理清单');
+          inventory = { ...inventory, reviewItems: compactReviewItems(projected.reviewItems) };
+        }
         const coverage = await scanResources({ projectId, rootDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'),
           sourceRoots: [...(project.imageReadRoot ? [path.resolve(project.gameDir, project.resourceRoot ?? '.')] : []), ...(project.technicalSourceRoots ?? [])],
           inventory: { ...inventory, coverage: inventory.nativeCoverage }, units: textSnapshot(projectId).units,
           decisions: project.coverageDecisions ?? [], scanCache: false });
         project = requiredProject(projectId);
-        if (project.workbenchDir !== workbenchDir || project.status === 'running' || preparing.has(projectId)) throw new Error('项目已开始其他制作，请暂停后重新检查遗漏文字');
-        const needsAdaptation = coverage.needsAdaptation || (coverage.summary?.adapterCandidates ?? 0) > 0;
+        if (project.workbenchDir !== workbenchDir || project.adaptationRequest || project.status === 'running' || preparing.has(projectId)) throw new Error('项目已开始其他制作，请暂停后重新检查遗漏文字');
+        const missingClueFiles = clues && incrementalRecheck ? await locateClueFiles(project) : [];
+        const needsAdaptation = incrementalRecheck || coverage.needsAdaptation || (coverage.summary?.adapterCandidates ?? 0) > 0;
         store.transaction(projectId, () => {
+          const failure = { code: incrementalRecheck ? 'INCREMENTAL_RECHECK' : 'EXTRACTION_COVERAGE',
+            message: incrementalRecheck ? '请重查玩家可见文字，仅补充尚未接入的显示位置' : '资源覆盖记录发现显示文字缺口', triggers: coverage.triggers };
           updateProject(projectId, { inventory, coverage, ...(needsAdaptation ? {
-            adaptationRequest: { id: randomUUID(), nativeRevision, failure: { code: 'EXTRACTION_COVERAGE', message: '资源覆盖记录发现显示文字缺口', triggers: coverage.triggers } },
-            adaptationProgress: { status: 'needs-review', retryable: true, blocked: false, reason: '发现尚未提取的文字，准备继续处理' }, adaptationDeferred: false,
+            adaptationRequest: { id: randomUUID(), nativeRevision, failure, ...(incrementalRecheck ? { kind: 'incremental-recheck' } : {}), ...(clues ? { missingClues: clues } : {}),
+              ...(missingClueFiles.length ? { missingClueFiles } : {}) },
+            adaptationProgress: { status: 'needs-review', retryable: true, blocked: false, reason: incrementalRecheck ? '准备重查遗漏文字' : '发现尚未提取的文字，准备继续处理' }, adaptationDeferred: false,
           } : {}) });
-          updateReviewIssue(projectId, groupReviewDiagnostics(projected.reviewItems));
+          if (projected) updateReviewIssue(projectId, groupReviewDiagnostics(projected.reviewItems));
         });
         if (!needsAdaptation) return detail(projectId);
         project = requiredProject(projectId);
+      } else {
+        assertAdaptationAllowance(project);
+        if (clues && !project.adaptationRequest.missingClueFiles?.length) {
+          const missingClueFiles = await locateClueFiles(project);
+          if (missingClueFiles.length) {
+            updateProject(projectId, { adaptationRequest: { ...project.adaptationRequest, missingClueFiles } });
+            project = requiredProject(projectId);
+          }
+        }
       }
       if (project.adaptationProgress?.blocked && project.adaptationRequest.retryContext === adaptationRetryContext(project)) throw Object.assign(new Error(project.adaptationProgress.reason ?? '已保存具体阻碍，请先补充所需条件'), {
         code: project.adaptationProgress.stopReasonCode ?? 'ADAPTATION_PENDING', blockedNeeds: project.adaptationProgress.blockedNeeds,
@@ -3065,8 +3161,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       textRecovery.delete(projectId);
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       requiredProject(projectId);
-      if (retryAdaptation && project.adaptationRequest
-          && (project.runConfig?.extractionOnly || !configuredConnection('translation').model || !store.counts(projectId).total)) {
+      if ((!project.adaptationDeferred && project.adaptationRequest?.kind === 'incremental-recheck')
+          || (retryAdaptation && project.adaptationRequest && (project.runConfig?.extractionOnly || !configuredConnection('translation').model || !store.counts(projectId).total))) {
         const technical = clone(configuredConnection('technical'));
         await connectionFor('technical', technical);
         updateProject(projectId, { status: 'running', stage: '正在提取文字', lastError: undefined,

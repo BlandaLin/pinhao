@@ -25,6 +25,13 @@ async function fixture(t) {
     const operation = await session.begin(tool, input, { toolCallId: `call-${++serial}` });
     return session.finish(operation, input, output, (await evidence.save(output)).evidenceId);
   };
+  // Mirrors adaptation.mjs settleDelivery: prepare the settlement on the control that owns the
+  // operation, merge it into the tool output before persistence, then finish with exactly those
+  // delivery events (never a second prepareDelivery recomputation).
+  const settle = async (operation, input, output, control = session) => {
+    const delivery = await control.prepareDelivery(operation.tool, input, output);
+    return control.finish(operation, input, delivery.output, (await evidence.save(delivery.output)).evidenceId, 'completed', delivery.events);
+  };
   const read = async (file, input = {}) => {
     const content = await readFile(path.join(gameDir, file), 'utf8'), size = Buffer.byteLength(content);
     return call('read_resource', { file, ...input }, { content, returnedBytes: size, totalBytes: size, offset: 0 });
@@ -32,7 +39,7 @@ async function fixture(t) {
   const present = async (receipts, control = session, request = `sent-${++serial}`) => control.modelPresented({ modelRequestId: request,
     messages: await Promise.all(receipts.map(async receipt => ({ role: 'tool', content: JSON.stringify({ ...(await evidence.load(receipt.outputEvidenceId)).value,
       evidenceId: receipt.outputEvidenceId, receiptId: receipt.receiptId }) }))) });
-  return { root, gameDir, workspaceDir, state, snapshots, evidence, args, session, call, read, present };
+  return { root, gameDir, workspaceDir, state, snapshots, evidence, args, session, call, settle, read, present };
 }
 
 for (const tool of ['read_resource', 'write_adapter']) {
@@ -223,6 +230,67 @@ test('small working sets omit empty investigations and machine metadata without 
   } finally { await host.close(); await host.flush(); }
 });
 
+test('manage_work_items canonicalizes resource, locator, selection and artifact paths while rejecting escapes', async t => {
+  const f = await fixture(t), file = 'data/story.json';
+  const source = await f.read(file), consumer = await f.read('consumer.js');
+  const host = adaptationTools({ ...f.args, inventory: {}, lab: {}, runtimePolicy: 'external' });
+  t.after(async () => { await host.close(); await host.flush(); });
+  const manage = input => host.tools.manage_work_items.execute(input);
+  const finding = { file: 'res://./data\\story.json', locator: { file: '.\\data\\story.json', pointer: '/text' },
+    selection: { file: 'res://data/story.json', pointer: '/text', text: 'Caption.' },
+    sourceEvidenceRefs: [source.receiptId], consumerEvidenceRefs: [consumer.receiptId] };
+  const item = await manage({ action: 'record', finding });
+  assert.equal(item.status, 'ready_for_attempt');
+  assert.deepEqual([item.resource.path, item.locator.file, item.selection.file], [file, file, file]);
+  const bytes = Buffer.from(JSON.stringify({ format: 'pinhao-investigation-findings-1', findings: [{ ...finding, file }] }));
+  await mkdir(path.join(f.workspaceDir, 'reports'));
+  await writeFile(path.join(f.workspaceDir, 'reports/findings.json'), bytes);
+  const imported = await manage({ action: 'import_artifact', file: '.\\reports\\findings.json', expectedHash: digest(bytes) });
+  assert.deepEqual(imported.itemIds, [item.itemId]);
+  for (const bad of ['res://../story.json', 'data\\..\\consumer.js', '/story.json', 'C:\\story.json', '\\\\server\\share\\story.json']) {
+    assert.ok((await manage({ action: 'record', finding: { ...finding, file: bad } })).error, bad);
+  }
+  assert.ok((await manage({ action: 'record', finding: { ...finding, selection: { file: '../consumer.js' } } })).error);
+  assert.ok((await manage({ action: 'record', finding: { ...finding, locator: { file: 'consumer.js', pointer: '/text' } } })).error);
+});
+
+test('request_scope_change classifies assigned inspect_coverage IDs as evidence and rejects unrelated IDs', async t => {
+  const f = await fixture(t), file = 'data/story.json', other = 'consumer.js';
+  const assignedItem = await f.session.recordFinding({ file }), outsideItem = await f.session.recordFinding({ file: other });
+  const expression = { id: 'script-expression:assigned', kind: 'script_display_expression_candidate', file };
+  const coverage = { classifiedCandidates: [expression, { ...expression, id: 'script-expression:outside', file: other }],
+    dynamicCandidates: [{ file, source: 'Caption.', locator: { file, pointer: '/text' } }],
+    reviewItems: [{ id: 'global-diagnostic' }, { id: 'unrelated-diagnostic', file: other }],
+    resources: [{ file, id: 'resource-file:assigned', reviewKind: 'resource-file' }, { id: 'resource-file:unlocated' }] };
+  const host = adaptationTools({ ...f.args, assignment: { ...f.args.assignment, files: [file] }, inventory: {}, lab: {}, coverage, runtimePolicy: 'external' });
+  t.after(async () => { await host.close(); await host.flush(); });
+  const page = await host.tools.inspect_coverage.execute({});
+  const reviewIds = [page.expressionCandidates[0].id, page.dynamicCandidates[0].id, page.records[0].id];
+  const request = { requestedWriteFiles: [other], evidenceIds: ['read-evidence'], reason: 'The display source needs a joint writer.' };
+  const ask = input => host.tools.request_scope_change.execute({ ...request, ...input });
+  const reply = await ask({ affectedItemIds: [assignedItem.itemId, ...reviewIds] });
+  assert.equal(reply.status, 'coordination-required');
+  assert.deepEqual(reply.request.affectedItemIds, [assignedItem.itemId]);
+  assert.deepEqual(new Set(reply.request.evidenceIds), new Set([...request.evidenceIds, ...reviewIds]));
+  const preferred = await ask({ affectedItemIds: [assignedItem.itemId], evidenceIds: [...request.evidenceIds, ...reviewIds] });
+  assert.equal(preferred.request.requestId, reply.request.requestId);
+  for (const id of [outsideItem.itemId, 'script-expression:outside', 'script-expression:invented', 'global-diagnostic', 'unrelated-diagnostic', 'resource-file:unlocated']) {
+    assert.match((await ask({ affectedItemIds: [id] })).error.message, /outside the current assignment/);
+  }
+  const plain = await ask({});
+  assert.equal(plain.status, 'coordination-required'); assert.deepEqual(plain.request.affectedItemIds, []);
+  assert.deepEqual(plain.request.canonicalWriteSet, [other, file]);
+
+  const coordinator = await fixture(t);
+  const unrestricted = adaptationTools({ ...coordinator.args, assignment: undefined, inventory: {}, lab: {}, coverage, runtimePolicy: 'external' });
+  t.after(async () => { await unrestricted.close(); await unrestricted.flush(); });
+  const askUnrestricted = id => unrestricted.tools.request_scope_change.execute({ ...request, affectedItemIds: [id] });
+  assert.equal((await askUnrestricted(expression.id)).accepted, true);
+  for (const id of ['global-diagnostic', 'resource-file:unlocated']) {
+    assert.match((await askUnrestricted(id)).error.message, /outside the current assignment/);
+  }
+});
+
 test('partial submission accepts only its exact position, not blocked neighbours or the whole file investigation', async t => {
   const f = await fixture(t), file = 'data/story.json';
   await writeFile(path.join(f.gameDir, file), '{"a":"Alpha","b":"Beta","c":"Unknown"}');
@@ -230,8 +298,10 @@ test('partial submission accepts only its exact position, not blocked neighbours
   for (const [field, text] of [['a', 'Alpha'], ['b', 'Beta'], ['c', 'Unknown']]) rows.push(await f.session.recordFinding({ file,
     locator: { pointer: `/${field}` }, selection: { file, pointer: `/${field}`, text, reason: 'actual display consumer' },
     sourceEvidenceRefs: [source.receiptId], consumerEvidenceRefs: [consumer.receiptId] }));
-  const session = createSessionControl({ ...f.args, acceptedUnitsForRecipe: () => [{ id: 'unit-a', source: 'Alpha', locator: { file, pointer: '/a' } }] });
-  const input = { candidateId: 'candidate-a', itemIds: rows.map(item => item.itemId) }, output = { accepted: true, taskComplete: false, recipeId: 'recipe-a', acceptedBatchId: 'batch-a' };
+  const session = createSessionControl({ ...f.args, acceptedExtractionForRecipe: () => ({
+    binding: { gameDir: f.gameDir, resourceHashes: { [file]: rows[0].resource.baselineHash } },
+    units: [{ id: 'unit-a', source: 'Alpha', locator: { file, pointer: '/a' } }] }) });
+  const input = { candidateId: 'candidate-a' }, output = { accepted: true, taskComplete: false, recipeId: 'recipe-a', acceptedBatchId: 'batch-a' };
   const operation = await session.begin('submit_recipe', input);
   await session.finish(operation, input, output, (await f.evidence.save(output)).evidenceId);
   assert.equal(f.state.workItems[rows[0].itemId].status, 'accepted');
@@ -239,6 +309,161 @@ test('partial submission accepts only its exact position, not blocked neighbours
   assert.equal(f.state.workItems[rows[2].itemId].status, 'ready_for_attempt');
   const investigation = Object.values(f.state.workItems).find(item => item.resource.path === file && !item.locator);
   assert.notEqual(investigation.status, 'accepted');
+});
+
+test('a consumer-side deck.cards item including the trailing newline settles when its accepted unit excludes the newline', async t => {
+  const f = await fixture(t), file = 'deck.cards', consumer = 'board.gd';
+  const first = 'All ropes on deck.', second = 'Listen for the second bell.', text = `${first}\n${second}\n`;
+  await writeFile(path.join(f.gameDir, file), text);
+  await writeFile(path.join(f.gameDir, consumer), 'func _draw(): draw_multiline_string(caption_for(page))\n');
+  const source = await f.read(file), readable = await f.read(consumer);
+  const byteStart = Buffer.byteLength(`${first}\n`), byteEnd = byteStart + Buffer.byteLength(second);
+  const item = await f.session.recordFinding({ file, locator: { file, byteStart, byteEnd: byteEnd + 1 },
+    claim: 'deck.cards 的两行对白由 board.gd 的 _draw() 绘制，需要先把 deck.cards 纳入写入范围',
+    selection: { file, text: second, reason: 'board.gd 读取 deck.cards 并绘制这一行' },
+    sourceEvidenceRefs: [source.receiptId], consumerEvidenceRefs: [readable.receiptId],
+    proposedNextAction: '申请把 deck.cards 纳入写入范围' });
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: item.resource.baselineHash } },
+    units: [{ id: 'deck.cards:caption-1', source: second, locator: { file, byteStart, byteEnd } }] };
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, file] },
+    acceptedExtractionForRecipe: () => extraction });
+  const input = { candidateId: 'writer' }, output = { accepted: true, taskComplete: true, recipeId: 'recipe', acceptedBatchId: 'batch' };
+  const operation = await session.begin('submit_recipe', input);
+  const receipt = await f.settle(operation, input, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(item.itemId), JSON.stringify(saved.workItemSettlement));
+  assert.equal(saved.workItemSettlement.remainingCount, 0);
+  assert.equal(saved.taskComplete, true, JSON.stringify(saved.workItemSettlement));
+  assert.equal(f.state.workItems[item.itemId].status, 'accepted');
+});
+
+test('a bound display-expression decision settles the target-file item through its accepted unit IDs', async t => {
+  const f = await fixture(t), file = 'deck.cards', consumer = 'board.gd';
+  const text = 'All ropes on deck.\nListen for the second bell.\n';
+  await writeFile(path.join(f.gameDir, file), text);
+  await writeFile(path.join(f.gameDir, consumer), 'func _draw(): draw_multiline_string(caption_for(page))\n');
+  const source = await f.read(file), readable = await f.read(consumer);
+  const byteStart = Buffer.byteLength('All ropes on deck.\n'), byteEnd = byteStart + Buffer.byteLength('Listen for the second bell.');
+  const item = await f.session.recordFinding({ file, locator: { file, byteStart, byteEnd: byteEnd + 1 },
+    claim: 'deck.cards 第二行由 board.gd 的显示表达式消费', sourceEvidenceRefs: [source.receiptId],
+    consumerEvidenceRefs: [readable.receiptId] });
+  const expressionItem = await f.session.recordFinding({ file: consumer, claim: 'board.gd:10 的 caption_for(page) 显示 deck.cards 内容' });
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: item.resource.baselineHash } },
+    units: [{ id: 'deck.cards:caption-1', source: 'Listen for the second bell.', locator: { file, byteStart, byteEnd } }] };
+  const decision = { id: 'script-expression:caption', evidenceHash: 'e'.repeat(64), disposition: 'bound-reference',
+    kind: 'display-expression', file: consumer, sourceHash: readable.resourceRefs[0].baselineHash, sourceIndex: 0,
+    unitIds: ['deck.cards:caption-1'] };
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, file, consumer] },
+    acceptedExtractions: () => [extraction] });
+  const input = { decisions: [decision] }, output = { accepted: true, taskComplete: true, decisions: [decision] };
+  const operation = await session.begin('record_coverage_decisions', input);
+  const receipt = await f.settle(operation, input, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(item.itemId), JSON.stringify(saved.workItemSettlement));
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(expressionItem.itemId));
+  assert.equal(f.state.workItems[item.itemId].status, 'accepted');
+  assert.equal(f.state.workItems[expressionItem.itemId].status, 'accepted');
+});
+
+test('an explicitly candidate-bound consumer work item settles with its accepted target file', async t => {
+  const f = await fixture(t), file = 'deck.cards', consumer = 'board.gd';
+  await writeFile(path.join(f.gameDir, file), 'Hello.\n');
+  await writeFile(path.join(f.gameDir, consumer), 'draw(read("deck.cards"))\n');
+  const item = await f.session.recordFinding({ file: consumer,
+    claim: 'board.gd 通过 deck.cards 读取并绘制对白，需要把 deck.cards 纳入写入范围',
+    proposedNextAction: '申请把 deck.cards 纳入写入范围并提交配方' });
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: item.resource.baselineHash } },
+    units: [{ id: 'deck.cards:line-0', source: 'Hello.', locator: { file, byteStart: 0, byteEnd: 6 } }] };
+  // The accepted unit file has a different baseline from the consumer item, so the binding is
+  // proven by the recorded candidate ownership plus the item's explicit target-file link.
+  extraction.binding.resourceHashes[file] = digest('Hello.\n');
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, consumer, file] },
+    acceptedExtractionForRecipe: () => extraction });
+  const writeInput = { itemIds: [item.itemId], manifest: { scope: { files: [file] } } };
+  const write = await session.begin('write_adapter', writeInput);
+  await session.finish(write, writeInput, { candidateId: 'writer' }, (await f.evidence.save({ candidateId: 'writer' })).evidenceId);
+  const submit = { candidateId: 'writer' }, output = { accepted: true, taskComplete: false, recipeId: 'recipe', acceptedBatchId: 'batch' };
+  const operation = await session.begin('submit_recipe', submit);
+  const receipt = await f.settle(operation, submit, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(item.itemId), JSON.stringify(saved.workItemSettlement));
+  assert.equal(f.state.workItems[item.itemId].status, 'accepted');
+});
+
+test('a candidate-bound file-level work item settles with its accepted same-file unit despite a claim', async t => {
+  const f = await fixture(t), file = 'deck.cards', text = 'All ropes on deck.\n';
+  await writeFile(path.join(f.gameDir, file), text);
+  const item = await f.session.recordFinding({ file, claim: '这个文件的显示文本由场景绘制，需要配方核销',
+    proposedNextAction: '提交覆盖该文件的配方' });
+  assert.equal(item.locator, null);
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: item.resource.baselineHash } },
+    units: [{ id: 'deck.cards:line-0', source: 'All ropes on deck.', locator: { file, byteStart: 0, byteEnd: Buffer.byteLength('All ropes on deck.') } }] };
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, file] },
+    acceptedExtractionForRecipe: () => extraction });
+  const writeInput = { itemIds: [item.itemId], manifest: { scope: { files: [file] } } };
+  const write = await session.begin('write_adapter', writeInput);
+  await session.finish(write, writeInput, { candidateId: 'writer' }, (await f.evidence.save({ candidateId: 'writer' })).evidenceId);
+  const input = { candidateId: 'writer' }, output = { accepted: true, taskComplete: true, recipeId: 'recipe', acceptedBatchId: 'batch' };
+  const operation = await session.begin('submit_recipe', input);
+  const receipt = await f.settle(operation, input, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(item.itemId), JSON.stringify(saved.workItemSettlement));
+  assert.equal(saved.workItemSettlement.remainingCount, 0);
+  assert.equal(saved.taskComplete, true, JSON.stringify(saved.workItemSettlement));
+  assert.equal(saved.nextCall, undefined);
+  assert.equal(f.state.workItems[item.itemId].status, 'accepted');
+});
+
+test('claim-bearing file-level items stay open when unbound or when the accepted units are on another file', async t => {
+  const f = await fixture(t), file = 'deck.cards', other = 'notes.txt';
+  await writeFile(path.join(f.gameDir, file), 'All ropes on deck.\n');
+  await writeFile(path.join(f.gameDir, other), 'Unrelated notes.\n');
+  const unbound = await f.session.recordFinding({ file, claim: '这个文件可能包含显示文本', proposedNextAction: '核对并提交配方' });
+  const otherFile = await f.session.recordFinding({ file: other, claim: '另一个文件也需要核对', proposedNextAction: '先核对另一个文件' });
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: unbound.resource.baselineHash } },
+    units: [{ id: 'deck.cards:line-0', source: 'All ropes on deck.', locator: { file, byteStart: 0, byteEnd: Buffer.byteLength('All ropes on deck.') } }] };
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, file, other] },
+    acceptedExtractionForRecipe: () => extraction });
+  const writeInput = { itemIds: [otherFile.itemId], manifest: { scope: { files: [other] } } };
+  const write = await session.begin('write_adapter', writeInput);
+  await session.finish(write, writeInput, { candidateId: 'writer' }, (await f.evidence.save({ candidateId: 'writer' })).evidenceId);
+  const input = { candidateId: 'writer' }, output = { accepted: true, taskComplete: false, recipeId: 'recipe', acceptedBatchId: 'batch' };
+  const operation = await session.begin('submit_recipe', input);
+  const receipt = await f.settle(operation, input, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.equal(saved.workItemSettlement.autoClosedItemIds.includes(unbound.itemId), false);
+  assert.equal(saved.workItemSettlement.autoClosedItemIds.includes(otherFile.itemId), false);
+  assert.ok(saved.workItemSettlement.remainingItemIds.includes(unbound.itemId));
+  assert.ok(saved.workItemSettlement.remainingItemIds.includes(otherFile.itemId));
+  assert.equal(saved.workItemSettlement.remainingCount, 2);
+  assert.equal(saved.taskComplete, false);
+  assert.equal(f.state.workItems[unbound.itemId].status, 'needs_evidence');
+});
+
+test('an accepted target recipe still leaves a genuinely uncovered other-file item blocking completion', async t => {
+  const f = await fixture(t), file = 'deck.cards';
+  await writeFile(path.join(f.gameDir, file), 'Hello.\n');
+  await writeFile(path.join(f.gameDir, 'notes.txt'), 'Untouched notes\n');
+  const source = await f.read(file), notes = await f.read('notes.txt');
+  const item = await f.session.recordFinding({ file, locator: { file, byteStart: 0, byteEnd: 5 },
+    claim: 'deck.cards 的 Hello 由主场景显示', sourceEvidenceRefs: [source.receiptId],
+    consumerEvidenceRefs: [notes.receiptId] });
+  const pending = await f.session.recordFinding({ file: 'notes.txt', claim: 'notes.txt 里还有一段尚未定位的显示文字',
+    sourceEvidenceRefs: [notes.receiptId], blockers: [{ code: 'missing-display' }] });
+  const extraction = { binding: { gameDir: f.gameDir, resourceHashes: { [file]: item.resource.baselineHash } },
+    units: [{ id: 'deck.cards:line-0', source: 'Hello.', locator: { file, byteStart: 0, byteEnd: 5 } }] };
+  const session = createSessionControl({ ...f.args, assignment: { ...f.args.assignment, files: [...f.args.assignment.files, file, 'notes.txt'] },
+    acceptedExtractionForRecipe: () => extraction });
+  const input = { candidateId: 'writer' }, output = { accepted: true, taskComplete: true, recipeId: 'recipe', acceptedBatchId: 'batch' };
+  const operation = await session.begin('submit_recipe', input);
+  const receipt = await f.settle(operation, input, output, session);
+  const saved = (await f.evidence.load(receipt.outputEvidenceId)).value;
+  assert.ok(saved.workItemSettlement.autoClosedItemIds.includes(item.itemId));
+  assert.ok(saved.workItemSettlement.remainingItemIds.includes(pending.itemId), JSON.stringify(saved.workItemSettlement));
+  assert.equal(saved.workItemSettlement.remainingCount, 1);
+  assert.match(saved.workItemSettlement.remainingItems.find(row => row.itemId === pending.itemId)?.reason ?? '', /missing-display/);
+  assert.equal(saved.taskComplete, false);
+  assert.equal(f.state.workItems[pending.itemId].status, 'needs_evidence');
 });
 
 test('only the sent UTF8 prefix and actual evidence continuation earn credit; preparation and repeated sends do not', async t => {

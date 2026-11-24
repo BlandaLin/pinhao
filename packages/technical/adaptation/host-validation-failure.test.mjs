@@ -61,6 +61,29 @@ for (const removeRoot of [false, true]) test(`host-created sample root ENOENT ${
   assert.notEqual(restored.validationId, failure.evidence.validationId); assert.equal(generated, 1, 'the retained candidate is revalidated locally');
 });
 
+test('a .tres structure failure records a bounded first diagnostic for the tool receipt', async t => {
+  const f = await fixture(t), file = 'data/dialogue.tres';
+  const raw = 'He said \\"Wait\\" and left.';
+  const before = `[gd_resource type="Resource" format=3]\n\n[resource]\nlines = [{\n"id": "0",\n"text": "${raw}",\n"tags": ["calm"]\n}]\n`;
+  await mkdir(path.join(f.gameDir, 'data'), { recursive: true });
+  await writeFile(path.join(f.gameDir, file), before);
+  const start = Buffer.byteLength(before.slice(0, before.indexOf(raw)));
+  const end = start + Buffer.byteLength(raw);
+  const definition = { manifest: { schemaVersion: 1, id: 'tres-structure', version: '1.0.0', engine: 'Godot', license: 'MIT', scope: { files: [file] } },
+    code: `({detect(){return true},extract(host){return {units:[{id:'line',source:${JSON.stringify(raw)},kind:'message',locator:{file:${JSON.stringify(file)},byteStart:${start},byteEnd:${end}}}]}},validate(){return {valid:true}},roundtrip(host){host.writeBytes(${JSON.stringify(file)},host.readBytes(${JSON.stringify(file)}));return {}},build(host){const text=host.readText(${JSON.stringify(file)});host.writeText(${JSON.stringify(file)},text.slice(0,${start})+'他说"等一等"，然后离开了。'+text.slice(${end}));return {}},assemble(){return {}}})` };
+  const candidate = await f.lab.writeAdapter(definition);
+  const validation = await f.lab.validateAdapter({ ...candidate, gameDir: f.gameDir, workspaceDir: f.workspaceDir });
+  assert.equal(validation.passed, false);
+  assert.equal(validation.error.code, 'ADAPTER_VALIDATION_FAILED');
+  assert.equal(validation.diagnostics.totalFailures, 1);
+  assert.equal(validation.diagnostics.first.file, file);
+  assert.ok(Number.isSafeInteger(validation.diagnostics.first.line));
+  assert.ok(Number.isSafeInteger(validation.diagnostics.first.byteOffset));
+  assert.match(validation.diagnostics.first.reason, /字节|span|字符串|边界/);
+  assert.ok(validation.diagnostics.first.context.before.length <= 120);
+  assert.ok(validation.diagnostics.first.context.after.length <= 120);
+});
+
 for (const missing of ['source', 'output']) test(`missing guest ${missing} resources remain candidate validation failures, not host root failures`, async t => {
   const f = await fixture(t);
   const build = missing === 'source' ? `build(host){host.readText('data/missing.json');return {}}` : 'build(){return {}}';

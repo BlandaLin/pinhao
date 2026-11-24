@@ -8,7 +8,7 @@ const fileOf = unit => String(unit.locator?.file ?? unit.context?.adaptationLoca
 const folded = file => file.toLowerCase();
 
 /** Agent chooses evidenced fields; the host supplies syntax and lexical spans. */
-export async function createTableSelections({ selections, gameDir, engine, assignment, existingUnits = [], id }) {
+export async function createTableSelections({ selections, gameDir, engine, assignment, existingUnits = [], id, onSelection }) {
   if (!Array.isArray(selections) || !selections.length || selections.length > 2000) throw new Error('Select 1..2000 complete table display fields');
   const documents = new Map(), specs = [], seen = new Set(), producerHints = [], names = new Map();
   for (const selection of selections) {
@@ -51,6 +51,7 @@ export async function createTableSelections({ selections, gameDir, engine, assig
     if (prior.some(spec => JSON.stringify([spec.table.delimiter, spec.table.keyColumn, spec.table.sourceColumn, spec.table.targetColumn]) !== schema)) throw new Error('One table write group requires one consistent key/source/target schema');
     // Validate every key and the source span with the independent host oracle.
     verifyTable({ before: bytes, after: bytes, units: [{ id: unitId, rawSource: source, locator }], translations: {} });
+    onSelection?.(selection, locator, unitId);
     seen.add(unitId); specs.push({ id: unitId, file, table, reason: selection.reason });
     producerHints.push({ unitId, selector: { file, table }, hints: [{ reason: selection.reason }] });
   }

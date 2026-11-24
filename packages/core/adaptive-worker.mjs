@@ -7,7 +7,7 @@ import { checkedPath, independentRoot, ensureRoot } from '../technical/adaptatio
 import { mergeAdapterResource } from './adapter-merge.mjs';
 import { adaptationUnitLocationKey } from './adaptation-results.mjs';
 import { isPrivateGamePath } from './private-paths.mjs';
-import { formatDigest, formatFailure } from '../technical/adaptation/format-capabilities.mjs';
+import { assertCheckedUtf8Text, formatDigest, formatFailure } from '../technical/adaptation/format-capabilities.mjs';
 
 const bindingName = 'pinhao-composite-adapter.json';
 const relativeFile = (value) => {
@@ -189,6 +189,11 @@ async function mergeResources(item, nativeRoot, outputRoot, signal, previous = n
     const row = { file, sha256: merged.hashes.output, sourceHash: initialHash, outputFile: merged.outputFile, merge: merged.merged };
     if (Object.hasOwn(item.verificationPlan?.godotLineSources ?? {}, file)) {
       row.allowedLineSpans = [...(previous.get(file)?.allowedLineSpans ?? []), ...units.map(unit => [unit.locator.byteStart, unit.locator.byteEnd])];
+    } else if (item.verificationPlan?.checkedUtf8Files?.includes(file)) {
+      // These hashes bind the actual merged bytes (including earlier native edits) to assembly.
+      assertCheckedUtf8Text(await readFile(nativeFile), file, 'before');
+      assertCheckedUtf8Text(await readFile(merged.outputFile), file, 'after');
+      row.checkedUtf8 = true;
     }
     previous.set(file, row); rows.push(row);
   }
@@ -322,8 +327,8 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
         await copyFile(row.outputFile, target);
       }
       nativeArgs.adapterOverlayDir = finalRoot;
-      nativeArgs.adapterOverlayFiles = [...merged.values()].map(({ file, sha256, sourceHash, allowedLineSpans }) =>
-        ({ file, sha256, sourceHash, ...(allowedLineSpans ? {allowedLineSpans} : {}) }));
+      nativeArgs.adapterOverlayFiles = [...merged.values()].map(({ file, sha256, sourceHash, allowedLineSpans, checkedUtf8 }) =>
+        ({ file, sha256, sourceHash, ...(allowedLineSpans ? {allowedLineSpans} : {}), ...(checkedUtf8 ? {checkedUtf8} : {}) }));
     }
     const native = await baseWorker();
     if (native?.ok === false) return native;

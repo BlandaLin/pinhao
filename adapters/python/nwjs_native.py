@@ -10,7 +10,7 @@ import struct
 import tempfile
 import zipfile
 
-from rgss_archive import destination
+from rgss_archive import destination, safe_relative
 
 TEXT_SUFFIXES = {'.ks', '.tjs', '.js', '.json', '.html', '.htm', '.css', '.txt'}
 
@@ -19,7 +19,7 @@ def _entries(archive):
     seen = set()
     for item in archive.infolist():
         name = item.filename.replace('\\', '/').rstrip('/')
-        destination(Path('.'), name)
+        safe_relative(name)
         if name.casefold() in seen:
             raise ValueError('Duplicate NW.js resource: ' + name)
         seen.add(name.casefold())

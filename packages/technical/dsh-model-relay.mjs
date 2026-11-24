@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createTechnicalTransport } from './model-transport.mjs';
+import { dshModelCapacity } from './dsh-capacity.mjs';
 
 const fault = (code, message) => Object.assign(new Error(message), { code });
 const contextOverflow = text => /context[_ -]?(?:length[_ -]?)?(?:exceed|overflow|limit)|maximum context|too many (?:input )?tokens|prompt (?:is )?too long|input (?:is )?too long|exceeds? (?:the )?(?:model['’]s? )?(?:context|token)|上下文.{0,16}(?:超|限制)/i.test(text);
@@ -12,7 +13,7 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl = fetch, requestTimeoutMs,
   requestTotalTimeoutMs, maxRequestBytes = 32 * 1024 * 1024 } = {}) {
   if (!connection?.baseUrl || !connection?.model || !connection?.apiKey) throw fault('TECHNICAL_CONNECTION_REQUIRED', 'DSH needs a configured technical model connection');
-  if ((capacity?.maxTokens ?? connection.maxOutputTokens ?? 4096) <= 1) throw fault('TECHNICAL_CONFIGURATION_ERROR', 'Technical model output limit must allow more than one token');
+  const { maxTokens } = dshModelCapacity(connection, capacity);
   const upstream = new URL(`${connection.baseUrl.replace(/\/+$/, '')}/chat/completions`);
   if (!['http:', 'https:'].includes(upstream.protocol) || upstream.username || upstream.password) throw fault('TECHNICAL_CONFIGURATION_ERROR', 'Invalid model endpoint');
   const token = randomBytes(32).toString('hex'), controller = new AbortController();
@@ -21,7 +22,7 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   let lastFailure, closed = false;
   const presentationContext = new AsyncLocalStorage();
   const transport = createTechnicalTransport({ connection, requestContext, directory, contentDirectory,
-    secrets: [connection.apiKey, token], diagnostics, signal: lifetime, fetchImpl,
+    secrets: [connection.apiKey, token], diagnostics, signal: lifetime, fetchImpl, defaultOutputTokens: maxTokens,
     onWait, onModelPresented: details => { presentationContext.getStore()?.push(details); }, requestTimeoutMs, requestTotalTimeoutMs });
   const safeError = error => String(error?.message ?? error).split(connection.apiKey).join('[redacted]').split(token).join('[redacted]');
   const respondError = (output, error, status = 502) => {
@@ -50,12 +51,15 @@ export async function createDshModelRelay({ connection, capacity, requestContext
       catch { return respondError(output, fault('DSH_RELAY_JSON', 'Model request must be JSON'), 400); }
       if (body.model !== connection.model || !Array.isArray(body.messages)) return respondError(output, fault('DSH_RELAY_MODEL', 'Runtime model does not match its host connection'), 400);
       const requestedOutput = body.max_tokens ?? body.max_completion_tokens;
-      const minimumOutput = Math.min(1024, capacity?.maxTokens ?? connection.maxOutputTokens ?? 4096);
+      const minimumOutput = Math.min(1024, maxTokens);
       if (requestedOutput != null && requestedOutput < minimumOutput) {
         // A semantic overflow lets the pinned SDK compact before retrying. No paid dispatch occurs.
         requests.push({ preparedAt: startedAt, model: body.model, dispatched: false,
           requestedOutput, minimumOutput, recovery: 'sdk-context-compaction' });
         return respondError(output, fault('context_length_exceeded', 'Maximum context length exceeded: SDK output capacity was clamped below the usable completion reserve; compact context before retrying'), 400);
+      }
+      if (Number.isSafeInteger(requestedOutput) && requestedOutput > maxTokens) {
+        body[body.max_tokens != null ? 'max_tokens' : 'max_completion_tokens'] = maxTokens;
       }
       // Include usage on streams while preserving the provider's original completion shape.
       if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
