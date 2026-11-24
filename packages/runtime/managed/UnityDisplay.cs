@@ -30,6 +30,316 @@ class UnityDisplay
     static bool Readback(TypeDefinition type)
     { return type.Methods.Where(m => m.HasBody).SelectMany(m => m.Body.Instructions).Any(i => i.Operand is MethodReference &&
         TextControl(((MethodReference)i.Operand).DeclaringType) && ((MethodReference)i.Operand).Name == "get_text"); }
+    static bool FragmentKind(string kind)
+    { return kind == "concat-fragment" || kind == "format-template" || kind == "concat-array-fragment"; }
+    static bool IsConcat(MethodReference call)
+    { return call != null && call.DeclaringType.FullName == "System.String" && call.Name == "Concat" && !call.HasThis &&
+        call.ReturnType.FullName == "System.String"; }
+    static bool IsConcatArray(MethodReference call)
+    { return IsConcat(call) && call.Parameters.Count == 1 &&
+        (call.Parameters[0].ParameterType.FullName == "System.String[]" || call.Parameters[0].ParameterType.FullName == "System.Object[]"); }
+    static bool IsSupportedConcat(MethodReference call)
+    {
+        if (!IsConcat(call) || call.Parameters.Count < 2 || call.Parameters.Count > 4) return false;
+        foreach (var parameter in call.Parameters)
+        {
+            var name = parameter.ParameterType.FullName;
+            if (name != "System.String" && name != "System.Object") return false;
+        }
+        return true;
+    }
+    static bool IsSupportedFormat(MethodReference call, out int formatIndex)
+    {
+        formatIndex = -1;
+        if (call == null || call.DeclaringType.FullName != "System.String" || call.Name != "Format" || call.HasThis ||
+            call.ReturnType.FullName != "System.String" || call.Parameters.Count < 2) return false;
+        if (call.Parameters[0].ParameterType.FullName != "System.String") return false;
+        for (var index = 1; index < call.Parameters.Count; index++)
+            if (call.Parameters[index].ParameterType.FullName.EndsWith("[]")) return false;
+        formatIndex = 0;
+        return true;
+    }
+    static bool ReadableLiteral(string value)
+    {
+        if (String.IsNullOrEmpty(value)) return false;
+        var plain = new StringBuilder();
+        int depth = 0;
+        foreach (var character in value)
+        {
+            if (character == '{') { depth++; continue; }
+            if (character == '}') { if (depth > 0) depth--; continue; }
+            if (depth == 0) plain.Append(character);
+        }
+        string text = plain.ToString();
+        if (text.Trim().Length == 0) return false;
+        bool letter = false;
+        foreach (var character in text) if (Char.IsLetter(character)) { letter = true; break; }
+        if (!letter) return false;
+        if (text.Contains("://") || text.Contains("\\")) return false;
+        string lower = text.ToLowerInvariant();
+        string trimmed = lower.Trim();
+        foreach (var extension in new [] { ".png", ".jpg", ".jpeg", ".prefab", ".asset", ".wav", ".ogg", ".mp3", ".ttf", ".otf", ".dll", ".exe", ".json", ".xml" })
+            if (trimmed.EndsWith(extension)) return false;
+        if (!text.Contains(" ") && (lower.StartsWith("assets/") || lower.StartsWith("resources/") || lower.StartsWith("packages/"))) return false;
+        return true;
+    }
+    static bool NumericLiteral(Instruction instruction)
+    {
+        if (instruction == null) return false;
+        switch (instruction.OpCode.Code)
+        {
+            case Code.Ldc_I4_M1: case Code.Ldc_I4_0: case Code.Ldc_I4_1: case Code.Ldc_I4_2:
+            case Code.Ldc_I4_3: case Code.Ldc_I4_4: case Code.Ldc_I4_5: case Code.Ldc_I4_6:
+            case Code.Ldc_I4_7: case Code.Ldc_I4_8: case Code.Ldc_I4: case Code.Ldc_I4_S:
+            case Code.Ldc_I8: case Code.Ldc_R4: case Code.Ldc_R8: return true;
+            default: return false;
+        }
+    }
+    static bool DynamicArgument(Instruction value)
+    {
+        if (value == null) return false;
+        if (value.OpCode == OpCodes.Ldstr) return String.IsNullOrEmpty((string)value.Operand);
+        if (value.OpCode == OpCodes.Ldnull || NumericLiteral(value)) return true;
+        switch (value.OpCode.Code)
+        {
+            case Code.Ldloc_0: case Code.Ldloc_1: case Code.Ldloc_2: case Code.Ldloc_3:
+            case Code.Ldloc: case Code.Ldloc_S: case Code.Ldloca: case Code.Ldloca_S:
+            case Code.Ldarg_0: case Code.Ldarg_1: case Code.Ldarg_2: case Code.Ldarg_3:
+            case Code.Ldarg: case Code.Ldarg_S: case Code.Ldarga: case Code.Ldarga_S:
+            case Code.Ldfld: case Code.Ldflda: case Code.Ldsfld: case Code.Ldsflda:
+            case Code.Box: case Code.Conv_I1: case Code.Conv_I2: case Code.Conv_I4: case Code.Conv_I8:
+            case Code.Conv_R4: case Code.Conv_R8: case Code.Conv_U4: case Code.Conv_U8:
+                return true;
+            default: break;
+        }
+        var call = value.Operand as MethodReference;
+        if ((value.OpCode == OpCodes.Call || value.OpCode == OpCodes.Callvirt) && call != null)
+        {
+            if (IsConcat(call) || call.DeclaringType.FullName == "System.String" && call.Name == "Format") return false;
+            if (call.ReturnType.MetadataType == MetadataType.Void) return false;
+            return true;
+        }
+        return value.OpCode == OpCodes.Newobj;
+    }
+    static bool FragmentArguments(Instruction call, MethodReference target, int literalArgument)
+    {
+        for (var index = 0; index < target.Parameters.Count; index++)
+        {
+            if (index == literalArgument) continue;
+            var name = target.Parameters[index].ParameterType.FullName;
+            if (name == "System.String[]" || name == "System.Object[]") return false;
+            if (!DynamicArgument(StackValue(call, target.Parameters.Count - 1 - index))) return false;
+        }
+        return true;
+    }
+    static bool ChainArguments(Instruction call, MethodReference target, int trackedArgument)
+    {
+        for (var index = 0; index < target.Parameters.Count; index++)
+        {
+            if (index == trackedArgument) continue;
+            var name = target.Parameters[index].ParameterType.FullName;
+            if (name == "System.String[]" || name == "System.Object[]") return false;
+            if (!DynamicArgument(StackValue(call, target.Parameters.Count - 1 - index))) return false;
+        }
+        return true;
+    }
+    static string FragmentSiteId(string assemblyHash, string kind, MethodDefinition method, Instruction literal)
+    { return "display-site-v1:" + Hash(assemblyHash + "\0" + kind + "\0" + method.FullName + "\0" + literal.Offset + "\0" + (string)literal.Operand); }
+    static Proof TracePresentation(MethodDefinition method, Instruction first, Instruction source, MethodReference sourceCall)
+    {
+        var proof = new Proof();
+        proof.Calls.Add(method.FullName + "@" + source.Offset.ToString("x4") + " -> " + sourceCall.FullName);
+        int depth = 0, steps = 0;
+        for (var instruction = first; instruction != null && steps++ < 64; instruction = instruction.Next)
+        {
+            if (Targeted(method, instruction)) return null;
+            if (instruction.OpCode.FlowControl == FlowControl.Branch || instruction.OpCode.FlowControl == FlowControl.Cond_Branch ||
+                instruction.OpCode.FlowControl == FlowControl.Return || instruction.OpCode.FlowControl == FlowControl.Throw) return null;
+            if (instruction.OpCode == OpCodes.Dup || instruction.OpCode == OpCodes.Leave || instruction.OpCode == OpCodes.Leave_S) return null;
+            var call = instruction.Operand as MethodReference;
+            bool invoking = instruction.OpCode == OpCodes.Call || instruction.OpCode == OpCodes.Callvirt || instruction.OpCode == OpCodes.Newobj;
+            int pop = invoking && call != null ? call.Parameters.Count + (call.HasThis && instruction.OpCode != OpCodes.Newobj ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPop);
+            int push = invoking && call != null ? (instruction.OpCode == OpCodes.Newobj || call.ReturnType.MetadataType != MetadataType.Void ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPush);
+            if (pop < 0 || push < 0) return null;
+            if (depth < pop)
+            {
+                if (!invoking || call == null) return null;
+                proof.Calls.Add(method.FullName + "@" + instruction.Offset.ToString("x4") + " -> " + call.FullName);
+                if (Sink(call) && depth == 0)
+                {
+                    proof.Display = true;
+                    var receiver = Receiver(instruction, 1);
+                    if (receiver != null) proof.Receivers.Add(receiver);
+                    return proof;
+                }
+                int formatIndex = -1;
+                if (IsSupportedConcat(call) || IsSupportedFormat(call, out formatIndex))
+                {
+                    int argument = call.Parameters.Count - 1 - depth;
+                    if (argument < 0 || argument >= call.Parameters.Count || !ChainArguments(instruction, call, argument)) return null;
+                    depth = 0;
+                    continue;
+                }
+                return null;
+            }
+            depth = depth - pop + push;
+        }
+        return null;
+    }
+    static Site DirectFragment(MethodDefinition method, Instruction literal, string assemblyHash)
+    {
+        if (Targeted(method, literal)) return null;
+        int depth = 0, steps = 0;
+        for (var instruction = literal.Next; instruction != null && steps++ < 64; instruction = instruction.Next)
+        {
+            if (Targeted(method, instruction)) return null;
+            if (instruction.OpCode.FlowControl == FlowControl.Branch || instruction.OpCode.FlowControl == FlowControl.Cond_Branch ||
+                instruction.OpCode.FlowControl == FlowControl.Return || instruction.OpCode.FlowControl == FlowControl.Throw) return null;
+            if (instruction.OpCode == OpCodes.Dup || instruction.OpCode == OpCodes.Leave || instruction.OpCode == OpCodes.Leave_S) return null;
+            var call = instruction.Operand as MethodReference;
+            bool invoking = instruction.OpCode == OpCodes.Call || instruction.OpCode == OpCodes.Callvirt || instruction.OpCode == OpCodes.Newobj;
+            int pop = invoking && call != null ? call.Parameters.Count + (call.HasThis && instruction.OpCode != OpCodes.Newobj ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPop);
+            int push = invoking && call != null ? (instruction.OpCode == OpCodes.Newobj || call.ReturnType.MetadataType != MetadataType.Void ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPush);
+            if (pop < 0 || push < 0) return null;
+            if (depth < pop)
+            {
+                if (!invoking || call == null) return null;
+                int formatIndex = -1;
+                bool concat = IsSupportedConcat(call);
+                bool format = IsSupportedFormat(call, out formatIndex);
+                if (!concat && !format) return null;
+                int argument = call.Parameters.Count - 1 - depth;
+                if (argument < 0 || argument >= call.Parameters.Count) return null;
+                if (format && argument != formatIndex) return null;
+                if (!FragmentArguments(instruction, call, argument)) return null;
+                var proof = TracePresentation(method, instruction.Next, instruction, call);
+                if (proof == null) return null;
+                return new Site { Id = FragmentSiteId(assemblyHash, concat ? "concat-fragment" : "format-template", method, literal),
+                    Kind = concat ? "concat-fragment" : "format-template", Method = method, Load = literal, Proof = proof };
+            }
+            depth = depth - pop + push;
+        }
+        return null;
+    }
+    static List<Instruction> LiteralElements(MethodDefinition method, Instruction allocation, Instruction call, int size)
+    {
+        var result = new List<Instruction>();
+        var seen = new HashSet<int>();
+        // The .NET Framework compiler may keep the array on the stack (dup) or spill it to one
+        // single-assignment local (ldloc) before each element store. Both forms stay linear.
+        int? arrayLocal = Local(allocation.Next, true);
+        if (arrayLocal.HasValue && (method.Body.Instructions.Count(i => Local(i, true) == arrayLocal.Value) != 1 ||
+            method.Body.Instructions.Count(i => Local(i, false) == arrayLocal.Value) != size + 1)) return null;
+        Instruction segment = null;
+        var first = arrayLocal.HasValue ? allocation.Next.Next : allocation.Next;
+        for (var instruction = first; instruction != null && instruction != call; instruction = instruction.Next)
+        {
+            if (Targeted(method, instruction)) return null;
+            if (instruction.OpCode.FlowControl == FlowControl.Branch || instruction.OpCode.FlowControl == FlowControl.Cond_Branch ||
+                instruction.OpCode.FlowControl == FlowControl.Return || instruction.OpCode.FlowControl == FlowControl.Throw) return null;
+            if (instruction.OpCode == OpCodes.Stfld || instruction.OpCode == OpCodes.Stsfld || instruction.OpCode == OpCodes.Stobj) return null;
+            if (arrayLocal.HasValue && Local(instruction, true) == arrayLocal.Value) return null;
+            if (instruction.OpCode == OpCodes.Dup || arrayLocal.HasValue && Local(instruction, false) == arrayLocal.Value)
+            {
+                if (segment != null) return null;
+                segment = instruction;
+            }
+            if (instruction.OpCode == OpCodes.Stelem_Ref && segment != null)
+            {
+                int? index = Integer(segment.Next);
+                var value = segment.Next == null ? null : segment.Next.Next;
+                if (!index.HasValue || index.Value < 0 || index.Value >= size || value == null || !seen.Add(index.Value)) return null;
+                var expression = new List<Instruction>();
+                for (var part = value; part != null && part != instruction; part = part.Next) expression.Add(part);
+                if (expression.Count == 0) return null;
+                if (expression.Any(i => i.OpCode == OpCodes.Newarr || i.OpCode == OpCodes.Stelem_Ref)) return null;
+                bool literal = expression.Count == 1 && expression[0].OpCode == OpCodes.Ldstr;
+                if (literal) result.Add(expression[0]);
+                else if (expression.Any(i => i.OpCode == OpCodes.Ldstr)) return null;
+                segment = null;
+            }
+        }
+        return seen.Count == size ? result : null;
+    }
+    static Instruction ArrayConsumer(MethodDefinition method, Instruction allocation)
+    {
+        // newarr has already pushed the array; account for it so both the dup-on-stack form and
+        // the single-assignment-local form reach the same String.Concat(string[]) consumer.
+        int depth = 1, steps = 0;
+        for (var instruction = allocation.Next; instruction != null && steps++ < 1024; instruction = instruction.Next)
+        {
+            if (Targeted(method, instruction)) return null;
+            if (instruction.OpCode.FlowControl == FlowControl.Branch || instruction.OpCode.FlowControl == FlowControl.Cond_Branch ||
+                instruction.OpCode.FlowControl == FlowControl.Return || instruction.OpCode.FlowControl == FlowControl.Throw ||
+                instruction.OpCode == OpCodes.Leave || instruction.OpCode == OpCodes.Leave_S) return null;
+            var call = instruction.Operand as MethodReference;
+            bool invoking = instruction.OpCode == OpCodes.Call || instruction.OpCode == OpCodes.Callvirt || instruction.OpCode == OpCodes.Newobj;
+            int pop = invoking && call != null ? call.Parameters.Count + (call.HasThis && instruction.OpCode != OpCodes.Newobj ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPop);
+            int push = invoking && call != null ? (instruction.OpCode == OpCodes.Newobj || call.ReturnType.MetadataType != MetadataType.Void ? 1 : 0) : FixedCount(instruction.OpCode.StackBehaviourPush);
+            if (pop < 0 || push < 0) return null;
+            if (invoking && IsConcatArray(call) && depth == pop)
+            {
+                int? arrayLocal = Local(allocation.Next, true);
+                if (arrayLocal.HasValue ? Local(instruction.Previous, false) == arrayLocal.Value : instruction.Previous != null && instruction.Previous.OpCode == OpCodes.Stelem_Ref)
+                    return instruction;
+                return null;
+            }
+            if (depth < pop) return null;
+            depth = depth - pop + push;
+        }
+        return null;
+    }
+    static IEnumerable<Site> ArrayFragmentSites(MethodDefinition method, string assemblyHash)
+    {
+        foreach (var allocation in method.Body.Instructions)
+        {
+            if (allocation.OpCode != OpCodes.Newarr || Targeted(method, allocation)) continue;
+            var elementType = ((TypeReference)allocation.Operand).FullName;
+            if (elementType != "System.String" && elementType != "System.Object") continue;
+            int? size = Integer(allocation.Previous);
+            if (!size.HasValue || size.Value < 1 || size.Value > 64) continue;
+            var instruction = ArrayConsumer(method, allocation);
+            if (instruction == null) continue;
+            var call = (MethodReference)instruction.Operand;
+            var proof = TracePresentation(method, instruction.Next, instruction, call);
+            if (proof == null) continue;
+            var literals = LiteralElements(method, allocation, instruction, size.Value);
+            if (literals == null) continue;
+            foreach (var literal in literals)
+            {
+                if (!ReadableLiteral((string)literal.Operand)) continue;
+                yield return new Site { Id = FragmentSiteId(assemblyHash, "concat-array-fragment", method, literal),
+                    Kind = "concat-array-fragment", Method = method, Load = literal, Proof = proof };
+            }
+        }
+    }
+    static bool UnsafeFragmentReadback(Site site, List<Tuple<string, Proof>> readers)
+    {
+        foreach (var reader in readers)
+            if (site.Proof.Receivers.Contains(reader.Item1) && (!reader.Item2.Display || reader.Item2.Unsafe)) return true;
+        return false;
+    }
+    static IEnumerable<Site> FragmentSites(ModuleDefinition module, string assemblyHash)
+    {
+        var readers = Types(module.Types).SelectMany(t => t.Methods).Where(m => m.HasBody).SelectMany(m => m.Body.Instructions
+            .Where(i => i.Operand is MethodReference && TextControl(((MethodReference)i.Operand).DeclaringType) && ((MethodReference)i.Operand).Name == "get_text")
+            .Select(i => Tuple.Create(Receiver(i, 0), Trace(m, i.Next, 0, 0)))).Where(item => item.Item1 != null).ToList();
+        foreach (var method in Types(module.Types).SelectMany(t => t.Methods).Where(m => m.HasBody))
+        {
+            foreach (var instruction in method.Body.Instructions.Where(i => i.OpCode == OpCodes.Ldstr && ReadableLiteral((string)i.Operand)))
+            {
+                var site = DirectFragment(method, instruction, assemblyHash);
+                if (site == null) continue;
+                if (UnsafeFragmentReadback(site, readers)) site.Proof.Unsafe = true;
+                yield return site;
+            }
+            foreach (var site in ArrayFragmentSites(method, assemblyHash))
+            {
+                if (UnsafeFragmentReadback(site, readers)) site.Proof.Unsafe = true;
+                yield return site;
+            }
+        }
+    }
     static int Argument(Instruction instruction)
     {
         if (instruction.OpCode == OpCodes.Ldarg_0) return 0;
@@ -550,7 +860,13 @@ class UnityDisplay
             if (!copies.ContainsKey(source)) copies[source] = new HashSet<string>(); copies[source].Add(destination);
         }
         return new { schema = "pinhao-unity-code-text-v1", assemblySha256 = assemblyHash,
-            scope = "Bounded typewriter protocol: complete string-array element to a presentation store; Length metadata, Substring display and explicit UnityEngine.Debug.Log(Object) diagnostic reads are reported for Agent adjudication, not a whole-program numerical taint proof. Unsupported templates stay pending.",
+            scope = "Bounded typewriter protocol: complete string-array element to a presentation store; Length metadata, Substring display and explicit UnityEngine.Debug.Log(Object) diagnostic reads are reported for Agent adjudication, not a whole-program numerical taint proof. Controlled String.Concat/String.Format literals are reported only when a linear, branch-free value chain reaches a proven UI text setter and every other argument stays dynamic; unsupported templates stay pending.",
+            fragments = FragmentSites(module, assemblyHash).Select(s => new {
+                siteId = s.Id, siteKind = s.Kind, method = s.Method.FullName, methodToken = s.Method.MetadataToken.ToInt32(),
+                offset = s.Load.Offset, source = (string)s.Load.Operand, sourceOffsets = new [] { s.Load.Offset },
+                display = s.Proof.Display, displayOnly = s.Proof.Display && !s.Proof.Unsafe, unresolvedOrBusinessUse = s.Proof.Unsafe,
+                calls = s.Proof.Calls.Distinct().ToArray(), receivers = s.Proof.Receivers.OrderBy(r => r).ToArray()
+            }).ToArray(),
             groups = CodeGroups(module, assemblyHash).Select(g => {
                 var reachable = new HashSet<string> { g.ArrayField }; var queue = new Queue<string>(reachable);
                 while (queue.Count > 0) { var current = queue.Dequeue(); HashSet<string> next; if (copies.TryGetValue(current, out next)) foreach (var target in next) if (reachable.Add(target)) queue.Enqueue(target); }
@@ -558,7 +874,7 @@ class UnityDisplay
                     elements = g.Elements.OrderBy(e => e.Index).Select(e => new { index = e.Index, source = e.Source, expressionKind = e.Supported ? "literal" : "unsupported-template", supported = e.Supported, sourceOffsets = e.Offsets, reason = e.Reason }).ToArray(),
                     displaySites = sites.Where(s => reachable.Contains(s.ArrayField)).Select(s => new { siteId = s.Id, siteKind = s.Kind, field = s.Field.FullName, method = s.Method.FullName,
                         offset = s.Store == null ? s.Load.Offset : s.Store.Offset, arrayField = s.ArrayField, display = s.Proof.Display, displayOnly = s.Proof.Display && !s.Proof.Unsafe, unresolvedOrBusinessUse = s.Proof.Unsafe,
-                        calls = s.Proof.Calls.Distinct().ToArray(), receivers = s.Proof.Receivers.ToArray(), readUses = s.ReadUses }).ToArray(),
+                        calls = s.Proof.Calls.Distinct().ToArray(), receivers = s.Proof.Receivers.OrderBy(r => r).ToArray(), readUses = s.ReadUses }).ToArray(),
                     unsupportedTemplates = g.Elements.Count(e => !e.Supported) };
             }).ToArray() };
     }
@@ -670,9 +986,15 @@ class UnityDisplay
         if ((string)plan["assemblySha256"] != assemblyHash) throw new InvalidOperationException("Display source assembly hash changed");
         if (Types(module.Types).Any(t => t.FullName == GeneratedType)) throw new InvalidOperationException("Display patch requires the unmodified source assembly");
         var bindings = ((System.Collections.IEnumerable)plan["bindings"]).Cast<Dictionary<string, object>>().ToList();
-        var sites = Sites(module, assemblyHash).ToDictionary(s => s.Id);
+        var sites = Sites(module, assemblyHash).Concat(FragmentSites(module, assemblyHash)).ToDictionary(s => s.Id);
         foreach (var binding in bindings)
-        { Site site; if (!sites.TryGetValue((string)binding["siteId"], out site) || !site.Proof.Display || site.Proof.Unsafe) throw new InvalidOperationException("Display site lacks an isolated display consumer proof"); }
+        {
+            Site site;
+            if (!sites.TryGetValue((string)binding["siteId"], out site) || !site.Proof.Display || site.Proof.Unsafe)
+                throw new InvalidOperationException("Display site lacks an isolated display consumer proof");
+            if (FragmentKind(site.Kind) && site.Load.OpCode == OpCodes.Ldstr && (string)binding["source"] != (string)site.Load.Operand)
+                throw new InvalidOperationException("Display fragment binding does not match the controlled literal");
+        }
         var keys = new HashSet<string>();
         foreach (var binding in bindings) if (!keys.Add((string)binding["siteId"] + "\0" + (string)binding["source"])) throw new InvalidOperationException("Conflicting display site/source bindings");
         string before = Bodies(module, false);
@@ -693,6 +1015,13 @@ class UnityDisplay
             il.Append(il.Create(OpCodes.Ldstr, (string)binding["translation"])); il.Append(il.Create(OpCodes.Ret)); il.Append(next);
         }
         il.Append(il.Create(OpCodes.Ldarg_0)); il.Append(il.Create(OpCodes.Ret));
+        var mapFragment = new MethodDefinition("MapFragment", MethodAttributes.Assembly | MethodAttributes.Static, module.TypeSystem.String);
+        mapFragment.Parameters.Add(new ParameterDefinition("value", ParameterAttributes.None, module.TypeSystem.String));
+        mapFragment.Parameters.Add(new ParameterDefinition("site", ParameterAttributes.None, module.TypeSystem.String));
+        generated.Methods.Add(mapFragment);
+        var fragmentIl = mapFragment.Body.GetILProcessor();
+        fragmentIl.Append(fragmentIl.Create(OpCodes.Ldarg_0)); fragmentIl.Append(fragmentIl.Create(OpCodes.Ldarg_1));
+        fragmentIl.Append(fragmentIl.Create(OpCodes.Call, map)); fragmentIl.Append(fragmentIl.Create(OpCodes.Ret));
         MethodDefinition prefix = null;
         if (bindings.Any(b => sites[(string)b["siteId"]].Kind == "presentation-slice")) prefix = PrefixHelper(module, generated, map);
         foreach (var id in bindings.Select(b => (string)b["siteId"]).Distinct())
@@ -701,7 +1030,11 @@ class UnityDisplay
             var label = processor.Create(OpCodes.Ldstr, id);
             if (site.Kind == "presentation-slice")
             { processor.InsertBefore(site.Load, label); site.Load.OpCode = OpCodes.Call; site.Load.Operand = prefix; }
-            else { processor.InsertAfter(site.Load, label); processor.InsertAfter(label, processor.Create(OpCodes.Call, map)); }
+            else
+            {
+                var mapper = FragmentKind(site.Kind) ? mapFragment : map;
+                processor.InsertAfter(site.Load, label); processor.InsertAfter(label, processor.Create(OpCodes.Call, mapper));
+            }
         }
         // Cecil writes short branch displacements verbatim; insertions can exceed their signed-byte range.
         foreach (var method in bindings.Select(b => sites[(string)b["siteId"]].Method).Distinct())

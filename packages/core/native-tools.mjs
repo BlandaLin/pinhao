@@ -141,6 +141,13 @@ function reviewDecisions(args) {
   return decisions;
 }
 
+function sampleTranslation(unit) {
+  const source = typeof unit?.source === 'string' ? unit.source : '';
+  const leading = /^\s*/.exec(source)[0], trailing = /\s*$/.exec(source)[0];
+  const body = source.slice(leading.length, source.length - trailing.length);
+  return `${leading}译${body}${trailing}`;
+}
+
 /** Native codecs retain their full result on the host; the model receives a small handle. */
 export function createNativeTools({ worker }) {
   const cache = new Map();
@@ -809,11 +816,11 @@ export function createNativeTools({ worker }) {
             const syncGroups = new Map();
             for (const unit of seeds) {
               const group = manifest.units?.[idOf(unit)]?.sync_group;
-              if (typeof group === 'string' && group.length && !syncGroups.has(group)) syncGroups.set(group, `译${unit.source}`);
+              if (typeof group === 'string' && group.length && !syncGroups.has(group)) syncGroups.set(group, sampleTranslation(unit));
             }
             // A sample must obey the same joint-write constraints as a full product, including older members.
             const translations = extraction.units.filter(unit => selected.has(idOf(unit)) || syncGroups.has(manifest.units?.[idOf(unit)]?.sync_group))
-              .map(unit => ({ id: idOf(unit), translation: syncGroups.get(manifest.units?.[idOf(unit)]?.sync_group) ?? `译${unit.source}`, notes: '' }));
+              .map(unit => ({ id: idOf(unit), translation: syncGroups.get(manifest.units?.[idOf(unit)]?.sync_group) ?? sampleTranslation(unit), notes: '' }));
             const report = await call('build', { workspaceDir, outputDir: sampleDir, translations }, input.signal);
             const sample = validation.sampleDetails = { units: translations.map(unit => ({ id: unit.id, translationHash: hash(unit.translation) })), report };
             try {

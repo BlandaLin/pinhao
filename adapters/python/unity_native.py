@@ -59,7 +59,8 @@ UI_CLASSES = {('UnityEngine.UI', 'Text'), ('TMPro', 'TMP_Text'), ('TMPro', 'Text
 UI_ASSEMBLIES = {'UnityEngine.UI': 'UnityEngine.UI', 'TMPro': 'Unity.TextMeshPro'}
 DROPDOWN_CLASSES = {('UnityEngine.UI', 'Dropdown'), ('TMPro', 'TMP_Dropdown')}
 INPUT_FIELD_CLASSES = {('UnityEngine.UI', 'InputField'), ('TMPro', 'TMP_InputField')}
-REVIEW_KINDS = {'custom_monobehaviour_display_schema_required', 'unity_typetree_adapter_required'}
+REVIEW_KINDS = {'custom_monobehaviour_display_schema_required', 'unity_typetree_adapter_required',
+                unity_semantics.CODE_REVIEW_KIND}
 REVIEW_BASE_FIELDS = {'m_Name', 'm_EditorClassIdentifier'}
 REVIEW_ENGINE_LOGIC_FIELDS = {'m_PersistentCalls', 'm_MethodName', 'm_TargetAssemblyTypeName',
                               'm_ObjectArgumentAssemblyTypeName', 'm_AnimationTriggers',
@@ -757,9 +758,11 @@ def review_related(source, metadata, file, loaded, helpers):
 
 
 def review_groups(source, metadata, helpers, file=None):
-    issues = metadata.get('nativeReviewCatalog', metadata.get('issues', []))
+    issues = metadata.get('nativeReviewCatalog') or metadata.get('issues', [])
+    assemblies = metadata.get('assemblyFilesSha256', {})
     selected = [issue for issue in issues if issue.get('kind') in REVIEW_KINDS
-                and issue.get('object') and (file is None or issue.get('file') == file)]
+                and issue.get('object') and issue.get('file') not in assemblies
+                and (file is None or issue.get('file') == file)]
     groups, loaded, indexed = {}, {}, {}
     schema_context = {'dataRoots': metadata.get('dataRoots', []), 'bundleDataRoots': metadata.get('bundleDataRoots', {})}
     for rel, digest in metadata.get('assemblyFilesSha256', {}).items():
@@ -879,7 +882,8 @@ def review_entries(group, fields):
                                  'entry': {'path': path, 'source': text, 'kind': field['kind'],
                                            **({'codeOrigin': {'method': item['method'], 'methodToken': item['methodToken'],
                                                               'allocationOffset': item['allocationOffset'], 'elementIndex': path[-1],
-                                                              'sourceOffsets': item['sourceOffsets'].get(path[-1], [])}}
+                                                              'sourceOffsets': item['sourceOffsets'].get(path[-1], []),
+                                                              'fragment': item.get('fragment') is True}}
                                               if 'allocationOffset' in item else {}),
                                            **({'displayBinding': field['displayBinding']} if field.get('displayBinding') else {})}})
         if not matches:

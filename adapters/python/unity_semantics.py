@@ -30,13 +30,62 @@ def business_assembly(name):
     return bool(base) and not FRAMEWORK_ASSEMBLY.match(base)
 
 
+def fragment_group(relative, expected, fragment, decisions):
+    """Project one proven dynamic display literal into the managed-code review shape."""
+    import rpgmaker as core
+    from unity_native import readable
+    source = fragment.get('source')
+    if fragment.get('displayOnly') is not True or not isinstance(source, str) or not readable(source):
+        return None
+    identity = {'candidateType': 'managed-code', 'producerKind': 'dynamic-fragment',
+                'method': fragment.get('method'), 'siteId': fragment.get('siteId'),
+                'codeSemanticsVersion': CODE_VERSION}
+    group_id = 'native-review-v1:' + core.sha(relative.encode())[:16] + ':' + core.sha(core.serialized(identity))[:24]
+    method = fragment.get('method') or ''
+    token, offset = fragment.get('methodToken'), fragment.get('offset')
+    object_key = 'method:' + str(token) + ':fragment:' + str(offset)
+    site = {'siteId': fragment['siteId'], 'siteKind': fragment.get('siteKind'), 'method': method,
+            'offset': offset, 'display': True, 'displayOnly': True, 'unresolvedOrBusinessUse': False,
+            'calls': fragment.get('calls', []), 'receivers': fragment.get('receivers', [])}
+    objects = {object_key: {'tree': {'m_Name': method, 'sentences': [source]}, 'nodes': None,
+                            'rawHash': core.sha(core.serialized(fragment)), 'method': method,
+                            'methodToken': token, 'allocationOffset': offset,
+                            'sourceOffsets': {0: [offset]}, 'fragment': True}}
+    evidence = {'protocol': CODE_VERSION, 'file': relative, 'assemblySha256': expected,
+                'identity': identity, 'objects': {name: item['rawHash'] for name, item in objects.items()}}
+    declaring = method.rsplit('::', 1)[0].rsplit(' ', 1)[-1]
+    group = {'id': group_id, 'groupId': group_id, 'file': relative, 'candidateType': 'managed-code',
+             'producerKind': 'dynamic-fragment', 'codeSemanticsVersion': CODE_VERSION,
+             'methodCount': 1, 'arrayField': None,
+             'script': {'assembly': PurePosixPath(relative).name, 'namespace': '',
+                        'className': declaring.rsplit('.', 1)[-1]},
+             'methods': [{'method': method, 'methodToken': token, 'allocationOffset': offset, 'elementCount': 1}],
+             '_objects': objects, '_fieldMap': {}, '_errors': [], 'objectCount': 1,
+             'fields': [{'path': ['sentences', '*'], 'count': 1,
+                         'examples': [{'object': object_key, 'path': ['sentences', 0],
+                                       'value': source[:240], 'truncated': len(source) > 240}]}],
+             'unsupportedTemplates': 0, 'evidenceHash': core.sha(core.serialized(evidence)),
+             'verifiedDisplayInputs': True, 'hasDisplayEvidence': True,
+             'fieldUses': {'available': True, 'assemblyFile': relative, 'assemblySha256': expected,
+                           'fields': [{'path': ['sentences', '*'], 'uses': [site]}]},
+             'status': 'pending',
+             'detail': 'A proven dynamic display fragment maps only its static literal; dynamic values keep their identity'}
+    decision = decisions.get(group_id)
+    if decision and decision['evidenceHash'] == group['evidenceHash']:
+        group.update(status='accepted', decision=decision)
+    return group
+
+
 def code_groups(source, metadata, helpers, file=None):
     """Discover complete runtime-produced strings, never isolated ldstr fragments."""
     import rpgmaker as core
     from unity_native import readable
     assemblies = metadata.get('assemblyFilesSha256', {})
-    referenced = {item.get('script', {}).get('assembly') for item in
-                  metadata.get('nativeReviewCatalog', metadata.get('issues', []))}
+    referenced = {(item.get('script') or {}).get('assembly') for item in
+                  (metadata.get('nativeReviewCatalog') or metadata.get('issues', []))}
+    referenced.discard(None)
+    # Assembly-CSharp is the game's own code even when no serialized component references it.
+    referenced.add('Assembly-CSharp.dll')
     if file is not None:
         files = [file] if file in assemblies and business_assembly(file) else []
     else:
@@ -107,6 +156,10 @@ def code_groups(source, metadata, helpers, file=None):
             if decision and decision['evidenceHash'] == group['evidenceHash']:
                 group.update(status='accepted', decision=decision)
             groups.append(group)
+        for fragment in _CODE_REPORTS[key].get('fragments', []):
+            group = fragment_group(relative, expected, fragment, metadata.get('nativeReviewDecisions', {}))
+            if group is not None:
+                groups.append(group)
     return groups
 
 
@@ -234,6 +287,19 @@ def bind_field(group, field, helpers):
             'assemblySha256': report['assemblySha256'], 'sites': sites, 'version': VERSION}}
 
 
+def check_fragment_boundaries(source, translation, site):
+    """Keep the literal boundary and format slots that make concatenation safe."""
+    leading = re.match(r'^\s+', source)
+    trailing = re.search(r'\s+$', source)
+    if leading and not translation.startswith(leading.group(0)):
+        raise ValueError('Display fragment translation must preserve leading whitespace: ' + site)
+    if trailing and not translation.endswith(trailing.group(0)):
+        raise ValueError('Display fragment translation must preserve trailing whitespace: ' + site)
+    for field in re.findall(r'\{\d+(?:[,:][^{}]*)?\}', source):
+        if field not in translation:
+            raise ValueError('Display format template translation must preserve its placeholders: ' + site)
+
+
 def build(source, output, updates, helpers):
     by_assembly = {}
     for entry, translation in updates:
@@ -244,7 +310,10 @@ def build(source, output, updates, helpers):
         bucket = by_assembly.setdefault(relative, {'assemblySha256': binding['assemblySha256'], 'bindings': {}})
         if bucket['assemblySha256'] != binding['assemblySha256']:
             raise ValueError('Display bindings disagree on their source assembly')
+        fragment = (entry.get('codeOrigin') or {}).get('fragment') is True
         for site in binding['sites']:
+            if fragment:
+                check_fragment_boundaries(entry['source'], translation, site)
             key = (site, entry['source'])
             item = {'siteId': site, 'source': entry['source'], 'translation': translation}
             if key in bucket['bindings'] and bucket['bindings'][key] != item:

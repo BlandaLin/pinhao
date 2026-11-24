@@ -257,6 +257,54 @@ class UnitySemanticTests(unittest.TestCase):
         cross = next(group for group in report['groups'] if 'Neutral.PrefixCrossReadback::Prepare' in group['method'])
         self.assertFalse(any(site['displayOnly'] for site in cross['displaySites']))
 
+    def test_concat_fragments_and_format_templates_reach_only_proven_ui_sinks(self):
+        original = self.assembly.read_bytes()
+        report = semantic.run(['inspect-code', self.assembly])
+        fragments = {fragment['source']: fragment for fragment in report.get('fragments', [])}
+        for source in ('Ingredients  ', 'Defeated  ', 'Score: ', 'Level {0}', 'Items: '):
+            self.assertIn(source, fragments)
+            self.assertTrue(fragments[source]['displayOnly'])
+            self.assertTrue(fragments[source]['display'])
+        for source in ('debug ', 'logic ', ': ', 'Assets/UI/icon.png', 'key '):
+            self.assertNotIn(source, fragments)
+        self.assertEqual({fragments[source]['siteKind'] for source in ('Ingredients  ', 'Defeated  ', 'Score: ')},
+                         {'concat-fragment'})
+        self.assertEqual(fragments['Level {0}']['siteKind'], 'format-template')
+        self.assertEqual(fragments['Items: ']['siteKind'], 'concat-array-fragment')
+        self.assertIn('Readback ', fragments)
+        self.assertFalse(fragments['Readback ']['displayOnly'])
+        self.assertTrue(fragments['Readback ']['unresolvedOrBusinessUse'])
+        translations = {'Ingredients  ': '食材  ', 'Defeated  ': '击败  ', 'Score: ': '得分: ',
+                        'Level {0}': '等级 {0}', 'Items: ': '物品: '}
+        plan = self.root / 'fragment-plan.json'
+        plan.write_text(json.dumps({'assemblySha256': report['assemblySha256'], 'bindings': [
+            {'siteId': fragments[source]['siteId'], 'source': source, 'translation': translation}
+            for source, translation in translations.items()]}, ensure_ascii=False), encoding='utf-8')
+        output = self.root / 'FragmentLocalized.exe'
+        result = semantic.run(['patch', self.assembly, plan, output])
+        self.assertTrue(result['originalBusinessIlUnchanged'])
+        self.assertEqual(result['bindings'], len(translations))
+        actual = subprocess.run([str(output), 'dynamic'], check=True, capture_output=True).stdout.decode('utf-8').splitlines()
+        self.assertEqual(actual, ['食材  42', '击败  7', '得分: 9', '等级 3', '物品: 5'])
+        before = subprocess.run([str(self.assembly), 'dynamic-negatives'], check=True, capture_output=True).stdout
+        after = subprocess.run([str(output), 'dynamic-negatives'], check=True, capture_output=True).stdout
+        self.assertEqual(after, before)
+        self.assertEqual(self.assembly.read_bytes(), original)
+
+    def test_fragment_binding_must_match_the_controlled_literal_and_keep_boundaries(self):
+        report = semantic.run(['inspect-code', self.assembly])
+        fragment = next(item for item in report['fragments'] if item['source'] == 'Ingredients  ')
+        plan = self.root / 'fragment-mismatch.json'
+        plan.write_text(json.dumps({'assemblySha256': report['assemblySha256'], 'bindings': [
+            {'siteId': fragment['siteId'], 'source': 'Ingredients ', 'translation': '食材  '}]}, ensure_ascii=False), encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'controlled literal'):
+            semantic.run(['patch', self.assembly, plan, self.root / 'Mismatch.exe'])
+        self.assertFalse((self.root / 'Mismatch.exe').exists())
+        with self.assertRaisesRegex(ValueError, 'trailing whitespace'):
+            semantic.check_fragment_boundaries('Ingredients  ', '食材', fragment['siteId'])
+        with self.assertRaisesRegex(ValueError, 'placeholders'):
+            semantic.check_fragment_boundaries('Level {0}', '等级', fragment['siteId'])
+
     def test_direct_array_display_maps_only_the_safe_consumer_and_keeps_identity_uses(self):
         report = semantic.run(['inspect-code', self.assembly])
         group = next(group for group in report['groups'] if 'Neutral.DirectArray::.ctor' in group['method'])

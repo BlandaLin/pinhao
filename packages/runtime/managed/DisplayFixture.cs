@@ -247,10 +247,100 @@ namespace Neutral
     {
         public void Read(PrefixCrossReadback source) { Keys.Save(source.Label.text); }
     }
+    public class CollectibleManager
+    {
+        public int collected = 42;
+        public TMPro.TMP_Text collectibles = new TMPro.TMP_Text();
+        public void Update() { collectibles.text = "Ingredients  " + collected.ToString(); }
+    }
+    public class KillCountManager
+    {
+        public static int killScore = 7;
+        public TMPro.TMP_Text killCountText = new TMPro.TMP_Text();
+        public void Update() { killCountText.text = "Defeated  " + killScore.ToString(); }
+    }
+    public class ScoreManager
+    {
+        public int score = 9;
+        public TMPro.TMP_Text scoreText = new TMPro.TMP_Text();
+        public void Update() { scoreText.text = "Score: " + score; }
+    }
+    public class LevelManager
+    {
+        public int level = 3;
+        public UnityEngine.UI.Text levelText = new UnityEngine.UI.Text();
+        public void Update() { levelText.text = String.Format("Level {0}", level); }
+    }
+    public class ArrayConcatManager
+    {
+        public int count = 5;
+        public TMPro.TMP_Text label = new TMPro.TMP_Text();
+        public void Update() { label.text = String.Concat(new string[] { "Items: ", count.ToString() }); }
+    }
+    public class DebugConcatManager
+    {
+        public int value = 5;
+        public void Update() { UnityEngine.Debug.Log("debug " + value); }
+    }
+    public class LogicConcatManager
+    {
+        public bool Matches(int value) { return "logic " + value == "logic 5"; }
+    }
+    public class BusinessConcatManager
+    {
+        public void Save(int value) { Keys.Save("key " + value); }
+    }
+    public class PunctuationManager
+    {
+        public int value;
+        public TMPro.TMP_Text label = new TMPro.TMP_Text();
+        public void Update() { label.text = ": " + value; }
+    }
+    public class ResourcePathManager
+    {
+        public int value;
+        public TMPro.TMP_Text label = new TMPro.TMP_Text();
+        public void Update() { label.text = "Assets/UI/icon.png" + value; }
+    }
+    public class BusinessOnlyLines
+    {
+        public string[] Lines = new [] { "Neutral retained sentence." };
+        public void Save() { Keys.Save(Lines[0]); }
+    }
+    public class FragmentReadback
+    {
+        public int value;
+        public TMPro.TMP_Text label = new TMPro.TMP_Text();
+        public void Show() { label.text = "Readback " + value; }
+        public void Save() { Keys.Save(label.text); }
+    }
     class Program
     {
         static void Main(string[] args)
         {
+            if (args.Length > 0 && args[0] == "dynamic")
+            {
+                var collect = new CollectibleManager(); collect.collected = 42; collect.Update();
+                Console.WriteLine(collect.collectibles.LastSet);
+                var kill = new KillCountManager(); KillCountManager.killScore = 7; kill.Update();
+                Console.WriteLine(kill.killCountText.LastSet);
+                var score = new ScoreManager(); score.score = 9; score.Update();
+                Console.WriteLine(score.scoreText.LastSet);
+                var level = new LevelManager(); level.level = 3; level.Update();
+                Console.WriteLine(level.levelText.LastSet);
+                var items = new ArrayConcatManager(); items.count = 5; items.Update();
+                Console.WriteLine(items.label.LastSet);
+                return;
+            }
+            if (args.Length > 0 && args[0] == "dynamic-negatives")
+            {
+                var debug = new DebugConcatManager(); debug.value = 5; debug.Update();
+                Console.WriteLine(UnityEngine.Debug.Last);
+                Console.WriteLine(new LogicConcatManager().Matches(5));
+                var business = new BusinessConcatManager(); business.Save(5);
+                Console.WriteLine(Keys.Saved[Keys.Saved.Count - 1]);
+                return;
+            }
             if (args.Length > 0 && args[0] == "prefix")
             {
                 var writer = new PrefixTypewriter(); writer.Prepare(); writer.Next(); writer.Render(6); writer.Save(); writer.Diagnostic();

@@ -350,6 +350,18 @@ test('identical native decisions reuse a receipt only after rechecking the basel
   assert.equal(f.calls.filter(call => call.command === 'native_adapt').length, 1);
 });
 
+test('managed code review groups reuse the verified receipt without a missing-group dead end', async t => {
+  const managedFile = 'Game_Data/Managed/Assembly-CSharp.dll';
+  const f = await fixture(t, { managedReview: true, reviewFile: managedFile });
+  const first = await f.decide();
+  assert.match(first.nativeReviewReceiptId, /^native-review-/);
+  const receipt = await f.tools.resolveNativeReview({ ...f.input, receiptId: first.nativeReviewReceiptId });
+  assert.deepEqual(receipt.files, [managedFile]);
+  const second = await f.decide();
+  assert.equal(second.reused, true);
+  assert.equal(second.nativeReviewReceiptId, first.nativeReviewReceiptId);
+});
+
 test('settling reclaims committed candidates but retains uncommitted validated results and their complete evidence', async t => {
   const f = await fixture(t, { managedReview: true });
   const result = await f.decide(), receipt = await f.tools.resolveNativeReview({ ...f.input, receiptId: result.nativeReviewReceiptId });

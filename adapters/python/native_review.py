@@ -14,6 +14,7 @@ import unity_semantics
 import unity_textasset_review
 
 SCHEMA = 'pinhao-native-field-review-v1'
+REVIEW_KINDS = unity_native.REVIEW_KINDS | unity_textasset_review.KINDS | {'unity_display_consumer_pending'}
 
 
 def context(args, helpers):
@@ -37,7 +38,10 @@ def page_integer(args, key, default, minimum, maximum):
 
 
 def review_groups(source, metadata, helpers, file=None):
-    serialized = [] if file in metadata.get('assemblyFilesSha256', {}) else unity_native.review_groups(source, metadata, helpers, file)
+    assemblies = metadata.get('assemblyFilesSha256', {})
+    if file in assemblies or isinstance(file, str) and file.lower().endswith('.dll'):
+        return unity_semantics.code_groups(source, metadata, helpers, file)
+    serialized = unity_native.review_groups(source, metadata, helpers, file)
     return serialized + unity_semantics.code_groups(source, metadata, helpers, file) + unity_textasset_review.groups(source, metadata, helpers, file)
 
 
@@ -60,7 +64,7 @@ def coverage_issues(metadata, groups):
     covered = {(group['file'], key) for group, _ in reviewed for key in group['_objects']}
     issues = [item for item in metadata.get('issues', [])
               if (item.get('file'), item.get('object')) not in covered
-              or item.get('kind') not in unity_native.REVIEW_KINDS | unity_textasset_review.KINDS | {'unity_display_consumer_pending', unity_semantics.CODE_REVIEW_KIND}]
+              or item.get('kind') not in REVIEW_KINDS]
     for group, decision in reviewed:
         if decision['disposition'] != 'display':
             continue
@@ -113,7 +117,7 @@ def inspect(args, helpers):
     limit = page_integer(args, 'limit', 20, 1, 100)
     file = args.get('file')
     if args.get('groupId') and file is None:
-        catalog = metadata.get('nativeReviewCatalog', metadata.get('issues', []))
+        catalog = metadata.get('nativeReviewCatalog') or metadata.get('issues', [])
         resources = {item['file'] for item in catalog if item.get('file')} | set(metadata.get('assemblyFilesSha256', {}))
         files = {file for file in resources if args['groupId'].startswith('native-review-v1:' + core.sha(file.encode())[:16] + ':')}
         if len(files) != 1:
@@ -305,7 +309,7 @@ def adapt(args, helpers):
     if not isinstance(decisions, list) or not decisions or len(decisions) > 100:
         raise ValueError('decisions must contain 1..100 native field reviews')
     by_id, files, seen = {}, set(), set()
-    catalog = metadata.get('nativeReviewCatalog', metadata.get('issues', []))
+    catalog = metadata.get('nativeReviewCatalog') or metadata.get('issues', [])
     for value in decisions:
         ident = value.get('groupId') if isinstance(value, dict) else None
         if not isinstance(ident, str) or ident in seen:
