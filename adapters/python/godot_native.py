@@ -52,6 +52,12 @@ DISPLAY_CALLS = {'set_text': (0,), 'append_text': (0,), 'add_text': (0,),
                  'add_item': (0,), 'add_check_item': (0,), 'add_radio_check_item': (0,),
                  'set_item_text': (1,), 'set_tab_title': (1,), 'set_placeholder': (0,),
                  'set_tooltip': (0,), 'say': (0,), 'show_message': (0,), 'show_dialogue': (0,)}
+# Godot 4 exports compiled Dialogue Manager scripts into the import cache by name.
+IMPORTED_DIALOGUE_RESOURCE = re.compile(
+    r'(?:^|/)\.godot/imported/[^/]*\.dialogue-[^/]*\.tres$', re.I)
+DIALOGUE_RESOURCE_SECTIONS = {'gd_resource', 'ext_resource', 'sub_resource', 'resource',
+                              'connection', 'editable'}
+DIALOGUE_LINE_TYPES = {'dialogue', 'response'}
 
 
 def executable(root=ROOT):
@@ -535,6 +541,247 @@ def configuration_entries(text, collector, file):
                               {'section': section, 'property': 'name', 'line': text.count('\n', 0, start) + 1})
 
 
+def native_text_document(rel):
+    """Select recoverable text resources without admitting the whole import cache."""
+    extension = Path(rel).suffix.lower()
+    if extension not in ('.tscn', '.tres', '.gd', '.json'):
+        return False
+    if rel.startswith(('.import/', '.autoconverted/', '.pinhao/')):
+        return False
+    if rel.startswith('.godot/'):
+        return bool(IMPORTED_DIALOGUE_RESOURCE.match(rel))
+    return True
+
+
+def dialogue_resource_header(text):
+    header = re.search(r'(?m)^\[gd_resource\b[^\]]*\]', text)
+    return bool(header and re.search(r'\bscript_class\s*=\s*"DialogueResource"', header[0]))
+
+
+def dialogue_resource_reference(text):
+    return bool(re.search(r'(?m)^\[ext_resource\b[^\n]*\bpath\s*=\s*"res://[^"]*dialogue_resource\.gd"',
+                          text, re.I))
+
+
+def _resource_string_end(text, start):
+    quote = next((item for item in ('"""', "'''", '"', "'") if text.startswith(item, start)), None)
+    if not quote:
+        return None
+    cursor = start + len(quote)
+    while cursor < len(text):
+        if text[cursor] == '\\':
+            cursor += 3 if text[cursor + 1:cursor + 3] == '\r\n' else 2
+        elif text.startswith(quote, cursor):
+            return cursor + len(quote)
+        elif len(quote) == 1 and text[cursor] in '\r\n':
+            cursor += 1
+        else:
+            cursor += 1
+    return None
+
+
+def _resource_tokens(text):
+    """Lex a Godot text resource so strings, nesting and comments never confuse field matching."""
+    tokens, cursor = [], 0
+    punctuation = set('{}[]():,=&^;')
+    while cursor < len(text):
+        char = text[cursor]
+        if char in ' \t\r\n':
+            cursor += 1
+            continue
+        if char == ';':
+            end = text.find('\n', cursor)
+            cursor = len(text) if end < 0 else end + 1
+            continue
+        if char in ('"', "'"):
+            end = _resource_string_end(text, cursor)
+            if end is None:
+                raise ValueError('Unterminated Godot string literal')
+            value = value_at(text, cursor)
+            if value is None or value[1] != end:
+                raise ValueError('Unsupported Godot string escape')
+            tokens.append(('string', value[0], cursor, end))
+            cursor = end
+            continue
+        if char in punctuation:
+            tokens.append(('punct', char, cursor, cursor + 1))
+            cursor += 1
+            continue
+        end = cursor
+        while end < len(text) and text[end] not in ' \t\r\n{}[]():,=&^;"\'':
+            end += 1
+        if end == cursor:
+            raise ValueError('Unsupported Godot resource token')
+        tokens.append(('word', text[cursor:end], cursor, end))
+        cursor = end
+    return tokens
+
+
+def _resource_section_header(tokens, text, index):
+    if tokens[index][0] != 'punct' or tokens[index][1] != '[':
+        return None
+    if index and text[tokens[index][2] - 1] not in '\r\n':
+        return None
+    if index + 1 >= len(tokens) or tokens[index + 1][0] != 'word':
+        return None
+    name = tokens[index + 1][1]
+    if name not in DIALOGUE_RESOURCE_SECTIONS:
+        return None
+    if name == 'resource':
+        if index + 2 >= len(tokens) or tokens[index + 2][0:2] != ('punct', ']'):
+            return None
+    return name
+
+
+def _resource_matching(tokens, start, end):
+    pairs = {'{': '}', '[': ']', '(': ')'}
+    if tokens[start][0] != 'punct' or tokens[start][1] not in pairs:
+        raise ValueError('Godot resource value is not a container')
+    stack, index = [pairs[tokens[start][1]]], start + 1
+    while index < end:
+        token = tokens[index]
+        if token[0] == 'punct':
+            char = token[1]
+            if char in pairs:
+                stack.append(pairs[char])
+            elif char in '}])':
+                if not stack or stack.pop() != char:
+                    raise ValueError('Unbalanced Godot resource brackets')
+                if not stack:
+                    return index + 1
+        index += 1
+    raise ValueError('Unclosed Godot resource container')
+
+
+def _resource_value_end(tokens, start, end):
+    """Return the token index after one complete Godot Variant value."""
+    if start >= end:
+        raise ValueError('Missing Godot resource value')
+    token = tokens[start]
+    if token[0] == 'punct' and token[1] in '&^':
+        return _resource_value_end(tokens, start + 1, end)
+    if token[0] == 'punct':
+        if token[1] in '{[(':
+            return _resource_matching(tokens, start, end)
+        raise ValueError('Unsupported Godot resource value')
+    if token[0] not in ('string', 'word'):
+        raise ValueError('Unsupported Godot resource value')
+    index = start + 1
+    # Typed arrays (Array[Dictionary](...)) and constructors are one value.
+    while index < end and tokens[index][0] == 'punct' and tokens[index][1] in '[(':
+        index = _resource_matching(tokens, index, end)
+    return index
+
+
+def _resource_dict_entries(tokens, open_index, end):
+    close = _resource_matching(tokens, open_index, end)
+    index = open_index + 1
+    while index < close - 1:
+        if tokens[index][0] == 'punct' and tokens[index][1] in '&^':
+            index += 1
+        if index >= close - 1 or tokens[index][0] not in ('string', 'word'):
+            raise ValueError('Unsupported Godot dictionary key')
+        key = tokens[index][1]
+        index += 1
+        if index >= close - 1 or tokens[index][0:2] != ('punct', ':'):
+            raise ValueError('Missing Godot dictionary key separator')
+        value_start = index + 1
+        value_end = _resource_value_end(tokens, value_start, close - 1)
+        yield key, value_start, value_end
+        index = value_end
+        if index < close - 1:
+            if tokens[index][0:2] != ('punct', ','):
+                raise ValueError('Missing Godot dictionary separator')
+            index += 1
+    if index != close - 1:
+        raise ValueError('Unexpected Godot dictionary content')
+
+
+def _resource_scalar(tokens, start, end, kinds=('string',)):
+    index = start
+    if index < end and tokens[index][0] == 'punct' and tokens[index][1] in '&^':
+        index += 1
+    if index + 1 == end and tokens[index][0] in kinds:
+        return tokens[index]
+    return None
+
+
+def _dialogue_lines_open(tokens, text):
+    start = next((index for index, _ in enumerate(tokens)
+                  if _resource_section_header(tokens, text, index) == 'resource'), None)
+    if start is None:
+        return None
+    end = next((index for index in range(start + 1, len(tokens))
+                if _resource_section_header(tokens, text, index) is not None), len(tokens))
+    depth, index = 0, start + 3
+    while index < end:
+        token = tokens[index]
+        if token[0] == 'punct':
+            char = token[1]
+            if char in '{[(':
+                depth += 1
+            elif char in '}])':
+                depth -= 1
+                if depth < 0:
+                    raise ValueError('Unbalanced Godot resource assignment')
+        elif depth == 0 and token[0] == 'word' and token[1] == 'lines':
+            if (index + 2 < end and tokens[index + 1][0:2] == ('punct', '=')
+                    and tokens[index + 2][0:2] == ('punct', '{')):
+                return index + 2
+        index += 1
+    return None
+
+
+def dialogue_resource_candidate(text):
+    if dialogue_resource_header(text):
+        return True
+    if not dialogue_resource_reference(text):
+        return False
+    try:
+        return _dialogue_lines_open(_resource_tokens(text), text) is not None
+    except ValueError:
+        return False
+
+
+def dialogue_resource_entries(text, collector, file):
+    """Extract only visible Dialogue Manager lines while leaving every other byte untouched."""
+    if not dialogue_resource_candidate(text):
+        return []
+    tokens = _resource_tokens(text)
+    open_index = _dialogue_lines_open(tokens, text)
+    if open_index is None:
+        return []
+    entries = []
+    for key, value_start, value_end in _resource_dict_entries(tokens, open_index, len(tokens)):
+        if tokens[value_start][0:2] != ('punct', '{'):
+            continue
+        fields = {}
+        for field, field_start, field_end in _resource_dict_entries(tokens, value_start, value_end):
+            if field not in ('type', 'text', 'character', 'id'):
+                continue
+            token = _resource_scalar(tokens, field_start, field_end,
+                                     ('string',) if field != 'id' else ('string', 'word'))
+            if token is not None:
+                fields[field] = token
+        type_token, text_token = fields.get('type'), fields.get('text')
+        if not type_token or not text_token or type_token[1] not in DIALOGUE_LINE_TYPES:
+            continue
+        if not text_token[1].strip():
+            continue
+        entries.append((str(key), len(entries), type_token[1], text_token[1], text_token,
+                        fields.get('character')))
+    entries.sort(key=lambda item: (0, int(item[0])) if item[0].isdigit() else (1, item[1]))
+    for key, _, line_type, source, token, character in entries:
+        context = {'file': file, 'line': text.count('\n', 0, token[2]) + 1,
+                   'line_id': key, 'type': line_type}
+        if character is not None and character[1]:
+            context['character'] = character[1]
+        collector.add(file, formats.span(token[2], token[3], 'quoted'), source,
+                      'choice' if line_type == 'response' else 'dialogue', context,
+                      'godot_dialogue')
+    return entries
+
+
 def call_arguments(text, start, closing=')'):
     result, cursor, beginning, nesting = [], start, start, []
     while cursor < len(text):
@@ -779,7 +1026,9 @@ def chapter_sources(game, source, main, archives, helpers, *, game_files=(), dir
 
     def eligible(name, internal=False, unmounted_copies=0):
         key = name.casefold()
-        return ((not key.startswith('.') or internal and key.startswith('.godot/exported/'))
+        imported_dialogue = bool(IMPORTED_DIALOGUE_RESOURCE.match(name))
+        hidden_target = (internal and key.startswith('.godot/exported/')) or imported_dialogue
+        return ((not key.startswith('.') or hidden_target)
                 and not helpers.excluded(name) and occupied[key] == 1 + unmounted_copies and key not in directories
                 and all(parent.as_posix().casefold() not in occupied
                         and directories[parent.as_posix().casefold()] == parent.as_posix()
@@ -1304,14 +1553,26 @@ def _extract(game, work, info, helpers, args, attempt):
         game_files=source_files, direct_members=direct_members, csv_sources=csv_sources)
     chapter_by_member = {name: archive for archive, names in chapters.items() for name in names}
     messages, documents, candidates = {}, [], []
+    dialogue_resources = set()
     for path in sorted(source.rglob('*')):
-        if not path.is_file() or path.suffix.lower() not in ('.tscn', '.tres', '.gd', '.json'):
+        if not path.is_file():
             continue
         rel = path.relative_to(source).as_posix()
-        if rel.startswith(('.godot/', '.import/', '.autoconverted/', '.pinhao/')) or helpers.excluded(rel):
+        if not native_text_document(rel) or helpers.excluded(rel):
             continue
+        declared = False
+        if rel.startswith('.godot/'):
+            try:
+                preview = formats.decode_source(path.read_bytes())[0]
+            except UnicodeError:
+                continue
+            if not dialogue_resource_candidate(preview):
+                continue
+            declared = True
         file, text = collector.document(path)
         documents.append((path, file, text))
+        if path.suffix.lower() == '.tres' and (declared or dialogue_resource_candidate(text)):
+            dialogue_resources.add(rel)
     wrappers = display_wrappers([text for path, _, text in documents if path.suffix.lower() == '.gd'])
     provenance = godot_source_trace.analyze(documents, script_literals, value_at, DISPLAY, DISPLAY_CALLS)
     canvas_sites = {}
@@ -1338,6 +1599,16 @@ def _extract(game, work, info, helpers, args, attempt):
                 candidates.extend(json_display_entries(text, collector, file, provenance))
             except (ValueError, RecursionError) as error:
                 collector.review.append({'file': file, 'kind': 'godot_json_resource', 'message': str(error)[:300]})
+        elif path.suffix.lower() == '.tres' and file in dialogue_resources:
+            try:
+                dialogue_resource_entries(text, collector, file)
+            except ValueError as error:
+                collector.review.append({'file': file, 'kind': 'godot_dialogue_resource',
+                                         'category': 'extraction-failure',
+                                         'message': 'DialogueResource 结构无法安全解析，已保留原数据：' + str(error)[:240]})
+        elif file.startswith('.godot/'):
+            # Import-cache members that are not DialogueResource stay in their original bytes.
+            continue
         else:
             scene_entries(text, collector, file, index['version'][0])
     native_messages, fallback_locales = set(), set()
@@ -1455,17 +1726,24 @@ def _extract(game, work, info, helpers, args, attempt):
     image_files = {item['file'] for item in images}
     direct_files = set(scene_by_editable) | {scene['original'] for scene in direct_scenes}
     for rel, path in helpers.files_in(source):
-        if rel.startswith(('.godot/', '.import/', '.autoconverted/', '.pinhao/')) or helpers.excluded(rel):
+        if rel.startswith(('.import/', '.autoconverted/', '.pinhao/')) or helpers.excluded(rel):
+            continue
+        if rel.startswith('.godot/') and rel not in dialogue_resources:
             continue
         if rel in direct_files:
             continue
         units = collector.counts[rel]
         preserved = path.suffix.lower() in ('.wav', '.ogg', '.mp3', '.flac', '.ttf', '.otf', '.woff', '.woff2',
                                            '.gdshader', '.shader', '.glsl')
-        status = ('display_candidates' if rel in candidate_files else 'text_extracted' if units
-                  else 'text_scanned' if rel in collector.files else 'image_candidate' if rel in image_files
-                  else 'asset_preserved' if preserved else 'format_unclassified')
+        if rel in dialogue_resources:
+            status = ('display_candidates' if rel in candidate_files else
+                      'extracted' if units else 'text_scanned')
+        else:
+            status = ('display_candidates' if rel in candidate_files else 'text_extracted' if units
+                      else 'text_scanned' if rel in collector.files else 'image_candidate' if rel in image_files
+                      else 'asset_preserved' if preserved else 'format_unclassified')
         resources.append({'file': rel, 'bytes': path.stat().st_size, 'status': status, 'units': units,
+                          **({'dialogueResource': True} if rel in dialogue_resources else {}),
                           **({'archive': chapter_by_member[rel]} if rel in chapter_by_member else {})})
     for scene in direct_scenes:
         original, editable, archive = scene['original'], scene['editable'], scene['archive']

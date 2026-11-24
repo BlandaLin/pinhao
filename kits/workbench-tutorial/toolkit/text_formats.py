@@ -26,6 +26,9 @@ EXTRA = {
     # Built-in Godot buttons and labels display square brackets literally.
     # Keep String.format fields and escaped braces intact when editing captions.
     'godot_plain': r'\{\{|\}\}|\{[^{}\r\n]*\}|[{}]',
+    # Dialogue Manager text keeps BBCode tags and whole {{variable}} interpolations
+    # as controls so a translation can never silently change either binding.
+    'godot_dialogue': r'\{\{[^{}\r\n]*\}\}|\[[^\[\]\r\n]*\]|\{[^{}\r\n]*\}|[{}]|\[|\]',
     'unity_display': UNITY_DISPLAY,
     'unity_smart': UNITY_DISPLAY + r'|[{}|\\]',
     'wolf': r'\\font\[3\][\s\S]*?\\font\[0\]|@\d+',
@@ -40,7 +43,7 @@ def control_pattern(syntax):
 
 def check_plain(text, syntax):
     if control_pattern(syntax).search(text): raise ValueError('New engine syntax is not permitted')
-    if syntax == 'renpy' and any(c in text for c in '{}[]'):
+    if syntax in ('renpy', 'godot_dialogue') and any(c in text for c in '{}[]'):
         raise ValueError('New RenPy tag/interpolation delimiter')
     if syntax == 'ks' and any(c in text for c in '[]'):
         raise ValueError('New KAG/Tyrano tag delimiter')

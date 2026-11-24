@@ -641,6 +641,239 @@ ProjectSettings.load_resource_pack("other/episode.pck")
             self.assertEqual((built / file).read_bytes(), data)
         self.assertEqual(snapshot(game), before)
 
+    def dialogue_source(self, text, rel='.godot/imported/story.dialogue-abc123.tres'):
+        source = self.root / 'source'
+        source.mkdir(exist_ok=True)
+        path = source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = text.encode('utf-8')
+        path.write_bytes(raw)
+        collector = worker.source_native.formats.Collector(source, 'Godot', 'spans', 120)
+        file, document = collector.document(path)
+        self.assertTrue(godot.dialogue_resource_candidate(document))
+        godot.dialogue_resource_entries(document, collector, file)
+        return source, path, raw, collector, file
+
+    @staticmethod
+    def expected_dialogue_spans(raw, collector, values):
+        text = raw.decode('utf-8')
+        for unit in sorted(collector.units.values(),
+                           key=lambda item: item['targets'][0]['start'], reverse=True):
+            start, end = unit['targets'][0]['start'], unit['targets'][0]['end']
+            restored = godot.core.restore(values[unit['id']], unit)[0]
+            text = text[:start] + json.dumps(restored, ensure_ascii=False) + text[end:]
+        return text.encode('utf-8')
+
+    def test_dialogue_resource_import_cache_discovery_and_precise_lines(self):
+        self.assertTrue(godot.native_text_document('.godot/imported/story.dialogue-abc123.tres'))
+        self.assertTrue(godot.native_text_document('dialogue/story.tres'))
+        self.assertFalse(godot.native_text_document('.godot/imported/icon.ctex'))
+        self.assertFalse(godot.native_text_document('.godot/editor/project_metadata.cfg'))
+        self.assertFalse(godot.native_text_document('.import/story.tres'))
+        text = '''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+
+[ext_resource type="Script" uid="uid://dq1" path="res://addons/dialogue_manager/dialogue_resource.gd" id="1_cjyhd"]
+
+[resource]
+script = ExtResource("1_cjyhd")
+using_states = PackedStringArray()
+titles = {
+  "after_check": "218",
+  "with_text": "TITLES TEXT MUST STAY"
+}
+character_names = PackedStringArray("Player", "Guide")
+text_replacements = {
+  "Player": "Narrator"
+}
+lines = {
+  "17": {
+    &"id": "17",
+    &"next_id": "18",
+    &"text": "What happened here?",
+    &"type": "dialogue"
+  },
+  "10": {
+    &"id": "10",
+    &"character": "Guide",
+    &"mutation": { &"expression": Array[Dictionary]([{ &"type": "expression", &"value": "x" }]), &"is_blocking": true },
+    &"next_id": "2",
+    &"text": "Welcome to the harbor.",
+    &"type": "dialogue"
+  },
+  "103": {
+    &"id": "103",
+    &"next_id": "104",
+    &"tags": PackedStringArray("calm"),
+    &"text": "I need to check on Quinn.",
+    &"type": "response"
+  },
+  "169": {
+    &"character": "Player",
+    &"id": "169",
+    &"next_id": "173",
+    &"next_sibling_id": "170",
+    &"text": "No, I checked, they're not breathing and there's no pulse!",
+    &"type": "dialogue"
+  },
+  "170": {
+    &"condition": { &"expression": Array[Dictionary]([{ &"type": "expression" }]) },
+    &"id": "170",
+    &"next_id": "171",
+    &"next_id_after": "173",
+    &"text": "CONDITION TEXT MUST STAY",
+    &"type": "condition"
+  },
+  "171": {
+    &"id": "171",
+    &"mutation": { &"expression": Array[Dictionary]([]) },
+    &"text": "MUTATION TEXT MUST STAY",
+    &"type": "mutation"
+  },
+  "172": {
+    &"id": "172",
+    &"next_id": "173",
+    &"text": "GOTO TEXT MUST STAY",
+    &"type": "goto"
+  },
+  "173": {
+    &"id": "173",
+    &"text": "TITLE TEXT MUST STAY",
+    &"type": "title"
+  }
+}
+'''
+        _, _, _, collector, file = self.dialogue_source(text)
+        rows = collector.rows
+        self.assertEqual([(row['source_preview'], row['context']['type'], row['context'].get('character'))
+                          for row in rows], [
+            ('Welcome to the harbor.', 'dialogue', 'Guide'),
+            ('What happened here?', 'dialogue', None),
+            ('I need to check on Quinn.', 'response', None),
+            ("No, I checked, they're not breathing and there's no pulse!", 'dialogue', 'Player'),
+        ])
+        self.assertEqual([row['context']['line_id'] for row in rows], ['10', '17', '103', '169'])
+        self.assertEqual({row['context']['file'] for row in rows}, {file})
+        extracted = {row['source_preview'] for row in rows}
+        for hidden in ('TITLES TEXT MUST STAY', 'CONDITION TEXT MUST STAY', 'MUTATION TEXT MUST STAY',
+                       'GOTO TEXT MUST STAY', 'TITLE TEXT MUST STAY', '218', 'Narrator', 'calm',
+                       'Player', 'Guide'):
+            self.assertNotIn(hidden, extracted)
+        unit = collector.units[rows[0]['id']]
+        self.assertEqual((unit['syntax'], unit['targets'][0]['render']), ('godot_dialogue', 'quoted'))
+        fallback = text.replace(' script_class="DialogueResource"', '')
+        self.assertTrue(godot.dialogue_resource_candidate(fallback))
+        self.assertFalse(godot.dialogue_resource_candidate(fallback.replace('lines = {', 'other = {')))
+        self.assertFalse(godot.dialogue_resource_candidate(
+            '[gd_resource type="Resource" format=3]\n[resource]\nlines = {\n}\n'))
+        _, _, _, fallback_collector, _ = self.dialogue_source(fallback, 'dialogue/fallback.tres')
+        self.assertEqual([row['context']['line_id'] for row in fallback_collector.rows],
+                         ['10', '17', '103', '169'])
+
+    def test_dialogue_resource_escapes_bbcode_and_placeholder_roundtrip(self):
+        text = r'''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+
+[ext_resource type="Script" path="res://addons/dialogue_manager/dialogue_resource.gd" id="1"]
+
+[resource]
+lines = {
+  "1": {
+    &"id": "1",
+    &"text": "They said \"hello\" and left.\\",
+    &"type": "dialogue"
+  },
+  "2": {
+    &"id": "2",
+    &"text": "First line\nSecond line",
+    &"type": "dialogue"
+  },
+  "3": {
+    &"id": "3",
+    &"text": "[shake]Hello[/shake] {{name}}",
+    &"type": "response"
+  }
+}
+'''
+        _, path, raw, collector, _ = self.dialogue_source(text, 'dialogue/special.tres')
+        self.assertEqual([row['source_preview'] for row in collector.rows],
+                         ['They said "hello" and left.\\', 'First line\nSecond line',
+                          '[shake]Hello[/shake] {{name}}'])
+        by_line = {row['context']['line_id']: row for row in collector.rows}
+        self.assertEqual(by_line['1']['source'], 'They said "hello" and left.{{CTRL0001}}')
+        self.assertEqual(by_line['2']['source'], 'First line{{CTRL0001}}Second line')
+        self.assertEqual(by_line['3']['source'], '{{CTRL0001}}Hello{{CTRL0002}} {{CTRL0003}}')
+        unit3 = collector.units[by_line['3']['id']]
+        self.assertEqual(list(unit3['controls'].values()), ['[shake]', '[/shake]', '{{name}}'])
+        self.assertEqual(godot.core.restore('{{CTRL0001}}你好{{CTRL0002}} {{CTRL0003}}', unit3),
+                         ['[shake]你好[/shake] {{name}}'])
+        with self.assertRaises(ValueError):
+            godot.core.restore('{{CTRL0001}}你好{{CTRL0002}} [新] {{CTRL0003}}', unit3)
+        work = self.root / 'work'
+        collector.finish(work)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        values = {by_line['1']['id']: '他们说"你好"然后离开。{{CTRL0001}}',
+                  by_line['2']['id']: '第一行{{CTRL0001}}第二行',
+                  by_line['3']['id']: '{{CTRL0001}}你好{{CTRL0002}} {{CTRL0003}}'}
+        built = self.root / 'built'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': key, 'translation': value} for key, value in values.items()]})
+        self.assertEqual((built / 'dialogue/special.tres').read_bytes(),
+                         self.expected_dialogue_spans(raw, collector, values))
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_dialogue_resource_variable_length_chinese_writeback_and_reread(self):
+        text = ('[gd_resource type="Resource" script_class="DialogueResource" format=3]\r\n'
+                '[ext_resource type="Script" path="res://addons/dialogue_manager/dialogue_resource.gd" id="1"]\r\n'
+                '[resource]\r\n'
+                'titles = { "route": "3" }\r\n'
+                'character_names = PackedStringArray("Hero")\r\n'
+                'lines = {\r\n'
+                '  "3": { &"id": "3", &"next_id": "4", &"text": "A long English sentence.", &"type": "dialogue" },\r\n'
+                '  "1": { &"id": "1", &"character": "Hero", &"text": "Hi", &"type": "dialogue" },\r\n'
+                '  "2": { &"id": "2", &"tags": PackedStringArray("calm"), &"text": "abc", &"type": "response" },\r\n'
+                '  "9": { &"id": "9", &"type": "mutation", &"mutation": { &"expression": Array[Dictionary]([]) } }\r\n'
+                '}\r\n')
+        _, path, raw, collector, _ = self.dialogue_source(text)
+        by_line = {row['context']['line_id']: row for row in collector.rows}
+        self.assertEqual([row['context']['line_id'] for row in collector.rows], ['1', '2', '3'])
+        values = {by_line['1']['id']: '你好', by_line['2']['id']: '中', by_line['3']['id']: '短'}
+        self.assertGreater(len('你好'.encode('utf-8')), len('Hi'.encode('utf-8')))
+        self.assertEqual(len('中'.encode('utf-8')), len('abc'.encode('utf-8')))
+        self.assertLess(len('短'.encode('utf-8')), len('A long English sentence.'.encode('utf-8')))
+        work = self.root / 'work'
+        collector.finish(work)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        built = self.root / 'built'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': key, 'translation': value} for key, value in values.items()]})
+        built_path = built / '.godot/imported/story.dialogue-abc123.tres'
+        self.assertEqual(built_path.read_bytes(), self.expected_dialogue_spans(raw, collector, values))
+        reread = worker.source_native.formats.Collector(built, 'Godot', 'spans', 120)
+        file, document = reread.document(built_path)
+        godot.dialogue_resource_entries(document, reread, file)
+        self.assertEqual([(row['context']['line_id'], row['source_preview']) for row in reread.rows],
+                         [('1', '你好'), ('2', '中'), ('3', '短')])
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_chapter_pack_mounts_imported_dialogue_resource(self):
+        game, source = self.root / 'game', self.root / 'native'
+        game.mkdir()
+        source.mkdir()
+        archive = 'story.pck'
+        (source / 'main.gd').write_text(
+            'extends Node\nfunc _ready():\n\tProjectSettings.load_resource_pack("' + archive + '")\n',
+            encoding='utf-8')
+        member = '.godot/imported/story.dialogue-abc123.tres'
+        payload = ('[gd_resource type="Resource" script_class="DialogueResource" format=3]\n'
+                   '[resource]\nlines = {\n  "1": { &"id": "1", &"text": "Mounted.", &"type": "dialogue" }\n}\n').encode('utf-8')
+        simple_pack(game / archive, {member: payload, 'sound.ogg': b'opaque'})
+        main_index = {'entries': [{'file': 'project.godot'}], 'version': [4, 4, 1], 'removed': []}
+        members, remaps, issues, selected, catalogs = godot.chapter_sources(
+            game, source, main_index, [archive], worker, game_files=[archive])
+        self.assertEqual(members, {archive: [member]})
+        self.assertEqual((remaps, issues, catalogs), ({}, [], {}))
+        self.assertEqual(selected, [archive])
+        self.assertEqual((source / member).read_bytes(), payload)
+
 
 RUNTIME = os.environ.get('PINHAO_TEST_GODOT')
 if not RUNTIME:
