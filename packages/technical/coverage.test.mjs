@@ -640,6 +640,42 @@ test('schema-linked game data, locale tables and credits retain display text reg
   assert.ok(report.dynamicCandidates.some(item => item.file === 'languages/EN/items.json' && item.locator.pointer === '/item/description'));
 });
 
+test('Unity runtime bootstrap JSON is technical metadata while ordinary game JSON stays reviewable', async t => {
+  const { root, known } = await fixture(t);
+  const runtime = {
+    'Neutral_Data/RuntimeInitializeOnLoads.json': { root: [{ assemblyName: 'Assembly-CSharp', nameSpace: 'Game',
+      className: '启动入口', methodName: 'Awake', loadTypes: 0, isUnityClass: false }] },
+    'Neutral_Data/ScriptingAssemblies.json': { names: ['Assembly-CSharp.dll', 'UnityEngine.CoreModule.dll'], types: [0, 0] },
+    'Neutral_Data/StreamingAssets/UnityServicesProjectConfiguration.json': { Keys: ['projectId'],
+      Values: [{ m_Value: 'neutral-service-id' }] },
+  };
+  for (const [file, value] of Object.entries(runtime)) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), JSON.stringify(value));
+  }
+  const story = 'story.json';
+  await writeFile(path.join(root, story), JSON.stringify({ chapter: { mystery: 'A complete neutral story sentence.' } }));
+  const report = await scanCoverage({ rootDir: root, units: [known], scanCache: false });
+  for (const file of Object.keys(runtime)) {
+    const resource = report.resources.find(item => item.file === file);
+    assert.equal(resource.kind, 'technical-metadata', file);
+    assert.equal(resource.classificationEvidence.rule, 'unity-runtime-config', file);
+    assert.equal(report.unknownClusters.some(cluster => cluster.file === file), false, file);
+    assert.equal(report.dynamicCandidates.some(candidate => candidate.file === file), false, file);
+  }
+  assert.ok(report.unknownClusters.some(cluster => cluster.file === story && cluster.proseLike));
+  const jobs = planAdaptationJobs(report, { partition: true });
+  assert.deepEqual(jobs.flatMap(job => job.files ?? []), [story]);
+  assert.equal(report.needsAdaptation, true);
+  const runtimeOnly = {
+    resources: report.resources.filter(item => Object.hasOwn(runtime, item.file)),
+    unknownClusters: Object.keys(runtime).map(file => ({ file, status: 'unknown', proseLike: true })),
+    summary: {}, needsAdaptation: true,
+  };
+  assert.deepEqual(planAdaptationJobs(runtimeOnly, { partition: true }), []);
+  assert.deepEqual(planAdaptationJobs({ resources: runtimeOnly.resources, summary: {}, needsAdaptation: true }, { partition: true }), []);
+});
+
 test('negative ZIP signatures reuse stable file identities, without digesting files or caching failed reads', async t => {
   const { root, known } = await fixture(t), indexFile = path.join(root, '.index', 'index.json');
   const canonical = await fs.promises.realpath(root);

@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { jsonFieldIdentity } from './json-field-policy.mjs';
 import { jsonStringSpans, embeddedExpression } from './embedded-text.mjs';
 import { decodeGameJsonText } from './game-json.mjs';
+import { isUnityRuntimeConfig } from './resource-routing.mjs';
 
 const normalize = value => typeof value === 'string' ? value.replace(/^res:\/\//, '').replaceAll('\\', '/').replace(/^\.\//, '') : '';
 const pointer = parts => '/' + parts.map(part => String(part).replaceAll('~', '~0').replaceAll('/', '~1')).join('/');
@@ -114,6 +115,9 @@ export async function createJsonCoverage({ units, signal, rootMetadata = () => u
   /** `cached` carries a stored profile plus the scanned file hash; without it the bytes are parsed. */
   const inspect = (file, bytes, cached, reviewed) => {
       signal?.throwIfAborted();
+      if (isUnityRuntimeConfig(file)) return { candidates: [], unknownClusters: [], parsed: true, truncated: false,
+        leafSources: new Map(), protectedFields: [], embeddedExpressions: [], exactlyAccounted: true,
+        metadata: { rule: 'unity-runtime-config' }, profile: null };
       if (cached?.profile) {
         const result = replay(file, cached.profile, cached.hash, reviewed);
         return { ...result, parsed: true, metadata: cached.profile.metadata ?? undefined, profile: cached.profile };

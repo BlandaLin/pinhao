@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { detectZipFile, isZipCandidate } from './archive-discovery.mjs';
 import { displayCandidateIdentity } from './coverage-decisions.mjs';
+import { isUnityRuntimeConfig } from './resource-routing.mjs';
 
 const digest = source => createHash('sha256').update(source).digest('hex');
 const fieldKey = (file, pointer, sourceHash) => JSON.stringify([file, pointer, sourceHash]);
@@ -41,6 +42,7 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
       if (!archive) throw Object.assign(new Error('文件头与归档目录的检查结果不同，请重新核对来源'), { code: 'ARCHIVE_SOURCE_CHANGED' });
       facts = { hash: archive.archiveHash, fields: [], truncated: archive.truncated };
       for (const member of archive.members) {
+        if (isUnityRuntimeConfig(member.file)) continue;
         const result = inspectJson(member.file, member.bytes);
         if (result.truncated) facts.truncated = true;
         for (const candidate of result.candidates) {
@@ -53,6 +55,7 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
     const owner = owned.get(JSON.stringify([file, facts.hash]));
     const candidates = [];
     for (const [member, pointer, source] of facts.fields) {
+      if (isUnityRuntimeConfig(member)) continue;
       if (owner?.has(fieldKey(member, pointer, digest(source)))) continue;
       const candidate = { file, sourceIndex, container: { file, format: 'zip' }, carrierHash: facts.hash,
         kind: 'json_display_pointer_candidate', classification: 'display_unresolved', source, locator: { file: member, pointer } };

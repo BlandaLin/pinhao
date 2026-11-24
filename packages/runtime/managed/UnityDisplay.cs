@@ -1069,13 +1069,50 @@ class UnityDisplay
         }
         module.Write(output);
     }
+    const string Usage = "Pinhao.UnityDisplay - Unity managed display tool\n" +
+        "Usage:\n" +
+        "  Pinhao.UnityDisplay inspect <assemblyPath> <typeFullName>\n" +
+        "  Pinhao.UnityDisplay inspect-code <assemblyPath>\n" +
+        "  Pinhao.UnityDisplay inspect-metadata <assemblyPath> <typeFullName>\n" +
+        "  Pinhao.UnityDisplay patch <assemblyPath> <planJsonPath> <outputAssemblyPath>\n" +
+        "  Pinhao.UnityDisplay inject-font-fallback <inputAssemblyPath> <outputAssemblyPath> [managedDir] [fallbackHelperDll]\n" +
+        "  Pinhao.UnityDisplay --help | -h | help\n";
+    static int UsageError(string message)
+    {
+        Console.Error.WriteLine(message);
+        Console.Error.WriteLine(Usage);
+        return 1;
+    }
     static int Main(string[] args)
     {
+        if (args == null || args.Length == 0) return UsageError("Managed tool command is missing.");
+        string command = args[0];
+        if (command == "--help" || command == "-h" || command == "help")
+        {
+            Console.Out.WriteLine(Usage);
+            return 0;
+        }
+        int minimum;
+        if (command == "inspect" || command == "inspect-metadata") minimum = 3;
+        else if (command == "inspect-code") minimum = 2;
+        else if (command == "patch") minimum = 4;
+        else if (command == "inject-font-fallback") minimum = 3;
+        else return UsageError("Unknown managed tool command: " + command);
+        if (args.Length < minimum)
+            return UsageError("Command '" + command + "' requires at least " + minimum + " arguments; received " + args.Length + ".");
+        if (String.IsNullOrWhiteSpace(args[1])) return UsageError("Assembly path is missing.");
+        if ((command == "inspect" || command == "inspect-metadata") && String.IsNullOrWhiteSpace(args[2]))
+            return UsageError("Type full name is missing.");
+        if (command == "patch" && (String.IsNullOrWhiteSpace(args[2]) || String.IsNullOrWhiteSpace(args[3])))
+            return UsageError("Patch plan and output assembly paths are required.");
+        if (command == "inject-font-fallback" && String.IsNullOrWhiteSpace(args[2]))
+            return UsageError("Output assembly path is required.");
+        if (!File.Exists(args[1])) return UsageError("Assembly file does not exist: " + args[1]);
+        if (command == "patch" && !File.Exists(args[2])) return UsageError("Patch plan file does not exist: " + args[2]);
         try
         {
             Console.OutputEncoding = new UTF8Encoding(false);
-            if (args.Length < 2) throw new InvalidOperationException("Managed tool command is missing");
-            if (args[0] == "inject-font-fallback")
+            if (command == "inject-font-fallback")
             {
                 Console.WriteLine(Json.Serialize(InjectFontFallback(args)));
                 return 0;
@@ -1085,7 +1122,12 @@ class UnityDisplay
             {
                 if (module.Assembly.Name.HasPublicKey) throw new InvalidOperationException("Signed managed assemblies require a separate display adapter");
                 string digest = Hash(File.ReadAllBytes(args[1]));
-                Console.WriteLine(Json.Serialize(args[0] == "inspect" ? Inspect(module, digest, args[2]) : args[0] == "inspect-metadata" ? InspectMetadata(module, digest, args[2]) : args[0] == "inspect-code" ? InspectCode(module, digest) : Patch(module, digest, args[2], args[3])));
+                object report;
+                if (command == "inspect") report = Inspect(module, digest, args[2]);
+                else if (command == "inspect-metadata") report = InspectMetadata(module, digest, args[2]);
+                else if (command == "inspect-code") report = InspectCode(module, digest);
+                else report = Patch(module, digest, args[2], args[3]);
+                Console.WriteLine(Json.Serialize(report));
             }
             return 0;
         }

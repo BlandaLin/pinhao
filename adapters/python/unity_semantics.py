@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import subprocess
 
 VERSION = 'pinhao-unity-display-sites-v2'
@@ -14,6 +15,19 @@ CODE_REVIEW_KIND = 'managed_code_display_schema_required'
 _CODE_REPORTS = {}
 METADATA_VERSION = 'pinhao-unity-event-metadata-v1'
 _METADATA_REPORTS = {}
+# Framework modules ship managed code, but their strings are engine/runtime metadata, not story text.
+FRAMEWORK_ASSEMBLY = re.compile(r'^(?:UnityEngine(?:\.[^.]+)*|Unity\.(?:TextMeshPro|InputSystem|Localization|'
+                                r'Services(?:\.[^.]+)?|VisualScripting(?:\.[^.]+)?)|System(?:\.[^.]+)?|mscorlib|'
+                                r'Mono(?:\.[^.]+)?|netstandard)$', re.I)
+
+
+def business_assembly(name):
+    if not isinstance(name, str) or not name:
+        return False
+    base = PurePosixPath(name.replace('\\', '/')).name
+    if base.lower().endswith('.dll'):
+        base = base[:-4]
+    return bool(base) and not FRAMEWORK_ASSEMBLY.match(base)
 
 
 def code_groups(source, metadata, helpers, file=None):
@@ -23,8 +37,10 @@ def code_groups(source, metadata, helpers, file=None):
     assemblies = metadata.get('assemblyFilesSha256', {})
     referenced = {item.get('script', {}).get('assembly') for item in
                   metadata.get('nativeReviewCatalog', metadata.get('issues', []))}
-    files = [file] if file in assemblies else [] if file is not None else [
-        name for name in assemblies if PurePosixPath(name).name in referenced]
+    if file is not None:
+        files = [file] if file in assemblies and business_assembly(file) else []
+    else:
+        files = [name for name in assemblies if PurePosixPath(name).name in referenced and business_assembly(name)]
     groups = []
     for relative in sorted(files):
         expected = assemblies[relative]
@@ -96,8 +112,10 @@ def code_groups(source, metadata, helpers, file=None):
 
 def code_issues(metadata, groups):
     ids = {group['groupId'] for group in groups}
+    # Framework modules no longer produce groups, so their stale review items must not survive.
     issues = [item for item in metadata.get('issues', [])
-              if item.get('kind') != CODE_REVIEW_KIND or item.get('groupId') not in ids]
+              if item.get('kind') != CODE_REVIEW_KIND
+              or (item.get('groupId') not in ids and business_assembly(item.get('file', '')))]
     issues.extend({'file': group['file'], 'object': next(iter(group['_objects'])), 'groupId': group['groupId'],
                    'group': group['groupId'], 'script': group['script'], 'kind': CODE_REVIEW_KIND,
                    'category': 'native-schema', 'count': group['objectCount'], 'detail': group['detail']}

@@ -13,7 +13,7 @@ import { groupReviewDiagnostics, REVIEW_DIAGNOSTICS_VERSION } from './review-dia
 import { readNativeTargetManifest } from './native-targets.mjs';
 import { jsonFieldIdentity, JSON_FIELD_POLICY_VERSION } from './json-field-policy.mjs';
 import { SCRIPT_FIELD_POLICY_VERSION } from './script-field-policy.mjs';
-import { RESOURCE_ROUTING_VERSION, resourceRoute, isDisplaySampleResource, isSourceContextResource, resourceRouteSummary } from './resource-routing.mjs';
+import { RESOURCE_ROUTING_VERSION, resourceRoute, isDisplaySampleResource, isSourceContextResource, isUnityRuntimeConfig, resourceRouteSummary } from './resource-routing.mjs';
 
 const displayEvidence = /(?:dialog(?:ue)?|caption|subtitle|message|description|speaker|drawText|setText|addText|tr\s*\(|\.text\s*=|["'](?:text|lines|paragraphs|content)["']\s*:)/i;
 // Unknown formats need a concrete display-like shape, not a stray word in framework/config text.
@@ -819,7 +819,13 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           evidence = '已校验原生文字视图；工程定位信息不作为游戏文字重复检查';
           if (!extracted && !candidateCount) kind = 'technical-metadata';
         }
-        if (!generatedView && extension === '.json' && !runtimeResource(file) && !/^(?:package(?:-lock)?|plugins)\./i.test(entry.name) && info.size <= 4 * 1024 * 1024) {
+        const unityRuntimeConfig = isUnityRuntimeConfig(file);
+        if (unityRuntimeConfig && !generatedView) {
+          metadata = { rule: 'unity-runtime-config', file: entry.name };
+          kind = extracted ? 'extracted' : 'technical-metadata';
+          if (!extracted) evidence = 'Unity 引擎运行时引导/服务配置，不含游戏剧情对白';
+        }
+        if (!generatedView && !unityRuntimeConfig && extension === '.json' && !runtimeResource(file) && !/^(?:package(?:-lock)?|plugins)\./i.test(entry.name) && info.size <= 4 * 1024 * 1024) {
           const cached = index.hit(target, info);
           let json;
           if (cached && cached.j !== undefined) {

@@ -17,6 +17,18 @@ const byExtension = new Map(Object.entries(extensions).flatMap(([route, names]) 
 const extensionOf = file => path.posix.extname(String(file).replaceAll('\\', '/')).toLowerCase();
 const displaySampleExtensions = new Set('json csv tsv txt xml yaml yml tres tscn rpy ks gd js rb'.split(' ').map(name => `.${name}`));
 
+// Unity writes this bootstrap/service metadata itself. It is never story text, but the check is
+// deliberately narrow: ordinary JSON under StreamingAssets or elsewhere stays reviewable.
+const unityRuntimeConfigNames = new Set(['runtimeinitializeonloads.json', 'scriptingassemblies.json',
+  'unityservicesprojectconfiguration.json']);
+export function isUnityRuntimeConfig(file) {
+  const parts = String(file ?? '').replaceAll('\\', '/').split('/').filter(Boolean);
+  if (!parts.length) return false;
+  const name = parts.at(-1).toLowerCase();
+  if (!unityRuntimeConfigNames.has(name)) return false;
+  return parts.some(part => /_data$/i.test(part));
+}
+
 export function resourceRoute(file) {
   return byExtension.get(extensionOf(file)) ?? 'unknown';
 }

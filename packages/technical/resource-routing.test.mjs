@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { RESOURCE_ROUTES, resourceRoute, isTextSearchResource, isSourceContextResource, isDisplaySampleResource, resourceRouteSummary } from './resource-routing.mjs';
+import { RESOURCE_ROUTES, resourceRoute, isTextSearchResource, isSourceContextResource, isDisplaySampleResource, isUnityRuntimeConfig, resourceRouteSummary } from './resource-routing.mjs';
 
 test('one routing policy covers native carriers and readable sources across all engine families', () => {
   const cases = [
@@ -32,6 +32,17 @@ test('ambiguous suffixes are not binary verdicts and compiled scripts do not hid
   }
   assert.equal(resourceRoute('C:\\Game\\SCRIPTS\\MENU.GD'), 'script');
   for (const file of ['title.png', 'audio.ogg_', 'video.webm', 'font.ttf', 'Assembly-CSharp.dll']) assert.equal(isTextSearchResource(file), false);
+});
+
+test('only Unity data-folder bootstrap and service JSON is classified as runtime config', () => {
+  for (const file of ['Game_Data/RuntimeInitializeOnLoads.json', 'Game_Data/ScriptingAssemblies.json',
+    'Game_Data/StreamingAssets/UnityServicesProjectConfiguration.json', 'C:\\Game\\Game_Data\\ScriptingAssemblies.json']) {
+    assert.equal(isUnityRuntimeConfig(file), true, file);
+  }
+  for (const file of ['Game_Data/StreamingAssets/story.json', 'Game_Data/StreamingAssets/dialogues.json',
+    'Game_Data/cards.json', 'story.json', 'RuntimeInitializeOnLoads.json', 'Game_Data/Managed/Assembly-CSharp.dll']) {
+    assert.equal(isUnityRuntimeConfig(file), false, file);
+  }
 });
 
 test('route counts do not depend on coverage status or hide mixed container contents', () => {

@@ -6,7 +6,9 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import unity_semantics as semantic
 
@@ -162,6 +164,36 @@ class UnitySemanticTests(unittest.TestCase):
         self.assertTrue(any('UnityEngine.Debug::Log' in call for call in site['calls']))
         self.assertIn('not a whole-program numerical taint proof', report['scope'])
 
+    def test_code_groups_scan_only_game_business_assemblies(self):
+        managed = self.root / 'Game_Data/Managed'
+        managed.mkdir(parents=True)
+        business = managed / 'Assembly-CSharp.dll'
+        framework = managed / 'UnityEngine.UI.dll'
+        business.write_bytes(b'neutral business assembly')
+        framework.write_bytes(b'neutral framework assembly')
+        hashes = {'Game_Data/Managed/Assembly-CSharp.dll': hashlib.sha256(business.read_bytes()).hexdigest(),
+                  'Game_Data/Managed/UnityEngine.UI.dll': hashlib.sha256(framework.read_bytes()).hexdigest()}
+        metadata = {'assemblyFilesSha256': hashes, 'nativeReviewCatalog': [
+            {'script': {'assembly': 'Assembly-CSharp.dll'}}, {'script': {'assembly': 'UnityEngine.UI.dll'}}]}
+        helpers = SimpleNamespace(digest_file=lambda path: hashes['Game_Data/Managed/' + Path(path).name])
+        semantic._CODE_REPORTS.clear()
+
+        def inspect(arguments):
+            self.assertEqual(Path(arguments[1]).name, 'Assembly-CSharp.dll')
+            return {'schema': semantic.CODE_VERSION, 'assemblySha256': hashes['Game_Data/Managed/Assembly-CSharp.dll'],
+                    'groups': []}
+
+        with mock.patch.object(semantic, 'run', side_effect=inspect) as run:
+            self.assertEqual(semantic.code_groups(self.root, metadata, helpers), [])
+        self.assertEqual(run.call_count, 1)
+        with mock.patch.object(semantic, 'run') as run:
+            self.assertEqual(semantic.code_groups(self.root, metadata, helpers, 'Game_Data/Managed/UnityEngine.UI.dll'), [])
+        run.assert_not_called()
+        self.assertEqual(semantic.code_issues({'issues': [{'file': 'Game_Data/Managed/UnityEngine.UI.dll',
+                                                           'kind': semantic.CODE_REVIEW_KIND, 'groupId': 'stale'}]}, []), [])
+        self.assertEqual(len(semantic.code_issues({'issues': [{'file': 'Game_Data/Managed/Assembly-CSharp.dll',
+                                                                 'kind': semantic.CODE_REVIEW_KIND, 'groupId': 'business'}]}, [])), 1)
+
     def test_presentation_store_translates_before_typewriter_length_and_substring(self):
         original = self.assembly.read_bytes()
         report = semantic.run(['inspect-code', self.assembly])
@@ -245,6 +277,42 @@ class UnitySemanticTests(unittest.TestCase):
         self.assertTrue(result['originalBusinessIlUnchanged'])
         actual = subprocess.run([str(output), 'array'], check=True, capture_output=True).stdout.decode('utf-8').splitlines()
         self.assertEqual(actual, ['中性数组对白', 'Neutral array sentence.', 'Neutral array sentence.'])
+
+
+class UnityDisplayUsageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        try:
+            cls.executable = semantic.executable()
+        except Exception as error:
+            raise unittest.SkipTest('Prepare Pinhao.UnityDisplay.exe before its CLI usage tests') from error
+
+    def run_tool(self, arguments):
+        return subprocess.run([str(self.executable), *arguments], capture_output=True,
+                              encoding='utf-8-sig', errors='replace')
+
+    def test_missing_arguments_print_usage_without_index_exception(self):
+        with tempfile.TemporaryDirectory(prefix='pinhao-unity-display-usage-') as temp:
+            assembly = Path(temp) / 'neutral.dll'
+            assembly.write_bytes(b'MZ-neutral')
+            for arguments in (['inspect', str(assembly)], ['inspect-metadata', str(assembly)], ['inspect-code'],
+                              ['patch', str(assembly)], ['inject-font-fallback', str(assembly)]):
+                with self.subTest(arguments=arguments):
+                    result = self.run_tool(arguments)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('Usage:', result.stderr)
+                    self.assertIn('inspect <assemblyPath> <typeFullName>', result.stderr)
+                    self.assertNotIn('IndexOutOfRangeException', result.stderr)
+
+    def test_help_and_unknown_command_are_explicit(self):
+        helped = self.run_tool(['--help'])
+        self.assertEqual(helped.returncode, 0)
+        self.assertIn('inspect-code <assemblyPath>', helped.stdout)
+        self.assertIn('patch <assemblyPath> <planJsonPath> <outputAssemblyPath>', helped.stdout)
+        unknown = self.run_tool(['does-not-exist'])
+        self.assertNotEqual(unknown.returncode, 0)
+        self.assertIn('Unknown managed tool command', unknown.stderr)
+        self.assertIn('Usage:', unknown.stderr)
 
 
 if __name__ == '__main__':

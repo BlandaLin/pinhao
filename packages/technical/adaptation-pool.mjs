@@ -5,7 +5,7 @@ import { accumulateVerifiedExtractions } from './adaptation/verified-batches.mjs
 import { summarizeReviewDiagnostics } from './review-diagnostics.mjs';
 import { adaptationUnitLocationKey } from '../core/adaptation-results.mjs';
 import { distillLessons, mergeLessons, lessonsForSource } from './lessons.mjs';
-import { resourceRouteSummary } from './resource-routing.mjs';
+import { isUnityRuntimeConfig, resourceRouteSummary } from './resource-routing.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { readAcceptedBatch } from '../core/accepted-batches.mjs';
 
@@ -39,17 +39,30 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
       || unknown.some(item => !validFile(fileOf(item)))
       || coverage?.nativeReviewIssues?.some(item => !validFile(fileOf(item)))) return [{ id: 'coordinator', files: null }];
   const files = new Set();
-  for (const item of coverage?.resources ?? []) if (item.kind === 'display-text-candidate' && validFile(fileOf(item))) files.add(fileOf(item));
-  for (const item of coverage?.dynamicCandidates ?? []) if (validFile(fileOf(item))) files.add(fileOf(item));
-  for (const file of adapterRequiredFiles(coverage)) files.add(file);
-  for (const item of unknown) files.add(fileOf(item));
-  for (const item of coverage?.nativeReviewIssues ?? []) files.add(fileOf(item));
-  for (const item of coverage?.extractionIssues ?? []) files.add(fileOf(item));
-  if (!files.size) return [{ id: 'coordinator', files: null }];
+  let runtimeConfigOnly = false;
+  const add = value => {
+    const file = fileOf(value);
+    if (!validFile(file)) return;
+    // Runtime bootstrap/service metadata stays visible in coverage but never consumes a model slot.
+    if (isUnityRuntimeConfig(file)) { runtimeConfigOnly = true; return; }
+    files.add(file);
+  };
+  for (const item of coverage?.resources ?? []) {
+    if (isUnityRuntimeConfig(fileOf(item))) runtimeConfigOnly = true;
+    if (item.kind === 'display-text-candidate') add(item);
+  }
+  for (const item of coverage?.dynamicCandidates ?? []) add(item);
+  for (const file of adapterRequiredFiles(coverage)) add({ file });
+  for (const item of unknown) add(item);
+  for (const item of coverage?.nativeReviewIssues ?? []) add(item);
+  for (const item of coverage?.extractionIssues ?? []) add(item);
+  if (!files.size) return runtimeConfigOnly ? [] : [{ id: 'coordinator', files: null }];
+  // Real display candidates, business scripts and suspected omissions keep their existing priority.
   const groups = [...files].sort().map(file => new Set([file]));
   for (const request of scopeRequests) {
-    if (!Array.isArray(request.files) || !request.files.length || request.files.some(file => !validFile(file))) continue;
-    const merged = new Set(request.files);
+    const requested = Array.isArray(request.files) ? request.files.filter(file => !isUnityRuntimeConfig(file)) : [];
+    if (!requested.length || requested.some(file => !validFile(file))) continue;
+    const merged = new Set(requested);
     for (let index = groups.length - 1; index >= 0; index--) if ([...groups[index]].some(file => merged.has(file))) {
       for (const file of groups[index]) merged.add(file);
       groups.splice(index, 1);
@@ -62,15 +75,16 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
 export function scopeAdaptationCoverage(coverage, files) {
   if (!files) return coverage ? { ...coverage, summary: { ...coverage.summary, ...prefilteredSummary(coverage) } } : coverage;
   const owned = new Set(files);
-  const resources = (coverage?.resources ?? []).filter(item => owned.has(fileOf(item)));
-  const dynamicCandidates = (coverage?.dynamicCandidates ?? []).filter(item => owned.has(fileOf(item)));
-  const extractionIssues = (coverage?.extractionIssues ?? []).filter(item => owned.has(fileOf(item)));
-  const unknownClusters = (coverage?.unknownClusters ?? []).filter(item => owned.has(fileOf(item)));
-  const nativeReviewIssues = (coverage?.nativeReviewIssues ?? []).filter(item => owned.has(fileOf(item)));
-  const classifiedCandidates = (coverage?.classifiedCandidates ?? []).filter(item => owned.has(fileOf(item)));
-  const presentationItems = (coverage?.presentationItems ?? []).filter(item => owned.has(fileOf(item)));
-  const nonTextReviewItems = (coverage?.nonTextReviewItems ?? []).filter(item => owned.has(fileOf(item)));
-  const informationalItems = (coverage?.informationalItems ?? []).filter(item => owned.has(fileOf(item)));
+  const keep = item => owned.has(fileOf(item)) && !isUnityRuntimeConfig(fileOf(item));
+  const resources = (coverage?.resources ?? []).filter(keep);
+  const dynamicCandidates = (coverage?.dynamicCandidates ?? []).filter(keep);
+  const extractionIssues = (coverage?.extractionIssues ?? []).filter(keep);
+  const unknownClusters = (coverage?.unknownClusters ?? []).filter(keep);
+  const nativeReviewIssues = (coverage?.nativeReviewIssues ?? []).filter(keep);
+  const classifiedCandidates = (coverage?.classifiedCandidates ?? []).filter(keep);
+  const presentationItems = (coverage?.presentationItems ?? []).filter(keep);
+  const nonTextReviewItems = (coverage?.nonTextReviewItems ?? []).filter(keep);
+  const informationalItems = (coverage?.informationalItems ?? []).filter(keep);
   const unreviewedClusters = unknownClusters.filter(item => item.status === 'unknown' && item.proseLike).length;
   const adapterCandidates = classifiedCandidates.filter(item => item.classification === 'adapter_required').length;
   const expressions = classifiedCandidates.filter(item => item.kind === 'script_display_expression_candidate' && item.id);
@@ -81,8 +95,8 @@ export function scopeAdaptationCoverage(coverage, files) {
   if (nativeReviewIssues.length) triggers.push('native-schema-review');
   if (unresolvedExpressions) triggers.push('unresolved-display-expressions');
   return { ...coverage, resources, dynamicCandidates, classifiedCandidates, extractionIssues, unknownClusters, nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems,
-    displaySites: (coverage?.displaySites ?? []).filter(item => owned.has(fileOf(item))),
-    reviewItems: (coverage?.reviewItems ?? []).filter(item => owned.has(fileOf(item))),
+    displaySites: (coverage?.displaySites ?? []).filter(keep),
+    reviewItems: (coverage?.reviewItems ?? []).filter(keep),
     summary: { ...coverage?.summary, resourceRoutes: resourceRouteSummary(resources), 'display-text-candidate': resources.filter(item => item.kind === 'display-text-candidate').length, archivePendingFields, unresolvedCandidates: dynamicCandidates.length, adapterCandidates, unreviewedClusters, unresolvedExpressions, resolvedExpressions: expressions.length - unresolvedExpressions,
       ...summarizeReviewDiagnostics({ nativeReviewIssues, presentationItems, nonTextReviewItems, informationalItems }),
       ...prefilteredSummary({ informationalItems, nonTextReviewItems }) },

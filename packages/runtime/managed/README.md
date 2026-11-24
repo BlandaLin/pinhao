@@ -33,6 +33,10 @@ are `Mono.Cecil.dll`, `Mono.Cecil-LICENSE.txt`, `Pinhao.ManagedPatch.exe`,
 `provenance.json`. Temporary NuGet archives, PDBs and extraction caches stay out
 of the product distribution. The bridge and patcher source are GPL-3.0-or-later.
 
+`Pinhao.UnityDisplay.exe --help` lists `inspect`, `inspect-code`,
+`inspect-metadata`, `patch` and `inject-font-fallback`; missing or unknown
+arguments print that usage and exit non-zero.
+
 `Pinhao.UnityDisplay.exe inject-font-fallback <assembly> <output> <managed-dir>`
 transplants the reflection-only `Pinhao.GeneratedFontFallback` bootstrap from
 `Pinhao.FontFallback.dll` into `Assembly-CSharp.dll`. It adds one independent

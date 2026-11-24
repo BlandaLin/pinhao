@@ -65,12 +65,28 @@ REVIEW_ENGINE_LOGIC_FIELDS = {'m_PersistentCalls', 'm_MethodName', 'm_TargetAsse
                               'm_ObjectArgumentAssemblyTypeName', 'm_AnimationTriggers',
                               'm_NormalTrigger', 'm_HighlightedTrigger', 'm_PressedTrigger',
                               'm_SelectedTrigger', 'm_DisabledTrigger', 'm_HorizontalAxis',
-                              'm_VerticalAxis', 'm_SubmitButton', 'm_CancelButton'}
+                              'm_VerticalAxis', 'm_SubmitButton', 'm_CancelButton', 'm_Mode'}
+# Callback containers stay traversable because their string arguments may be display text, while
+# the serialized event identity below is never display text at any nesting depth.
+REVIEW_RECURSIVE_ENGINE_FIELDS = REVIEW_ENGINE_LOGIC_FIELDS - {'m_PersistentCalls', 'm_Mode'}
+EVENT_CONTAINER_FIELDS = {'m_OnClick', 'm_OnValueChanged', 'm_PersistentCalls', 'm_Calls', 'm_Arguments',
+                          'm_AnimationTriggers'}
 # Input and state components store axis names, scene keys and object references. None of their
 # strings is display text, so the class identity alone settles the review without model work.
 INPUT_STATE_CLASSES = {'StandaloneInputModule', 'TouchInputModule', 'PointerInputModule', 'BaseInputModule',
                        'InputSystemUIInputModule', 'EventSystem', 'EventTrigger', 'GraphicRaycaster',
                        'PhysicsRaycaster', 'Physics2DRaycaster', 'CanvasScaler'}
+# Non-text standard-framework widgets only prefilter inside Unity's own assemblies. A business
+# assembly may legitimately define a class with the same name and must keep its review path.
+FRAMEWORK_ASSEMBLY = re.compile(r'^(?:UnityEngine(?:\.[^.]+)*|Unity\.(?:TextMeshPro|InputSystem|Localization|'
+                                r'Services(?:\.[^.]+)?|VisualScripting(?:\.[^.]+)?))$', re.I)
+FRAMEWORK_SHELL_CLASSES = {'Button', 'GUISkin', 'CanvasScaler', 'GraphicRaycaster', 'EventSystem', 'EventTrigger',
+                           'PhysicsRaycaster', 'Physics2DRaycaster', 'InputSystemUIInputModule',
+                           'StandaloneInputModule', 'TouchInputModule', 'PointerInputModule', 'BaseInputModule',
+                           'Toggle', 'Slider', 'Scrollbar', 'ScrollRect', 'Selectable', 'Mask', 'RectMask2D',
+                           'AspectRatioFitter', 'ContentSizeFitter', 'GridLayoutGroup', 'HorizontalLayoutGroup',
+                           'VerticalLayoutGroup', 'LayoutElement', 'CanvasGroup', 'Image', 'RawImage',
+                           'Shadow', 'Outline'}
 # Engine-internal fields carry identity, tags, layers and serialized bindings, never display text.
 PREFILTER_IGNORED_FIELDS = REVIEW_BASE_FIELDS | REVIEW_ENGINE_LOGIC_FIELDS | {
     'm_TagString', 'm_Layer', 'm_Icon', 'm_Sprite', 'm_Script', 'm_ClassName',
@@ -501,6 +517,24 @@ def standard_ui_script(script):
     return bool(script and script.get('m_AssemblyName', '').removesuffix('.dll') == UI_ASSEMBLIES.get(script.get('m_Namespace')))
 
 
+def framework_assembly(script):
+    name = (script or {}).get('m_AssemblyName', '')
+    if not isinstance(name, str):
+        return False
+    if name.lower().endswith('.dll'):
+        name = name[:-4]
+    return bool(name and FRAMEWORK_ASSEMBLY.match(name))
+
+
+def framework_shell(script, identity):
+    return bool(identity and identity[1] in FRAMEWORK_SHELL_CLASSES and framework_assembly(script))
+
+
+def engine_metadata_field(path, key):
+    """Engine event identity is ignored only where an event container proves its meaning."""
+    return key in REVIEW_RECURSIVE_ENGINE_FIELDS or (key == 'm_Mode' and any(step in EVENT_CONTAINER_FIELDS for step in path))
+
+
 def input_field_body(obj, tree, carrier, loaded, identity):
     text = tree.get('m_Text')
     if not visible_text(text) or tree.get('m_ReadOnly') == 0 or tree.get('m_InputType') == 2:
@@ -531,35 +565,43 @@ def metadata_path(path, fields):
     return any(tuple(field.get('path', ())) == pattern for field in fields)
 
 
-def prefilter_string_leaves(tree, path=(), metadata_fields=()):
+def prefilter_string_leaves(tree, path=(), metadata_fields=(), shell=False):
     """String leaves of a class family after dropping engine-internal field names."""
     if isinstance(tree, dict):
         for key, value in tree.items():
-            if not path and isinstance(key, str) and key in PREFILTER_IGNORED_FIELDS:
-                continue
-            yield from prefilter_string_leaves(value, path + (key,), metadata_fields)
+            if isinstance(key, str):
+                if not path and key in PREFILTER_IGNORED_FIELDS:
+                    continue
+                if path and engine_metadata_field(path, key):
+                    continue
+                # GUISkin and similar style shells serialize style names as nested m_Name.
+                if shell and path and key == 'm_Name':
+                    continue
+            yield from prefilter_string_leaves(value, path + (key,), metadata_fields, shell)
     elif isinstance(tree, list):
         for index, value in enumerate(tree):
-            yield from prefilter_string_leaves(value, path + (index,), metadata_fields)
+            yield from prefilter_string_leaves(value, path + (index,), metadata_fields, shell)
     elif readable(tree) and not metadata_path(path, metadata_fields):
         yield path, tree
 
 
-def prefilter_no_text(identity, tree, metadata_fields=()):
+def prefilter_no_text(identity, tree, metadata_fields=(), shell=False):
     """Deterministic no-text verdict for one MonoBehaviour class family.
 
     Only structural facts are read: serialized field types, engine-internal field names and the
-    class identity of input/state components. A class family survives prefiltering (returns None)
-    as soon as any string field can hold display text, so this never guesses about semantics.
+    class identity of input/state/shell components. A class family survives prefiltering (returns
+    None) as soon as any string field can hold display text, so this never guesses about semantics.
     """
     if not isinstance(tree, dict):
         return None
-    kept = list(prefilter_string_leaves(tree, metadata_fields=metadata_fields))
+    kept = list(prefilter_string_leaves(tree, metadata_fields=metadata_fields, shell=shell))
     name = identity[1] if identity else ''
     if name in INPUT_STATE_CLASSES:
         return 'input-axes' if not kept else None
     if kept:
         return None
+    if shell:
+        return 'framework-shell-component'
     if metadata_fields and any(metadata_path(path, metadata_fields) for path, _ in review_string_fields(tree)):
         return 'engine-event-type-metadata'
     return 'engine-internal' if next(review_string_fields(tree), None) is not None else 'no-string-fields'
@@ -659,7 +701,7 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, loca
             metadata_fields = []
             if game and script and any(path[-1] == 'm_TypeName' for path, _ in prefilter_string_leaves(tree)):
                 metadata_fields = unity_semantics.metadata_fields(game, schema_context or {}, carrier, script)
-            prefiltered = prefilter_no_text(identity, tree, metadata_fields)
+            prefiltered = prefilter_no_text(identity, tree, metadata_fields, shell=framework_shell(script, identity))
             if prefiltered:
                 binding = {**binding, 'prefiltered': prefiltered}
                 if metadata_fields:
@@ -684,8 +726,11 @@ def review_string_fields(tree, path=(), metadata_fields=()):
     """Enumerate string leaves without inferring whether a custom field is displayed."""
     if isinstance(tree, dict):
         for key, value in tree.items():
-            if not path and key in REVIEW_BASE_FIELDS:
-                continue
+            if isinstance(key, str):
+                if not path and (key in REVIEW_BASE_FIELDS or key in REVIEW_ENGINE_LOGIC_FIELDS):
+                    continue
+                if path and engine_metadata_field(path, key):
+                    continue
             yield from review_string_fields(value, path + (key,), metadata_fields)
     elif isinstance(tree, list):
         for index, value in enumerate(tree):
