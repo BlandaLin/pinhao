@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, createProductDirectory, releaseProductDirectory, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
 import { createTextWire } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
@@ -58,6 +58,13 @@ const skipRetryLimit = 3;
 // Retry format repairs, not another full timeout with identical input.
 const textWindowLimit = 3;
 const textStructureFailure = error => error?.category === 'response_structure' || ['INVALID_RESPONSE', 'INVALID_REVIEW'].includes(error?.code);
+// Fragment boundaries and runtime format slots are part of the native display contract.
+const validateTextTranslation = (unit, translation, options) => {
+  const normalized = normalizeFragmentTranslation(unit, translation);
+  validateTranslation(unit, normalized, options);
+  assertFormatSlotsPreserved(unit, normalized);
+  return normalized;
+};
 // Legacy receiving/failed checkpoints predate terminal admission and are not replay evidence.
 const verifiedCandidates = task => (task.candidateRecords ?? []).filter(record => record.terminalValidated
   || task.requestHistory?.some(request => request.id === record.requestId && request.status === 'received'));
@@ -829,7 +836,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const unit = byId.get(patch.id);
         if (!unit || !canWrite(unit) || unit.locked || unit.manualLock) continue;
         try {
-          validateTranslation(unit, patch.translation, { submitted: true, targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage });
+          validateTextTranslation(unit, patch.translation, { submitted: true, targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage });
           const previous = unit.terminologyNormalization;
           commitUnit(projectId, unit, { translation: patch.translation, terminologyNormalization: {
             sourceHash: unit.sourceHash,
@@ -918,7 +925,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const outcome = reviewOutcome(round, tasks), baseline = new Map(round.units.map(unit => [unit.id, unit]));
     const proposals = new Map(outcome.units.map(unit => [unit.id, unit]));
     const accepted = reconcileCandidates({ units: outcome.units, allUnits: round.units, candidates: proposals,
-      validate: (unit, translation) => validateTranslation(unit, translation, { submitted: translation !== baseline.get(unit.id)?.translation,
+      normalize: normalizeFragmentTranslation,
+      validate: (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== baseline.get(unit.id)?.translation,
         targetLanguage: requiredProject(projectId).runConfig?.targetLanguage }), requireComplete: true });
     if (accepted.remaining.length) {
       updateProject(projectId, { status: 'paused', stage: '校对修改待确认', lastError: accepted.errors.join('；') || '关联显示字段需保持一致，候选已保存' }); return;
@@ -987,13 +995,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const preparation = freshSemanticPreparation(project.semanticPreparation, { units, context: textSnapshot(projectId).context });
     if (!['proofreading', 'review-issues'].includes(project.runConfig?.mode)) for (const decision of preparation.decisions.filter(decision => decision.equivalence)) {
       try {
-        const records = semanticReuseRecords(decision, { units, context: textSnapshot(projectId).context, validate: validateTranslation }).filter(record => {
+        const records = semanticReuseRecords(decision, { units, context: textSnapshot(projectId).context, validate: validateTextTranslation }).filter(record => {
           const unit = units.find(unit => unit.id === record.id);
           return unit?.status === 'pending' && inScope(unit) && !glossaryConflicts(unit, record.translation, glossary).length;
         });
         const candidates = new Map(records.map(record => [record.id, record]));
         const selected = units.filter(unit => candidates.has(unit.id));
-        const accepted = reconcileCandidates({ units: selected, allUnits: units, candidates, validate: validateTranslation }).accepted;
+        const accepted = reconcileCandidates({ units: selected, allUnits: units, candidates, validate: validateTextTranslation, normalize: normalizeFragmentTranslation }).accepted;
         store.transaction(projectId, () => { for (const unit of accepted) {
           const record = candidates.get(unit.id);
           commitUnit(projectId, unit, { translation: record.translation, status: 'translated', semanticDecision: record.semanticDecision }, record.expectedRevision);
@@ -1284,7 +1292,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
     const rejectedEntries = new Map();
-    const checkpoint = createRecordCheckpoint({ pending, candidates, validate: (unit, translation) => {
+    const checkpoint = createRecordCheckpoint({ pending, candidates, normalize: normalizeFragmentTranslation, validate: (unit, translation) => {
       try { validate(unit, translation); }
       catch (error) { rejectedEntries.set(unit.id, { unitId: unit.id, message: errorMessage(error) }); throw error; }
     }, onChange: summary => {
@@ -1299,7 +1307,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const admitTerminal = records => {
       checkpoint.finish(preserveNotes(records));
       const page = new Map(pending.filter(unit => candidates.has(unit.id)).map(unit => [unit.id, candidates.get(unit.id)]));
-      reconcileCandidates({ units: pending, allUnits, candidates: page, validate });
+      reconcileCandidates({ units: pending, allUnits, candidates: page, validate, normalize: normalizeFragmentTranslation });
       for (const unit of pending) if (!page.has(unit.id)) candidates.delete(unit.id);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
     };
@@ -1460,7 +1468,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const reviewedUnitIds = new Set(task.reviewedUnitIds ?? task.reviewCandidate?.reviewedIds ?? []);
     const candidates = new Map(verifiedCandidates(task).filter(record => reviewedUnitIds.has(record.id)).map(record => [record.id, record]));
     const connection = await connectionFor('proofreading', task.connection);
-    const validate = (unit, translation) => validateTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
+    const validate = (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
     while ((task.windowAttempts ?? 0) < textWindowLimit) {
       const attempt = task.windowAttempts ?? 0;
       if (signal.aborted || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
@@ -1501,7 +1509,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story: round.story }, onTask: next => { task = next; } });
         if (signal.aborted || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
         const pageCandidates = new Map(units.filter(unit => candidates.has(unit.id)).map(unit => [unit.id, candidates.get(unit.id)]));
-        const reconciled = reconcileCandidates({ units, allUnits: view.units, candidates: pageCandidates, validate });
+        const reconciled = reconcileCandidates({ units, allUnits: view.units, candidates: pageCandidates, validate, normalize: normalizeFragmentTranslation });
         for (const unit of units) if (!pageCandidates.has(unit.id)) candidates.delete(unit.id);
         const acceptedIds = new Set(reconciled.accepted.map(unit => unit.id));
         for (const id of task.reviewCandidate?.reviewedIds ?? []) if (acceptedIds.has(id)) reviewedUnitIds.add(id);
@@ -1592,10 +1600,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role === 'proofreading' ? 'translated' : 'pending')), current);
     };
     const validateRecord = (unit, translation) => {
-      validateTranslation(unit, translation, { submitted: task.role === 'translation' || translation !== unit.translation,
+      validateTextTranslation(unit, translation, { submitted: task.role === 'translation' || translation !== unit.translation,
         targetLanguage: task.targetLanguage ?? settings.targetLanguage });
     };
-    const refreshCandidates = (requireComplete = false) => reconcileCandidates({ units, allUnits: textSnapshot(projectId).units, candidates, validate: validateRecord, requireComplete });
+    const refreshCandidates = (requireComplete = false) => reconcileCandidates({ units, allUnits: textSnapshot(projectId).units, candidates, validate: validateRecord, normalize: normalizeFragmentTranslation, requireComplete });
     if (!taskDependenciesFresh(task)) {
       task = { ...task, candidateRecords: undefined, reviewCandidate: undefined, semanticDecisions: undefined, semanticCandidates: undefined,
         evidenceReplies: undefined, evidenceReferences: undefined, evidenceRounds: 0, evidenceExhausted: undefined,
@@ -3292,9 +3300,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (notes !== undefined && typeof notes !== 'string') throw new Error('备注须为文字');
       const validation = { submitted: true, allowUnchanged: true,
         targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage };
-      validateTranslation(unit, translation, validation);
+      translation = validateTextTranslation(unit, translation, validation);
       const linked = unit.context?.syncGroup ? store.units(projectId).filter((other) => other.context?.syncGroup === unit.context.syncGroup) : [unit];
-      for (const other of linked) validateTranslation(other, translation, validation);
+      for (const other of linked) validateTextTranslation(other, translation, validation);
       const next = store.transaction(projectId, () => {
         let selected;
         for (const other of linked) {
@@ -3457,7 +3465,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           return (current.publication?.generation ?? 0) === generation && current.workbenchDir === project.workbenchDir
             && sha256(store.units(projectId).map(unit => [unit.id, unit.revision, unit.sourceHash, unit.translation])) === unitsDigest;
         };
-        units.forEach((u) => validateTranslation(u, u.translation));
+        units.forEach((u) => validateTextTranslation(u, u.translation));
         const glossary = project.nameGlossary ?? scanTerminology(units, undefined, project.targetLanguage ?? settings.targetLanguage);
         const termConflicts = units.filter((unit) => glossaryConflicts(unit, unit.translation, glossary).length);
         const unconfirmed = glossary.entries.filter((entry) => entry.needsReview).length;

@@ -1,10 +1,11 @@
 /** Apply the same linked-field rules to live responses and saved candidates. */
-export function reconcileCandidates({ units, allUnits = units, candidates, validate, requireComplete = true }) {
+export function reconcileCandidates({ units, allUnits = units, candidates, validate, normalize = (unit, translation) => translation, requireComplete = true }) {
   const errors = [];
   const current = new Map(units.map(unit => [unit.id, unit]));
   for (const [id, record] of candidates) {
     try {
       if (!current.has(id)) { candidates.delete(id); continue; }
+      record.translation = normalize(current.get(id), record.translation);
       validate(current.get(id), record.translation);
     } catch (error) { candidates.delete(id); errors.push(`${id}：${error.message}`); }
   }

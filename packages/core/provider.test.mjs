@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown } from './provider.mjs';
+import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
 
@@ -13,6 +13,20 @@ const reviewWire = createTextWire({ task: 'proofreading', responseProtocol: REVI
 const reviewRequest = { ...request, prompt: reviewWire.prompt, wire: reviewWire, responseProtocol: REVIEW_PROTOCOL };
 const plainResponse = (rows = [], auxiliary) => [...rows.map(([ref, text]) => `[${ref}]\n${text}`), '[完成]',
   ...(auxiliary ? [`[附加信息]\n${JSON.stringify(auxiliary)}`] : [])].join('\n');
+
+test('managed fragment boundaries are restored and .NET format slots cannot be dropped', () => {
+  assert.equal(normalizeFragmentTranslation({ id: 'tail', source: 'Ingredients  ', context: { fragment: true } }, '食材'), '食材  ');
+  assert.equal(normalizeFragmentTranslation({ id: 'head', source: ' accepted', context: { fragment: true } }, '已接受'), ' 已接受');
+  assert.equal(normalizeFragmentTranslation({ id: 'exact', source: 'Ingredients  ', context: { fragment: true } }, '食材  '), '食材  ');
+  assert.equal(normalizeFragmentTranslation({ id: 'ctrl', source: '{{CTRL0001}}Ingredients  ', context: { fragment: true }, tokens: ['{{CTRL0001}}'] }, '{{CTRL0001}}食材'), '{{CTRL0001}}食材  ');
+  assert.equal(normalizeFragmentTranslation({ id: 'ctrl-tail', source: 'Ingredients{{CTRL0001}}  ', context: { fragment: true }, tokens: ['{{CTRL0001}}'] }, '食材{{CTRL0001}}'), '食材{{CTRL0001}}  ');
+  assert.equal(normalizeFragmentTranslation({ id: 'raw', source: 'Ingredients', rawSource: 'Ingredients  ', context: { fragment: true } }, '食材'), '食材  ');
+  assert.equal(normalizeFragmentTranslation({ id: 'token-edge', source: 'Ingredients{{CTRL0001}}', rawSource: 'Ingredients\n', context: { fragment: true }, tokens: ['{{CTRL0001}}'] }, '食材{{CTRL0001}}'), '食材{{CTRL0001}}');
+  assert.equal(normalizeFragmentTranslation({ id: 'ordinary', source: 'Plain line  ' }, '普通文本'), '普通文本');
+  assert.doesNotThrow(() => assertFormatSlotsPreserved({ id: 'level', source: 'Level {0}' }, '等级 {0}'));
+  assert.throws(() => assertFormatSlotsPreserved({ id: 'level', source: 'Level {0}' }, '等级'), /格式占位符缺失/);
+  assert.throws(() => assertFormatSlotsPreserved({ id: 'ratio', source: 'Rate {1:0.0}' }, '比率'), /格式占位符缺失/);
+});
 
 test('reopening a seen reference after completion, auxiliary or fence revokes the whole delivery', () => {
   for (const boundary of ['[完成]', '[附加信息]\n{}', '[完成]\n```']) {

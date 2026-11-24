@@ -83,6 +83,43 @@ export async function acquireModelRequestSlot({ key, signal, onWait } = {}) {
   }
 }
 
+const fragmentSource = unit => typeof unit?.source === 'string' && unit.source
+  ? unit.source : typeof unit?.rawSource === 'string' ? unit.rawSource : '';
+const formatSlotPattern = () => /\{\d+(?:[,:][^{}]*)?\}/g;
+
+/**
+ * Managed display fragments are concatenated or formatted by the game, so the invisible
+ * separators around the controlled literal are part of the contract. A model naturally trims
+ * them; restore the exact source boundaries before the candidate is validated or built.
+ * Only bare outer whitespace is touched, so surrounding {{CTRL...}} tokens stay intact.
+ */
+export function normalizeFragmentTranslation(unit, translation) {
+  if (unit?.context?.fragment !== true || typeof translation !== 'string' || !translation.trim()) return translation;
+  const source = fragmentSource(unit);
+  if (!source.trim()) return translation;
+  const raw = typeof unit?.rawSource === 'string' ? unit.rawSource : '';
+  let leading = /^\s+/.exec(source)?.[0] ?? '', trailing = /\s+$/.exec(source)?.[0] ?? '';
+  // A kept raw literal can still carry the bare edge that a tokenized source view lost. Never
+  // take an edge that belongs to a {{CTRL...}} token, because that separator is the token itself.
+  if (!leading && !source.startsWith('{{') && raw) leading = /^\s+/.exec(raw)?.[0] ?? '';
+  if (!trailing && !source.endsWith('}}') && raw) trailing = /\s+$/.exec(raw)?.[0] ?? '';
+  const currentLeading = /^\s+/.exec(translation)?.[0] ?? '', currentTrailing = /\s+$/.exec(translation)?.[0] ?? '';
+  if (currentLeading === leading && currentTrailing === trailing) return translation;
+  return `${leading}${translation.trim()}${trailing}`;
+}
+
+/** .NET format slots are runtime values too: a translation missing one must be retried. */
+export function assertFormatSlotsPreserved(unit, translation) {
+  if (typeof translation !== 'string' || typeof unit?.source !== 'string') return;
+  const expected = unit.source.match(formatSlotPattern()) ?? [];
+  if (!expected.length) return;
+  const counts = new Map();
+  for (const slot of expected) counts.set(slot, (counts.get(slot) ?? 0) + 1);
+  for (const slot of translation.match(formatSlotPattern()) ?? []) counts.set(slot, (counts.get(slot) ?? 0) - 1);
+  const missing = [...counts].filter(([, count]) => count > 0).map(([slot]) => slot);
+  if (missing.length) throw new Error(`格式占位符缺失：${missing.join('、')}：${unit.id}`);
+}
+
 const contextFields = new Set(['file', 'field', 'record', 'recordId', 'map', 'mapId', 'mapName', 'event', 'eventId', 'eventName', 'page', 'scene', 'sceneId', 'blockId', 'storyBlockRef', 'storyLinksHash', 'characterId', 'characterIds',
   'speaker', 'speakerId', 'actorId', 'speakerBasis', 'speakerState', 'semanticScope', 'branch', 'branch_path', 'branchPath', 'choice', 'choices', 'condition',
   'command', 'code', 'indent', 'line_count', 'face', 'name', 'label', 'title', 'summary', 'description', 'meaning', 'constraints', 'syncGroup', 'scope',

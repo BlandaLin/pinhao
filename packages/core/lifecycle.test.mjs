@@ -365,3 +365,79 @@ test('contradictory synchronized translations retry the whole pair before commit
   assert.equal(result.skipped, 0); assert.deepEqual(f.requests.map((request) => request.units.length), [2, 2]);
   assert.deepEqual((await f.service.listText({ projectId })).units.slice(0, 2).map((unit) => [unit.translation, unit.revision]), [['统一标题', 1], ['统一标题', 1]]);
 });
+
+test('managed fragment boundaries are restored in storage and build without padding ordinary text', async (t) => {
+  const builds = [];
+  const units = [
+    { id: 'ingredients', kind: 'message', source: 'Ingredients  ', tokens: [], context: { file: 'ingredients', fragment: true } },
+    { id: 'accepted', kind: 'message', source: ' accepted', tokens: [], context: { file: 'accepted', fragment: true } },
+    { id: 'plain', kind: 'message', source: 'Plain line  ', tokens: [], context: { file: 'plain' } },
+  ];
+  const f = await fixture(t, { units, worker: async (command, args) => {
+    if (command === 'build') {
+      builds.push(args.translations ?? []);
+      await mkdir(args.outputDir, { recursive: true });
+      return { buildDir: args.outputDir };
+    }
+  }, provider: async (args, payload) => {
+    const translated = new Map([['Ingredients  ', '食材'], [' accepted', '已接受'], ['Plain line  ', '普通文本']]);
+    return { records: payload.units.map(unit => ({ id: unit.id, translation: translated.get(unit.source) ?? `译文 ${unit.source}` })) };
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await complete(f.service, project.id);
+  const byLegacy = new Map((await f.service.listText({ projectId: project.id })).units.map(unit => [unit.legacyId, unit]));
+  assert.equal(byLegacy.get('ingredients').translation, '食材  ');
+  assert.equal(byLegacy.get('accepted').translation, ' 已接受');
+  assert.equal(byLegacy.get('plain').translation, '普通文本');
+  assert.ok(builds.length, 'the sample build observes accepted translations');
+  for (const rows of builds) {
+    const built = new Map(rows.map(row => [row.legacyId ?? row.id, row.translation]));
+    if (built.has('ingredients')) assert.equal(built.get('ingredients'), '食材  ');
+    if (built.has('accepted')) assert.equal(built.get('accepted'), ' 已接受');
+    if (built.has('plain')) assert.equal(built.get('plain'), '普通文本');
+  }
+  const finalBuilt = new Map(builds.at(-1).map(row => [row.legacyId ?? row.id, row.translation]));
+  assert.equal(finalBuilt.get('ingredients'), '食材  ');
+  assert.equal(finalBuilt.get('accepted'), ' 已接受');
+  assert.equal(finalBuilt.get('plain'), '普通文本');
+});
+
+test('proofreading also restores managed fragment boundaries before commit', async (t) => {
+  const units = [{ id: 'ingredients', kind: 'message', source: 'Ingredients  ', tokens: [], context: { file: 'ingredients', fragment: true } }];
+  const f = await fixture(t, { units, provider: async (args, payload) => {
+    if (args.role === 'proofreading') {
+      const edits = payload.units.map(unit => ({ id: unit.id, expectedRevision: unit.revision, translation: '食材' }));
+      return { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits,
+        issues: edits.map(edit => ({ unitId: edit.id, kind: 'correction', resolution: 'fixed', message: '保留片段边界' })) } };
+    }
+    return { records: payload.units.map(unit => ({ id: unit.id, translation: '食材' })) };
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await complete(f.service, project.id);
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await complete(f.service, project.id);
+  assert.equal((await f.service.listText({ projectId: project.id })).units[0].translation, '食材  ');
+});
+
+test('managed fragment format slots are rejected and retried before any build', async (t) => {
+  let calls = 0;
+  const units = [{ id: 'level', kind: 'message', source: 'Level {0}', tokens: [], context: { file: 'level', fragment: true } }];
+  const f = await fixture(t, { units, provider: async (args, payload) => {
+    calls++;
+    return { records: payload.units.map(unit => ({ id: unit.id, translation: '等级' })) };
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await eventually(async () => (await f.service.getProject({ projectId: project.id })).status === 'paused');
+  assert.equal(calls, 3, 'a missing runtime slot costs a repair retry, not silent acceptance');
+  assert.equal(f.commands.filter(command => command === 'build').length, 0, 'the broken placeholder never reaches the native writer');
+  assert.equal((await f.service.listText({ projectId: project.id })).units[0].translation, 'Level {0}');
+  const store = createStore(f.dataDir);
+  try {
+    const task = store.tasks(project.id).find(task => task.role === 'translation');
+    assert.equal(task.status, 'paused');
+    assert.match(task.error, /格式占位符缺失/);
+  } finally { store.close(); }
+});

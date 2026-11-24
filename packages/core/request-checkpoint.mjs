@@ -1,7 +1,7 @@
 import { termChoiceMatches } from './text-wire.mjs';
 
 /** Keep complete, valid records while isolating ambiguous IDs within one response. */
-export function createRecordCheckpoint({ pending, candidates, validate, onChange }) {
+export function createRecordCheckpoint({ pending, candidates, validate, normalize = (unit, translation) => translation, onChange }) {
   const expected = new Map(pending.map(unit => [unit.id, unit]));
   const seen = new Set();
   let errors = [], returned = 0;
@@ -22,8 +22,9 @@ export function createRecordCheckpoint({ pending, candidates, validate, onChange
       try {
         if (Object.keys(record).some(key => !['id', 'translation', 'notes', 'termChoices'].includes(key))) throw new Error('模型返回了未允许修改的字段');
         if (record.notes !== undefined && typeof record.notes !== 'string') throw new Error('模型备注格式错误');
-        validate(expected.get(id), record.translation);
         const unit = expected.get(id);
+        record.translation = normalize(unit, record.translation);
+        validate(unit, record.translation);
         const choices = Array.isArray(record.termChoices) ? record.termChoices.filter(choice =>
           termChoiceMatches(unit.source, record.translation, choice))
           .map(({ source, translation }) => ({ source, translation })) : [];
