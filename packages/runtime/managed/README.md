@@ -28,6 +28,18 @@ interop assemblies. This Mono/.NET bridge makes no IL2CPP runtime claim.
 
 Preparation: `node scripts/prepare-managed-tools.mjs`. The distributable tools
 are `Mono.Cecil.dll`, `Mono.Cecil-LICENSE.txt`, `Pinhao.ManagedPatch.exe`,
+`Pinhao.UnityDisplay.exe`, `Pinhao.FontFallback.dll`,
 `net20/Pinhao.ManagedAssist.dll`, `net40/Pinhao.ManagedAssist.dll`, and
 `provenance.json`. Temporary NuGet archives, PDBs and extraction caches stay out
 of the product distribution. The bridge and patcher source are GPL-3.0-or-later.
+
+`Pinhao.UnityDisplay.exe inject-font-fallback <assembly> <output> <managed-dir>`
+transplants the reflection-only `Pinhao.GeneratedFontFallback` bootstrap from
+`Pinhao.FontFallback.dll` into `Assembly-CSharp.dll`. It adds one independent
+type and does not edit any original type or method IL. The bootstrap locates a
+single `PinHaoFont/PinHaoChinese.ttf` (or `.otf`) next to `Application.dataPath`,
+creates one dynamic TMP/TextCore font asset, installs it as a global fallback,
+and re-mounts it after every scene load. The `RuntimeInitializeOnLoadMethod`
+attribute is resolved from `UnityEngine.CoreModule.dll` first and
+`UnityEngine.dll` second, with a parameterless constructor fallback for old
+Unity versions.

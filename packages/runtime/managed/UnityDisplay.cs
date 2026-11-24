@@ -12,7 +12,9 @@ using Mono.Cecil.Cil;
 class UnityDisplay
 {
     const string GeneratedType = "Pinhao.GeneratedDisplay";
+    const string GeneratedFontFallback = "Pinhao.GeneratedFontFallback";
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 16777216 };
+    class RuntimeAttributeResult { public string Module; public List<object> Methods = new List<object>(); }
     class Proof { public bool Display, Unsafe, Returned; public List<string> Calls = new List<string>(); public HashSet<string> Receivers = new HashSet<string>(); }
     class Site { public string Id, Kind = "field-load", ArrayField; public FieldReference Field; public MethodDefinition Method; public Instruction Load, Store; public Proof Proof; public object[] ReadUses; }
     class CodeElement { public int Index; public string Source, Reason; public int[] Offsets; public bool Supported; }
@@ -583,8 +585,13 @@ class UnityDisplay
     }
     static string Bodies(ModuleDefinition module, bool strip)
     {
+        return BodiesExcept(module, strip, GeneratedType);
+    }
+    static string BodiesExcept(ModuleDefinition module, bool strip, params string[] excluded)
+    {
+        var skip = new HashSet<string>(excluded);
         var rows = new List<string>();
-        foreach (var method in Types(module.Types).Where(t => t.FullName != GeneratedType).SelectMany(t => t.Methods).Where(m => m.HasBody))
+        foreach (var method in Types(module.Types).Where(t => !skip.Contains(t.FullName)).SelectMany(t => t.Methods).Where(m => m.HasBody))
         {
             var instructions = method.Body.Instructions.ToList();
             var prefixCalls = new HashSet<Instruction>();
@@ -705,11 +712,374 @@ class UnityDisplay
         return new { schema = "pinhao-unity-display-build-v1", bindings = bindings.Count, sites = bindings.Select(b => (string)b["siteId"]).Distinct().Count(),
             originalBusinessIlUnchanged = true, sourceAssemblySha256 = assemblyHash, outputSha256 = Hash(File.ReadAllBytes(output)) };
     }
+    static object InjectFontFallback(string[] args)
+    {
+        if (args.Length < 3) throw new InvalidOperationException("Font fallback injection requires an input and output assembly");
+        string input = args[1];
+        string output = args[2];
+        string managedDir = args.Length > 3 && !String.IsNullOrEmpty(args[3]) ? args[3] : Path.GetDirectoryName(Path.GetFullPath(input));
+        string helperPath = args.Length > 4 && !String.IsNullOrEmpty(args[4]) ? args[4] :
+            Path.Combine(Path.GetDirectoryName(Path.GetFullPath(typeof(UnityDisplay).Assembly.Location)), "Pinhao.FontFallback.dll");
+        if (!File.Exists(helperPath)) throw new InvalidOperationException("Font fallback helper is missing: " + helperPath);
+        var resolver = new DefaultAssemblyResolver();
+        resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(input)));
+        if (!String.IsNullOrEmpty(managedDir)) resolver.AddSearchDirectory(managedDir);
+        string digest, before;
+        bool alreadyInjected, sceneHook;
+        RuntimeAttributeResult attributes;
+        using (var stream = new MemoryStream(File.ReadAllBytes(input)))
+        using (var module = ModuleDefinition.ReadModule(stream, new ReaderParameters { AssemblyResolver = resolver, ReadingMode = ReadingMode.Immediate }))
+        {
+            if (module.Assembly.Name.HasPublicKey) throw new InvalidOperationException("Signed managed assemblies cannot receive the font fallback");
+            digest = Hash(File.ReadAllBytes(input));
+            before = BodiesExcept(module, false, GeneratedFontFallback, GeneratedType);
+            var generated = Types(module.Types).FirstOrDefault(t => t.FullName == GeneratedFontFallback);
+            alreadyInjected = generated != null;
+            if (generated == null)
+            {
+                using (var helper = ModuleDefinition.ReadModule(helperPath, new ReaderParameters { AssemblyResolver = resolver, ReadingMode = ReadingMode.Immediate }))
+                { generated = CloneFontFallbackType(module, helper); }
+            }
+            sceneHook = EnsureFontSceneHook(module, generated, resolver, managedDir);
+            attributes = EnsureFontRuntimeAttributes(module, generated, resolver, managedDir);
+            WriteManagedModule(module, input, output);
+        }
+        string after;
+        int typeCount;
+        string[] methods;
+        using (var actual = ModuleDefinition.ReadModule(output, new ReaderParameters { AssemblyResolver = resolver, ReadingMode = ReadingMode.Immediate }))
+        {
+            after = BodiesExcept(actual, false, GeneratedFontFallback, GeneratedType);
+            var generated = Types(actual.Types).FirstOrDefault(t => t.FullName == GeneratedFontFallback);
+            typeCount = Types(actual.Types).Count(t => t.FullName == GeneratedFontFallback);
+            methods = generated == null ? new string[0] : generated.Methods.Select(m => m.Name).OrderBy(n => n).ToArray();
+        }
+        if (after != before) throw new InvalidOperationException("Font fallback injection changed original business instructions");
+        if (typeCount != 1) throw new InvalidOperationException("Font fallback injection produced an ambiguous generated type");
+        return new { schema = "pinhao-unity-font-fallback-build-v1", typeName = GeneratedFontFallback,
+            assemblySha256 = digest, outputSha256 = Hash(File.ReadAllBytes(output)), alreadyInjected = alreadyInjected,
+            typeCount = typeCount, runtimeInitializeModule = attributes.Module, runtimeInitialize = attributes.Methods.ToArray(),
+            sceneLoadedHook = sceneHook, methods = methods, originalBusinessIlUnchanged = true };
+    }
+    static TypeDefinition CloneFontFallbackType(ModuleDefinition target, ModuleDefinition helper)
+    {
+        var source = Types(helper.Types).SingleOrDefault(t => t.FullName == GeneratedFontFallback);
+        if (source == null) throw new InvalidOperationException("Font fallback helper type is missing");
+        var generated = new TypeDefinition("Pinhao", "GeneratedFontFallback", source.Attributes, target.TypeSystem.Object);
+        var fields = new Dictionary<string, FieldDefinition>();
+        foreach (var field in source.Fields)
+        {
+            var copy = new FieldDefinition(field.Name, field.Attributes, ImportFontType(target, field.FieldType, generated));
+            if (field.HasConstant) copy.Constant = field.Constant;
+            generated.Fields.Add(copy);
+            fields[field.Name] = copy;
+        }
+        var methods = new Dictionary<string, MethodDefinition>();
+        foreach (var method in source.Methods)
+        {
+            var copy = new MethodDefinition(method.Name, method.Attributes, ImportFontType(target, method.ReturnType, generated));
+            copy.ImplAttributes = method.ImplAttributes;
+            foreach (var parameter in method.Parameters)
+                copy.Parameters.Add(new ParameterDefinition(parameter.Name, parameter.Attributes, ImportFontType(target, parameter.ParameterType, generated)));
+            generated.Methods.Add(copy);
+            methods[method.FullName] = copy;
+        }
+        target.Types.Add(generated);
+        foreach (var method in source.Methods)
+        {
+            if (!method.HasBody) continue;
+            CloneFontMethodBody(target, method, methods[method.FullName], generated, fields, methods);
+        }
+        return generated;
+    }
+    static void CloneFontMethodBody(ModuleDefinition target, MethodDefinition source, MethodDefinition copy, TypeDefinition generated,
+        Dictionary<string, FieldDefinition> fields, Dictionary<string, MethodDefinition> methods)
+    {
+        copy.Body.InitLocals = source.Body.InitLocals;
+        copy.Body.MaxStackSize = source.Body.MaxStackSize;
+        var variables = new Dictionary<int, VariableDefinition>();
+        foreach (var variable in source.Body.Variables)
+        {
+            var mapped = new VariableDefinition(ImportFontType(target, variable.VariableType, generated));
+            copy.Body.Variables.Add(mapped);
+            variables[variable.Index] = mapped;
+        }
+        var instructions = new Dictionary<Instruction, Instruction>();
+        foreach (var instruction in source.Body.Instructions)
+        {
+            var mapped = Instruction.Create(OpCodes.Nop);
+            mapped.OpCode = instruction.OpCode;
+            instructions[instruction] = mapped;
+            copy.Body.Instructions.Add(mapped);
+        }
+        foreach (var instruction in source.Body.Instructions)
+        {
+            var operand = instruction.Operand;
+            object mapped = null;
+            if (operand is Instruction) mapped = instructions[(Instruction)operand];
+            else if (operand is Instruction[])
+            {
+                var targets = (Instruction[])operand;
+                var list = new Instruction[targets.Length];
+                for (int index = 0; index < targets.Length; index++) list[index] = instructions[targets[index]];
+                mapped = list;
+            }
+            else if (operand is MethodReference) mapped = MapFontMethod(target, (MethodReference)operand, generated, methods);
+            else if (operand is FieldReference) mapped = MapFontField(target, (FieldReference)operand, generated, fields);
+            else if (operand is TypeReference) mapped = ImportFontType(target, (TypeReference)operand, generated);
+            else if (operand is VariableDefinition) mapped = variables[((VariableDefinition)operand).Index];
+            else if (operand is ParameterDefinition) mapped = copy.Parameters[((ParameterDefinition)operand).Index];
+            else mapped = operand;
+            instructions[instruction].Operand = mapped;
+        }
+        foreach (var handler in source.Body.ExceptionHandlers)
+        {
+            var mapped = new ExceptionHandler(handler.HandlerType);
+            mapped.TryStart = instructions[handler.TryStart];
+            mapped.TryEnd = instructions[handler.TryEnd];
+            mapped.HandlerStart = instructions[handler.HandlerStart];
+            mapped.HandlerEnd = handler.HandlerEnd == null ? null : instructions[handler.HandlerEnd];
+            mapped.FilterStart = handler.FilterStart == null ? null : instructions[handler.FilterStart];
+            mapped.CatchType = handler.CatchType == null ? null : ImportFontType(target, handler.CatchType, generated);
+            copy.Body.ExceptionHandlers.Add(mapped);
+        }
+    }
+    static TypeReference ImportFontType(ModuleDefinition target, TypeReference type, TypeDefinition generated)
+    {
+        if (type == null) return null;
+        if (type.FullName == GeneratedFontFallback) return generated;
+        var generic = type as GenericInstanceType;
+        if (generic != null)
+        {
+            var result = new GenericInstanceType(ImportFontType(target, generic.ElementType, generated));
+            foreach (var argument in generic.GenericArguments) result.GenericArguments.Add(ImportFontType(target, argument, generated));
+            return result;
+        }
+        var array = type as ArrayType;
+        if (array != null) return new ArrayType(ImportFontType(target, array.ElementType, generated), array.Rank);
+        var byRef = type as ByReferenceType;
+        if (byRef != null) return new ByReferenceType(ImportFontType(target, byRef.ElementType, generated));
+        var pointer = type as PointerType;
+        if (pointer != null) return new PointerType(ImportFontType(target, pointer.ElementType, generated));
+        if (IsFontCoreType(type)) return FontCoreType(target, type);
+        return target.ImportReference(type);
+    }
+    static TypeReference FontCoreType(ModuleDefinition target, TypeReference type)
+    {
+        string fullName = type.FullName;
+        if (fullName == "System.Void") return target.TypeSystem.Void;
+        if (fullName == "System.Boolean") return target.TypeSystem.Boolean;
+        if (fullName == "System.Char") return target.TypeSystem.Char;
+        if (fullName == "System.Int32") return target.TypeSystem.Int32;
+        if (fullName == "System.String") return target.TypeSystem.String;
+        if (fullName == "System.Object") return target.TypeSystem.Object;
+        if (type.DeclaringType != null)
+        {
+            var nested = new TypeReference(String.Empty, type.Name, target, FontCoreScope(target), type.IsValueType);
+            nested.DeclaringType = FontCoreType(target, type.DeclaringType);
+            return nested;
+        }
+        return new TypeReference(type.Namespace, type.Name, target, FontCoreScope(target), type.IsValueType);
+    }
+    static IMetadataScope FontCoreScope(ModuleDefinition target)
+    {
+        var scope = target.TypeSystem.Object.Scope;
+        if (scope is AssemblyNameReference) return scope;
+        foreach (var reference in target.AssemblyReferences) if (reference.Name == "mscorlib") return reference;
+        var created = new AssemblyNameReference("mscorlib", new Version(4, 0, 0, 0));
+        target.AssemblyReferences.Add(created);
+        return created;
+    }
+    static bool IsFontCoreType(TypeReference type)
+    {
+        if (type == null) return false;
+        var scope = type.Scope as AssemblyNameReference;
+        return scope != null && scope.Name == "mscorlib";
+    }
+    static MethodReference MapFontMethod(ModuleDefinition target, MethodReference method, TypeDefinition generated, Dictionary<string, MethodDefinition> methods)
+    {
+        if (method.DeclaringType.FullName == GeneratedFontFallback)
+        {
+            MethodDefinition copy;
+            if (methods.TryGetValue(method.FullName, out copy)) return copy;
+            throw new InvalidOperationException("Font fallback helper method is missing: " + method.FullName);
+        }
+        if (IsFontCoreType(method.DeclaringType))
+        {
+            var reference = new MethodReference(method.Name, ImportFontType(target, method.ReturnType, generated), ImportFontType(target, method.DeclaringType, generated));
+            reference.HasThis = method.HasThis;
+            foreach (var parameter in method.Parameters)
+                reference.Parameters.Add(new ParameterDefinition(parameter.Name, parameter.Attributes, ImportFontType(target, parameter.ParameterType, generated)));
+            return reference;
+        }
+        return target.ImportReference(method);
+    }
+    static FieldReference MapFontField(ModuleDefinition target, FieldReference field, TypeDefinition generated, Dictionary<string, FieldDefinition> fields)
+    {
+        if (field.DeclaringType.FullName == GeneratedFontFallback)
+        {
+            FieldDefinition copy;
+            if (fields.TryGetValue(field.Name, out copy)) return copy;
+            throw new InvalidOperationException("Font fallback helper field is missing: " + field.Name);
+        }
+        if (IsFontCoreType(field.DeclaringType))
+            return new FieldReference(field.Name, ImportFontType(target, field.FieldType, generated), ImportFontType(target, field.DeclaringType, generated));
+        return target.ImportReference(field);
+    }
+    static bool EnsureFontSceneHook(ModuleDefinition target, TypeDefinition generated, DefaultAssemblyResolver resolver, string managedDir)
+    {
+        if (generated.Methods.Any(m => m.Name == "PinhaoSceneLoaded")) return true;
+        var helper = generated.Methods.FirstOrDefault(m => m.Name == "SceneLoadedArgs");
+        if (helper == null) return false;
+        var candidates = new string[] { "UnityEngine.CoreModule.dll", "UnityEngine.dll" };
+        for (int index = 0; index < candidates.Length; index++)
+        {
+            var path = Path.Combine(managedDir, candidates[index]);
+            if (!File.Exists(path)) continue;
+            ModuleDefinition unity = null;
+            try
+            {
+                unity = ModuleDefinition.ReadModule(path, new ReaderParameters { AssemblyResolver = resolver });
+                var manager = Types(unity.Types).FirstOrDefault(t => t.FullName == "UnityEngine.SceneManagement.SceneManager");
+                if (manager == null) continue;
+                var sceneEvent = manager.Events.FirstOrDefault(e => e.Name == "sceneLoaded");
+                if (sceneEvent == null) continue;
+                var eventType = sceneEvent.EventType;
+                var eventInstance = eventType as GenericInstanceType;
+                TypeDefinition handlerType = null;
+                try { handlerType = eventType.Resolve(); } catch { }
+                if (handlerType == null) continue;
+                var invoke = handlerType.Methods.FirstOrDefault(m => m.Name == "Invoke");
+                if (invoke == null) continue;
+                var parameterTypes = new List<TypeReference>();
+                foreach (var parameter in invoke.Parameters)
+                {
+                    var parameterType = parameter.ParameterType;
+                    var generic = parameterType as GenericParameter;
+                    if (generic != null && eventInstance != null && generic.Type == GenericParameterType.Type &&
+                        generic.Position >= 0 && generic.Position < eventInstance.GenericArguments.Count)
+                        parameterType = eventInstance.GenericArguments[generic.Position];
+                    parameterTypes.Add(parameterType);
+                }
+                var method = new MethodDefinition("PinhaoSceneLoaded", MethodAttributes.Public | MethodAttributes.Static | MethodAttributes.HideBySig, target.TypeSystem.Void);
+                for (int paramIndex = 0; paramIndex < parameterTypes.Count; paramIndex++)
+                    method.Parameters.Add(new ParameterDefinition("arg" + paramIndex, ParameterAttributes.None, target.ImportReference(parameterTypes[paramIndex])));
+                method.Body.InitLocals = true;
+                method.Body.MaxStackSize = 8 + parameterTypes.Count;
+                var array = new VariableDefinition(new ArrayType(target.TypeSystem.Object));
+                method.Body.Variables.Add(array);
+                var il = method.Body.GetILProcessor();
+                il.Append(il.Create(OpCodes.Ldc_I4, parameterTypes.Count));
+                il.Append(il.Create(OpCodes.Newarr, target.TypeSystem.Object));
+                il.Append(il.Create(OpCodes.Stloc, array));
+                for (int item = 0; item < parameterTypes.Count; item++)
+                {
+                    il.Append(il.Create(OpCodes.Ldloc, array));
+                    il.Append(il.Create(OpCodes.Ldc_I4, item));
+                    il.Append(il.Create(OpCodes.Ldarg, method.Parameters[item]));
+                    if (method.Parameters[item].ParameterType.IsValueType) il.Append(il.Create(OpCodes.Box, method.Parameters[item].ParameterType));
+                    il.Append(il.Create(OpCodes.Stelem_Ref));
+                }
+                il.Append(il.Create(OpCodes.Ldloc, array));
+                il.Append(il.Create(OpCodes.Call, helper));
+                il.Append(il.Create(OpCodes.Ret));
+                generated.Methods.Add(method);
+                return true;
+            }
+            catch (Exception) { }
+            finally { if (unity != null) unity.Dispose(); }
+        }
+        return false;
+    }
+    static RuntimeAttributeResult EnsureFontRuntimeAttributes(ModuleDefinition target, TypeDefinition generated, DefaultAssemblyResolver resolver, string managedDir)
+    {
+        var result = new RuntimeAttributeResult();
+        var candidates = new string[] { "UnityEngine.CoreModule.dll", "UnityEngine.dll" };
+        for (int index = 0; index < candidates.Length; index++)
+        {
+            var path = Path.Combine(managedDir, candidates[index]);
+            if (!File.Exists(path)) continue;
+            try
+            {
+            using (var unity = ModuleDefinition.ReadModule(path, new ReaderParameters { AssemblyResolver = resolver }))
+            {
+                var attribute = Types(unity.Types).FirstOrDefault(t => t.FullName == "UnityEngine.RuntimeInitializeOnLoadMethodAttribute");
+                if (attribute == null) continue;
+                var loadType = Types(unity.Types).FirstOrDefault(t => t.FullName == "UnityEngine.RuntimeInitializeLoadType");
+                result.Module = candidates[index];
+                result.Methods.Clear();
+                var parameterless = attribute.Methods.FirstOrDefault(m => m.IsConstructor && m.IsPublic && m.Parameters.Count == 0);
+                var typed = attribute.Methods.FirstOrDefault(m => m.IsConstructor && m.IsPublic && m.Parameters.Count == 1 &&
+                    m.Parameters[0].ParameterType.FullName == "UnityEngine.RuntimeInitializeLoadType");
+                foreach (var methodName in new string[] { "BootstrapBeforeSceneLoad", "BootstrapAfterSceneLoad" })
+                {
+                    var method = generated.Methods.FirstOrDefault(m => m.Name == methodName);
+                    if (method == null) continue;
+                    string loadName = methodName == "BootstrapBeforeSceneLoad" ? "BeforeSceneLoad" : "AfterSceneLoad";
+                    bool parameterlessUsed = false;
+                    bool hasAttribute = false;
+                    var existing = method.CustomAttributes.FirstOrDefault(a => a.AttributeType.FullName == "UnityEngine.RuntimeInitializeOnLoadMethodAttribute");
+                    if (existing != null) hasAttribute = true;
+                    if (existing == null)
+                    {
+                        CustomAttribute created = null;
+                        if (typed != null && loadType != null)
+                        {
+                            var field = loadType.Fields.FirstOrDefault(f => f.Name == loadName && f.HasConstant);
+                            if (field != null)
+                            {
+                                created = new CustomAttribute(target.ImportReference(typed));
+                                created.ConstructorArguments.Add(new CustomAttributeArgument(target.ImportReference(loadType), field.Constant));
+                            }
+                        }
+                        if (created == null && parameterless != null)
+                        {
+                            created = new CustomAttribute(target.ImportReference(parameterless));
+                            parameterlessUsed = true;
+                        }
+                        if (created != null) { method.CustomAttributes.Add(created); hasAttribute = true; }
+                    }
+                    else parameterlessUsed = existing.Constructor.Parameters.Count == 0;
+                    result.Methods.Add(new { method = methodName, loadType = loadName, parameterless = parameterlessUsed, hasAttribute = hasAttribute });
+                }
+                return result;
+            }
+            }
+            catch (Exception) { }
+        }
+        return result;
+    }
+    static void WriteManagedModule(ModuleDefinition module, string input, string output)
+    {
+        string directory = Path.GetDirectoryName(Path.GetFullPath(output));
+        if (!String.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+        if (String.Equals(Path.GetFullPath(input), Path.GetFullPath(output), StringComparison.OrdinalIgnoreCase))
+        {
+            string temporary = output + ".pinhao-font-" + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                module.Write(temporary);
+                File.Copy(temporary, output, true);
+            }
+            finally
+            {
+                if (File.Exists(temporary)) File.Delete(temporary);
+            }
+            return;
+        }
+        module.Write(output);
+    }
     static int Main(string[] args)
     {
         try
         {
             Console.OutputEncoding = new UTF8Encoding(false);
+            if (args.Length < 2) throw new InvalidOperationException("Managed tool command is missing");
+            if (args[0] == "inject-font-fallback")
+            {
+                Console.WriteLine(Json.Serialize(InjectFontFallback(args)));
+                return 0;
+            }
             var resolver = new DefaultAssemblyResolver(); resolver.AddSearchDirectory(Path.GetDirectoryName(Path.GetFullPath(args[1])));
             using (var module = ModuleDefinition.ReadModule(args[1], new ReaderParameters { AssemblyResolver = resolver, ReadingMode = ReadingMode.Immediate }))
             {

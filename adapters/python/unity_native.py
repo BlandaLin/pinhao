@@ -586,6 +586,13 @@ def automatic_display_entries(tree, report):
     return entries
 
 
+def mono_runtime_available(context):
+    for relative in (context or {}).get('assemblyFilesSha256', {}):
+        if posixpath.basename(relative.replace('\\', '/')) == 'Assembly-CSharp.dll':
+            return True
+    return False
+
+
 def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, location=None):
     # A base MonoBehaviour projection cannot prove that its custom fields contain no text.
     if obj.type.name == 'MonoBehaviour' and game:
@@ -621,7 +628,7 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, loca
             for field in ('m_Text', 'm_text'):
                 if visible_text(tree.get(field)):
                     entries.append({'path': [field], 'source': tree[field], 'kind': 'ui_text'})
-            if identity[0] == 'TMPro':
+            if identity[0] == 'TMPro' and not mono_runtime_available(schema_context):
                 issue = 'tmp_font_atlas_requires_separate_font_adapter'
         elif standard_ui and identity in INPUT_FIELD_CLASSES:
             entries, issue = input_field_body(obj, tree, carrier, loaded, identity)
@@ -1170,10 +1177,15 @@ def roundtrip(work, helpers):
             'byteIdentical': True, 'status': 'nochange_byte_identical', 'runtimeVerified': False}
 
 
-def apply_font(path, records, font, family):
+def apply_font(path, records, font, family, *, max_embedded=1):
+    """Embed at most max_embedded copies; a 25MB font must never multiply per object."""
     _, top = load_carrier(path)
     indexed, expected = objects(top), {}
+    embedded, skipped = 0, []
     for record in records:
+        if embedded >= max_embedded:
+            skipped.append(record['object'])
+            continue
         obj = indexed[record['object']]
         tree = obj.parse_as_dict()
         if not tree.get('m_FontData') or tree.get('m_FontSize') != 0:
@@ -1184,7 +1196,114 @@ def apply_font(path, records, font, family):
             updated['m_FontNames'] = [family]
         obj.save_typetree(updated)
         expected[record['object']] = updated
-    filesystem_path(path).write_bytes(save_checked(top, expected))
+        embedded += 1
+    if expected:
+        filesystem_path(path).write_bytes(save_checked(top, expected))
+    return {'embedded': embedded, 'skipped': skipped}
+
+
+def font_license_source(font, explicit=None):
+    if explicit:
+        path = Path(explicit)
+        if path.is_file():
+            return path
+    parent = Path(font).parent
+    stem = Path(font).stem
+    if stem.startswith('LXGWWenKai'):
+        names = ['OFL.txt', 'LXGWWenKai-OFL.txt']
+    elif stem.startswith('SourceHanSerif'):
+        names = ['SourceHanSerif-OFL.txt']
+    elif stem.startswith('SourceHanSans'):
+        names = ['SourceHanSans-OFL.txt']
+    else:
+        names = [stem + '-OFL.txt', stem + '.OFL.txt', stem + '-LICENSE.txt', 'OFL.txt', 'LICENSE.txt', 'LICENSE']
+    for name in names:
+        candidate = parent / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def copy_runtime_font(output, data_root, font, args):
+    suffix = Path(font).suffix.lower()
+    if suffix not in ('.ttf', '.otf'):
+        suffix = '.ttf'
+    relative = data_root + '/PinHaoFont/PinHaoChinese' + suffix
+    target = destination(output, relative)
+    filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(filesystem_path(font), filesystem_path(target))
+    license_relative = None
+    license = font_license_source(font, args.get('fontLicensePath'))
+    if license is not None:
+        license_relative = data_root + '/PinHaoFont/' + license.name
+        shutil.copyfile(filesystem_path(license), filesystem_path(destination(output, license_relative)))
+    return relative, license_relative
+
+
+def mono_assembly_targets(output, metadata):
+    targets = []
+    for root in metadata.get('dataRoots', []):
+        relative = root + '/Managed/Assembly-CSharp.dll'
+        path = destination(output, relative)
+        if path.is_file():
+            targets.append({'root': root, 'relative': relative, 'path': path})
+    return targets
+
+
+RUNTIME_INITIALIZE_FILE = 'RuntimeInitializeOnLoads.json'
+RUNTIME_INITIALIZE_IDENTITY = ('assemblyName', 'nameSpace', 'className', 'methodName')
+RUNTIME_INITIALIZE_ENTRIES = (
+    {'assemblyName': 'Assembly-CSharp', 'nameSpace': 'Pinhao', 'className': 'GeneratedFontFallback',
+     'methodName': 'BootstrapBeforeSceneLoad', 'loadTypes': 1, 'isUnityClass': False},
+    {'assemblyName': 'Assembly-CSharp', 'nameSpace': 'Pinhao', 'className': 'GeneratedFontFallback',
+     'methodName': 'BootstrapAfterSceneLoad', 'loadTypes': 0, 'isUnityClass': False},
+)
+
+
+def register_runtime_initialize_loads(data_root):
+    """Register the injected fallback in the player's startup method list.
+
+    Unity 2020+ players only invoke managed [RuntimeInitializeOnLoadMethod] methods
+    listed here, even when the attribute is present in Assembly-CSharp.dll. Older
+    players have no such file, so absence is skipped without creating one.
+    """
+    path = Path(data_root) / RUNTIME_INITIALIZE_FILE
+    if not filesystem_path(path).is_file():
+        return {'status': 'absent', 'file': RUNTIME_INITIALIZE_FILE}
+    raw = filesystem_path(path).read_bytes()
+    try:
+        document = json.loads(raw.decode('utf-8-sig'))
+    except (UnicodeError, ValueError) as error:
+        return {'status': 'unreadable', 'file': RUNTIME_INITIALIZE_FILE, 'detail': str(error)[:200]}
+    entries = document.get('root') if isinstance(document, dict) else None
+    if not isinstance(entries, list):
+        return {'status': 'unsupported', 'file': RUNTIME_INITIALIZE_FILE}
+    known = {tuple(entry.get(key) for key in RUNTIME_INITIALIZE_IDENTITY)
+             for entry in entries if isinstance(entry, dict)}
+    added = []
+    for entry in RUNTIME_INITIALIZE_ENTRIES:
+        identity = tuple(entry[key] for key in RUNTIME_INITIALIZE_IDENTITY)
+        if identity not in known:
+            entries.append(dict(entry))
+            known.add(identity)
+            added.append(entry['methodName'])
+    if added:
+        ending = '\r\n' if raw.endswith(b'\r\n') else '\n' if raw.endswith(b'\n') else ''
+        text = json.dumps(document, ensure_ascii=False, indent=2) + ending
+        filesystem_path(path).write_bytes(text.encode('utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8'))
+    return {'status': 'registered' if added else 'alreadyRegistered', 'file': RUNTIME_INITIALIZE_FILE,
+            'entries': len(entries), 'added': added}
+
+
+def inject_font_fallback(target):
+    report = unity_semantics.run(['inject-font-fallback', target['path'], target['path'], target['path'].parent])
+    if report.get('originalBusinessIlUnchanged') is not True or report.get('typeCount') != 1:
+        raise ValueError('Unity 中文回退注入未保持原始业务方法 IL')
+    entries = report.get('runtimeInitialize') or []
+    if not report.get('runtimeInitializeModule') or not entries or any(entry.get('hasAttribute') is not True for entry in entries):
+        raise ValueError('Unity 中文回退注入未写入 RuntimeInitializeOnLoadMethod 特性')
+    report['runtimeInitializeRegistry'] = register_runtime_initialize_loads(target['path'].parent.parent)
+    return report
 
 
 def assemble(args, helpers):
@@ -1205,16 +1324,9 @@ def assemble(args, helpers):
                  'nativeFiles': len(metadata['nativeFilesSha256']) + len(metadata.get('streamingFilesSha256', {}))}
     output.mkdir(parents=True)
     helpers.copy_tree(game, output, inventory)
-    font = helpers.path_arg(args, 'fontPath') if args.get('fontPath') else None
-    if font:
-        family = helpers.font_family(font)
-        font_bytes = filesystem_path(font).read_bytes()
     for rel in metadata['nativeFilesSha256']:
         target = destination(output, rel)
         shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(target))
-        records = [item for item in metadata['fonts'] if item['carrier'] == rel]
-        if font and records:
-            apply_font(target, records, font_bytes, family)
     for rel in report.get('displayFiles', []):
         if rel not in metadata.get('assemblyFilesSha256', {}):
             raise helpers.WorkerError('WRONG_BUILD', 'Display output does not belong to the source managed assemblies')
@@ -1223,11 +1335,54 @@ def assemble(args, helpers):
         inventory['displayValidation'] = report['displayValidation']
     for rel in metadata.get('streamingFilesSha256', {}):
         shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(destination(output, rel)))
+    font = helpers.path_arg(args, 'fontPath') if args.get('fontPath') else None
     if font:
-        if metadata['fonts']:
-            inventory['font'] = {'family': family, 'objects': len(metadata['fonts']), 'sha256': helpers.digest_file(font)}
+        family = helpers.font_family(font)
+        font_bytes = filesystem_path(font).read_bytes()
+        mono = mono_assembly_targets(output, metadata)
+        font_runtime = False
+        injection = None
+        font_relative = None
+        license_relative = None
+        skipped_font_objects = []
+        embedded_fonts = 0
+        if mono:
+            if len(mono) > 1:
+                inventory['warnings'].append('Unity 检测到多个 Data 目录，中文回退仅注入第一个 Managed/Assembly-CSharp.dll')
+            try:
+                injection = inject_font_fallback(mono[0])
+                font_runtime = True
+            except Exception as error:
+                inventory['warnings'].append('Unity 中文回退注入失败，改用单份静态字体兜底：' + str(error)[:300])
+                injection = {'status': 'failed', 'detail': str(error)[:300]}
+        if font_runtime:
+            font_relative, license_relative = copy_runtime_font(output, mono[0]['root'], font, args)
+            skipped_font_objects = [item['object'] for item in metadata['fonts']]
+            if license_relative is None:
+                inventory['warnings'].append('Unity 中文字体未找到同级许可证文件')
+            inventory['font'] = {'family': family, 'objects': len(metadata['fonts']), 'sha256': helpers.digest_file(font),
+                                 'mode': 'runtime-single-external', 'file': font_relative, 'embedded': 0,
+                                 'skipped': skipped_font_objects, 'injection': injection, 'license': license_relative}
         else:
-            inventory['warnings'].append('Unity font selection requires an embedded dynamic Font; TMP SDF atlases use a separate font adapter')
+            remaining = 1
+            for rel in metadata['nativeFilesSha256']:
+                records = [item for item in metadata['fonts'] if item['carrier'] == rel]
+                if not records:
+                    continue
+                if remaining <= 0:
+                    skipped_font_objects.extend(item['object'] for item in records)
+                    continue
+                applied = apply_font(destination(output, rel), records, font_bytes, family, max_embedded=remaining)
+                embedded_fonts += applied['embedded']
+                remaining -= applied['embedded']
+                skipped_font_objects.extend(applied['skipped'])
+            if not mono:
+                inventory['warnings'].append('Unity TMP 中文回退需要 Mono 的 Managed/Assembly-CSharp.dll；当前成品按单份静态字体兜底，TMP 文字可能缺字，请人工处理')
+            if metadata['fonts']:
+                inventory['font'] = {'family': family, 'objects': len(metadata['fonts']), 'sha256': helpers.digest_file(font),
+                                     'mode': 'embedded-static', 'embedded': embedded_fonts, 'skipped': skipped_font_objects}
+            else:
+                inventory['warnings'].append('Unity font selection requires an embedded dynamic Font; TMP SDF atlases need a Mono runtime font fallback')
     asset_overlay.apply(output, args, helpers, inventory)
     adapter_overlay.apply(output, args, helpers, inventory, baseline_root=built)
     inventory['warnings'].extend(sorted({item['kind'] for item in metadata['issues']}))

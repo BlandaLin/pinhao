@@ -18,6 +18,44 @@ import unity_native as adapter
 import text_formats as formats
 from test_worker import font_fixture
 
+COMPILER = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+RUNTIME_SOURCE = Path(__file__).parent / 'fixtures/unity_font_runtime.cs'
+LEGACY_RUNTIME_SOURCE = Path(__file__).parent / 'fixtures/unity_font_runtime_legacy.cs'
+BUSINESS_SOURCE = Path(__file__).parent / 'fixtures/mono_font_business.cs'
+
+
+def compile_mono_fixture(managed, legacy=False):
+    managed.mkdir(parents=True, exist_ok=True)
+    runtime = managed / ('UnityEngine.dll' if legacy else 'UnityEngine.CoreModule.dll')
+    subprocess.run([str(COMPILER), '/nologo', '/target:library', '/out:' + str(runtime),
+                    str(LEGACY_RUNTIME_SOURCE if legacy else RUNTIME_SOURCE)], check=True, capture_output=True)
+    assembly = managed / 'Assembly-CSharp.dll'
+    subprocess.run([str(COMPILER), '/nologo', '/optimize+', '/target:exe', '/out:' + str(assembly),
+                    '/reference:' + str(runtime), str(BUSINESS_SOURCE)], check=True, capture_output=True)
+    return assembly
+
+
+def display_tools_available():
+    if not COMPILER.is_file():
+        return False
+    try:
+        return adapter.unity_semantics.executable().is_file()
+    except Exception:
+        return False
+
+
+def font_tools_available():
+    if not display_tools_available():
+        return False
+    return (adapter.unity_semantics.executable().parent / 'Pinhao.FontFallback.dll').is_file()
+
+
+def big_font_fixture(path, size=768 * 1024):
+    font_fixture(path)
+    current = path.read_bytes()
+    if len(current) < size:
+        path.write_bytes(current + b'\0' * (size - len(current)))
+
 
 def node_default(node):
     if node.m_Type == 'string':
@@ -75,7 +113,7 @@ def fixture_nodes(extra=False, container=False, dropdowns=False, input_fields=Fa
     return result
 
 
-def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False, dropdowns=False, input_fields=False):
+def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<', container=False, dropdowns=False, input_fields=False, font_count=1):
     adapter.unitypy()
     from UnityPy.helpers.TypeTreeHelper import write_typetree
     from UnityPy.streams import EndianBinaryWriter
@@ -104,6 +142,9 @@ def unity_serialized(extra=False, zero_display=False, stripped=False, endian='<'
     add(10, 102, m_Text='A signpost.', m_Font={'m_FileID': 0, 'm_PathID': 11})
     add(11, 128, m_Name='DynamicFixture', m_FontSize=0, m_FontData=list(b'neutral embedded font data'), m_FontNames=['Fixture Sans'])
     add(12, 128, m_Name='StaticFixture', m_FontSize=16, m_FontData=[], m_FontNames=['Fixture Bitmap'])
+    for index in range(1, font_count):
+        add(40 + index, 128, m_Name='DynamicFixture' + str(index), m_FontSize=0,
+            m_FontData=list(b'neutral embedded font data ' + bytes([index])), m_FontNames=['Fixture Sans ' + str(index)])
     if container:
         add(17, 142, m_Name='Fixture', m_Container=[('Assets/Resources/Neutral/Dialog.txt', {
             'preloadIndex': 0, 'preloadSize': 0, 'asset': {'m_FileID': 0, 'm_PathID': 1}})])
@@ -216,12 +257,12 @@ def unity_archive(members):
     return head + struct.pack('>qIII', size, len(directory), len(directory), 64) + directory + b''.join(data for _, data in members)
 
 
-def unity_game(root, bundle=False, extra=False, zero_display=False, dropdowns=False, input_fields=False):
+def unity_game(root, bundle=False, extra=False, zero_display=False, dropdowns=False, input_fields=False, font_count=1):
     game = Path(root) / 'game'
     (game / 'Fixture_Data').mkdir(parents=True)
     (game / 'Fixture.exe').write_bytes(b'MZ-neutral-launcher')
     (game / 'UnityPlayer.dll').write_bytes(b'neutral-not-executable')
-    raw = unity_serialized(extra, zero_display, dropdowns=dropdowns, input_fields=input_fields)
+    raw = unity_serialized(extra, zero_display, dropdowns=dropdowns, input_fields=input_fields, font_count=font_count)
     (game / 'Fixture_Data' / ('text.bundle' if bundle else 'resources.assets')).write_bytes(unity_bundle(raw) if bundle else raw)
     (game / 'save01.sav').write_bytes(b'private save')
     return game
@@ -641,6 +682,133 @@ class UnityNativeTests(unittest.TestCase):
         self.assertEqual(trees[14]['m_text'], '面板标签')
         self.assertEqual(trees[14]['internalTarget'], 'TMP_INTERNAL')
         self.assertEqual(trees[16]['m_TableData'], [{'m_Id': 9007199254740993, 'm_Localized': '一条本地化文字。'}])
+
+    def test_font_fallback_injection_is_idempotent_and_preserves_business_il(self):
+        if not font_tools_available():
+            self.skipTest('Prepare the managed display tool, font fallback helper and Windows compiler')
+        managed = self.root / 'mono/Game_Data/Managed'
+        assembly = compile_mono_fixture(managed)
+        before = assembly.read_bytes()
+        original_executable = managed / 'Business.exe'
+        original_executable.write_bytes(before)
+        original_output = subprocess.run([str(original_executable)], check=True, capture_output=True).stdout
+        first = self.root / 'first.dll'
+        report = adapter.unity_semantics.run(['inject-font-fallback', assembly, first, managed])
+        self.assertEqual(assembly.read_bytes(), before)
+        self.assertFalse(report['alreadyInjected'])
+        self.assertEqual(report['typeName'], 'Pinhao.GeneratedFontFallback')
+        self.assertEqual(report['typeCount'], 1)
+        self.assertEqual(report['runtimeInitializeModule'], 'UnityEngine.CoreModule.dll')
+        self.assertTrue(report['sceneLoadedHook'])
+        self.assertTrue(report['originalBusinessIlUnchanged'])
+        self.assertIn('PinhaoSceneLoaded', report['methods'])
+        entries = {entry['method']: entry for entry in report['runtimeInitialize']}
+        self.assertEqual(entries['BootstrapBeforeSceneLoad']['loadType'], 'BeforeSceneLoad')
+        self.assertEqual(entries['BootstrapAfterSceneLoad']['loadType'], 'AfterSceneLoad')
+        self.assertFalse(entries['BootstrapBeforeSceneLoad']['parameterless'])
+        self.assertTrue(all(entry['hasAttribute'] for entry in report['runtimeInitialize']))
+        patched_executable = managed / 'BusinessPatched.exe'
+        patched_executable.write_bytes(first.read_bytes())
+        patched_output = subprocess.run([str(patched_executable)], check=True, capture_output=True).stdout
+        self.assertEqual(patched_output, original_output)
+        second = self.root / 'second.dll'
+        again = adapter.unity_semantics.run(['inject-font-fallback', first, second, managed])
+        self.assertTrue(again['alreadyInjected'])
+        self.assertEqual(again['typeCount'], 1)
+        self.assertTrue(again['originalBusinessIlUnchanged'])
+
+    def test_legacy_unity_attribute_falls_back_to_parameterless_constructor(self):
+        if not font_tools_available():
+            self.skipTest('Prepare the managed display tool, font fallback helper and Windows compiler')
+        managed = self.root / 'legacy/Game_Data/Managed'
+        assembly = compile_mono_fixture(managed, legacy=True)
+        output = self.root / 'legacy.dll'
+        report = adapter.unity_semantics.run(['inject-font-fallback', assembly, output, managed])
+        self.assertEqual(report['runtimeInitializeModule'], 'UnityEngine.dll')
+        self.assertFalse(report['sceneLoadedHook'])
+        self.assertTrue(report['runtimeInitialize'])
+        self.assertTrue(all(entry['parameterless'] and entry['hasAttribute'] for entry in report['runtimeInitialize']))
+        self.assertTrue(report['originalBusinessIlUnchanged'])
+
+    def test_mono_runtime_font_keeps_one_copy_and_avoids_asset_inflation(self):
+        if not font_tools_available():
+            self.skipTest('Prepare the managed display tool, font fallback helper and Windows compiler')
+        game = unity_game(self.root, font_count=3)
+        compile_mono_fixture(game / 'Fixture_Data/Managed')
+        info = adapter.probe(game)
+        work, built, output = self.root / 'work', self.root / 'built', self.root / 'output'
+        adapter.extract(game, work, info, worker, {})
+        metadata = worker.native.read(work / 'technical/product-source.json')
+        self.assertGreaterEqual(len(metadata['fonts']), 3)
+        adapter.build(work, work / 'editable', built, worker)
+        font = self.root / 'chosen.ttf'
+        big_font_fixture(font)
+        baseline = sum(path.stat().st_size for _, path in worker.files_in(game))
+        carrier = game / 'Fixture_Data/resources.assets'
+        asset_before = carrier.read_bytes()
+        result = adapter.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                                   'outputDir': str(output), 'fontPath': str(font), 'share': False}, worker)
+        self.assertEqual(result['font']['mode'], 'runtime-single-external')
+        self.assertEqual(result['font']['embedded'], 0)
+        self.assertTrue(result['font']['injection']['originalBusinessIlUnchanged'])
+        self.assertEqual((output / 'Fixture_Data/resources.assets').read_bytes(), asset_before)
+        folder = output / 'Fixture_Data/PinHaoFont'
+        fonts = [path for path in folder.iterdir() if path.suffix.lower() in ('.ttf', '.otf')]
+        self.assertEqual(len(fonts), 1)
+        self.assertEqual(fonts[0].read_bytes(), font.read_bytes())
+        total = sum(path.stat().st_size for _, path in worker.files_in(output))
+        self.assertLessEqual(total - baseline, font.stat().st_size + 256 * 1024)
+        self.assertFalse((output / 'Fixture_Data/RuntimeInitializeOnLoads.json').exists())
+
+    def test_runtime_initialize_loads_registration_preserves_game_entries(self):
+        if not font_tools_available():
+            self.skipTest('Prepare the managed display tool, font fallback helper and Windows compiler')
+        game = unity_game(self.root)
+        compile_mono_fixture(game / 'Fixture_Data/Managed')
+        registry = game / 'Fixture_Data/RuntimeInitializeOnLoads.json'
+        original = [
+            {'assemblyName': 'Assembly-CSharp', 'nameSpace': 'Game', 'className': '启动入口',
+             'methodName': 'Awake', 'loadTypes': 0, 'isUnityClass': False},
+            {'assemblyName': 'UnityEngine.CoreModule', 'nameSpace': 'UnityEngine', 'className': 'PlayerLoop',
+             'methodName': 'Reset', 'loadTypes': 1, 'isUnityClass': True},
+        ]
+        registry.write_text(json.dumps({'root': original}, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        info = adapter.probe(game)
+        work, built, output = self.root / 'work', self.root / 'built', self.root / 'output'
+        adapter.extract(game, work, info, worker, {})
+        adapter.build(work, work / 'editable', built, worker)
+        font = self.root / 'chosen.ttf'
+        font_fixture(font)
+        result = adapter.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                                   'outputDir': str(output), 'fontPath': str(font), 'share': False}, worker)
+        self.assertEqual(result['font']['injection']['runtimeInitializeRegistry']['status'], 'registered')
+        written_path = output / 'Fixture_Data/RuntimeInitializeOnLoads.json'
+        raw = written_path.read_bytes()
+        self.assertIn('启动入口'.encode('utf-8'), raw)
+        written = json.loads(raw.decode('utf-8'))
+        self.assertEqual(written['root'][:2], original)
+        self.assertEqual(len(written['root']), 4)
+        added = {entry['methodName']: entry for entry in written['root'][2:]}
+        self.assertEqual(set(added), {'BootstrapBeforeSceneLoad', 'BootstrapAfterSceneLoad'})
+        self.assertEqual({name: entry['loadTypes'] for name, entry in added.items()},
+                         {'BootstrapBeforeSceneLoad': 1, 'BootstrapAfterSceneLoad': 0})
+        for entry in added.values():
+            self.assertEqual((entry['assemblyName'], entry['nameSpace'], entry['className'], entry['isUnityClass']),
+                             ('Assembly-CSharp', 'Pinhao', 'GeneratedFontFallback', False))
+        before = written_path.read_bytes()
+        for _ in range(2):
+            state = adapter.register_runtime_initialize_loads(output / 'Fixture_Data')
+            self.assertEqual(state['status'], 'alreadyRegistered')
+        self.assertEqual(written_path.read_bytes(), before)
+
+    def test_mono_tmp_text_no_longer_requires_a_separate_font_adapter(self):
+        if not display_tools_available():
+            self.skipTest('Prepare the managed display tool and Windows compiler')
+        game = unity_game(self.root, bundle=True, extra=True)
+        compile_mono_fixture(game / 'Fixture_Data/Managed')
+        extracted = adapter.extract(game, self.root / 'work', adapter.probe(game), worker, {})
+        self.assertFalse(any(issue.get('kind') == 'tmp_font_atlas_requires_separate_font_adapter'
+                             for issue in extracted['reviewItems']))
 
     def test_source_snapshot_and_built_carrier_tampering(self):
         game = unity_game(self.root)
