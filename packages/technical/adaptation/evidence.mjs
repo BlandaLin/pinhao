@@ -135,9 +135,11 @@ export function createEvidenceStore(directory) {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       return { evidenceId, evidenceCharacters: content.length };
     },
-    async read({ evidenceId, occurrenceId, receiptId, pointer = '', offset = 0, limit = 12, length = 2000 }) {
+    async read({ evidenceId, occurrenceId, receiptId, pointer = '', offset = 0, limit = 12, length = 2000, select }) {
+      if (select !== undefined && (!Array.isArray(select) || select.length < 1 || select.length > 20
+          || select.some(key => typeof key !== 'string' || !key.trim()) || new Set(select).size !== select.length)) throw new Error('证据编号与分页参数无效');
       if (!/^evidence-[a-f0-9]{64}$/.test(evidenceId ?? '') || !Number.isSafeInteger(offset) || offset < 0
-          || !Number.isSafeInteger(limit) || limit < 1 || limit > 12 || !Number.isSafeInteger(length) || length < 1 || length > 2000
+          || !Number.isSafeInteger(limit) || limit < 1 || limit > 40 || !Number.isSafeInteger(length) || length < 1 || length > 2000
           || typeof pointer !== 'string' || pointer && (!pointer.startsWith('/') || /~(?![01])/.test(pointer))) throw new Error('证据编号与分页参数无效');
       const record = await load(evidenceId), occurrence = occurrenceId ?? receiptId;
       if (occurrence) {
@@ -150,7 +152,8 @@ export function createEvidenceStore(directory) {
         if (!value || typeof value !== 'object' || !Object.hasOwn(value, part)) throw new Error('证据字段不存在，请先查看上一层字段');
         value = value[part];
       }
-      const read = (target, start = 0) => ({ tool: 'read_evidence', input: { evidenceId, ...(occurrence ? { occurrenceId: occurrence } : {}), pointer: target, offset: start, limit, length } });
+      const read = (target, start = 0) => ({ tool: 'read_evidence', input: { evidenceId, ...(occurrence ? { occurrenceId: occurrence } : {}), pointer: target, offset: start, limit, length,
+        ...(select ? { select: [...select] } : {}) } });
       const base = { evidenceId, ...(occurrence ? { occurrenceId: occurrence, receiptId: occurrence } : {}), pointer, offset, readResult: read(pointer, offset),
         ...(record.value?.schema === 'pinhao-process-log-page-2' ? { sourcePage: record.value.sourcePage,
           runId: record.value.runId, stream: record.value.stream, captureGeneration: record.value.captureGeneration, captureStatus: record.value.captureStatus } : {}),
@@ -159,7 +162,9 @@ export function createEvidenceStore(directory) {
           nextCall: record.value.nextPage ?? null, scope: 'This evidence contains one original tool page, not the entire coverage collection.' } } : {}) };
       const page = result => ({ ...base, ...result, nextCall: result.nextOffset == null
         ? pointer === '/content' ? base.sourcePage?.nextCall ?? null : null : read(pointer, result.nextOffset) });
-      if (Array.isArray(value)) return page({ total: value.length, items: value.slice(offset, offset + limit), nextOffset: offset + limit < value.length ? offset + limit : null });
+      const project = item => select && item && typeof item === 'object' && !Array.isArray(item)
+        ? Object.fromEntries(select.filter(key => Object.hasOwn(item, key)).map(key => [key, item[key]])) : item;
+      if (Array.isArray(value)) return page({ total: value.length, items: value.slice(offset, offset + limit).map(project), nextOffset: offset + limit < value.length ? offset + limit : null });
       if (typeof value === 'string') {
         if (offset > value.length || offset > 0 && /[\uDC00-\uDFFF]/.test(value[offset] ?? '') && /[\uD800-\uDBFF]/.test(value[offset - 1])) throw fault('EVIDENCE_INVALID_CURSOR', '文字游标落在字符中间，请使用上次返回的续读位置');
         let content = value.slice(offset, offset + length);
@@ -170,7 +175,8 @@ export function createEvidenceStore(directory) {
           nextOffset: offset + content.length < value.length ? offset + content.length : null, offsetUnit: 'utf16' });
       }
       if (value && typeof value === 'object') {
-        const entries = Object.entries(value);
+        // Projection never mutates the stored JSON; directory metadata stays intact for selected fields.
+        const entries = Object.entries(value).filter(([key]) => !select || select.includes(key));
         return page({ directory: true, totalFields: entries.length, nextOffset: offset + limit < entries.length ? offset + limit : null,
           fields: entries.slice(offset, offset + limit).map(([key, item]) => {
             const target = `${pointer}/${key.replaceAll('~', '~0').replaceAll('/', '~1')}`;

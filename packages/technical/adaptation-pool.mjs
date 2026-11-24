@@ -17,6 +17,57 @@ const idFor = files => `resource-${createHash('sha256').update(JSON.stringify(fi
 const adapterRequiredFiles = coverage => new Set((coverage?.classifiedCandidates ?? [])
   .filter(item => item?.classification === 'adapter_required').map(fileOf).filter(validFile));
 
+const JOB_HTTP_CAP_REACHED = 'JOB_HTTP_CAP_REACHED';
+const httpCapReached = error => {
+  for (let current = error, depth = 0; current && depth < 8; current = current.cause, depth++) {
+    if (current.code === JOB_HTTP_CAP_REACHED) return true;
+  }
+  return false;
+};
+
+/** A per-job view of the shared budget owner. Methods stay delegated; only reservations are capped. */
+const jobHttpCap = (owner, max) => {
+  if (!owner || !Number.isSafeInteger(max) || max < 1) return owner;
+  let used = 0;
+  return new Proxy(owner, {
+    get(target, key) {
+      if ((key === 'reserve' || key === 'reserveHttp') && typeof target[key] === 'function') return input => {
+        if (used >= max) {
+          let snapshot;
+          try { snapshot = target.snapshot?.(); } catch {}
+          const remaining = snapshot?.remainingHttpAttempts;
+          // When the shared allowance is gone or closed, let the owner report its real budget error.
+          if (snapshot?.canReserveHttp !== false && (remaining == null || remaining > 0)) throw Object.assign(new Error(
+            `本任务已达到单任务 HTTP 公平配额（${max} 次），已停止继续请求并为同池其他资源保留额度`),
+            { code: JOB_HTTP_CAP_REACHED, retryable: true, jobHttpCap: max, jobHttpAttempts: used });
+        }
+        const result = target[key].call(target, input);
+        used++;
+        return result;
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+};
+
+/** Floor division keeps the remainder as retry headroom instead of letting one job spend it all. */
+const fairJobHttpLimit = (snapshot, jobs) => {
+  const remaining = snapshot?.remainingHttpAttempts;
+  return snapshot?.canReserveHttp !== false && Number.isSafeInteger(remaining) && remaining > 0 && Number.isSafeInteger(jobs) && jobs > 1
+    ? Math.max(1, Math.floor(remaining / jobs)) : null;
+};
+
+// Direct display text is more likely to finish with a usable adapter than open-ended exploration.
+const jobPriority = coverage => {
+  if ((coverage?.resources ?? []).some(item => item.kind === 'display-text-candidate') || (coverage?.dynamicCandidates?.length ?? 0) > 0) return 0;
+  if ((coverage?.summary?.adapterCandidates ?? 0) > 0) return 1;
+  if ((coverage?.extractionIssues?.length ?? 0) > 0) return 2;
+  if ((coverage?.nativeReviewIssues?.length ?? 0) > 0) return 3;
+  if ((coverage?.unknownClusters ?? []).some(item => item.status === 'unknown' && item.proseLike)) return 4;
+  return 5;
+};
+
 /** Independent resources share the existing technical queue's execution slots. */
 // Prefiltered class families stay in coverage as auditable records instead of review work; the count
 // separates them from genuinely unreviewed groups so a skipped family can never look like a decision.
@@ -182,6 +233,16 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
     } else runnable.push({ job, jobCoverage });
   }
   if (reused.length) await onProgress(snapshot());
+  // Keep queue order deterministic: direct text work first, then adapter repairs, extraction and review.
+  // Only independent file assignments are reordered; coordinators keep their caller-defined position.
+  if (runnable.length > 1 && runnable.every(({ job }) => job.files)) runnable.sort((left, right) => jobPriority(left.jobCoverage) - jobPriority(right.jobCoverage));
+  const budgetOwner = args.requestContext && typeof args.requestContext === 'object' ? args.requestContext.owner : undefined;
+  let budgetSnapshot;
+  if (budgetOwner && runnable.length > 1 && typeof budgetOwner.snapshot === 'function'
+      && (typeof budgetOwner.reserve === 'function' || typeof budgetOwner.reserveHttp === 'function')) {
+    try { budgetSnapshot = budgetOwner.snapshot(); } catch { budgetSnapshot = undefined; }
+  }
+  const perJobMaxHttp = fairJobHttpLimit(budgetSnapshot, runnable.length);
   const workers = Array.from({ length: Math.min(width, runnable.length) }, async (_, worker) => {
     try {
     while (cursor < runnable.length && !hostError && !(results.size > reused.length && shouldYield())) {
@@ -204,13 +265,15 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
       // Only queued admissions stop here; already-running independent jobs keep their original signal.
       if (cursor >= runnable.length) admissionController.abort(new Error('本轮资源任务已全部派发'));
       await report(job, { status: 'running', phase: 'starting' });
+      const jobRequestContext = args.requestContext ? { ...args.requestContext, jobId: job.id,
+        ...(perJobMaxHttp ? { owner: jobHttpCap(budgetOwner, perJobMaxHttp) } : {}) } : undefined;
       let result;
       try {
         result = await run({ ...args, getLessons: () => sharedLessons,
           getSharedEvidence: () => structuredClone([...sharedEvidence.values()].filter(item => item.jobId !== job.id)),
           onAcceptedBatch: async record => { await publishEvidence(job, record); return onAcceptedBatch?.(job, record); },
           inheritStates: args.inheritStatesByJob?.[job.id] ?? [],
-          ...(args.requestContext ? { requestContext: { ...args.requestContext, jobId: job.id } } : {}),
+          ...(jobRequestContext ? { requestContext: jobRequestContext } : {}),
           onLessons: lessons => shareLessons(lessons, job.id), assignment: job.files ? job : undefined,
           coverage: jobCoverage,
           workspaceDir: jobDirectory(job),
@@ -227,10 +290,24 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
         });
       } catch (error) {
         if (args.signal?.aborted || error.name === 'AbortError') throw error;
-        if (hostFailure(error)) throw error;
-        result = { status: 'needs-review', reason: error.message, error: { code: error.code, message: error.message } };
+        if (httpCapReached(error)) {
+          // A single job's fair share is exhausted; other sibling jobs must keep running.
+          result = { status: 'needs-review', reason: error.message, retryable: true, continuationNeeded: true,
+            stopReason: JOB_HTTP_CAP_REACHED, stopReasonCode: JOB_HTTP_CAP_REACHED,
+            continuation: { action: 'continue', reasonCode: JOB_HTTP_CAP_REACHED },
+            error: { code: JOB_HTTP_CAP_REACHED, message: error.message } };
+        } else {
+          if (hostFailure(error)) throw error;
+          result = { status: 'needs-review', reason: error.message, error: { code: error.code, message: error.message } };
+        }
       }
-      if (result.status === 'failed' && result.error && hostFailure(result.error)) {
+      // The host runtime returns the capped failure instead of throwing; normalize it at the pool boundary.
+      if (result?.error && httpCapReached(result.error) && result.status !== 'verified') Object.assign(result, {
+        status: 'needs-review', retryable: true, continuationNeeded: true,
+        stopReason: JOB_HTTP_CAP_REACHED, stopReasonCode: JOB_HTTP_CAP_REACHED,
+        continuation: { action: 'continue', reasonCode: JOB_HTTP_CAP_REACHED },
+      });
+      if (result.status === 'failed' && result.error && !httpCapReached(result.error) && hostFailure(result.error)) {
         failHost(result.error instanceof Error ? result.error : Object.assign(new Error(result.error.message), result.error));
       }
       const saved = await onResult(job, result);

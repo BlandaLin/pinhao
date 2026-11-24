@@ -139,7 +139,7 @@ test('engine editions select distinct manuals and preserve that selection throug
     assert.equal(engineOperationsReference(guide, id).section.text, selected[0].text);
     assert.deepEqual(engineOperations(engine), guide, 'assembly does not mutate shared manuals');
     assert.match(renderEngineOperations(guide), /不是固定流程或权限白名单/);
-    assert.match(renderEngineOperations(guide), /read_evidence.limit至多12/);
+    assert.match(renderEngineOperations(guide), /read_evidence.limit至多40/);
     assert.match(renderEngineOperations(guide), /search_files.limit至多100/);
     assert.match(renderEngineOperations(guide), /省略cwd就是工作根/);
   }

@@ -60,7 +60,9 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
         const decision = bridge.session.control.decision({ complete: bridge.session.done() });
         state.noProgressSteps = state.control.watch.stepsSinceMaterial;
         if (['replan', 'pause'].includes(decision.action) && !bridge.session.done()) {
-          state.strategyDirective = `Host review: ${decision.reasonCode}. Inspect saved evidence and ready work items ${JSON.stringify(decision.itemIds)}; validate or submit an existing candidate, change the failed approach, or save a concrete evidenced blocker. Do not repeat the same investigation.`;
+          state.strategyDirective = decision.reasonCode === 'REPEATED_EXPLORATION'
+            ? `Host review: ${decision.reasonCode}. Stop writing or running more probe scripts for the same structure. Use saved evidence now: write a text, literal or python adapter and call validate_adapter, or save a concrete evidenced blocker.`
+            : `Host review: ${decision.reasonCode}. Inspect saved evidence and ready work items ${JSON.stringify(decision.itemIds)}; validate or submit an existing candidate, change the failed approach, or save a concrete evidenced blocker. Do not repeat the same investigation.`;
           await bridge.session.control.review({ ...decision, action: 'replan',
             recoveryAllowanceId: decision.recoveryAllowanceId ?? `dsh-review-${state.control.logicalSteps}` });
         }

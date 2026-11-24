@@ -53,7 +53,7 @@ export function engineOperations(engine = '', tools) {
   "text": "inspect_context 列出当前引擎、分工、已有文字和可信工具；executionContext给出本任务sourceDir/workDir。受管脚本用PINHAO_SOURCE_DIR/PINHAO_WORK_DIR定位独立技术输入和工作输出，assignment.files相对于sourceDir，不猜cwd内存在source目录。list_files/read_resource/search_files 的 source 根只读查看完整游戏资源，未必已复制到脚本sourceDir；需要额外文件供脚本或配方使用时先调用copy_source_files。工具必须改写输入时，只把所需资源复制到workDir再执行，所有修改与重建输出留在workDir或指定outputDir，原版与存档保持原样。inspect_units 核对已有稳定定位；文件、脚本与工具输出提供事实。文字的 file/locator 可以是工作台虚拟回写定位（如__unity_text__），不保证是 source 中的物理文件；原生文字优先用 native_inspect 读取，实际载体以 context.carrier 等工具提供的路径为准，不反复用 read_resource 读取不存在的虚拟路径。证据编号 evidenceId 用 read_evidence 分页补读，不是资源内容的 evidenceHash。按实际缺口选择工具或编写适配器。"
 }];
   sections[0].text += ' 本次仅装配当前引擎手册；指南是调查起点，不是固定流程或权限白名单。工具是否可用及参数以本任务实际目录为准，缺少工具时仍可研究、编写适配器或在项目授权后执行脚本，不伪造已安装能力。';
-  sections[0].text += ' 操作速记：read_evidence.limit至多12、length至多2000，pointer用空串或以/开头的实际字段路径，不填裸字段名，不能套用文件清单的页长；search_files.limit至多100，必须显式content:false查路径或content:true查正文，缺省按字面量匹配，只有matchMode:regex才解释正则；relativePath可限定文件或目录，按nextCall或nextOffset续扫；list_files默认一层目录，recursive:true才递归。run_workspace省略cwd就是工作根，不填点号或绝对路径；子目录才填真实相对目录。脚本从PINHAO_SOURCE_DIR取输入、PINHAO_WORK_DIR存输出。';
+  sections[0].text += ' 操作速记：read_evidence.limit至多40、length至多2000，对象或对象数组可用select裁剪字段，pointer用空串或以/开头的实际字段路径，不填裸字段名，不能套用文件清单的页长；search_files.limit至多100，必须显式content:false查路径或content:true查正文，缺省按字面量匹配，只有matchMode:regex才解释正则；relativePath可限定文件或目录，按nextCall或nextOffset续扫；list_files默认一层目录，recursive:true才递归。run_workspace省略cwd就是工作根，不填点号或绝对路径；子目录才填真实相对目录。脚本从PINHAO_SOURCE_DIR取输入、PINHAO_WORK_DIR存输出。';
   if (has('native_extract')) sections.push({
   "id": "native",
   "title": "复用现有原生能力",

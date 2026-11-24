@@ -230,6 +230,49 @@ test('a failed adapter validation returns one compact diagnostics summary instea
   assert.ok(JSON.stringify(output).length < 30_000, `failure receipt remained ${JSON.stringify(output).length} bytes`);
 });
 
+test('a failed adapter validation indexes every failed check beside the first diagnostic', async () => {
+  const lab = fakeLab({ validate: () => ({
+    validationId: 'bad-checks', passed: false,
+    checks: { stableIds: 'passed', roundtrip: 'failed', sample: { status: 'failed', message: 'sample '.repeat(100) }, structure: false, display: 'pending' },
+    error: { code: 'ADAPTER_VALIDATION_FAILED', message: 'Neutral validation failed' },
+    diagnostics: { totalFailures: 4, first: { file: 'story.json', line: 7, byteOffset: 42, reason: 'Neutral first failure',
+      context: { before: 'before', after: 'after' } } },
+  }) });
+  const outputs = [];
+  await runAdaptation({ ...base(lab), generate: async ({ tools }) => {
+    const candidate = await write(tools);
+    outputs.push(await tools.validate_adapter.execute({ candidateId: candidate.candidateId }));
+  } });
+  const diagnostics = outputs[0].diagnostics;
+  assert.deepEqual(diagnostics.first, { file: 'story.json', line: 7, byteOffset: 42, reason: 'Neutral first failure',
+    context: { before: 'before', after: 'after' } });
+  assert.equal(diagnostics.totalFailures, 4);
+  assert.equal(diagnostics.failedCheckCount, 3);
+  assert.deepEqual(diagnostics.failedChecks.map(check => check.name), ['roundtrip', 'sample', 'structure']);
+  assert.deepEqual(diagnostics.failedChecks[0], { name: 'roundtrip', status: 'failed' });
+  assert.equal(diagnostics.failedChecks[1].status, 'failed');
+  assert.equal(diagnostics.failedChecks[1].message.length, 200);
+  assert.equal(diagnostics.failedChecks[2].status, 'failed');
+  assert.equal(outputs[0].checks.structure, false);
+});
+
+test('repeated workspace probes receive a direct adapter instruction before the next turn', async () => {
+  const lab = fakeLab();
+  lab.writeWorkspaceFile = async ({ file }) => ({ file, sha256: 'neutral-script-hash' });
+  lab.runWorkspace = async () => ({ runId: 'neutral-probe-run', status: 'completed', exitCode: 0 });
+  const result = await runAdaptation({ ...base(lab), generate: async ({ tools, onStepEnd }) => {
+    for (let step = 1; step <= 5; step++) {
+      await tools.write_workspace_file.execute({ file: 'probe.py', content: `print(${step})` });
+      await tools.run_workspace.execute({ program: 'python', args: ['probe.py'] });
+      await onStepEnd({ finishReason: 'tool-calls', response: { messages: [{ role: 'assistant', content: [] }] } });
+    }
+  } });
+  assert.equal(result.state.control.watch.explorationSteps, 5);
+  assert.match(result.state.strategyDirective, /停止继续探测/);
+  assert.match(result.state.strategyDirective, /write_text_adapter/);
+  assert.match(result.state.strategyDirective, /validate_adapter/);
+});
+
 test('retry and changed plans preserve cumulative failures and candidate attempts', () => temporary(async directory => {
   const statePath = path.join(directory, 'task.jsonl'), lab = fakeLab({ validate: () => ({ passed: false, error: { code: 'HEADER', message: 'Same header error' } }) });
   const stopped = await runAdaptation({ ...base(lab), statePath, generate: async ({ tools }) => {

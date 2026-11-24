@@ -64,3 +64,33 @@ test('fresh-process recovery validates published receipts and does not silently 
   const again = await import(`./evidence.mjs?corrupt=${randomUUID()}`);
   await assert.rejects(again.createEvidenceStore(root).readReceipts(), error => error.code === 'EVIDENCE_RECEIPT_CORRUPT');
 });
+
+test('non-text evidence pages allow limit 40 and project array/object fields with select', async t => {
+  const { root, store } = await fixture(t);
+  const rows = Array.from({ length: 50 }, (_, index) => ({ index, text: `caption ${index}`, large: 'x'.repeat(80) }));
+  const value = { rows, record: { title: 'A caption', body: 'Long body', internal: 'hidden' } };
+  const saved = await store.save(value);
+  const page = await store.read({ evidenceId: saved.evidenceId, pointer: '/rows', limit: 40, select: ['index', 'text'] });
+  assert.equal(page.total, 50);
+  assert.equal(page.items.length, 40);
+  assert.deepEqual(page.items[0], { index: 0, text: 'caption 0' });
+  assert.ok(page.items.every(item => !Object.hasOwn(item, 'large')));
+  assert.equal(page.nextOffset, 40);
+  assert.deepEqual(page.readResult.input.select, ['index', 'text']);
+  assert.deepEqual(page.nextCall.input.select, ['index', 'text']);
+  const tail = await store.read({ evidenceId: saved.evidenceId, pointer: '/rows', offset: 40, limit: 40, select: ['index'] });
+  assert.equal(tail.items.length, 10);
+  assert.deepEqual(tail.items[0], { index: 40 });
+  assert.equal(tail.nextCall, null);
+  await assert.rejects(store.read({ evidenceId: saved.evidenceId, pointer: '/rows', limit: 41 }), /分页参数/);
+  await assert.rejects(store.read({ evidenceId: saved.evidenceId, pointer: '/rows', select: ['index', 'index'] }), /分页参数/);
+  const directory = await store.read({ evidenceId: saved.evidenceId, pointer: '/record', select: ['title'] });
+  assert.equal(directory.directory, true);
+  assert.deepEqual(directory.fields.map(field => field.key), ['title']);
+  const field = directory.fields[0];
+  assert.equal(field.type, 'string');
+  assert.equal(field.length, 'A caption'.length);
+  assert.deepEqual(field.read.input.select, ['title']);
+  // Projection is response-only; the saved evidence JSON remains byte-identical in content.
+  assert.deepEqual(JSON.parse(await readFile(path.join(root, 'evidence', `${saved.evidenceId}.json`), 'utf8')).value, value);
+});

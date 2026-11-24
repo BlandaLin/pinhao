@@ -35,6 +35,29 @@ test('script outputs and evidence restoration are activity, not new material or 
   assert.equal(state.activity, 30); assert.equal(state.materialSerial, 0); assert.equal(state.acceptedSerial, 0);
 });
 
+test('consecutive workspace probe steps trigger an earlier turn instead of resetting no-progress', () => {
+  let state = migrateControl();
+  for (let index = 0; index < 4; index++) {
+    const write = normalizeObservation({ tool: 'write_workspace_file', input: { file: `probe-${index}.py` }, output: { sha256: String(index) } });
+    assert.equal(write.exploration, true);
+    state = reduceControl(state, { type: 'observation_recorded', observation: write });
+    state = reduceControl(state, { type: 'observation_recorded', observation: normalizeObservation({ tool: 'run_workspace',
+      input: { program: 'python', args: [`probe-${index}.py`] }, output: { runId: `run-${index}`, exitCode: 0 } }) });
+    state = step(state);
+  }
+  assert.equal(state.activity, 8);
+  assert.equal(state.materialSerial, 0);
+  assert.equal(state.acceptedSerial, 0);
+  assert.equal(state.watch.explorationSteps, 4);
+  const decision = decideContinuation(state);
+  assert.equal(decision.action, 'replan');
+  assert.equal(decision.reasonCode, 'REPEATED_EXPLORATION');
+  state = reduceControl(state, { type: 'control_reviewed', ...decision });
+  state = reduceControl(state, { type: 'candidate_written', itemId: 'item', sourceEpoch: 'epoch', candidateId: 'candidate' });
+  assert.equal(state.watch.explorationSteps, 0);
+  assert.equal(decideContinuation(state).action, 'continue');
+});
+
 test('a host-ready locator is material once per stable item and epoch, not once per claim wording', () => {
   const finding = { itemId: 'stable-locator', sourceEpoch: 'source-v1', locator: { pointer: '/text' }, status: 'ready_for_attempt', claim: 'A caption' };
   let state = step(step(migrateControl()));

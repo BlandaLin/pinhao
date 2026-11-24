@@ -5,19 +5,23 @@ const clone = value => structuredClone(value);
 const pathOf = value => String(value ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
 const resourceKey = ref => ref?.originId && ref?.baselineHash && ref.root !== 'work'
   ? JSON.stringify([ref.originId, pathOf(ref.path), ref.baselineHash]) : null;
-const defaults = { materialReviewSteps: 12, acceptedReviewSteps: 24, recoverySteps: 8, sameFailureThreshold: 3 };
+const defaults = { materialReviewSteps: 12, acceptedReviewSteps: 24, recoverySteps: 8, sameFailureThreshold: 3, explorationReviewSteps: 4 };
+const explorationTools = new Set(['run_workspace', 'read_run', 'wait_run']);
+const scriptPattern = /\.(?:py|js|mjs|cjs|rb|ps1|sh|bat|cmd)$/i;
+const watchDefaults = () => ({ stepsSinceMaterial: 0, stepsSinceAcceptedOrResolved: 0, materialAtStep: 0, acceptedAtStep: 0, lastReviewStep: 0,
+  lastNudgeByCause: {}, recovery: null, explorationSteps: 0, explorationPending: false, materialThisStep: false });
 
 export function migrateControl(raw, { legacy = false } = {}) {
   if (raw?.version !== undefined && raw.version !== 1) throw new Error('Unsupported technical control version');
   return { version: 1, revision: 0, historyCoverage: legacy ? 'partial' : 'complete', activity: 0, logicalSteps: 0,
     materialSerial: 0, acceptedSerial: 0, materialFacts: {}, readRanges: {}, viewRanges: {}, milestonesByItem: {}, acceptedByKey: {}, resolutionsByKey: {}, failuresByCause: {},
-    watch: { stepsSinceMaterial: 0, stepsSinceAcceptedOrResolved: 0, materialAtStep: 0, acceptedAtStep: 0, lastReviewStep: 0, lastNudgeByCause: {}, recovery: null },
-    ...clone(raw ?? {}), watch: { stepsSinceMaterial: 0, stepsSinceAcceptedOrResolved: 0, materialAtStep: 0, acceptedAtStep: 0, lastReviewStep: 0,
-      lastNudgeByCause: {}, recovery: null, ...clone(raw?.watch ?? {}) } };
+    watch: watchDefaults(),
+    ...clone(raw ?? {}), watch: { ...watchDefaults(), ...clone(raw?.watch ?? {}) } };
 }
 
 export function normalizeObservation({ tool, input = {}, output = {}, resourceRefs = [], itemIds = [] }) {
-  const observation = { tool, itemIds, facts: [] };
+  const probe = explorationTools.has(tool) || tool === 'write_workspace_file' && scriptPattern.test(input.file ?? '');
+  const observation = { tool, itemIds, facts: [], ...(probe ? { exploration: true } : {}) };
   if (tool === 'read_evidence' || input.root === 'work' || output?.error || output?.passed === false) return observation;
   if (tool === 'read_resource') {
     const ref = resourceRefs.find(item => pathOf(item.path) === pathOf(input.file));
@@ -65,7 +69,10 @@ export function reduceControl(raw, event) {
   let material = false, accepted = false;
   const itemKey = JSON.stringify([event.itemId ?? 'unassigned', event.sourceEpoch ?? null]);
   if (event.type === 'observation_recorded' || event.type === 'model_presented') {
-    if (event.type === 'observation_recorded') state.activity++;
+    if (event.type === 'observation_recorded') {
+      state.activity++;
+      if (event.observation?.exploration || explorationTools.has(event.observation?.tool)) watch.explorationPending = true;
+    }
     for (const fact of event.observation?.facts ?? []) {
       if (['read-range', 'presented-view-range'].includes(fact.kind) && fact.end > fact.start) {
         const ledger = fact.kind === 'read-range' ? state.readRanges : state.viewRanges;
@@ -107,9 +114,16 @@ export function reduceControl(raw, event) {
     state.logicalSteps++;
     watch.stepsSinceMaterial = Math.max(0, state.logicalSteps - watch.materialAtStep);
     watch.stepsSinceAcceptedOrResolved = Math.max(0, state.logicalSteps - watch.acceptedAtStep);
+    // Only consecutive model steps that wrote/ran workspace probes without material progress count.
+    if (watch.materialThisStep) watch.explorationSteps = 0;
+    else if (watch.explorationPending) watch.explorationSteps = (watch.explorationSteps ?? 0) + 1;
+    else watch.explorationSteps = 0;
+    watch.explorationPending = false; watch.materialThisStep = false;
   }
-  if (material) { state.materialSerial++; watch.materialAtStep = state.logicalSteps + 1; watch.stepsSinceMaterial = 0; }
-  if (accepted) { watch.acceptedAtStep = state.logicalSteps + 1; watch.stepsSinceAcceptedOrResolved = 0; watch.recovery = null; }
+  if (material) { state.materialSerial++; watch.materialAtStep = state.logicalSteps + 1; watch.stepsSinceMaterial = 0;
+    watch.materialThisStep = true; watch.explorationSteps = 0; watch.explorationPending = false; }
+  if (accepted) { watch.acceptedAtStep = state.logicalSteps + 1; watch.stepsSinceAcceptedOrResolved = 0; watch.recovery = null;
+    watch.materialThisStep = true; watch.explorationSteps = 0; watch.explorationPending = false; }
   return state;
 }
 
@@ -135,6 +149,8 @@ export function decideContinuation(raw, { budget, limits = {}, pendingOperations
     && failure.occurrences >= policy.sameFailureThreshold && !watch.lastNudgeByCause[key]);
   if (repeated) return result('replan', 'REPEATED_FAILURE', { causeKey: repeated[0],
     recoveryAllowanceId: `recovery-${digest([repeated[0], repeated[1].occurrences]).slice(0, 24)}` });
+  if (watch.explorationSteps >= policy.explorationReviewSteps) return result('replan', 'REPEATED_EXPLORATION', {
+    explorationSteps: watch.explorationSteps, recoveryAllowanceId: `recovery-${digest([state.logicalSteps, 'REPEATED_EXPLORATION']).slice(0, 24)}` });
   const reason = watch.stepsSinceMaterial >= policy.materialReviewSteps ? 'NO_MATERIAL_REVIEW'
     : watch.stepsSinceAcceptedOrResolved >= policy.acceptedReviewSteps ? 'NO_ACCEPTED_REVIEW' : null;
   return reason ? result('replan', reason, { recoveryAllowanceId: `recovery-${digest([state.logicalSteps, reason]).slice(0, 24)}` }) : result('continue', 'WITHIN_LIMITS');

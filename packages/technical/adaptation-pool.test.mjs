@@ -488,3 +488,65 @@ test('all incomplete jobs return every validated partial batch for host adoption
   assert.equal(result.extractions.length, 0);
   assert.equal(result.partialExtractions.length, 3);
 });
+
+function neutralOwner(remaining) {
+  return { remaining, snapshot() { return { remainingHttpAttempts: this.remaining, canReserveHttp: this.remaining > 0 }; },
+    reserve() { this.remaining -= 1; return {}; }, markSent() {}, settle() {}, openWindow() {}, close() {} };
+}
+
+test('one runaway resource stops at its fair HTTP share while sibling resources still finish', async () => {
+  const owner = neutralOwner(10), called = [];
+  let cap;
+  const result = await runAdaptationPool({ jobs: planAdaptationJobs(coverage, { partition: true }), concurrency: 3, coverage,
+    workspaceDir: '/neutral/budget', requestContext: { projectId: 'neutral-project', adaptationRequestId: 'neutral-request', owner },
+    run: async ({ assignment, requestContext }) => {
+      const file = assignment.files[0]; called.push(file);
+      if (file === files[0]) {
+        for (let index = 0; index < 20; index++) {
+          try { requestContext.owner.reserve({ httpAttemptId: `attempt-${index}`, windowId: 'window', jobId: file }); }
+          catch (error) { cap = error; throw error; }
+        }
+      }
+      return { status: 'resolved' };
+    },
+  });
+  assert.equal(cap?.code, 'JOB_HTTP_CAP_REACHED');
+  assert.equal(cap.hostFailure, undefined);
+  assert.equal(owner.remaining, 7, 'the runaway job spent only its floor share and left retry headroom');
+  assert.deepEqual([...called].sort(), [...files].sort(), 'the capped job never cancels sibling dispatch');
+  const runaway = result.jobs.find(job => job.files[0] === files[0]);
+  const siblings = result.jobs.filter(job => job.files[0] !== files[0]);
+  assert.equal(runaway.status, 'needs-review');
+  assert.equal(runaway.retryable, true);
+  assert.equal(runaway.stopReasonCode, 'JOB_HTTP_CAP_REACHED');
+  assert.ok(siblings.every(job => job.status === 'resolved'));
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.retryable, true);
+  assert.deepEqual(result.continuation, { action: 'continue', reasonCode: 'JOB_HTTP_CAP_REACHED' });
+});
+
+test('a single runnable resource keeps the entire remaining HTTP budget', async () => {
+  const owner = neutralOwner(8);
+  let reservations = 0;
+  const result = await runAdaptationPool({ jobs: [{ id: 'single-resource', files: [files[0]] }], coverage,
+    workspaceDir: '/neutral/single', requestContext: { owner },
+    run: async ({ requestContext }) => {
+      for (let index = 0; index < 8; index++) {
+        requestContext.owner.reserve({ httpAttemptId: `single-${index}`, windowId: 'window', jobId: 'single-resource' }); reservations++;
+      }
+      return { status: 'resolved' };
+    },
+  });
+  assert.equal(reservations, 8);
+  assert.equal(owner.remaining, 0);
+  assert.equal(result.jobs[0].status, 'resolved');
+});
+
+test('dispatch prefers direct display text over pure unknown exploration', async () => {
+  const mixed = { resources: [{ file: 'data/z.json', kind: 'display-text-candidate' }], dynamicCandidates: [],
+    unknownClusters: [{ file: 'data/a.json', status: 'unknown', proseLike: true }], needsAdaptation: true };
+  const called = [];
+  await runAdaptationPool({ jobs: planAdaptationJobs(mixed, { partition: true }), coverage: mixed, workspaceDir: '/neutral/order',
+    run: async ({ assignment }) => { called.push(assignment.files[0]); return { status: 'needs-review' }; } });
+  assert.deepEqual(called, ['data/z.json', 'data/a.json']);
+});
