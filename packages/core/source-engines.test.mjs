@@ -8,7 +8,7 @@ import { createService, defaultSettings, groupUnits } from './service.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 
-const testRoot = path.resolve('local/source-engine-core-tests');
+const testRoot = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local/source-engine-core-tests');
 await mkdir(testRoot, { recursive: true });
 const bundledPython = path.resolve('local/runtime/python/python.exe');
 const pythonPath = await access(bundledPython).then(() => bundledPython, () => 'python');
@@ -35,7 +35,7 @@ async function fixture(t, files) {
   const requests = [], nativeCalls = [];
   const native = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
   const worker = async (command, args, options) => { nativeCalls.push(command); return native(command, args, options); };
-  const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native recipe fixture' }), provider: async ({ role, wire }) => {
+  const open = () => createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native recipe fixture' }), provider: async ({ role, wire }) => {
     const payload = wire.payload; requests.push({ role, payload });
     const records = payload.units.map((unit) => {
       let translation;
@@ -46,9 +46,11 @@ async function fixture(t, files) {
     });
     return { records };
   } });
+  let service = await open();
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); });
   await service.saveSettings({ ...defaultSettings(), connection: { baseUrl: 'http://localhost:1/v1', model: 'injected-neutral-provider' } });
-  return { root, gameDir, requests, nativeCalls, service };
+  return { root, gameDir, requests, nativeCalls, get service() { return service; },
+    async reopen() { await service.close(); service = await open(); return service; } };
 }
 async function pipeline(f) {
   const before = await hashes(f.gameDir);
@@ -182,6 +184,62 @@ test('core + productWorker recovers RPYC-only scripts before translation and sta
   assert.equal(result.baseline.length, 1);
   assert.ok((await readFile(path.join(result.output, 'game/script.rpy'), 'utf8')).includes('译文 Welcome [player_name].'));
   await assert.rejects(access(path.join(result.output, 'game/script.rpyc')), { code: 'ENOENT' });
+});
+
+async function prepareFromDesktop(f) {
+  let project = await f.service.beginProject({ gameDir: f.gameDir });
+  const projectId = project.id, deadline = Date.now() + 60000;
+  while (project.status === 'preparing' && Date.now() < deadline) {
+    await wait(20);
+    project = await f.service.getProject({ projectId });
+  }
+  return project;
+}
+
+test('mixed RenPy patch keeps the corrupt winner and exports the reopened human edit', async t => {
+  const f = await fixture(t, {});
+  await pythonFixture('from pathlib import Path;from test_renpy_native import mixed_archives_fixture;mixed_archives_fixture(Path(sys.argv[1]))', [f.gameDir]);
+  const originals = await hashes(f.gameDir);
+  const project = await prepareFromDesktop(f), projectId = project.id;
+  assert.equal(project.status, 'ready', project.lastError);
+  assert.equal(project.adaptationPending, true);
+  assert.equal(project.coverage.needsAdaptation, true);
+  assert.ok(project.coverage.triggers.includes('partial-extraction'));
+  const failures = project.coverage.extractionIssues.filter(item => item.kind === 'compiled_script_decompile_failed');
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].file, 'game/chapter.rpyc');
+  assert.equal(failures[0].origin, 'game/zzpatch.rpa');
+  assert.equal(failures[0].category, 'extraction-failure');
+  const { units } = await f.service.listText({ projectId });
+  assert.deepEqual(units.map(unit => unit.source).sort(), ['Keep this line.', 'The independent chapter opens.']);
+  const chapter = units.find(unit => unit.context.file === 'game/independent.rpy');
+  const translation = '独立章节开始。';
+  const final = await f.service.saveText({ projectId, unitId: chapter.id, expectedRevision: chapter.revision, translation, action: 'confirm' });
+  const reopened = await f.reopen();
+  assert.equal((await reopened.reconnectProject({ workspaceDir: project.workspaceDir })).id, projectId);
+  const restored = (await reopened.listText({ projectId })).units.find(unit => unit.id === chapter.id);
+  assert.equal(restored.translation, translation);
+  assert.equal(restored.confirmation.source, 'human');
+  assert.equal(restored.revision, final.revision);
+  const build = await reopened.buildProject({ projectId, outputDir: path.join(f.root, 'localized') });
+  assert.equal(build.checks.find(check => check.name === '资源文字覆盖').status, 'pending');
+  const game = path.join(build.path, 'game');
+  assert.deepEqual((await readdir(game)).sort(), ['base.rpa', 'independent.rpy', 'independent.rpyc', 'zzpatch.rpa']);
+  assert.ok((await readFile(path.join(game, 'independent.rpy'), 'utf8')).includes(translation));
+  for (const name of ['base.rpa', 'zzpatch.rpa']) assert.equal(sha256(await readFile(path.join(game, name))), originals['game/' + name]);
+  assert.deepEqual(await hashes(f.gameDir), originals);
+});
+
+test('RenPy refuses standalone delivery when every winning script is corrupt', async t => {
+  const f = await fixture(t, { 'game/placeholder.txt': 'neutral' });
+  await pythonFixture('from pathlib import Path;from test_source_worker import rpa;rpa(Path(sys.argv[1], "game", "scripts.rpa"), {"chapter.rpyc": b"corrupt"})', [f.gameDir]);
+  const project = await prepareFromDesktop(f), projectId = project.id;
+  assert.equal(project.status, 'failed');
+  assert.equal(project.total, 0);
+  const outputDir = path.join(f.root, 'localized');
+  await assert.rejects(f.service.buildProject({ projectId, outputDir }), /提取与原样回写/);
+  assert.deepEqual(project.builds, []);
+  await assert.rejects(access(outputDir), { code: 'ENOENT' });
 });
 
 test('core + productWorker builds PGMM synchronized titles and text without changing scene or resource IDs', async (t) => {

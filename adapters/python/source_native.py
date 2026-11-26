@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import shutil
 import tempfile
-import zlib
 
 import rpgmaker as core
 import text_formats as formats
@@ -50,22 +49,20 @@ def probe(game):
     if script_root.is_dir() and ((game / 'renpy').is_dir() or any(script_root.rglob('*.rpy'))
                                 or any(script_root.glob('*.rpa')) or any(script_root.rglob('*.rpyc'))):
         archives = sorted(path.relative_to(game).as_posix() for path in script_root.glob('*.rpa'))
-        has_source = any(script_root.rglob('*.rpy'))
-        if not has_source:
-            has_source = any(name.endswith('.rpy') and not name.startswith('tl/')
-                             for archive in archives for name, _ in rpa_archive.read_index(game / archive))
-        compiled = list(script_root.rglob('*.rpyc'))
-        compiled_supported = False
-        for path in compiled:
-            try:
-                renpy_native.inspect_rpyc(path)
-                compiled_supported = True
-                break
-            except (ValueError, zlib.error):
-                pass
-        archive_scripts = any(name.endswith(('.rpy', '.rpyc')) and not name.startswith('tl/')
+        has_source = any(renpy_native.script_path(path.relative_to(game).as_posix()) for path in script_root.rglob('*.rpy'))
+        archive_scripts = any(renpy_native.script_path('game/' + name) and not name.startswith('tl/')
                               for archive in archives for name, _ in rpa_archive.read_index(game / archive))
-        return {'engine': "Ren'Py", 'root': '.', 'support': READY if has_source or compiled_supported or archive_scripts else 'rpyc_custom_codec_required',
+        compiled = [path for path in script_root.rglob('*.rpyc') if renpy_native.script_path(path.relative_to(game).as_posix())]
+        supported = has_source or archive_scripts
+        if not supported:
+            for path in compiled:
+                try:
+                    renpy_native.inspect_rpyc(path)
+                    supported = True
+                    break
+                except renpy_native.ScriptDecodeError:
+                    pass
+        return {'engine': "Ren'Py", 'root': '.', 'support': READY if supported else 'rpyc_custom_codec_required',
                 'archives': archives, 'packed': bool(archives or any(not p.with_suffix('.rpy').is_file() for p in compiled))}
     if (game / 'project.godot').is_file():
         return {'engine': 'Godot', 'root': '.', 'support': READY, 'sourceOnly': True}
@@ -255,7 +252,8 @@ def extract(game, work, info, helpers, args):
     cache_dir = helpers.clean_path(Path(args.get('nativeRecoveryCacheDir') or work.parent / 'native-recovery-cache'))
     try:
         result = _extract(game, work, info, helpers, args, attempt, cache_dir)
-        return {**result, 'nativeAttempt': attempt.finish('complete')}
+        partial = any(row.get('status') == 'failed' for row in attempt.resources.values())
+        return {**result, 'nativeAttempt': attempt.finish('partial' if partial else 'complete')}
     except Exception as error:
         attempt.fail(error, 'recover_sources')
         raise
@@ -267,7 +265,9 @@ def _extract(game, work, info, helpers, args, attempt=None, cache_dir=None):
     if info.get('packed'):
         source = helpers.fresh(work.parent / (work.name + '-native-source'), (game, work))
         archive_layouts = prepare_archives(game, source, info, helpers, attempt, cache_dir)
-    recovery = renpy_native.recover_sources(source, attempt, cache_dir) if info['engine'] == "Ren'Py" and source != game else None
+    recovery = None
+    if info['engine'] == "Ren'Py" and source != game:
+        recovery = renpy_native.recover_sources(source, attempt, cache_dir, archive_layouts)
     root = source / info.get('root', '.')
     collector = formats.Collector(root, info['engine'], 'json' if info['engine'] == 'Pixel Game Maker MV' else 'spans', int(args.get('batchSize', 120)))
     if info.get('archiveFormat') == 'xp3':
@@ -303,17 +303,24 @@ def _extract(game, work, info, helpers, args, attempt=None, cache_dir=None):
                          if not helpers.excluded(path.relative_to(root).as_posix()))
         formats.ks_documents(documents, collector, speaker_names=False)
     elif info['engine'] == "Ren'Py":
-        scripts = sorted((root / 'game').rglob('*.rpy'))
-        for path in scripts:
+        failures = (recovery or {}).get('failures', [])
+        collector.review.extend({**row, 'category': 'extraction-failure', 'kind': 'compiled_script_decompile_failed'}
+                                for row in failures)
+        if archive_layouts:
+            failed = {row['file'] for row in failures}
+            scripts = (root / renpy_native.source_name(row['file']) for row in archive_layouts['scriptWinners']
+                       if row['file'] not in failed)
+        else:
+            scripts = (root / 'game').rglob('*.rpy')
+        for path in sorted(scripts):
             file = path.relative_to(root).as_posix()
-            if helpers.excluded(file) or '/tl/' in file or '/cache/' in file:
+            if helpers.excluded(file) or '/tl/' in file or not renpy_native.script_path(file):
                 continue
             file, text = collector.document(path)
             renpy_entries(text, collector, file)
             renpy_native.collect_extra_entries(text, collector, file)
-        for path in sorted((root / 'game').rglob('*.rpyc')):
-            if not path.with_suffix('.rpy').is_file():
-                collector.review.append({'file': path.relative_to(root).as_posix(), 'kind': 'compiled_script_requires_decompiler'})
+        if failures and not collector.units:
+            raise helpers.WorkerError('NATIVE_TEXT_UNAVAILABLE', "Ren'Py: no recoverable display text in the winning scripts")
     elif info['engine'] == 'Godot':
         for path in sorted([*root.rglob('*.tscn'), *root.rglob('*.tres')]):
             rel = path.relative_to(root).as_posix()

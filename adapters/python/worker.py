@@ -795,6 +795,11 @@ def assist_install(args):
     root = clean_path(path_arg(args, 'outputDir'))
     if (root / 'game').is_dir() and (root / 'renpy').is_dir():
         from assist_transaction import InstallTransaction
+        report = root / 'PinHao-build-report.json'
+        conflict = native.read(report).get('renpyInstallConflicts', {}).get('assist') if report.is_file() else None
+        if conflict:
+            return {'supported': False, 'status': 'unsupported', 'engine': "Ren'Py",
+                    'detail': '游玩辅助脚本与原版资源重名，已保留原件：' + conflict}
         target = clean_path(root / 'game' / 'zz_pinhao_assist.rpy')
         compiled = clean_path(target.with_suffix('.rpyc'))
         source = Path(__file__).parent / 'templates' / 'assist.rpy'
@@ -870,26 +875,40 @@ def assemble(args):
     if metadata.get('archiveFormat') == 'nwjs-zip':
         return source_native.nwjs_native.assemble(game, work, built, output, metadata, manifest,
                                                  font, inventory, sys.modules[__name__], args)
-    output.mkdir(parents=True)
-    omitted = list(metadata['archives']) if metadata['packed'] else []
+    mixed_renpy = manifest['engine'] == "Ren'Py" and bool((metadata.get('archiveLayouts') or {}).get('failures'))
+    flatten_archives = metadata['packed'] and not mixed_renpy
+    omitted = list(metadata['archives']) if flatten_archives else []
     shadowed_scripts = [str(PurePosixPath(metadata['root']) / name) for name in
                         metadata.get('rgssStartupScript', {}).get('shadowedLooseFiles', [])]
     if manifest['engine'] == 'TyranoScript' and metadata['packed']:
         omitted.extend(rel for rel, _ in files_in(game) if rel.startswith('resources/app.asar.unpacked/'))
-    if manifest['engine'] == "Ren'Py":
+    if manifest['engine'] == "Ren'Py" and not mixed_renpy:
         omitted.extend(str(Path(metadata['root']) / file).replace('\\', '/') + 'c' for file in manifest['files'] if file.endswith('.rpy'))
     keep_copies = link_exclusions(manifest, build_report, args, metadata['root'])
     hardlink = bool(args.get('hardLink', False))
     xp3 = metadata.get('archiveFormat') == 'xp3'
     overlay = build_report['files_sha256'] if manifest['engine'] in ('WOLF', 'RPG Maker 2000/2003') else manifest['files']
+    sources = {}
+    if mixed_renpy:
+        edited, args = source_native.renpy_native.mixed_script_edits(manifest, build_report, args, sys.modules[__name__])
+        sources, companions, conflicts = source_native.renpy_native.mixed_delivery_files(
+            game, built, metadata, edited, args, sys.modules[__name__])
+        overlay = sources
+        if conflicts:
+            inventory['renpyInstallConflicts'] = conflicts
+        if font and 'font' in conflicts:
+            inventory['warnings'].append('字体资源与原版重名，已保留原件：' + conflicts['font'])
+            font = None
+        inventory['warnings'].append('Unrecovered RenPy scripts retained in their original locations; runtime loading remains unverified')
     replacements = set() if xp3 else {str(PurePosixPath(metadata['root']) / rel) for rel in overlay}
-    reserve_bytes = 0 if xp3 else sum(destination(built, rel).stat().st_size for rel in overlay)
-    copy_tree(game, output, inventory, omit_archives=metadata['packed'], omitted=omitted + shadowed_scripts,
+    reserve_bytes = 0 if xp3 else sum((sources.get(rel) or destination(built, rel)).stat().st_size for rel in overlay)
+    output.mkdir(parents=True)
+    copy_tree(game, output, inventory, omit_archives=flatten_archives, omitted=omitted + shadowed_scripts,
               resource_root=metadata['root'], hardlink=hardlink, link_exclude=keep_copies, progress=copy_progress,
               replacement_files=replacements, reserve_bytes=reserve_bytes)
     if metadata.get('archiveFormat') == 'asar':
         inventory['asarPackage'] = source_native.asar_native.assemble(game, output, metadata, overlay, inventory, sys.modules[__name__])
-    elif metadata['packed'] and not xp3:
+    elif flatten_archives and not xp3:
         copy_tree(Path(metadata['nativeSource']), output, inventory, omitted=omitted,
                   resource_root=metadata['root'], hardlink=hardlink, link_exclude=keep_copies, progress=copy_progress,
                   replacement_files=replacements, reserve_bytes=reserve_bytes)
@@ -900,10 +919,12 @@ def assemble(args):
         if dest.exists() and dest.stat().st_nlink > 1:
             # Never write through a link that is still shared with the original game.
             dest.unlink()
-        shutil.copyfile(destination(built, rel), dest)
+        shutil.copyfile(sources.get(rel) or destination(built, rel), dest)
     if not xp3:
         args = rgss_scripts.apply(game_root, work, args, sys.modules[__name__], inventory)
         adapter_overlay.apply(game_root, args, sys.modules[__name__], inventory, baseline_root=built)
+    if mixed_renpy:
+        source_native.renpy_native.verify_mixed_delivery(game_root, companions, sys.modules[__name__])
     if xp3:
         kirikiri_native.assemble(game, Path(metadata['nativeSource']), built, metadata, manifest, output, font, inventory, sys.modules[__name__], args)
     elif manifest['engine'] in ('MV', 'MZ'):
@@ -947,6 +968,8 @@ def assemble(args):
         usage = ('本目录包含回写后的 Godot 源码工程。\n'
                  '请使用匹配版本的 Godot 打开 project.godot，验证汉化场景并导出游戏。\n'
                  if manifest['engine'] == 'Godot' else '启动原游戏程序即可游玩，汉化文字已内嵌。\n')
+        if mixed_renpy:
+            usage = '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。\n'
         (output / '使用说明-拼好汉化.txt').write_text(
             '本汉化成果由拼好汉化免费分享。\n'
             '切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n' + usage +

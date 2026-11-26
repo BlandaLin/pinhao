@@ -7,6 +7,7 @@ import struct
 import tempfile
 import unittest
 import zlib
+from unittest.mock import patch
 
 import worker
 import renpy_native
@@ -15,13 +16,13 @@ import text_formats
 from test_source_worker import rpa
 
 
-def compiled_fixture(legacy=False, unknown=False):
+def compiled_fixture(legacy=False, unknown=False, *, dialogue='Welcome [player_name].', label_name='start'):
     decompiler = renpy_native._decompiler()
     factory = decompiler.renpycompat.CLASS_FACTORY
     label = factory('Label', 'renpy.ast')()
-    label._name, label.filename, label.linenumber = 'start', 'game/script.rpy', 1
+    label._name, label.filename, label.linenumber = label_name, 'game/script.rpy', 1
     say = factory('UnknownStatement' if unknown else 'Say', 'renpy.ast')()
-    say.filename, say.linenumber, say.what = 'game/script.rpy', 2, 'Welcome [player_name].'
+    say.filename, say.linenumber, say.what = 'game/script.rpy', 2, dialogue
     ret = factory('Return', 'renpy.ast')()
     ret.filename, ret.linenumber = 'game/script.rpy', 3
     label.block = [say, ret]
@@ -32,11 +33,26 @@ def compiled_fixture(legacy=False, unknown=False):
     return renpy_native.HEADER + struct.pack('<III', 1, 46, len(data)) + bytes(24) + data + bytes(16)
 
 
+def mixed_archives_fixture(game):
+    scripts = game / 'game'
+    scripts.mkdir(parents=True)
+    (game / 'Game.exe').write_bytes(b'neutral launcher fixture')
+    rpa(scripts / 'base.rpa', {
+        'chapter.rpyc': compiled_fixture(dialogue='Only in the base archive.', label_name='chapter'),
+        'chapter.rpy': b'label chapter:\n    "Old archived source."\n    return\n',
+        'unused.rpyc': compiled_fixture(dialogue='Keep this line.', label_name='unused'),
+        'asset.bin': b'base asset',
+    })
+    rpa(scripts / 'zzpatch.rpa', {
+        'chapter.rpyc': b'broken patch script',
+        'independent.rpyc': compiled_fixture(dialogue='The independent chapter opens.', label_name='independent'),
+        'asset.bin': b'patch asset',
+    })
+
+
 class RenPyNativeTests(unittest.TestCase):
     def setUp(self):
-        parent = worker.ROOT / 'local' / 'native-tests'
-        parent.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=parent)
+        self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
 
     def tearDown(self):
@@ -52,7 +68,7 @@ class RenPyNativeTests(unittest.TestCase):
             self.assertIn('"Welcome [player_name]."', text)
             self.assertEqual(metadata['version'], 5003000)
 
-    def test_missing_sources_only_and_atomic_failure(self):
+    def test_missing_sources_only_and_independent_recovery(self):
         game = self.root / 'game'
         game.mkdir()
         (game / 'original.rpy').write_text('label original:\n    return\n', encoding='utf-8')
@@ -63,9 +79,12 @@ class RenPyNativeTests(unittest.TestCase):
         self.assertIn('Welcome [player_name].', (game / 'new.rpy').read_text(encoding='utf-8'))
         (game / 'another.rpyc').write_bytes(compiled_fixture())
         (game / 'zbad.rpyc').write_bytes(b'invalid')
-        with self.assertRaises((ValueError, zlib.error)):
-            renpy_native.recover_sources(self.root)
-        self.assertFalse((game / 'another.rpy').exists())
+        report = renpy_native.recover_sources(self.root)
+        self.assertEqual([item['file'] for item in report['decompiled']], ['game/another.rpyc'])
+        self.assertEqual([item['file'] for item in report['failures']], ['game/zbad.rpyc'])
+        self.assertIn('Welcome [player_name].', (game / 'another.rpy').read_text(encoding='utf-8'))
+        self.assertFalse((game / 'zbad.rpy').exists())
+        self.assertEqual((game / 'original.rpy').read_text(encoding='utf-8'), 'label original:\n    return\n')
 
     def test_pickle_globals_cannot_execute(self):
         marker = self.root / 'executed.txt'
@@ -97,6 +116,64 @@ class RenPyNativeTests(unittest.TestCase):
         path.write_bytes(bad)
         with self.assertRaisesRegex(ValueError, 'Overlapping'):
             renpy_native.inspect_rpyc(path)
+
+    def test_rpa_index_or_path_errors_abort_even_with_recoverable_dialogue(self):
+        for failure in ('index', 'path'):
+            with self.subTest(failure=failure):
+                directory = self.root / failure
+                game, work = directory / 'original', directory / 'work'
+                (game / 'game').mkdir(parents=True)
+                rpa(game / 'game/base.rpa', {'good.rpyc': compiled_fixture()})
+                invalid = game / 'game/zzpatch.rpa'
+                if failure == 'index':
+                    invalid.write_bytes(b'RPA-2.0 ffffffffffffffff\n')
+                    expected = 'Invalid RPA index offset'
+                else:
+                    rpa(invalid, {'../escape.rpyc': b'bad'})
+                    expected = 'Unsafe resource path'
+                with self.assertRaisesRegex(ValueError, expected):
+                    worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'allowEmpty': True})
+                self.assertFalse((work / 'manifest.json').exists())
+
+    def test_decompiler_io_error_aborts_mixed_extraction(self):
+        game = self.root / 'original'
+        mixed_archives_fixture(game)
+        decoder = renpy_native.decompile
+
+        def denied(path):
+            if path.name == 'independent.rpyc':
+                raise PermissionError('Test read denied')
+            return decoder(path)
+
+        work = self.root / 'work'
+        with patch.object(renpy_native, 'decompile', side_effect=denied):
+            with self.assertRaisesRegex(PermissionError, 'Test read denied'):
+                worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertFalse((work / 'manifest.json').exists())
+
+    def test_config_only_source_and_bad_script_have_no_deliverable(self):
+        game, work = self.root / 'original', self.root / 'work'
+        (game / 'game').mkdir(parents=True)
+        rpa(game / 'game/story.rpa', {'options.rpy': b'define config.developer = False\n',
+                                       'bad.rpyc': b'broken compiled script'})
+        with self.assertRaises(worker.WorkerError) as caught:
+            worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'allowEmpty': True})
+        self.assertEqual(caught.exception.code, 'NATIVE_TEXT_UNAVAILABLE')
+        self.assertFalse((work / 'manifest.json').exists())
+
+    def test_only_top_level_cache_scripts_are_ignored_by_the_loader(self):
+        game, work = self.root / 'original', self.root / 'work'
+        (game / 'game').mkdir(parents=True)
+        rpa(game / 'game/story.rpa', {'cache/unused.rpyc': b'dormant bytes',
+                                       'chapter/cache/story.rpyc': compiled_fixture()})
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertEqual(result['nativeAttempt']['status'], 'complete')
+        self.assertEqual([(row['file'], row['source_preview']) for row in result['units']],
+                         [('game/chapter/cache/story.rpy', 'Welcome [player_name].')])
+        self.assertFalse(any(row.get('category') == 'extraction-failure' for row in result['reviewItems']))
+        metadata = json.loads((work / 'technical/product-source.json').read_bytes())
+        self.assertEqual(metadata['archiveLayouts']['loadingOrderStatus'], 'proven-static')
+        self.assertEqual((Path(metadata['nativeSource']) / 'game/cache/unused.rpyc').read_bytes(), b'dormant bytes')
 
     def test_markers_python_names_and_controls_are_complete_and_deduplicated(self):
         text = ('define e = Character("Guide")\n'
@@ -300,6 +377,44 @@ class RenPyNativeTests(unittest.TestCase):
         self.assertIn('Welcome [player_name].', recovered)
         self.assertNotIn('Outdated', recovered)
 
+    def test_mixed_delivery_shadows_only_translated_script_and_preserves_archives(self):
+        game = self.root / 'original'
+        mixed_archives_fixture(game)
+        originals = {p.relative_to(game): p.read_bytes() for p in game.rglob('*') if p.is_file()}
+        work, built, output = (self.root / name for name in ('work', 'built', 'output'))
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        self.assertCountEqual([row['source_preview'] for row in result['units']],
+                              ['The independent chapter opens.', 'Keep this line.'])
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+
+        # With no edits the entire script tree must remain byte-for-byte identical.
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': []})
+        unchanged = self.root / 'unchanged'
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                         'outputDir': str(unchanged)})
+        self.assertEqual({p.relative_to(unchanged): p.read_bytes() for p in (unchanged / 'game').rglob('*')
+                          if p.is_file()}, {p: raw for p, raw in originals.items() if p.parts[0] == 'game'})
+
+        row = next(row for row in result['units'] if row['file'] == 'game/independent.rpy')
+        worker.build({'workspaceDir': str(work), 'outputDir': str(self.root / 'edited'),
+                      'translations': [{'id': row['id'], 'translation': '独立章节开始。'}]})
+        worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(self.root / 'edited'),
+                         'outputDir': str(output), 'hardLink': True})
+        delivered = output / 'game'
+        self.assertEqual({p.name for p in delivered.iterdir()},
+                         {'base.rpa', 'zzpatch.rpa', 'independent.rpy', 'independent.rpyc'})
+        for rel, raw in originals.items():
+            self.assertEqual((output / rel).read_bytes(), raw, str(rel))
+        self.assertEqual({p.relative_to(game): p.read_bytes() for p in game.rglob('*') if p.is_file()}, originals)
+
+        # Ren'Py scans loose files first, deduplicates full names, then groups by
+        # (stem, directory). Both extensions resolve to the same loose directory.
+        translated = (delivered / 'independent.rpy').read_bytes()
+        compiled = (delivered / 'independent.rpyc').read_bytes()
+        self.assertIn('独立章节开始。', translated.decode('utf-8'))
+        self.assertEqual(compiled, compiled_fixture(dialogue='The independent chapter opens.', label_name='independent'))
+        self.assertNotEqual(hashlib.md5(translated).digest(), compiled[-16:])
+
     def test_static_archive_order_and_loose_resources_keep_loader_priority(self):
         game, info = self.archives_fixture(self.root, 'init -100 python:\n    config.archives = ["base", "zzpatch"]\n')
         output = self.root / 'staged'
@@ -323,6 +438,59 @@ class RenPyNativeTests(unittest.TestCase):
         (game / 'game' / 'order.rpy').write_text('init python:\n    if persistent.custom:\n        config.archives.reverse()\n', encoding='utf-8')
         with self.assertRaisesRegex(ValueError, 'Conditional/dynamic'):
             renpy_native.merge_archives(game, self.root / 'staged2', info, worker)
+
+
+    def test_mixed_delivery_keeps_noop_adapter_in_archive_and_checks_its_baseline(self):
+        game = self.root / 'original'
+        mixed_archives_fixture(game)
+        work, built, output = (self.root / name for name in ('work', 'built', 'output'))
+        worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': []})
+        name = 'game/independent.rpy'
+        overlay = self.root / 'overlay'
+        target = overlay / name
+        target.parent.mkdir(parents=True)
+        target.write_bytes((built / name).read_bytes())
+        digest = worker.digest_file(target)
+        row = {'file': name, 'sha256': digest, 'sourceHash': digest}
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output),
+                'adapterOverlayDir': str(overlay), 'adapterOverlayFiles': [row]}
+        worker.assemble(args)
+        self.assertFalse((output / name).exists())
+        self.assertFalse((output / (name + 'c')).exists())
+        target.write_text('label start:\n    return\n', encoding='utf-8')
+        row['sha256'] = row['sourceHash'] = worker.digest_file(target)
+        with self.assertRaisesRegex(worker.WorkerError, 'differs from the adapter baseline'):
+            worker.assemble({**args, 'outputDir': str(self.root / 'invalid')})
+
+    def test_mixed_delivery_skips_optional_installs_that_would_replace_game_resources(self):
+        from test_worker import font_fixture
+
+        game = self.root / 'original'
+        mixed_archives_fixture(game)
+        (game / 'renpy').mkdir()
+        (game / 'renpy/marker.bin').write_bytes(b'runtime marker')
+        assets = game / 'game'
+        rpa(assets / 'optional.rpa', {'zz_pinhao_assist.rpyc': b'unrecoverable assist filename'})
+        original_font = assets / 'pinhao-localization/font.ttf'
+        original_font.parent.mkdir()
+        original_font.write_bytes(b'original font bytes')
+        font = self.root / 'selected.ttf'
+        font_fixture(font)
+        work, built, output = (self.root / name for name in ('work', 'built', 'output'))
+        worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': []})
+        report = worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
+                                  'outputDir': str(output), 'hardLink': True, 'fontPath': str(font)})
+        self.assertEqual(report['renpyInstallConflicts'], {
+            'assist': 'game/optional.rpa/zz_pinhao_assist.rpyc', 'font': 'game/pinhao-localization/font.ttf'})
+        self.assertNotIn('font', report)
+        self.assertEqual((output / 'game/pinhao-localization/font.ttf').read_bytes(), b'original font bytes')
+        self.assertEqual(original_font.read_bytes(), b'original font bytes')
+        self.assertFalse((output / 'game/zzpinhao_font.rpy').exists())
+        self.assertFalse(worker.assist_install({'outputDir': str(output)})['supported'])
+        self.assertFalse((output / 'game/zz_pinhao_assist.rpy').exists())
+        self.assertEqual((assets / 'optional.rpa').read_bytes(), (output / 'game/optional.rpa').read_bytes())
 
 
 if __name__ == '__main__':

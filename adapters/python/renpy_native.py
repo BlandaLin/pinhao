@@ -7,7 +7,9 @@ import contextlib
 import hashlib
 import importlib.util
 import io
+import json
 from pathlib import Path
+import pickle
 import pickletools
 import re
 import shutil
@@ -17,7 +19,7 @@ import tempfile
 import textwrap
 import zlib
 
-from native_attempt import recovered_script
+from native_attempt import filesystem_path, recovered_script, script_digest
 
 HEADER = b'RENPY RPC2'
 MAX_SCRIPT = 128 * 1024 * 1024
@@ -207,14 +209,46 @@ def _slots(raw):
     return {slot: raw[offset:offset + length] for slot, (offset, length) in entries.items()}
 
 
-def inspect_rpyc(path):
-    path = Path(path)
+class ScriptDecodeError(ValueError):
+    """Only failures inside the compiled-script decoder may quarantine a winner."""
+
+
+class NoRecoverableScripts(ValueError):
+    code = 'NATIVE_TEXT_UNAVAILABLE'
+
+    def __init__(self, failures):
+        first = failures[0]
+        super().__init__(f"No recoverable RenPy scripts ({len(failures)} failed). "
+                         f"{first['origin']}:{first['file']}: {first['error']['message']}")
+
+
+@contextlib.contextmanager
+def _decode_errors():
+    try:
+        yield
+    except (ValueError, TypeError, LookupError, AttributeError, AssertionError, EOFError, OverflowError, RecursionError,
+            struct.error, zlib.error, pickle.UnpicklingError, NotImplementedError) as error:
+        raise ScriptDecodeError(str(error) or type(error).__name__) from error
+    except Exception as error:
+        # unrpyc raises plain Exception for unsupported AST variants such as SL1 screens.
+        if type(error) is not Exception:
+            raise
+        raise ScriptDecodeError(str(error) or type(error).__name__) from error
+
+
+def _read_compiled(path):
+    path = filesystem_path(path)
     if not 0 < path.stat().st_size <= MAX_SCRIPT:
-        raise ValueError('Compiled RenPy script size is unsupported')
-    raw = path.read_bytes()
-    slots = _slots(raw)
-    payload = _inflate(slots[1])
-    python2 = any(op.name in ('BINSTRING', 'SHORT_BINSTRING', 'STRING') for op, _, _ in pickletools.genops(payload))
+        raise ScriptDecodeError('Compiled RenPy script size is unsupported')
+    return path.read_bytes()
+
+
+def inspect_rpyc(path):
+    raw = _read_compiled(path)
+    with _decode_errors():
+        slots = _slots(raw)
+        payload = _inflate(slots[1])
+        python2 = any(op.name in ('BINSTRING', 'SHORT_BINSTRING', 'STRING') for op, _, _ in pickletools.genops(payload))
     return {'format': 'rpyc2' if raw.startswith(HEADER) else 'rpyc1', 'slots': sorted(slots),
             'python2': python2, 'sha256': hashlib.sha256(raw).hexdigest()}
 
@@ -258,68 +292,195 @@ def _load_ast(payload):
 
 
 def decompile(path):
-    path = Path(path)
-    if not 0 < path.stat().st_size <= MAX_SCRIPT:
-        raise ValueError('Compiled RenPy script size is unsupported')
-    payload = _inflate(_slots(path.read_bytes())[1])
-    metadata, statements = _load_ast(payload)
-    stream, messages = io.StringIO(), []
-    _decompiler().pprint(stream, statements, _decompiler().Options(log=messages, init_offset=False))
-    text = stream.getvalue()
-    if not text.strip() or '<<<COULD NOT DECOMPILE:' in text or any('could not decompile' in str(item).lower() for item in messages):
-        raise ValueError('Compiled RenPy statements require an additional decompiler recipe')
+    raw, decoder = _read_compiled(path), _decompiler()
+    with _decode_errors():
+        payload = _inflate(_slots(raw)[1])
+        metadata, statements = _load_ast(payload)
+        stream, messages = io.StringIO(), []
+        decoder.pprint(stream, statements, decoder.Options(log=messages, init_offset=False))
+        text = stream.getvalue()
+        text.encode('utf-8')  # Reject invalid Unicode inside this script before caching or writing an RPY.
+        # The version and decoder messages travel with the script in cache and recovery evidence.
+        json.dumps([metadata.get('version'), *map(str, messages)], ensure_ascii=False, allow_nan=False).encode('utf-8')
+        if not text.strip() or '<<<COULD NOT DECOMPILE:' in text or any('could not decompile' in str(item).lower() for item in messages):
+            raise ValueError('Compiled RenPy statements require an additional decompiler recipe')
     return text, metadata, messages
 
 
-def recover_script(path, name, attempt=None, cache_dir=None, origin='loose'):
+def _script_identity(path, name, origin):
+    return {'file': name, 'origin': origin, 'inputSha256': script_digest(path)}
+
+
+def _script_failure(identity, error):
+    return {**identity, 'phase': 'decompile', 'error': {'code': 'RENPY_DECOMPILE_FAILED', 'message': str(error)}}
+
+
+def script_path(name):
+    # loader.scandirfiles ignores these top-level folders even inside RPAs.
+    return not name.startswith(('game/cache/', 'game/saves/')) and name.lower().endswith(('.rpy', '.rpyc'))
+
+
+def source_name(name):
+    path = Path(name)
+    return path.with_suffix('.rpy').as_posix() if path.suffix.lower() == '.rpyc' else name
+
+
+def recover_script(path, identity, attempt=None, cache_dir=None):
     codec = 'unrpyc:' + UPSTREAM_COMMIT
-    input_hash = None
+    name, origin = identity['file'], identity['origin']
     try:
-        input_hash = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         if cache_dir is None:
             text, metadata, warnings = decompile(path)
             reused = False
         else:
-            text, metadata, warnings, reused, input_hash = recovered_script(path, cache_dir, decompile, codec)
+            text, metadata, warnings, reused, digest = recovered_script(path, cache_dir, decompile, codec)
+            if digest != identity['inputSha256']:
+                raise ValueError('RenPy script changed during recovery: ' + name)
+    except ScriptDecodeError as error:
         if attempt:
-            material = attempt.material(origin + '\0' + name, text)
-            attempt.resource(origin + ':' + name, file=name, origin=origin, phase='decompile',
-                             status='extracted_unverified', inputSha256=input_hash, codec=codec,
-                             material=material, reused=reused)
-        return text, metadata, warnings
-    except Exception as error:
-        if attempt:
-            attempt.resource(origin + ':' + name, file=name, origin=origin, phase='decompile', status='failed',
-                             inputSha256=input_hash,
-                             error={'code': getattr(error, 'code', None) or 'RENPY_DECOMPILE_FAILED', 'message': str(error)})
+            attempt.resource(origin + ':' + name, **_script_failure(identity, error), status='failed')
         raise
+    if attempt:
+        material = attempt.material(origin + '\0' + name, text)
+        attempt.resource(origin + ':' + name, **identity, phase='decompile', status='extracted_unverified',
+                         codec=codec, material=material, reused=reused)
+    return text, metadata, warnings
 
 
-def recover_sources(root, attempt=None, cache_dir=None):
+def recover_sources(root, attempt=None, cache_dir=None, layout=None):
     """Recover missing RPY files in an already copied/unpacked game directory."""
     root = Path(root)
-    pending, messages, failures = [], [], []
-    for path in sorted((root / 'game').rglob('*.rpyc')):
-        rel = path.relative_to(root).as_posix()
-        if path.with_suffix('.rpy').exists() or '/cache/' in rel or '/saves/' in rel:
+    failures = list(layout['failures']) if layout else []
+    failed = {row['file'] for row in failures}
+    if layout:
+        winners = layout['scriptWinners']
+    else:
+        winners = [_script_identity(path, path.relative_to(root).as_posix(), 'loose')
+                   for path in sorted((root / 'game').rglob('*'))
+                   if script_path(path.relative_to(root).as_posix()) and path.is_file()
+                   and (path.suffix.lower() == '.rpy' or not path.with_suffix('.rpy').is_file())]
+    pending, messages = [], []
+    for identity in winners:
+        rel = identity['file']
+        path = root / rel
+        if layout and script_digest(path) != identity['inputSha256']:
+            raise ValueError('Staged RenPy script differs from selected winner: ' + rel)
+        if path.suffix.lower() == '.rpy' or rel in failed:
             continue
         try:
-            text, metadata, warnings = recover_script(path, rel, attempt, cache_dir)
+            text, metadata, warnings = recover_script(path, identity, None if layout else attempt, cache_dir)
             details = inspect_rpyc(path)
-        except Exception as error:
-            failures.append(error)
+        except ScriptDecodeError as error:
+            if layout:
+                # Preparation decoded these exact bytes. An inconsistent second result invalidates its load order.
+                raise
+            failures.append(_script_failure(identity, error))
             continue
-        pending.append((path.with_suffix('.rpy'), text, {**details, 'file': rel,
+        pending.append((root / source_name(rel), text, {**details, **identity,
                         'sourceSha256': hashlib.sha256(text.encode('utf-8')).hexdigest(),
                         'scriptVersion': metadata.get('version')}))
         messages.extend({'file': rel, 'message': str(message)} for message in warnings)
-    # Investigation evidence is durable, but an incomplete script tree is not publishable.
-    if failures:
-        raise failures[0]
+    if failures and len(failures) == len(winners):
+        raise NoRecoverableScripts(failures)
     for path, text, _ in pending:
         path.write_text(text, encoding='utf-8', newline='\n')
-    return {'decompiled': [details for _, _, details in pending], 'warnings': messages,
+    return {'decompiled': [details for _, _, details in pending], 'warnings': messages, 'failures': failures,
             'tool': {'name': 'unrpyc', 'commit': UPSTREAM_COMMIT}}
+
+
+def mixed_script_edits(manifest, build_report, args, helpers):
+    """Use the final display bytes to decide which archived scripts need a loose override."""
+    import adapter_overlay
+
+    built_hashes = build_report['files_sha256']
+    edits = {name for name, row in manifest['files'].items() if built_hashes[name] != row['sha256']}
+    rows = args.get('adapterOverlayFiles') or []
+    overlays = []
+    for row, (name, _) in zip(rows, adapter_overlay.entries(args, helpers)):
+        if name not in manifest['files']:
+            if name.lower().endswith('.rpy'):
+                raise ValueError('RenPy script overlay has no recovered winning source: ' + name)
+            overlays.append(row)
+            continue
+        adapter_overlay.check_baseline(args, name, built_hashes[name], helpers)
+        if row['sha256'] == manifest['files'][name]['sha256']:
+            edits.discard(name)
+            continue
+        edits.add(name)
+        if row['sha256'] != built_hashes[name]:
+            overlays.append(row)
+    return edits, {**args, 'adapterOverlayFiles': overlays}
+
+
+def mixed_delivery_files(game, built, metadata, changed, args, helpers):
+    """Keep the RPAs intact. Shadow only edited scripts, using Ren'Py's full filenames."""
+    import rpa_archive
+    from rgss_archive import destination
+
+    layout = metadata['archiveLayouts']
+    winners = {source_name(row['file']): row for row in layout['scriptWinners']}
+    sources = {name: destination(built, name) for name in changed}
+    companions = {}
+    for name in changed:
+        if destination(game, name[:-4] + '_ren.py').is_file():
+            raise ValueError('RenPy Python source conflicts with an edited RPY: ' + name)
+        winner = winners[name]
+        compiled = winner if winner['file'].lower().endswith('.rpyc') else winner.get('companion')
+        if compiled:
+            rel = compiled['file']
+            path = destination(Path(metadata['nativeSource']), rel)
+            if helpers.digest_file(path) != compiled['inputSha256']:
+                raise ValueError('Recovered RenPy compiled bytes changed: ' + rel)
+            sources[rel] = path
+            companions[name] = rel
+
+    # An added patch or loose script can change which AST runs, even when all
+    # previously fingerprinted originals still match.
+    # Never let optional workbench scripts or fonts replace an original game member.
+    reserved = {'game/' + stem + ext: feature
+                for stem, feature in [('zz_pinhao_assist', 'assist'), ('zzpinhao_font', 'font')]
+                for ext in ('.rpy', '.rpyc', '_ren.py')}
+    if args.get('fontPath'):
+        reserved['game/pinhao-localization/font' + Path(args['fontPath']).suffix.lower()] = 'font'
+    current, conflicts = set(), {}
+    for name, path in helpers.files_in(game):
+        if name.startswith('game/') and (path.suffix.lower() in ('.rpy', '.rpyc') or
+                                         path.suffix.lower() == '.rpa' and name.count('/') == 1):
+            current.add(name)
+        if feature := reserved.get(name.casefold()):
+            conflicts[feature] = name
+    if current != set(metadata['sourceFiles']):
+        raise helpers.WorkerError('SOURCE_CHANGED', 'RenPy archive or script list changed since extraction')
+    changed_compiled = {(name + 'c').casefold(): name + 'c' for name in changed}
+    for archive in layout['initialOrder']:
+        for member, _ in rpa_archive.read_index(destination(game, archive)):
+            rel = 'game/' + member
+            if helpers.excluded(rel):
+                raise ValueError('Cannot preserve RenPy archive containing an excluded member: ' + archive + '/' + member)
+            if feature := reserved.get(rel.casefold()):
+                conflicts[feature] = archive + '/' + member
+            expected = changed_compiled.get(rel.casefold())
+            if expected and (rel != expected or rel not in sources):
+                raise ValueError('Cannot shadow the archived RenPy compiled filename exactly: ' + rel)
+    return sources, companions, conflicts
+
+
+def verify_mixed_delivery(output, companions, helpers):
+    """SDK listdirfiles deduplicates exact names; Script then groups by (stem, directory)."""
+    from rgss_archive import destination
+
+    actual_files = {name for name, _ in helpers.files_in(output)}
+    for source, compiled in companions.items():
+        if source not in actual_files or compiled != source + 'c' or compiled not in actual_files:
+            raise ValueError('Cannot pair RenPy script filenames in the output directory: ' + source)
+        # load_appropriate_file reparses the RPY when the RPYC source digest
+        # differs. The runtime can then replace this independent copy of the AST.
+        binary = filesystem_path(destination(output, compiled))
+        with binary.open('rb') as stream:
+            stream.seek(max(0, binary.stat().st_size - 16))
+            stored = stream.read()
+        if hashlib.md5(filesystem_path(destination(output, source)).read_bytes()).digest() == stored:
+            raise ValueError('Edited RenPy script still matches the compiled source digest: ' + source)
 
 
 def _literal(text, offset):
@@ -442,7 +603,7 @@ def merge_archives(game, source, info, helpers, attempt=None, cache_dir=None):
     source.mkdir(parents=True)
     initial = sorted(info.get('archives', []), reverse=True)
     if attempt:
-        attempt.document['loadingOrderStatus'] = 'unproven'
+        attempt.document.update(loadingOrderStatus='unproven', initialOrder=initial, resourceOrder=None)
         attempt.save()
     archive_names = {Path(file).stem: file for file in initial}
     loose = {'game/' + name[5:]: path for name, path in helpers.files_in(game)
@@ -472,36 +633,42 @@ def merge_archives(game, source, info, helpers, attempt=None, cache_dir=None):
             return selected
 
         selected = select(initial)
-        scripts, failures = {}, []
-        for folded, (name, path, origin) in list(selected.items()):
-            if path.suffix.lower() == '.rpy' and (origin == 'loose' or folded + 'c' not in selected):
+        candidates = {key: item for key, item in selected.items() if script_path(item[0])}
+        script_files = {key: item for key, item in candidates.items()
+                        if key.endswith('.rpyc') or item[2] == 'loose' or key + 'c' not in candidates}
+        scripts, winners, failures = {}, [], []
+        for folded, (name, path, origin) in script_files.items():
+            if folded.endswith('.rpyc') and folded[:-1] in script_files:
+                continue  # The loose RPY wins. Keep its companion's bytes for independent delivery.
+            identity = _script_identity(path, name, origin)
+            winners.append(identity)
+            if folded.endswith('.rpy'):
                 scripts[name] = path.read_text(encoding='utf-8-sig')
-            elif path.suffix.lower() == '.rpyc':
-                source_entry = selected.get(folded[:-1])
-                if source_entry and source_entry[2] == 'loose':
-                    continue
+                if folded + 'c' in script_files:
+                    companion, compiled, archive = script_files[folded + 'c']
+                    identity['companion'] = _script_identity(compiled, companion, archive)
+            else:
                 try:
-                    scripts[name[:-1]], _, _ = recover_script(path, name, attempt, cache_dir, origin)
-                except Exception as error:
-                    failures.append(error)
-        if failures:
-            raise failures[0]
-        order = _configured_archives(scripts, [Path(file).stem for file in initial])
-        resource_order = [archive_names[name] for name in order if name in archive_names]
+                    scripts[source_name(name)], _, _ = recover_script(path, identity, attempt, cache_dir)
+                except ScriptDecodeError as error:
+                    failures.append(_script_failure(identity, error))
+        if failures and not scripts:
+            raise NoRecoverableScripts(failures)
+        resource_order = None
+        if not failures:
+            order = _configured_archives(scripts, [Path(file).stem for file in initial])
+            resource_order = [archive_names[name] for name in order if name in archive_names]
+        status = 'unproven' if failures else 'proven-static'
         if attempt:
-            attempt.document.update(loadingOrderStatus='proven-static', initialOrder=initial, resourceOrder=resource_order)
+            attempt.document.update(loadingOrderStatus=status, initialOrder=initial, resourceOrder=resource_order)
             attempt.save()
-        resources = select(resource_order)
-        # Script ASTs are loaded before init code changes config.archives.
-        resources = {key: item for key, item in resources.items() if Path(item[0]).suffix.lower() not in ('.rpy', '.rpyc')}
-        resources.update({key: item for key, item in selected.items() if Path(item[0]).suffix.lower() in ('.rpy', '.rpyc')})
-        for folded, (name, path, origin) in list(resources.items()):
-            # Archived source never replaces its compiled AST; loose source has loader priority.
-            if path.suffix.lower() == '.rpy' and origin != 'loose' and folded + 'c' in resources:
-                del resources[folded]
+        # A missing init script could reorder every archive. Stage only loose assets until order is proven.
+        resources = {key: item for key, item in select(resource_order or []).items() if not script_path(item[0])}
+        resources.update(script_files)
         for name, path, _ in resources.values():
             target = destination(source, name)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
         return {'format': 'rpa', 'initialOrder': initial, 'resourceOrder': resource_order,
-                'files': len(resources), 'looseFiles': len(loose)}
+                'files': len(resources), 'looseFiles': len(loose), 'scriptWinners': winners,
+                'loadingOrderStatus': status, 'failures': failures}

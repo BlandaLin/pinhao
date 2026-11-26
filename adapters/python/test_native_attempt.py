@@ -3,21 +3,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
-import zlib
 from unittest import mock
 
 import worker
 import godot_native
 import renpy_native
-import source_native
 import unity_native
 from native_attempt import NativeAttempt, filesystem_path, recovered_script
 from test_godot_native import simple_pack
-from test_renpy_native import compiled_fixture
+from test_renpy_native import compiled_fixture, mixed_archives_fixture
 from test_source_worker import rpa
 
 
@@ -43,39 +42,59 @@ class NativeAttemptTests(unittest.TestCase):
 
     def test_renpy_partial_decode_is_readable_and_shared_cache_survives_retry(self):
         game = self.root / 'original'
-        (game / 'game').mkdir(parents=True)
-        good = compiled_fixture()
-        archive = game / 'game' / 'scripts.rpa'
-        rpa(archive, {'good.rpyc': good, 'bad.rpyc': b'invalid compiled script'})
-        original = archive.read_bytes()
+        mixed_archives_fixture(game)
+        base = self.root / 'base-only' / 'game'
+        base.mkdir(parents=True)
+        shutil.copyfile(game / 'game/base.rpa', base / 'base.rpa')
         work = self.root / 'first' / 'workbench'
-        info = {'engine': "Ren'Py", 'root': '.', 'packed': True, 'archives': ['game/scripts.rpa']}
         args = {'nativeRecoveryCacheDir': str(self.root / 'stable-cache')}
+        warmed = worker.extract({**args, 'gameDir': str(base.parent), 'workspaceDir': str(self.root / 'warm-work')})
+        self.assertIn('Only in the base archive.', [row['source_preview'] for row in warmed['units']])
         with mock.patch.object(renpy_native, 'decompile', wraps=renpy_native.decompile) as decoder:
-            with self.assertRaises((ValueError, zlib.error)) as caught:
-                source_native.extract(game, work, info, worker, args)
-            directory, document = self.evidence(work, vars(caught.exception))
-            self.assertEqual(document['status'], 'partial', json.dumps(document, ensure_ascii=False))
+            result = worker.extract({**args, 'gameDir': str(game), 'workspaceDir': str(work)})
+            self.assertEqual(result['nativeAttempt']['status'], 'partial')
+            directory, document = self.evidence(work, result['nativeAttempt'])
+            self.assertEqual(document['status'], 'partial')
             self.assertEqual(document['loadingOrderStatus'], 'unproven')
-            records = document['resources']
-            failed = [row for row in records if row.get('status') == 'failed']
-            self.assertEqual(failed[0]['file'], 'game/bad.rpyc')
-            self.assertEqual(failed[0]['origin'], 'game/scripts.rpa')
-            done = [row for row in records if row.get('material')]
-            self.assertEqual(len(done), 1)
-            self.assertIn('Welcome [player_name].', filesystem_path(directory / done[0]['material']['file']).read_text(encoding='utf-8'))
-            self.assertFalse((work / 'manifest.json').exists())
+            failed, = [row for row in document['resources'] if row.get('status') == 'failed']
+            review, = [row for row in result['reviewItems'] if row.get('category') == 'extraction-failure']
+            self.assertIn(review, json.loads((work / 'review-required.json').read_bytes()))
+            for item in (failed, review):
+                self.assertEqual(item['file'], 'game/chapter.rpyc')
+                self.assertEqual(item['origin'], 'game/zzpatch.rpa')
+                self.assertEqual(item['inputSha256'], hashlib.sha256(b'broken patch script').hexdigest())
+                self.assertEqual(item['phase'], 'decompile')
+                self.assertTrue(item['error']['message'])
+                self.assertNotIn('material', item)
+            materials = [row for row in document['resources'] if row.get('material')]
+            self.assertCountEqual([row['file'] for row in materials], ['game/independent.rpyc', 'game/unused.rpyc'])
+            done = {row['file']: row for row in materials}
+            self.assertEqual(done['game/independent.rpyc']['origin'], 'game/zzpatch.rpa')
+            self.assertEqual(done['game/unused.rpyc']['origin'], 'game/base.rpa')
+            material = directory / done['game/independent.rpyc']['material']['file']
+            self.assertIn('The independent chapter opens.', filesystem_path(material).read_text(encoding='utf-8'))
+            self.assertCountEqual([row['source_preview'] for row in result['units']],
+                                  ['The independent chapter opens.', 'Keep this line.'])
+            manifest = json.loads((work / 'manifest.json').read_bytes())
+            self.assertEqual(set(manifest['files']), {'game/independent.rpy', 'game/unused.rpy'})
+            metadata = json.loads((work / 'technical/product-source.json').read_bytes())
+            self.assertFalse((Path(metadata['nativeSource']) / 'game/asset.bin').exists())
+            for script in metadata['scriptRecovery']['decompiled']:
+                evidence = done[script['file']]
+                self.assertEqual((script['origin'], script['inputSha256']),
+                                 (evidence['origin'], evidence['inputSha256']))
             first_calls = decoder.call_count
             fixed = self.root / 'fixed'
             (fixed / 'game').mkdir(parents=True)
-            rpa(fixed / 'game' / 'scripts.rpa', {'good.rpyc': good})
+            good = compiled_fixture(dialogue='The independent chapter opens.', label_name='independent')
+            rpa(fixed / 'game' / 'scripts.rpa', {'independent.rpyc': good})
             retry_work = self.root / 'retry' / 'workbench'
-            result = source_native.extract(fixed, retry_work, info, worker, args)
+            result = worker.extract({**args, 'gameDir': str(fixed), 'workspaceDir': str(retry_work)})
             self.assertEqual(decoder.call_count, first_calls, 'unchanged successful AST must be reused, including load-order analysis')
-            self.assertGreater(len(result['units']), 0)
+            self.assertEqual([row['source_preview'] for row in result['units']], ['The independent chapter opens.'])
             _, retried = self.evidence(retry_work, result['nativeAttempt'])
+            self.assertEqual(retried['status'], 'complete')
             self.assertTrue(any(row.get('reused') for row in retried['resources']))
-        self.assertEqual(archive.read_bytes(), original)
 
     def godot_fixture(self):
         game = self.root / 'godot'
@@ -173,18 +192,23 @@ class NativeAttemptTests(unittest.TestCase):
         self.assertFalse(envelope['ok'])
         return envelope['error']
 
-    def test_actual_worker_renpy_error_keeps_structured_attempt_and_material(self):
+    def test_actual_worker_renpy_all_bad_keeps_diagnostics_without_empty_manifest(self):
         game = self.root / 'worker-renpy'
         (game / 'game').mkdir(parents=True)
-        rpa(game / 'game' / 'scripts.rpa', {'good.rpyc': compiled_fixture(), 'bad.rpyc': b'bad'})
+        rpa(game / 'game' / 'scripts.rpa', {'bad.rpyc': b'bad', 'unsupported.rpyc': compiled_fixture(unknown=True)})
         work = self.root / 'worker-renpy-result' / 'workbench'
         error = self.run_worker(game, work)
+        self.assertEqual(error['code'], 'NATIVE_TEXT_UNAVAILABLE')
+        self.assertIn('2 failed', error['message'])
+        self.assertIn('game/scripts.rpa:game/bad.rpyc', error['message'])
         self.assertEqual(error['diagnostic']['category'], 'native')
         self.assertEqual(error['diagnostic']['engine'], "Ren'Py")
-        directory, document = self.evidence(work, error)
-        self.assertEqual(document['status'], 'partial', json.dumps(document, ensure_ascii=False))
-        material = next(row['material'] for row in document['resources'] if row.get('material'))
-        self.assertIn('Welcome [player_name].', filesystem_path(directory / material['file']).read_text(encoding='utf-8'))
+        _, document = self.evidence(work, error)
+        self.assertEqual(document['status'], 'failed')
+        failed = [row for row in document['resources'] if row['status'] == 'failed']
+        self.assertEqual({row['file'] for row in failed}, {'game/bad.rpyc', 'game/unsupported.rpyc'})
+        self.assertTrue(all(row['phase'] == 'decompile' and row['error']['message'] for row in failed))
+        self.assertFalse((work / 'manifest.json').exists())
 
     @unittest.skipUnless(unity_native.available(), 'Prepare UnityPy 1.23.0 before the actual Unity worker test')
     def test_actual_worker_unity_error_keeps_two_carrier_failures(self):

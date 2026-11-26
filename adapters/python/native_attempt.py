@@ -96,10 +96,18 @@ class NativeAttempt:
             error.diagnostic = {'category': 'native', 'phase': phase, 'engine': self.document['engine']}
 
 
+def script_digest(path):
+    digest = hashlib.sha256()
+    with filesystem_path(path).open('rb') as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def recovered_script(path, cache_dir, decompile, codec):
     """Cache only successful decoding, keyed by input bytes and exact decoder identity."""
     path, cache_dir = Path(path), Path(cache_dir)
-    raw_hash = hashlib.sha256(filesystem_path(path).read_bytes()).hexdigest()
+    raw_hash = script_digest(path)
     key = hashlib.sha256((codec + '\0' + raw_hash).encode()).hexdigest()
     target = cache_dir / (key + '.json')
     try:
