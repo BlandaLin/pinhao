@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateTranslation } from '../exchange/index.mjs';
-import { materializeReviewResponse, materializePartialReviewResponse, REVIEW_PROTOCOL } from './review-contract.mjs';
+import { materializeReviewResponse, materializePartialReviewResponse, isAutomationProtected, REVIEW_PROTOCOL } from './review-contract.mjs';
 
 const row = (id = 'a', patch = {}) => ({ id, source: 'Hello', sourceHash: 'hello', translation: '你好', notes: '', revision: 2, tokens: [], context: {}, ...patch });
 const response = (patch = {}) => ({ protocol: REVIEW_PROTOCOL, reviewedIds: ['a'], issues: [], edits: [], ...patch });
@@ -50,11 +50,61 @@ test('full linked-group membership and equal prospective translations are requir
   assert.throws(() => apply(response(), [a], { allUnits: [a, b] }), /整组/);
   assert.throws(() => apply(response({ reviewedIds: ['a', 'b'] }), [a, { ...b, translation: '不同译文' }]), /一致/);
   assert.equal(apply(response({ reviewedIds: ['a', 'b'] }), [a, b]).states.length, 2);
+  const readOnly = { allUnits: [a, b], readOnlyUnitIds: new Set(['b']) };
+  assert.deepEqual(apply(response(), [a], readOnly).reviewedIds, ['a']);
+  const divergent = response({ edits: [{ id: 'a', expectedRevision: 2, translation: '不同译文' }],
+    issues: [{ unitId: 'a', kind: 'correction', resolution: 'fixed', message: '尝试单处修改' }] });
+  assert.throws(() => apply(divergent, [a], readOnly), /一致/);
+  const partial = materializePartialReviewResponse(divergent, { ...readOnly, units: [a], validate: validateTranslation });
+  assert.deepEqual(partial.remainingIds, ['a']);
+  assert.match(partial.errors[0].message, /一致/);
 });
 
 test('manual locks preserve text while allowing unchanged review coverage', () => {
   assert.equal(apply(response(), [row('a', { locked: true })]).states[0].status, 'proofread');
   assert.throws(() => apply(response({ edits: [{ id: 'a', expectedRevision: 2, translation: '修改' }] }), [row('a', { locked: true })]), /锁定/);
+});
+
+test('human and external proofreading confirmations protect text and linked read-only members', () => {
+  const edits = [{ id: 'a', expectedRevision: 2, translation: '修改' }];
+  for (const protection of [{ locked: true }, { manualLock: true }, { confirmation: { source: 'human' } },
+    { confirmation: { source: 'external', stage: 'proofreading' } }]) {
+    const locked = row('a', protection);
+    assert.equal(isAutomationProtected(locked), true);
+    assert.equal(apply(response(), [locked]).states[0].changed, false);
+    assert.throws(() => apply(response({ edits }), [locked]), /锁定/);
+  }
+  assert.equal(isAutomationProtected(row('a', { confirmation: { source: 'external', stage: 'translation' } })), false);
+  const a = row('a', { context: { syncGroup: 'linked' } });
+  const b = row('b', { context: { syncGroup: 'linked' }, confirmation: { source: 'human' } });
+  assert.equal(apply(response(), [a], { allUnits: [a, b] }).states[0].changed, false);
+  assert.throws(() => apply(response({ edits, issues: [{ unitId: 'a', kind: 'correction', resolution: 'fixed', message: '尝试替换' }] }),
+    [a], { allUnits: [a, b] }), /一致/);
+});
+
+test('every directed lock-name check needs a matching explicit disposition', () => {
+  const a = row('a', { source: 'Ask Rin.', translation: '问他。' }), b = row('b');
+  const check = { unitId: 'a', termId: 'term', identity: 'actor:1', targetLanguage: 'zh-Hans', canonical: '凛', approvedAliases: ['小凛'] };
+  const retain = { unitId: 'a', termId: 'term', outcome: 'retain_pronoun', reason: '上句已经指明凛。' };
+  const options = { units: [a, b], validate: validateTranslation, lockedNameChecks: [check] };
+  const missing = materializePartialReviewResponse(response({ reviewedIds: ['a', 'b'] }), options);
+  assert.deepEqual(missing.reviewedIds, ['b']);
+  assert.deepEqual(missing.remainingIds, ['a']);
+  const reviewed = materializePartialReviewResponse(response({ reviewedIds: ['a', 'b'], nameReviews: [retain] }), options);
+  assert.deepEqual(reviewed.nameReviews, [retain]);
+  assert.equal(reviewed.records.find(record => record.id === 'a').translation, a.translation);
+  const needsEvidence = apply(response({ nameReviews: [{ ...retain, outcome: 'needs_evidence' }] }), [a], { lockedNameChecks: [check] });
+  assert.equal(needsEvidence.states[0].status, 'needs_evidence');
+  assert.equal(needsEvidence.issues[0].kind, 'needs_evidence');
+  assert.throws(() => apply(response({ nameReviews: [{ ...retain, outcome: 'correction' }] }), [a], { lockedNameChecks: [check] }), /完整改文/);
+  const correction = translation => response({ nameReviews: [{ ...retain, outcome: 'correction' }],
+    edits: [{ id: 'a', expectedRevision: 2, translation }], issues: [{ unitId: 'a', kind: 'correction', resolution: 'fixed', message: '应用锁名。' }] });
+  assert.throws(() => apply(correction('去看凛冬。'), [a], { lockedNameChecks: [check] }), /完整词段/);
+  assert.equal(apply(correction('去问「凛」。'), [a], { lockedNameChecks: [check] }).records[0].translation, '去问「凛」。');
+  assert.throws(() => apply(response({ nameReviews: [{ ...retain, outcome: 'retain_alias' }] }), [{ ...a, translation: '小凛冬' }],
+    { lockedNameChecks: [check] }), /获批词段/);
+  assert.equal(apply(response({ nameReviews: [{ ...retain, outcome: 'retain_alias' }] }), [{ ...a, translation: '小凛，来吗？' }],
+    { lockedNameChecks: [check] }).states[0].changed, false);
 });
 
 test('replayed review is idempotent only against its exact accepted result', () => {

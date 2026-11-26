@@ -575,6 +575,27 @@ export async function runEditorChecks() {
       },
     ],
     [
+      "workbench distinguishes sampled review coverage from actual review and human confirmation",
+      async () => {
+        await mount();
+        const kinds = ['reviewed', 'representative', 'exempt', 'needs_evidence', 'human'] as const;
+        currentRows = kinds.map((kind, index) => ({ ...rows[0], id: `coverage-${index}`, sourceHash: `source-${index}`,
+          status: kind === 'reviewed' || kind === 'human' ? 'proofread' : 'translated',
+          reviewCoverage: { kind, roundId: 'round', policyVersion: 'sampling', groupKey: 'group', representativeId: 'coverage-0',
+            sourceHash: `source-${index}`, revision: 0, reason: 'fixture' },
+        }));
+        currentRows.push({ ...currentRows[2], id: 'stale', revision: 1 });
+        render({ ...project, total: 6, textVersion: 2,
+          reviewCoverage: { reviewed: 1, representative: 1, exempt: 1, needs_evidence: 1, human: 1 } });
+        const labels = () => [...document.querySelectorAll('.unit-item small')].map(item => item.textContent).join(' · ');
+        await until(() => labels() === '逐处实审 · 代表覆盖 · 抽样豁免 · 待补证 · 人工定稿 · 已翻译');
+        const summary = document.querySelector('[aria-label="校对覆盖"]')?.textContent;
+        if (summary !== '逐处实审 1 · 代表覆盖 1 · 抽样豁免 1 · 待补证 1 · 人工定稿 1') throw new Error('Coverage totals must match the disclosed categories');
+        (document.querySelectorAll('.unit-item')[1] as HTMLButtonElement).click();
+        await until(() => document.querySelector('.editor-topline')?.textContent?.includes('代表覆盖'));
+      },
+    ],
+    [
       "unresolved review explains the retained text and the next user action",
       async () => {
         await mount();

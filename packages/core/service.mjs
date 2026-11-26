@@ -12,7 +12,8 @@ import { createTextWire } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
 import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
-import { scanTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates } from './glossary.mjs';
+import { scanTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates,
+  lockedNameMismatches, lockedNameReviewStamp, samplingTerminologyRiskIds } from './glossary.mjs';
 import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
@@ -37,11 +38,12 @@ import { estimateProgress, progressLine, translationTaskCredit } from './progres
 import { buildCompletionReport, completionReportText } from './completion-report.mjs';
 import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, createReadReceipt, provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
 import { findMissingClueFiles } from './missing-clues.mjs';
-import { materializePartialReviewResponse } from './review-contract.mjs';
+import { isAutomationProtected, materializePartialReviewResponse } from './review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { prepareEvidencePages, projectEvidenceReplies } from './semantic-tools.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
-  reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds } from './review-round.mjs';
+  reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
+  isReviewCovered } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
@@ -82,13 +84,23 @@ const fastFailCodes = Object.freeze(['MODEL_OUTPUT_TRUNCATED', 'READ_NO_PROGRESS
 const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
   || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
 const windowStopMessage = remaining => `技术适配测试预算已用完，剩余 ${remaining} 项资源未解决。请明确追加测试预算后继续。`;
-export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget() });
+const menuReviewPercent = value => Number.isInteger(value) && value >= 1 && value <= 100 ? value : 0;
+export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget() });
 const capabilityFallback = [
   ['mv', 'RPG Maker MV', true], ['mz', 'RPG Maker MZ', true], ['vxace', 'RPG Maker VX Ace', true],
   ['vx', 'RPG Maker VX', true], ['xp', 'RPG Maker XP', true], ['rpg2000', 'RPG Maker 2000/2003', false], ['wolf', 'WOLF RPG Editor', false],
 ].map(([id, name, supported]) => ({ id, name, extract: supported, build: supported, assist: false, detail: supported ? '原生文本提取与独立副本构建' : '待接入原生适配器' }));
 const clone = (value) => structuredClone(value);
 const isTextTask = task => ['translation', 'proofreading'].includes(task.role) && !['glossary', 'glossary-repair'].includes(task.kind);
+const pendingTranslation = unit => unit.status === 'pending' && !isAutomationProtected(unit);
+const automaticReview = mode => !['proofreading', 'review-issues'].includes(mode);
+const isReviewIssue = issue => !issue.resolvedAt && issue.unitId && ['review-evidence', 'text-question'].includes(issue.category);
+const sampledCoverage = stamp => stamp?.kind === 'representative' || stamp?.kind === 'exempt';
+function reviewNeeded(unit, mode, nameIds, issueIds, options) {
+  if (isAutomationProtected(unit)) return false;
+  if (unit.status === 'proofread') return automaticReview(mode) && nameIds.has(unit.id);
+  return unit.status === 'translated' && (nameIds.has(unit.id) || issueIds.has(unit.id) || !isReviewCovered(unit, mode, options));
+}
 const acceptedTextIds = (task, candidates) => new Set([...(task.inheritedAcceptedUnitIds ?? []), ...translationTaskCredit(task).unitIds, ...candidates.keys()]);
 const evidenceReceipt = ({ rawEvidence, relationships, blocks, reason, ...answer }) => answer;
 const staleReading = { evidenceReplies: undefined, evidenceReferences: undefined, readingCheckpoint: undefined, pendingEvidencePage: undefined,
@@ -243,7 +255,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const store = createStore(dataDir);
   const diagnostics = await stat(path.join(dataDir, 'diagnostics.on')).then(info => info.isFile(), () => false);
   const projectSnapshots = new Map(), textSnapshots = new Map();
-  const storyCache = new Map(), roundCache = new Map(), roundChecks = new Map(), planning = new Map();
+  const storyCache = new Map(), roundCache = new Map(), roundChecks = new Map(), lockedNameScans = new Map(), planning = new Map();
   const textSnapshot = id => {
     const version = store.unitVersion(id);
     let snapshot = textSnapshots.get(id);
@@ -271,6 +283,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   let settings = store.one('settings', 'global') ?? { id: 'global', ...defaultSettings(defaultTargetLanguage), fontPath: defaultFontPath };
   if (!settings.targetLanguage?.trim()) settings.targetLanguage = defaultTargetLanguage;
   settings.textRequestBudget = normalizeTextRequestBudget(settings.textRequestBudget);
+  settings.lowRiskMenuReviewPercent = menuReviewPercent(settings.lowRiskMenuReviewPercent);
   configureRequestSlots(settings.concurrency);
   let closed = false;
   let closing = false;
@@ -622,6 +635,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const adaptation = project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext !== adaptationRetryContext(project)
       ? { ...project.adaptationProgress, blocked: false, retryable: true, retryContextChanged: true } : project.adaptationProgress;
     return { ...summary(project), assistEnabled: project.assistEnabled !== false, runtime: runtimeFor(project, taskView?.tasks ?? taskRecords, { summaryOnly }),
+      reviewCoverage: store.counts(id, { reviewCoverage: true }).reviewCoverage,
       ...(project.wolfNative ? { sourceFingerprint: project.sourceFingerprint } : {}),
       ...(project.engine === lcfFamily ? { lcfSelectionRequired: Boolean(project.lcfSelectionRequired || project.lcfWorkbenchError),
         lcfNeedsNewProject: Boolean(project.lcfWorkbenchError) || hasLcfSupplements(project) } : {}),
@@ -662,8 +676,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const commitUnit = (projectId, unit, patch, expectedRevision, { semanticIntent = false } = {}) => {
     const current = store.unit(projectId, unit.id);
     if (!current || current.revision !== expectedRevision) { const error = new Error(`文字已更新，请重新载入：${unit.id}`); error.code = 'REVISION_CONFLICT'; throw error; }
-    const changed = semanticIntent || patch.translation !== current.translation || (patch.notes ?? current.notes) !== current.notes;
+    const changed = semanticIntent || (patch.translation ?? current.translation) !== current.translation || (patch.notes ?? current.notes) !== current.notes;
     const next = Object.fromEntries(Object.entries({ ...current, ...patch, revision: current.revision + (changed ? 1 : 0) }).filter(([, value]) => value !== undefined));
+    if (current.translationLanguage && patch.translation !== undefined && (semanticIntent || patch.translation !== current.translation)) {
+      delete next.translationLanguage;
+    }
     if (patch.translation !== undefined && patch.translation !== current.translation) {
       if (!Object.hasOwn(patch, 'termChoices')) delete next.termChoices;
       if (!Object.hasOwn(patch, 'terminologyNormalization')) delete next.terminologyNormalization;
@@ -725,13 +742,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const activeTranslations = projectId => store.tasks(projectId, { statuses: ['queued', 'running', 'paused'] });
   const buttonReuseReleased = (unit, options) => options.runId && unit?.buttonReuseFallback === options.runId;
   function releaseButtonTarget(projectId, unit, options, owners) {
-    if (options.runId && unit?.status === 'pending' && options.inScope(unit) && !owners.has(unit.id) && !buttonReuseReleased(unit, options)) {
+    if (options.runId && unit && pendingTranslation(unit) && options.inScope(unit) && !owners.has(unit.id) && !buttonReuseReleased(unit, options)) {
       store.putUnit(projectId, { ...unit, buttonReuseFallback: options.runId });
     }
   }
   function freshButtonTarget(unit, input, sourceProof, options, owners) {
     const { proof: expectedProof, ...baseline } = input;
-    if (owners.has(input.id) || !options.inScope(input) || buttonReuseReleased(unit, options) || !buttonReuseInputMatches(unit, baseline)) return;
+    if (isAutomationProtected(unit) || owners.has(input.id) || !options.inScope(input) || buttonReuseReleased(unit, options) || !buttonReuseInputMatches(unit, baseline)) return;
     const proof = provenButtonEquivalence(unit, options);
     if (sameButtonProof(proof, expectedProof) && proof.groupKey === sourceProof.groupKey && proof.locator.file !== sourceProof.locator.file) return proof;
   }
@@ -1021,10 +1038,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   function retainFreshCandidates(task, units, candidates, { changedScope = false } = {}) {
     const context = createSemanticContext(units);
     for (const [id, record] of candidates) {
+      const unit = context.unitById(id);
+      if (!unit || isAutomationProtected(unit)) { candidates.delete(id); continue; }
       const binding = task.candidateReadBindings?.[record.requestId];
       if (!binding) { if (changedScope) candidates.delete(id); continue; }
-      const expected = binding.targets.find(target => target.id === id), unit = context.unitById(id);
-      if (!expected || !unit || (unit.locked || unit.manualLock) || expected.sourceHash !== unit.sourceHash || expected.revision !== unit.revision
+      const expected = binding.targets.find(target => target.id === id);
+      if (!expected || expected.sourceHash !== unit.sourceHash || expected.revision !== unit.revision
           || !binding.evidence.every(context.receiptFresh)) candidates.delete(id);
     }
   }
@@ -1117,7 +1136,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     store.transaction(projectId, () => {
       for (const patch of terminologyUpdates(units, glossary)) {
         const unit = byId.get(patch.id);
-        if (!unit || !canWrite(unit) || unit.locked || unit.manualLock) continue;
+        if (!unit || !canWrite(unit) || isAutomationProtected(store.unit(projectId, unit.id))) continue;
         try {
           validateTextTranslation(unit, patch.translation, { submitted: true, targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage });
           const previous = unit.terminologyNormalization;
@@ -1135,16 +1154,49 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (glossary.hash !== project.nameGlossary?.hash) updateProject(projectId, { nameGlossary: glossary });
     return { units, glossary };
   }
+
+  function currentNameChecks(project, units, glossary) {
+    const version = store.unitVersion(project.id);
+    const language = project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage;
+    const { sourceLanguage } = project;
+    const previous = lockedNameScans.get(project.id);
+    if (previous?.version === version && previous.glossary === glossary?.hash && previous.language === language
+        && previous.sourceLanguage === sourceLanguage) return previous.checks;
+    const checks = lockedNameMismatches(units, glossary, language, { sourceLanguage });
+    lockedNameScans.set(project.id, { version, glossary: glossary?.hash, language, sourceLanguage, checks });
+    return checks;
+  }
+
+  function discloseProtectedNames(projectId, units, checks) {
+    const protectedIds = new Set(units.filter(isAutomationProtected).map(unit => unit.id));
+    const affected = new Set(checks.filter(check => protectedIds.has(check.unitId)).map(check => check.unitId));
+    const cleared = store.all('issues', projectId).filter(issue => issue.category === 'locked-name-protected' && !issue.resolvedAt && !affected.has(issue.unitId));
+    if (cleared.length) resolveIssues(projectId, ['locked-name-protected'], cleared.map(issue => issue.unitId));
+    for (const id of affected) addIssue(projectId, 'locked-name-protected', '此处人名可能与锁定译名不一致，已保留受保护的译文。', id);
+  }
+
+  const openUnitIssues = projectId => store.all('issues', projectId).filter(issue => !issue.resolvedAt && issue.unitId);
+  const issueUnitIds = issues => [...new Set(issues.map(issue => issue.unitId))].sort();
+  function reviewConcernIds(units, glossary, issues) {
+    const sampled = units.filter(unit => unit.status === 'translated' && sampledCoverage(unit.reviewCoverage));
+    return new Set([...issueUnitIds(issues), ...samplingTerminologyRiskIds(sampled, glossary)]);
+  }
+
   async function planReview(projectId, round) {
-    const runId = requiredProject(projectId).runConfig.runId;
+    const project = requiredProject(projectId), runId = project.runConfig.runId;
     if (!round.scopeTransport) round = await persistRound(projectId,
       prepareReviewTransport(round, store.tasks(projectId, { reviewRoundId: round.id })));
     const current = textSnapshot(projectId).units;
-    const glossary = requiredProject(projectId).nameGlossary;
-    const check = { id: round.id, version: store.unitVersion(projectId), glossaryHash: glossary?.hash };
+    const glossary = project.nameGlossary;
+    const issueIds = round.menuReview ? issueUnitIds(openUnitIssues(projectId)) : undefined;
+    const options = round.menuReview ? buttonOptions(project) : undefined;
+    const buttonBasis = value => sha256([value.sourceLanguage, value.runConfig?.targetLanguage, value.semanticPreparation?.decisions.filter(decision => decision.locked)]);
+    const basis = round.menuReview ? buttonBasis(project) : undefined;
+    const check = { id: round.id, version: store.unitVersion(projectId), glossaryHash: glossary?.hash, issues: issueIds?.join(','), basis };
     const previousCheck = roundChecks.get(projectId);
     const refreshed = previousCheck?.id === check.id && previousCheck.version === check.version && previousCheck.glossaryHash === check.glossaryHash
-      ? { round, changedIds: [] } : refreshReviewRound(round, current, undefined, glossary);
+      && previousCheck.issues === check.issues && previousCheck.basis === check.basis
+      ? { round, changedIds: [] } : refreshReviewRound(round, current, undefined, glossary, { reviewIssueUnitIds: issueIds, buttonOptions: options });
     roundChecks.set(projectId, check);
     if (refreshed.round !== round) {
       round = refreshed.round;
@@ -1195,9 +1247,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const scopes = round.stage === 'resolve' ? reviewOutcome(round, tasks).unresolved : reviewScopes(round, round.stage, tasks);
     const view = reviewView(round, tasks), byId = new Map(view.units.map(unit => [unit.id, unit]));
     const selected = requiredProject(projectId).runConfig.connections.proofreading;
-    const currentPlanning = () => !closing && !closed && requiredProject(projectId).status === 'running' && !textPausePending(projectId)
-      && store.unitVersion(projectId) === check.version && requiredProject(projectId).runConfig.runId === runId
-      && requiredProject(projectId).nameGlossary?.hash === check.glossaryHash;
+    const currentPlanning = () => {
+      const latest = requiredProject(projectId);
+      return !closing && !closed && latest.status === 'running' && !textPausePending(projectId)
+        && store.unitVersion(projectId) === check.version && latest.runConfig.runId === runId
+        && latest.nameGlossary?.hash === check.glossaryHash
+        && (!round.menuReview || buttonBasis(latest) === check.basis && issueUnitIds(openUnitIssues(projectId)).join(',') === check.issues);
+    };
     let capacity = Math.max(0, settings.concurrency * 2 - tasks.filter(task => ['running', 'queued'].includes(task.status)).length);
     for (const scope of scopes) {
       if (!capacity) break;
@@ -1213,6 +1269,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const reviewed = new Set(prior.reviewedUnitIds ?? prior.reviewCandidate?.reviewedIds ?? []);
         const candidates = new Map(verifiedCandidates(prior).filter(record => targets.has(record.id) && reviewed.has(record.id)).map(record => [record.id, record]));
         retainFreshCandidates(prior, view.units, candidates, { changedScope: true });
+        for (const [id, record] of candidates) {
+          const required = (scope.lockedNameChecks ?? []).filter(check => check.unitId === id).map(check => check.stamp).sort();
+          const saved = (record.lockedNameReviews ?? []).map(({ check }) => check.stamp).sort();
+          if (JSON.stringify(required) !== JSON.stringify(saved)) candidates.delete(id);
+        }
         carried = { candidateReadBindings: prior.candidateReadBindings, candidateRecords: [...candidates.values()], reviewedUnitIds: [...candidates.keys()],
           reviewIssues: (prior.reviewIssues ?? []).filter(issue => candidates.has(issue.unitId)),
           reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
@@ -1233,35 +1294,75 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
     if (round.stage !== 'resolve') return;
     const outcome = reviewOutcome(round, tasks), baseline = new Map(round.units.map(unit => [unit.id, unit]));
-    const proposals = new Map(outcome.units.map(unit => [unit.id, unit]));
-    const accepted = reconcileCandidates({ units: outcome.units, allUnits: round.units, candidates: proposals,
+    const sampled = id => sampledCoverage(outcome.coverage?.[id]);
+    const reviewed = outcome.units.filter(unit => !sampled(unit.id) && !isAutomationProtected(unit));
+    const proposals = new Map(reviewed.map(unit => [unit.id, unit]));
+    const accepted = reconcileCandidates({ units: reviewed, allUnits: round.units, candidates: proposals,
       normalize: normalizeFragmentTranslation,
       validate: (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== baseline.get(unit.id)?.translation,
         targetLanguage: requiredProject(projectId).runConfig?.targetLanguage }), requireComplete: true });
     if (accepted.remaining.length) {
       updateProject(projectId, { status: 'paused', stage: '校对修改待确认', lastError: accepted.errors.join('；') || '关联显示字段需保持一致，候选已保存' }); return;
     }
-    const latest = new Map(textSnapshot(projectId).units.map(unit => [unit.id, unit]));
-    if (round.targetIds.some(id => latest.get(id)?.revision !== baseline.get(id)?.revision || latest.get(id)?.sourceHash !== baseline.get(id)?.sourceHash)) { wake(); return; }
-    store.transaction(projectId, () => {
-      for (const proposal of outcome.units) {
-        const unit = latest.get(proposal.id);
-        if (unit.locked || unit.manualLock) continue;
-        const skipped = outcome.skippedIds.includes(unit.id);
-        const open = outcome.issues.some(issue => issue.unitId === unit.id && issue.resolution === 'open');
-        commitUnit(projectId, unit, { translation: skipped ? unit.translation : proposal.translation, notes: skipped ? unit.notes : proposal.notes,
+    if (!currentPlanning()) { wake(); return; }
+    const nameDecisions = new Map();
+    for (const task of currentReviewTasks(round, tasks, 'consistency')) {
+      const checked = new Set(task.reviewedUnitIds ?? []);
+      for (const record of verifiedCandidates(task)) if (checked.has(record.id) && record.lockedNameReviews?.length) nameDecisions.set(record.id, record);
+    }
+    const skippedIds = new Set(outcome.skippedIds);
+    const issuesById = new Map();
+    for (const issue of outcome.issues) {
+      const issues = issuesById.get(issue.unitId) ?? [];
+      issues.push(issue); issuesById.set(issue.unitId, issues);
+    }
+    const decisionsById = new Map();
+    for (const entry of round.glossary?.entries ?? []) for (const id of entry.unitIds ?? []) {
+      const decisions = decisionsById.get(id) ?? [];
+      decisions.push(terminologyReviewStamp(entry)); decisionsById.set(id, decisions);
+    }
+    const committed = store.transaction(projectId, () => {
+      const entries = outcome.units.map(proposal => [proposal, store.unit(projectId, proposal.id)]);
+      if (entries.some(([proposal, unit]) => {
+        const original = baseline.get(proposal.id);
+        return !unit || unit.revision !== original.revision || unit.sourceHash !== original.sourceHash
+          || isAutomationProtected(unit) !== isAutomationProtected(original);
+      })) return false;
+      for (const [proposal, unit] of entries) {
+        if (isAutomationProtected(unit)) continue;
+        const coverage = outcome.coverage?.[unit.id];
+        if (sampled(unit.id)) {
+          commitUnit(projectId, unit, { status: 'translated', reviewCoverage: coverage, review: undefined }, unit.revision);
+          continue;
+        }
+        const skipped = skippedIds.has(unit.id), issues = issuesById.get(unit.id) ?? [];
+        const open = issues.some(issue => issue.resolution === 'open');
+        const translation = skipped ? unit.translation : proposal.translation, notes = skipped ? unit.notes : proposal.notes ?? unit.notes;
+        const revision = unit.revision + Number(translation !== unit.translation || notes !== unit.notes);
+        const directed = nameDecisions.get(unit.id);
+        const stamps = new Map((unit.lockedNameReviews ?? []).map(receipt => [receipt.stamp, receipt]));
+        if (!skipped && directed?.translation === translation) for (const { check, outcome, reason } of directed.lockedNameReviews) {
+          const receipt = { outcome, reason };
+          stamps.set(check.stamp, { stamp: check.stamp, ...receipt });
+          const finalStamp = lockedNameReviewStamp({ ...unit, translation }, check);
+          stamps.set(finalStamp, { stamp: finalStamp, ...receipt });
+        }
+        commitUnit(projectId, unit, { translation, notes,
+          reviewCoverage: coverage && { ...coverage, revision },
+          ...(stamps.size ? { lockedNameReviews: [...stamps.values()] } : {}),
           ...(!skipped && !open ? { terminologyNormalization: undefined, terminologyReview: {
-            sourceHash: unit.sourceHash, translation: proposal.translation,
-            decisions: (round.glossary?.entries ?? []).filter(entry => entry.unitIds?.includes(unit.id)).map(terminologyReviewStamp),
+            sourceHash: unit.sourceHash, translation, decisions: decisionsById.get(unit.id) ?? [],
           } } : {}), ...(skipped ? skipRecord(projectId, unit, 'proofreading') : { status: 'proofread' }), review: skipped
             ? unit.review
             : { roundId: round.id, reviewedAt: now(),
-            reviewId: `round-${round.id}-${round.revision}`, status: outcome.issues.some(issue => issue.unitId === unit.id && issue.resolution === 'open') ? 'needs_evidence' : 'proofread',
-            issues: outcome.issues.filter(issue => issue.unitId === unit.id), sourceRevision: unit.revision } }, unit.revision);
+            reviewId: `round-${round.id}-${round.revision}`, status: open ? 'needs_evidence' : 'proofread',
+            issues, sourceRevision: unit.revision } }, unit.revision);
       }
+      return true;
     });
-    const resolvedIds = outcome.units.filter(unit => !outcome.skippedIds.includes(unit.id)
-      && !outcome.issues.some(issue => issue.unitId === unit.id && issue.resolution === 'open')).map(unit => unit.id);
+    if (!committed) { wake(); return; }
+    const resolvedIds = reviewed.filter(unit => !skippedIds.has(unit.id)
+      && !issuesById.get(unit.id)?.some(issue => issue.resolution === 'open')).map(unit => unit.id);
     resolveIssues(projectId, ['review-evidence', 'text-question'], resolvedIds);
     for (const issue of outcome.issues.filter(issue => issue.resolution === 'open')) addIssue(projectId, 'review-evidence', issue.message, issue.unitId);
     await persistRound(projectId, { ...round, stage: 'committed', committedAt: now() });
@@ -1300,18 +1401,24 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       return;
     }
     if (['all', 'translation'].includes(project.runConfig?.mode ?? 'all') && (project.runConfig?.processImages ?? settings.processImages) && !project.imagesPrepared) { queueImages(projectId); return; }
-    let units = planningUnits = textSnapshot(projectId).units;
-    let glossary = project.nameGlossary ?? scanTerminology([], undefined, project.runConfig?.targetLanguage ?? settings.targetLanguage);
     let round = project.textRound?.phase === 'committed' ? { id: project.textRound.id, stage: 'committed' } : await loadRound(projectId);
     if (round?.format && round.stage !== 'committed') { await planReview(projectId, round); return; }
+    let units = planningUnits = textSnapshot(projectId).units;
+    let glossary = project.nameGlossary ?? scanTerminology([], undefined, project.runConfig?.targetLanguage ?? settings.targetLanguage);
+    const mode = project.runConfig?.mode;
+    const coverageOptions = buttonOptions(project);
+    const needsReview = project.runConfig?.proofreading ?? settings.proofreading;
+    let checks = needsReview ? currentNameChecks(project, units, glossary) : [];
+    let issues = needsReview ? openUnitIssues(projectId) : [];
+    let nameIds = new Set(checks.map(check => check.unitId)), issueIds = needsReview ? reviewConcernIds(units, glossary, issues) : new Set();
     if (!round || round.stage === 'committed') {
-      const needsReview = project.runConfig?.proofreading ?? settings.proofreading;
-      const targets = units.filter(unit => inScope(unit) && (unit.status === 'pending' || needsReview && unit.status === 'translated'));
+      if (needsReview && (checks.length || issues.some(issue => issue.category === 'locked-name-protected'))) discloseProtectedNames(projectId, units, checks);
+      const targets = units.filter(unit => inScope(unit) && (automaticReview(mode) && pendingTranslation(unit)
+        || needsReview && reviewNeeded(unit, mode, nameIds, issueIds, coverageOptions)));
       if (targets.length) round = await persistRound(projectId, { id: randomUUID(), projectId, targetIds: targets.map(unit => unit.id), stage: 'translation', revision: 0, runId: project.runConfig.runId });
     }
     const roundIds = round && round.stage !== 'committed' ? new Set(round.targetIds) : undefined;
-    const pendingInRound = unit => unit.status === 'pending' && inScope(unit) && (!roundIds || roundIds.has(unit.id))
-      && !['proofreading', 'review-issues'].includes(project.runConfig?.mode);
+    const pendingInRound = unit => pendingTranslation(unit) && inScope(unit) && (!roundIds || roundIds.has(unit.id)) && automaticReview(mode);
     const reuse = planButtonReuse(project, units, units.filter(pendingInRound), tasks);
     buttonReservations = reuse.reservations;
     if (reuse.reused) units = planningUnits = textSnapshot(projectId).units;
@@ -1378,15 +1485,28 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (round?.stage === 'translation' && !pending.length
         && !store.tasks(projectId, { statuses: ['queued', 'running'] }).some(task => task.role === 'translation')) {
       ({ units, glossary } = finishTerminology(projectId, unit => inScope(unit) && (!roundIds || roundIds.has(unit.id))));
+      if (proofreading) {
+        checks = currentNameChecks(project, units, glossary);
+        issues = openUnitIssues(projectId);
+        nameIds = new Set(checks.map(check => check.unitId)); issueIds = reviewConcernIds(units, glossary, issues);
+        if (checks.length || issues.some(issue => issue.category === 'locked-name-protected')) discloseProtectedNames(projectId, units, checks);
+      }
     }
-    const toProofread = proofreading ? units.filter(u => inScope(u) && (!roundIds || roundIds.has(u.id)) && u.status === 'translated') : [];
+    const reviewOptions = glossary === coverageOptions.glossary ? coverageOptions : { ...coverageOptions, glossary };
+    const toProofread = proofreading ? units.filter(unit => inScope(unit) && (!roundIds || roundIds.has(unit.id) || automaticReview(mode) && nameIds.has(unit.id))
+      && reviewNeeded(unit, mode, nameIds, issueIds, reviewOptions)) : [];
     if (proofreading && round?.stage === 'translation' && !pending.length
         && !store.tasks(projectId, { statuses: ['queued', 'running'] }).some(task => task.role === 'translation')) {
       if (!toProofread.length && round.targetIds.length) {
+        if (units.filter(unit => roundIds.has(unit.id)).every(unit => isAutomationProtected(unit) || isReviewCovered(unit, mode, reviewOptions))) {
+          await persistRound(projectId, { ...round, stage: 'committed' }); wake(); return;
+        }
         updateProject(projectId, { status: 'paused', stage: '本轮文字等待重试', lastError: '本轮尚未取得有效译文，已保留当前成果，可重试问题文字或导出工作包' }); return;
       }
       round = await persistRound(projectId, createReviewRound({ id: round.id, projectId, units,
-        targetIds: toProofread.map(unit => unit.id), story: buildStoryContext(units, { sourceRevision: project.sourceFingerprint }), glossary }));
+        targetIds: toProofread.map(unit => unit.id), story: buildStoryContext(units, { sourceRevision: project.sourceFingerprint }), glossary,
+        mode, lowRiskMenuReviewPercent: project.runConfig?.lowRiskMenuReviewPercent, buttonOptions: reviewOptions,
+        reviewIssueUnitIds: issueUnitIds(issues) }));
       await planReview(projectId, round); return;
     }
     if (!proofreading && round?.stage === 'translation' && !pending.length
@@ -1516,8 +1636,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const current = requiredProject(project.id);
         if (current.adaptationRequest && !current.adaptationDeferred) { scheduleAdaptationWake(project.id); continue; }
         if (active.size >= settings.concurrency) return;
-        const inScope = createRunScope(project.runConfig?.scopeUnitIds);
-        const unfinished = store.units(project.id).some((u) => inScope(u) && ((u.status === 'pending' && !['proofreading', 'review-issues'].includes(project.runConfig?.mode)) || ((project.runConfig?.proofreading ?? settings.proofreading) && u.status === 'translated')));
+        const mode = current.runConfig?.mode, inScope = createRunScope(current.runConfig?.scopeUnitIds);
+        const proofreading = current.runConfig?.proofreading ?? settings.proofreading;
+        const units = textSnapshot(project.id).units;
+        const names = proofreading ? new Set(currentNameChecks(current, units, current.nameGlossary).map(check => check.unitId)) : new Set();
+        const issues = proofreading ? reviewConcernIds(units, current.nameGlossary, openUnitIssues(project.id)) : new Set();
+        const coverageOptions = proofreading ? buttonOptions(current) : undefined;
+        const unfinished = units.some(unit => inScope(unit) && (automaticReview(mode) && pendingTranslation(unit)
+          || proofreading && reviewNeeded(unit, mode, names, issues, coverageOptions)));
         if (!unfinished) {
           const counts = store.counts(project.id);
           if (counts.total && counts.skipped === counts.total) {
@@ -1535,6 +1661,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
   }
   async function requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits = pending, semanticReceipts = [], requestContext }) {
+    const lockedNameChecks = requestContext?.promptOptions?.reviewScope?.lockedNameChecks ?? [];
+    const readOnlyUnitIds = requestContext?.readOnlyUnitIds;
+    const assertTargetsFresh = () => {
+      if (pending.some(unit => {
+        const current = store.unit(task.projectId, unit.id);
+        return !current || isAutomationProtected(current) || current.revision !== unit.revision || current.sourceHash !== unit.sourceHash;
+      })) throw Object.assign(new Error('本批目标文字在发送前已更新或受到人工保护，已按最新版本重新规划'), { code: 'PRESEND_STALE' });
+    };
     const queueSignal = AbortSignal.any([signal, recoveryFor(task.projectId).controller.signal]);
     queueSignal.throwIfAborted();
     if (task.textStop?.code === 'TEXT_READING_STOP') {
@@ -1642,6 +1776,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     else save({});
     let simulatedReservation, managedTransport = false;
     const reserveSend = ({ index, reservation }) => {
+      assertTargetsFresh();
       managedTransport = true;
       if (index === 1 && simulatedReservation) return simulatedReservation;
       return store.reserveTextSend(task.projectId, { ...ledgerBinding, index, budget, reservation });
@@ -1688,8 +1823,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       for (const unit of pending) if (!page.has(unit.id)) candidates.delete(unit.id);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
     };
+    const bindNameReviews = (review, verified = true) => {
+      if (!lockedNameChecks.length) return;
+      for (const unit of pending) {
+        const required = lockedNameChecks.filter(check => check.unitId === unit.id);
+        if (!required.length || !candidates.has(unit.id)) continue;
+        const dispositions = (review?.nameReviews ?? []).filter(item => item.unitId === unit.id);
+        if (!verified || required.some(check => !dispositions.some(item => item.termId === check.termId))) {
+          candidates.delete(unit.id);
+          continue;
+        }
+        const receipts = required.map(check => {
+          const { outcome, reason } = dispositions.find(item => item.termId === check.termId);
+          return { check, outcome, reason };
+        });
+        candidates.set(unit.id, { ...candidates.get(unit.id), lockedNameReviews: receipts });
+      }
+      request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
+    };
     let localStop;
     try {
+      assertTargetsFresh();
       if (replay) {
         response = { ...receiveTextResponse(replay.text, { wire: prompt.wire, finishReason: replay.finishReason ?? 'interrupted' }),
           finishReason: replay.finishReason ?? 'interrupted' };
@@ -1701,6 +1855,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // and hands the batch back for a replan instead of paying for output that cannot be used.
         // Review scopes carry their own version and read fresh text per page, so they keep their path.
         if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('共享术语、查询结果或目标文字在发送前已更新，本批已重新规划'), { code: 'PRESEND_STALE' });
+        assertTargetsFresh();
         if (!task.reviewRoundId && task.input.some(input => { const current = store.unit(task.projectId, input.id); return current && (current.revision !== input.revision || current.sourceHash !== input.sourceHash); })) {
           throw Object.assign(new Error('本批目标文字在发送前已被修改，已按最新版本重新规划'), { code: 'PRESEND_STALE' });
         }
@@ -1784,12 +1939,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           const bound = Array.isArray(response.review.edits) ? { ...response.review,
             edits: response.review.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit?.id),
               ...(Object.hasOwn(edit ?? {}, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === edit?.id), edit.notes) } : {}) })) } : response.review;
-          review = materializePartialReviewResponse(bound, { units: pending, allUnits, validate });
+          review = materializePartialReviewResponse(bound, { units: pending, allUnits, validate, lockedNameChecks, readOnlyUnitIds });
           for (const entry of review.errors ?? []) for (const id of entry.unitIds ?? []) if (pending.some(unit => unit.id === id))
             rejectedEntries.set(id, { unitId: id, message: entry.message });
           response.records = review.records.map(({ id, translation, notes }) => ({ id, translation, notes }));
         }
         admitTerminal(response?.records);
+        bindNameReviews(review);
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now() });
         const semanticCandidate = response.semanticDecisions?.length ? { requestId: request.id,
           decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
@@ -1810,7 +1966,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return [...checkpoint.errors, ...(review?.errors ?? []).map(error => error.message)];
       }
     } catch (error) {
-      if (error.completedRecords?.length) admitTerminal(error.completedRecords);
+      if (error.completedRecords?.length) {
+        admitTerminal(error.completedRecords);
+        bindNameReviews(undefined, false);
+      }
       const info = asError(error);
       const capacityFailure = textCapacityFailure(error);
       const invalidated = new Set((error.invalidatedIds ?? []).filter(id => pending.some(unit => unit.id === id)));
@@ -1825,13 +1984,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           edits: error.partialReview.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit.id),
             ...(Object.hasOwn(edit, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === edit.id), edit.notes) } : {}) })),
           invalidEntries: [...(error.partialReview.invalidEntries ?? []), ...pending.filter(unit => invalidated.has(unit.id) || invalidGroups.has(unit.context?.syncGroup))
-            .map(unit => ({ unitId: unit.id, message: '本次回复中的对应条目有歧义，需要重新确认。' }))] }, { units: pending, allUnits, validate });
+            .map(unit => ({ unitId: unit.id, message: '本次回复中的对应条目有歧义，需要重新确认。' }))] },
+        { units: pending, allUnits, validate, lockedNameChecks, readOnlyUnitIds });
         for (const entry of partial.errors ?? []) for (const id of entry.unitIds ?? []) if (pending.some(unit => unit.id === id))
           rejectedEntries.set(id, { unitId: id, message: entry.message });
         checkpoint.append(partial.records.map(({ id, translation, notes }) => ({ id, translation, notes })));
+        bindNameReviews(partial);
         const saved = new Set([...(task.reviewedUnitIds ?? []), ...partial.reviewedIds].filter(id => candidates.has(id)));
         save({ reviewedUnitIds: [...saved], reviewCandidate: partial,
-          reviewIssues: [...(task.reviewIssues ?? []), ...partial.issues], candidateRecords: [...candidates.values()] });
+          reviewIssues: [...(task.reviewIssues ?? []), ...partial.issues], candidateRecords: [...candidates.values()], ...candidateBindings() });
       }
       Object.assign(request, { status: signal.aborted || textPausePending(task.projectId) ? 'cancelled' : 'failed', elapsedMs: Date.now() - started,
         finishedAt: now(), error: errorMessage(error), ...(info.code ? { code: info.code } : {}), ...(info.status ? { httpStatus: info.status } : {}),
@@ -1867,13 +2028,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const view = reviewView(round, tasks, task.reviewStage), byId = new Map(view.units.map(unit => [unit.id, unit]));
     const reviewTerms = task.reviewStage === 'scene' ? round.glossary : reviewGlossary(round, tasks);
     const scopeUnits = task.unitIds.map(id => byId.get(id)).filter(Boolean), targets = new Set(task.unitIds);
-    const references = scope.readIds.filter(id => !targets.has(id)).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
+    const linkedGroups = new Set(scopeUnits.map(unit => unit.context?.syncGroup).filter(Boolean));
+    const linkedReferences = linkedGroups.size ? view.units.filter(unit => !targets.has(unit.id) && linkedGroups.has(unit.context?.syncGroup)) : [];
+    const readOnlyPeers = requiredProject(projectId).runConfig.mode === 'review-issues' || scope.lockedNameChecks?.length;
+    const readOnlyUnitIds = new Set(linkedReferences.filter(unit => readOnlyPeers || isAutomationProtected(unit)).map(unit => unit.id));
+    const references = [...new Set([...readOnlyUnitIds, ...scope.readIds])].filter(id => !targets.has(id)).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
     const reviewedUnitIds = new Set(task.reviewedUnitIds ?? task.reviewCandidate?.reviewedIds ?? []);
     const candidates = new Map(verifiedCandidates(task).filter(record => reviewedUnitIds.has(record.id)).map(record => [record.id, record]));
     retainFreshCandidates(task, view.units, candidates);
     for (const id of reviewedUnitIds) if (!candidates.has(id)) reviewedUnitIds.delete(id);
     const connection = await connectionFor('proofreading', task.connection);
     const validate = (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
+    function saveReviewPage(complete) {
+      const issues = [...new Map([...(task.reviewIssues ?? []), ...(task.reviewCandidate?.issues ?? [])]
+        .filter(issue => candidates.has(issue.unitId)).map(issue => [sha256([issue.unitId, issue.kind, issue.message]), issue])).values()];
+      const records = [...candidates.values()];
+      store.putTask(projectId, { ...task, status: complete ? 'succeeded' : 'queued', candidateRecords: records,
+        reviewedUnitIds: [...reviewedUnitIds], reviewIssues: issues, reviewCandidate: { ...task.reviewCandidate, issues },
+        windowAttempts: 0, transportWindowAttempts: 0, reviewChangedIds: changedReviewIds(records, scopeUnits),
+        ...(complete ? { finishedAt: now() } : {}), acceptedAt: undefined });
+      saveReviewProgress(projectId, round); emit();
+    }
     while ((task.windowAttempts ?? 0) < textWindowLimit) {
       const attempt = task.windowAttempts ?? 0;
       if (signal.aborted || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
@@ -1899,7 +2074,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const optionsForUnits = batch => ({ reviewProtocol: true, maxCharacters: limits.maxCharacters,
           reviewScope: { id: scope.id, stage: task.reviewStage, version: task.reviewScopeVersion, title: scope.title,
             readCount: scope.readIds.length, ...((scope.reason || priorQuestions(batch).length) ? { reason: [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；') } : {}),
-            alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))) },
+            alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))),
+            ...(scope.lockedNameChecks?.length ? { lockedNameChecks: scope.lockedNameChecks.filter(check => batch.some(unit => unit.id === check.unitId)) } : {}) },
           story: storyMaterialEntrypoints(round.story, batch.map(unit => unit.id)),
           terminologyHints: terminologyHints(reviewTerms, batch),
           evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes });
@@ -1907,11 +2083,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
           promptOptions: optionsForUnits, maxBatches: 1 })[0] ?? [];
-        if (!units.length) { store.putTask(projectId, { ...task, status: 'succeeded' }); saveReviewProgress(projectId, round); return; }
+        if (!units.length) { saveReviewPage(true); return; }
         const { prompt, promptOptions, glossary, references: pageReferences } = preparedRequestBatch(units);
         requestedUnits = units;
         const invalid = await requestRecords({ task, pending: units, candidates, validate, connection, prompt, signal, allUnits: view.units,
-          requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story: round.story }, onTask: next => { task = next; } });
+          requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story: round.story, readOnlyUnitIds },
+          onTask: next => { task = next; } });
         if (signal.aborted || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
         retainFreshCandidates(task, currentEvidenceUnits(task, view.units), candidates);
         const pageCandidates = new Map(units.filter(unit => candidates.has(unit.id)).map(unit => [unit.id, candidates.get(unit.id)]));
@@ -1923,15 +2100,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         store.putTask(projectId, task);
         if (!acceptedIds.size && (reconciled.remaining.length || invalid.length)) throw Object.assign(new Error([...invalid, ...reconciled.errors, '校对结果尚未覆盖本页目标'].join('；')), { code: 'INVALID_RESPONSE', category: 'response_structure' });
         if (store.one('tasks', task.id)?.status === 'stale') return;
-        const issues = [...new Map([...(task.reviewIssues ?? []), ...(task.reviewCandidate?.issues ?? [])].map(issue => [sha256([issue.unitId, issue.kind, issue.message]), issue])).values()];
-        const complete = scopeUnits.every(unit => candidates.has(unit.id));
-        store.putTask(projectId, { ...task, status: complete ? 'succeeded' : 'queued', candidateRecords: [...candidates.values()],
-          reviewedUnitIds: [...reviewedUnitIds],
-          reviewIssues: issues, reviewCandidate: { ...task.reviewCandidate, issues }, windowAttempts: 0, transportWindowAttempts: 0,
-          reviewChangedIds: changedReviewIds([...candidates.values()], scopeUnits), ...(complete ? { finishedAt: now() } : {}), acceptedAt: undefined });
-        saveReviewProgress(projectId, round); emit(); return;
+        saveReviewPage(scopeUnits.every(unit => candidates.has(unit.id))); return;
       } catch (error) {
         if (store.one('tasks', task.id)?.status === 'stale') return;
+        if (error.code === 'PRESEND_STALE') { store.putTask(projectId, { ...task, status: 'stale' }); return; }
         for (const id of task.reviewedUnitIds ?? []) if (candidates.has(id)) reviewedUnitIds.add(id);
         for (const id of candidates.keys()) if (!reviewedUnitIds.has(id)) candidates.delete(id);
         task = { ...task, error: errorMessage(error), candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds],
@@ -2001,14 +2173,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (task.reviewRoundId) return executeReviewTask(task, signal);
     const initialSnapshot = textSnapshot(projectId), allUnits = initialSnapshot.units;
     const inputs = task.input.map(input => initialSnapshot.context.unitById(input.id)).filter(Boolean);
-    const eligible = inputs.filter(unit => unit.status === (task.role === 'proofreading' ? 'translated' : 'pending'));
+    const eligible = inputs.filter(unit => unit.status === (task.role === 'proofreading' ? 'translated' : 'pending') && !isAutomationProtected(unit));
     let units = retainTaskUnits(task, eligible, allUnits, { current: { get: initialSnapshot.context.unitById } });
     if (!units.length) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
     const connection = await connectionFor(task.role, task.connection);
     const candidates = new Map(verifiedCandidates(task).map((record) => [record.id, record]));
     const refreshUnits = () => {
       const current = task.input.map(input => store.unit(projectId, input.id)).filter(Boolean);
-units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role === 'proofreading' ? 'translated' : 'pending')), current);
+      units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role === 'proofreading' ? 'translated' : 'pending') && !isAutomationProtected(unit)), current);
     };
     const validateRecord = (unit, translation) => {
       validateTextTranslation(unit, translation, { submitted: task.role === 'translation' || translation !== unit.translation,
@@ -2086,6 +2258,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const owners = buttonProofs && translationOwners(projectId, activeTranslations(projectId), buttonProofs.targetLanguage);
         const committed = new Map();
         for (const unit of accepted) {
+          if (isAutomationProtected(store.unit(projectId, unit.id))) continue;
           const record = candidates.get(unit.id);
           validateRecord(unit, record.translation);
           const notes = modelNotes(unit, record.notes) ?? unit.notes;
@@ -2138,7 +2311,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         }
         if (!retainMissing && !settings.pauseOnLocalFailure) for (const unit of remaining) {
           const latest = store.unit(projectId, unit.id);
-          if (latest.revision === unit.revision) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) });
+          if (latest.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) });
         }
         const priorCredit = translationTaskCredit(store.one('tasks', task.id) ?? task);
         task = { ...task, candidateRecords: undefined, commitSummary: { committed: accepted.length, remaining: remaining.length, committedAt: now(),
@@ -2324,14 +2497,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           // The unit stays pending for retry, but the failed cycle is counted so that repeated
           // continuations cannot bill the same unchanged text without bound.
           store.transaction(projectId, () => {
-            for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest?.revision === unit.revision) store.putUnit(projectId, { ...latest, ...skipCycle(projectId, latest, task.role) }); }
+            for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest?.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipCycle(projectId, latest, task.role) }); }
             store.putTask(projectId, { ...task, status: 'paused', error: message, lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
           });
           updateProject(projectId, { status: 'paused', stage: '等待重试', lastError: message });
           for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
         } else {
           store.transaction(projectId, () => {
-            for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest.revision === unit.revision) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) }); }
+            for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) }); }
             store.putTask(projectId, { ...task, status: 'skipped', error: message, finishedAt: now() });
           });
         }
@@ -3369,12 +3542,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
               ...(old.locked !== undefined ? { locked: old.locked } : {}),
               ...(old.manualLock !== undefined ? { manualLock: old.manualLock } : {}),
               ...(old.confirmation !== undefined ? { confirmation: old.confirmation } : {}),
+              ...(old.translationLanguage ? { translationLanguage: old.translationLanguage } : {}),
               ...(old.notesOrigin !== undefined ? { notesOrigin: old.notesOrigin } : {}),
               ...(membership ? { buttonEquivalence: invalidated ? { ...membership, invalidated: true } : membership } : {}),
               ...(old.termChoices !== undefined ? { termChoices: old.termChoices } : {}),
               ...(old.terminologyReview !== undefined ? { terminologyReview: old.terminologyReview } : {}),
               ...(old.terminologyNormalization !== undefined ? { terminologyNormalization: old.terminologyNormalization } : {}),
-              ...(!invalidated && old.reviewCoverage !== undefined ? { reviewCoverage: old.reviewCoverage } : {}),
+              ...(old.lockedNameReviews !== undefined ? { lockedNameReviews: old.lockedNameReviews } : {}),
+              ...((!invalidated || !sampledCoverage(old.reviewCoverage)) && old.reviewCoverage !== undefined ? { reviewCoverage: old.reviewCoverage } : {}),
               ...(old.buttonReuseFallback !== undefined ? { buttonReuseFallback: old.buttonReuseFallback } : {}),
               ...(old.review !== undefined ? { review: old.review } : {}) } : unit;
             validateTranslation(next, next.translation); store.putUnit(id, next, index);
@@ -3522,7 +3697,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     },
     async saveSettings(input) {
       if (!input || !Number.isInteger(input.concurrency) || input.concurrency < 1 || input.concurrency > 32) throw new Error('并发数范围为 1 到 32');
+      const percent = input.lowRiskMenuReviewPercent ?? settings.lowRiskMenuReviewPercent;
+      if (percent !== 0 && menuReviewPercent(percent) !== percent) throw new Error('低风险菜单抽审比例须为 1 到 100 的整数，关闭时为 0');
       const next = { id: 'global', ...defaultSettings(defaultTargetLanguage), concurrency: input.concurrency,
+        lowRiskMenuReviewPercent: percent,
         textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget) };
       const persistConnection = async (incoming, previous) => {
         const result = { baseUrl: String(incoming?.baseUrl ?? '').trim(), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
@@ -3751,21 +3929,25 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       const languageChanged = (project.runConfig?.targetLanguage ?? project.targetLanguage) !== settings.targetLanguage;
       if (languageChanged && ['proofreading', 'review-issues', 'repair'].includes(mode)) throw new Error('目标语言已改变，请先翻译当前项目');
       const resuming = continuing && mode === (project.runConfig?.mode ?? 'all') && !languageChanged;
-      const glossary = resuming && project.nameGlossary ? project.nameGlossary : scanTerminology(store.units(projectId), project.nameGlossary, settings.targetLanguage);
-      const allText = store.units(projectId);
-      const questionIds = new Set(store.all('issues', projectId).filter(issue => !issue.resolvedAt && ['review-evidence', 'text-question'].includes(issue.category)).map(issue => issue.unitId));
-      const eligibleReview = unit => ['translated', 'proofread'].includes(unit.status) || (unit.status === 'skipped' && unit.skipRole === 'proofreading');
+      const previousLanguage = project.runConfig?.targetLanguage ?? project.targetLanguage;
+      const allText = store.units(projectId).map(unit => languageChanged && previousLanguage && isAutomationProtected(unit)
+        && ['translated', 'proofread'].includes(unit.status) && !unit.translationLanguage ? { ...unit, translationLanguage: previousLanguage } : unit);
+      const glossary = resuming && project.nameGlossary ? project.nameGlossary : scanTerminology(allText, project.nameGlossary, settings.targetLanguage);
+      const questionIds = new Set(store.all('issues', projectId).filter(isReviewIssue).map(issue => issue.unitId));
+      if (reviewOnly && !resuming) for (const check of currentNameChecks(project, allText, glossary)) questionIds.add(check.unitId);
+      const eligibleReview = unit => !isAutomationProtected(unit)
+        && (['translated', 'proofread'].includes(unit.status) || unit.status === 'skipped' && unit.skipRole === 'proofreading');
       const questionTargets = allText.filter(unit => eligibleReview(unit) && (unit.review?.status === 'needs_evidence' || questionIds.has(unit.id)));
-      const questionGroups = new Set(questionTargets.map(unit => unit.context?.syncGroup).filter(Boolean));
       const scopeUnitIds = resuming ? project.runConfig?.scopeUnitIds : mode === 'review-issues'
-        ? allText.filter(unit => questionTargets.some(target => target.id === unit.id) || questionGroups.has(unit.context?.syncGroup)).map(unit => unit.id)
+        ? questionTargets.map(unit => unit.id)
         : mode === 'proofreading' ? allText.filter(eligibleReview).map(unit => unit.id) : mode === 'repair' ? allText.filter((unit) => unit.status === 'skipped' || glossaryConflicts(unit, unit.translation, glossary).length).map((unit) => unit.id) : undefined;
       const inScope = createRunScope(scopeUnitIds);
       if (reviewOnly && !scopeUnitIds?.length) throw new Error(mode === 'review-issues' ? '当前项目没有待定向重审的文字疑点' : '当前项目尚无可校对的译文');
       const skippedExhausted = [], parked = [];
       store.transaction(projectId, () => {
+        if (languageChanged) for (const unit of allText) if (isAutomationProtected(unit) && unit.translationLanguage) store.putUnit(projectId, unit);
         const failedTasks = store.tasks(projectId, { statuses: ['skipped', 'paused'] });
-        for (const unit of store.units(projectId)) if (inScope(unit) && (languageChanged || unit.status === 'skipped' || (reviewOnly && !resuming))) {
+        for (const unit of store.units(projectId)) if (!isAutomationProtected(unit) && inScope(unit) && (languageChanged || unit.status === 'skipped' || (reviewOnly && !resuming))) {
           const failed = failedTasks.findLast((task) => task.input?.some((input) => input.id === unit.id && input.revision === unit.revision));
           const role = unit.skipRole ?? failed?.role;
           if (!languageChanged && resuming && mode !== 'repair' && unit.status === 'skipped'
@@ -3776,12 +3958,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           const exhausted = status === 'pending' && !languageChanged && unit.status === 'skipped'
             && (unit.skipCount ?? 0) >= skipRetryLimit && unit.skipKey === skipKeyFor(projectId, unit, role);
           if (exhausted) { if (!unit.skipExhausted) store.putUnit(projectId, { ...unit, skipExhausted: true }); skippedExhausted.push({ id: unit.id }); continue; }
-          store.putUnit(projectId, { ...unit, status, skipRole: undefined, skipExhausted: undefined });
+          store.putUnit(projectId, { ...unit, status, skipRole: undefined, skipExhausted: undefined,
+            ...((languageChanged || reviewOnly) ? { reviewCoverage: undefined } : {}) });
         }
         // A pending unit that already spent its failure cycles is parked for the same reason: a
         // continuation may not bill identical work again. Editing it or the glossary clears the tally.
         for (const unit of store.units(projectId)) {
-          if (unit.status !== 'pending' || !inScope(unit) || languageChanged || reviewOnly) continue;
+          if (!pendingTranslation(unit) || !inScope(unit) || languageChanged || reviewOnly) continue;
           if ((unit.skipCount ?? 0) < skipRetryLimit || unit.skipKey !== skipKeyFor(projectId, unit, unit.skipRole)) continue;
           store.putUnit(projectId, { ...unit, status: 'skipped', skipExhausted: true });
           parked.push({ id: unit.id });
@@ -3802,6 +3985,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
           nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
+            lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
             textRequestBudget: clone(settings.textRequestBudget), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
@@ -3853,7 +4037,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           if (!result.removed) retained.add(project.workspaceDir);
         } else retained.add(project.workspaceDir);
         projectSnapshots.delete(projectId); textSnapshots.delete(projectId);
-        storyCache.delete(projectId); roundCache.delete(projectId); roundChecks.delete(projectId);
+        storyCache.delete(projectId); roundCache.delete(projectId); roundChecks.delete(projectId); lockedNameScans.delete(projectId);
         refusals.delete(projectId); emit();
         return { deleted: true, retainedPaths: [...retained] };
       } finally { cleaning.delete(projectId); }
@@ -4471,7 +4655,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       while ((active.size || building.size || preparing.size || operations.size) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       await Promise.allSettled([...planning.values()]);
       closed = true;
-      projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear();
+      projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear();
       nativeTools.release();
       store.close();
     },

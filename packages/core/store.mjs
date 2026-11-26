@@ -3,6 +3,7 @@ import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { translationTaskCredit } from './progress.mjs';
 import { emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting, textSendStopReason } from './usage.mjs';
+import { summarizeReviewCoverage } from './completion-report.mjs';
 
 // 这些表达式文本必须与 units_projection 索引定义逐字一致，SQLite 才能把它们当作索引列求值
 // （表达式索引按 SQL 文本匹配），从而把状态筛选、计数和轻量投影变成只读索引的覆盖扫描。
@@ -181,6 +182,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     'launchPath',json_extract(body,'$.launchPath'),'launchArgs',json_extract(body,'$.launchArgs'),
     'wolfExportDecisions',json_extract(body,'$.wolfExportDecisions'),'assistance',json_extract(body,'$.assistance')))`;
   const countCache = new Map(), versions = new Map(), unitChanges = new Map(), taskViews = new Map();
+  const reviewCoverageCache = new Map();
   const unitChangeFloor = 4096, unitChangeCeiling = 65536;
   // 变更日志上限随项目规模缩放（约两个整轮）。21k 单元的整轮改动不再溢出成
   // unitChangesSince()=null，调用方因此不必回落全量 store.units()（22 MB / 约 160 ms 一次）。
@@ -202,7 +204,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     versions.set(key, ++serial);
     transactionChanges?.add(key);
   };
-  const counts = id => {
+  const counts = (id, { reviewCoverage = false } = {}) => {
     syncExternal();
     if (!countCache.has(id)) {
       // Review questions affect the display projection only; persisted task states still own scheduling.
@@ -217,6 +219,21 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         pending: row.pending ?? 0, needsEvidence: row.needsEvidence ?? 0 });
     }
     const { pending, ...result } = countCache.get(id);
+    if (reviewCoverage) {
+      const version = versions.get(versionKey('units', id)) ?? externalEpoch;
+      if (reviewCoverageCache.get(id)?.version !== version) {
+        const units = parse(prepare(`SELECT json_object('id', id, 'status', ${JSON_STATUS},
+          'revision', ${JSON_REVISION}, 'sourceHash', ${JSON_SOURCE_HASH},
+          'locked', json_extract(body,'$.locked'), 'manualLock', json_extract(body,'$.manualLock'),
+          'confirmation', json_extract(body,'$.confirmation'), 'review', json_object('status', ${JSON_REVIEW_STATUS}),
+          'reviewCoverage', json_extract(body,'$.reviewCoverage')) AS body
+          FROM units WHERE project_id=? AND (${JSON_STATUS}='proofread' OR ${JSON_REVIEW_STATUS}='needs_evidence'
+          OR json_extract(body,'$.reviewCoverage') IS NOT NULL OR json_type(body,'$.locked') NOT IN ('false','null')
+          OR json_type(body,'$.manualLock') NOT IN ('false','null') OR json_extract(body,'$.confirmation') IS NOT NULL)`).all(id));
+        reviewCoverageCache.set(id, { version, counts: summarizeReviewCoverage(units) });
+      }
+      result.reviewCoverage = { ...reviewCoverageCache.get(id).counts };
+    }
     return result;
   };
   const one = (table, id) => {

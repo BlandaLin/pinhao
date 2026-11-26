@@ -4,7 +4,10 @@ export const GLOSSARY_VERSION = 'pinhao-terminology-1';
 const indices = new WeakMap();
 const incrementalCandidates = new WeakMap();
 const accepted = unit => ['translated', 'proofread'].includes(unit.status);
+const inLanguage = (unit, language) => unit.translationLanguage == null || unit.translationLanguage === language;
 const locked = value => Boolean(value.locked || value.manualLock);
+export const isAutomationProtected = unit => Boolean(unit && (locked(unit) || unit.confirmation?.source === 'human'
+  || unit.confirmation?.source === 'external' && unit.confirmation.stage === 'proofreading'));
 const text = value => String(value ?? '').replace(/\{\{LINE\d+\}\}/g, '\n').replace(/\{\{[^}]+\}\}/g, ' ').normalize('NFKC');
 const plain = value => text(value).trim();
 const validTerm = value => typeof value === 'string' && Boolean(value.trim()) && !/[\r\n{}]/u.test(value);
@@ -28,8 +31,8 @@ export function containsTerm(value, term) {
 }
 
 export function glossaryHash(entries) {
-  return sha256(entries.map(({ id, source, translation, aliases, status, category, scope, unitIds, notes, revision, votes, recommended, locked, manualLock, needsReview }) =>
-    ({ id, source, translation, aliases, status, category, scope, unitIds, notes, revision, votes, recommended, locked, manualLock, needsReview })));
+  return sha256(entries.map(({ id, source, translation, aliases, approvedAliases, status, category, scope, unitIds, notes, revision, votes, recommended, locked, manualLock, needsReview, lockSource, lockRevision }) =>
+    ({ id, source, translation, aliases, approvedAliases, status, category, scope, unitIds, notes, revision, votes, recommended, locked, manualLock, needsReview, lockSource, lockRevision })));
 }
 
 export const terminologyReviewStamp = entry => sha256([entry.id, entry.source, entry.scope,
@@ -116,6 +119,18 @@ function voteTranslation(unit) {
     ? marker.originalTranslation : unit.translation;
 }
 
+const approvedNames = values => [...new Set((Array.isArray(values) ? values : []).filter(validTerm).map(value => value.trim()))].sort();
+const explicitlyLocked = entry => entry && locked(entry) && (!entry.lockSource || entry.lockSource.kind === 'glossary') && validTerm(entry.translation);
+
+function nameLock(entry, old, witnesses) {
+  const explicit = explicitlyLocked(old);
+  const approvedAliases = approvedNames(old?.approvedAliases);
+  const lockSource = explicit ? { kind: 'glossary' } : witnesses.length ? { kind: 'unit', unitIds: [...new Set(witnesses)].sort() } : undefined;
+  return { ...(Array.isArray(old?.approvedAliases) ? { approvedAliases } : {}), ...(lockSource ? {
+    locked: true, lockSource, lockRevision: sha256([entry.id, entry.scope, entry.translation, approvedAliases, lockSource])
+  } : {}) };
+}
+
 /** Derive terminology from accepted language work only; this never creates billable prerequisite tasks. */
 export function scanTerminology(units, previous, targetLanguage) {
   const anchors = anchorIndex(units), origins = independentOrigins(units), groups = new Map();
@@ -123,7 +138,7 @@ export function scanTerminology(units, previous, targetLanguage) {
   const oldEntries = previous?.targetLanguage === targetLanguage ? previous.entries ?? [] : [];
   const oldById = new Map(oldEntries.map(entry => [entry.id, entry]));
   for (const unit of units) {
-    if (!accepted(unit)) continue;
+    if (!accepted(unit) || !inLanguage(unit, targetLanguage)) continue;
     const originalTranslation = voteTranslation(unit), choices = [...(Array.isArray(unit.termChoices) ? unit.termChoices : [])];
     if (isTermField(unit)) choices.push({ source: plain(unit.source), translation: plain(originalTranslation) });
     for (const choice of choices) {
@@ -131,11 +146,17 @@ export function scanTerminology(units, previous, targetLanguage) {
       const source = plain(choice.source), translation = plain(choice.translation), relation = termScope(unit, source, anchors);
       const key = JSON.stringify([source, relation.category, relation.scope.identity ?? null]), id = `g-${sha256(key).slice(0, 24)}`;
       let group = groups.get(id);
-      if (!group) { group = { id, source, category: relation.category, scope: { category: relation.category, ...relation.scope }, identityProven: relation.proven, choices: new Map(), unitIds: new Set(), lockedTranslations: new Set() }; groups.set(id, group); }
+      if (!group) { group = { id, source, category: relation.category, scope: { category: relation.category, ...relation.scope }, identityProven: relation.proven, choices: new Map(), unitIds: new Set(), lockedTranslations: new Set(), nameLocks: new Map() }; groups.set(id, group); }
       group.unitIds.add(unit.id);
       const origin = origins.get(unit.id), votes = group.choices.get(origin) ?? new Map(), ids = votes.get(translation) ?? new Set();
       ids.add(unit.id); votes.set(translation, ids); group.choices.set(origin, votes);
-      if (locked(unit)) group.lockedTranslations.add(translation);
+      const lockedNameField = isNameField(unit) && isAutomationProtected(unit) && plain(unit.source) === source
+        && validTerm(plain(unit.translation)) && plain(unit.translation) === translation && !(unit.tokens?.length ?? 0) && !/\{\{/u.test(unit.source);
+      if (lockedNameField) {
+        const ids = group.nameLocks.get(translation) ?? [];
+        ids.push(unit.id); group.nameLocks.set(translation, ids);
+      }
+      if (locked(unit) || lockedNameField) group.lockedTranslations.add(translation);
     }
   }
   const entries = [];
@@ -149,7 +170,7 @@ export function scanTerminology(units, previous, targetLanguage) {
       variants.set(translation, value);
     }
     const votes = [...variants.values()].map(value => ({ ...value, unitIds: [...value.unitIds].sort() })).sort((a, b) => b.count - a.count || a.translation.localeCompare(b.translation));
-    const old = oldById.get(group.id), manuallySet = old && locked(old) && validTerm(old.translation) ? old.translation : undefined;
+    const old = oldById.get(group.id), manuallySet = explicitlyLocked(old) ? old.translation : undefined;
     const choices = [...group.lockedTranslations], manual = manuallySet ?? (choices.length === 1 ? choices[0] : undefined);
     const majority = votes[0]?.count > votes.reduce((sum, value) => sum + value.count, 0) / 2 ? votes[0].translation : undefined;
     const recommended = manual ?? majority, status = choices.length > 1 ? 'disputed' : recommended && (group.identityProven || manuallySet) ? 'confirmed' : votes.length > 1 ? 'disputed' : 'unresolved';
@@ -157,16 +178,18 @@ export function scanTerminology(units, previous, targetLanguage) {
     const entry = { id: group.id, source: group.source, category: group.category, scope: group.scope, identityProven: group.identityProven, needsReview,
       translation: status === 'confirmed' ? recommended : group.source, status, votes, unitIds: [...group.unitIds].sort(), aliases: votes.map(value => value.translation).filter(value => value !== recommended),
       ...(recommended ? { recommended } : {}), ...(manuallySet ? { locked: true } : {}), notes: old?.notes ?? '', revision: old?.revision ?? 0 };
+    if (entry.category === 'name') Object.assign(entry, nameLock(entry, old, status === 'confirmed' ? group.nameLocks.get(recommended) ?? [] : []));
     if (entry.needsReview && entry.unitIds.every(id => {
       const unit = byId.get(id);
-      if (locked(unit)) return plain(unit.translation) === entry.recommended;
+      if (isAutomationProtected(unit)) return plain(unit.translation) === entry.recommended;
       return reviewedTerm(unit, entry);
     })) entry.needsReview = false;
     if (old && glossaryHash([{ ...old, revision: 0 }]) !== glossaryHash([{ ...entry, revision: 0 }])) entry.revision++;
     entries.push(entry);
   }
   // Explicit user decisions survive rescans; old generated pending/confirmed candidates do not.
-  for (const entry of oldEntries) if (locked(entry) && validTerm(entry.translation) && !groups.has(entry.id)) entries.push({ ...entry, status: 'confirmed', votes: [], unitIds: entry.unitIds ?? [], identityProven: true });
+  for (const entry of oldEntries) if (explicitlyLocked(entry) && !groups.has(entry.id)) entries.push({ ...entry, status: 'confirmed', votes: [], unitIds: entry.unitIds ?? [], identityProven: true,
+    ...(entry.category === 'name' ? nameLock(entry, entry, []) : {}) });
   entries.sort((a, b) => a.id.localeCompare(b.id));
   return { version: GLOSSARY_VERSION, targetLanguage, entries, prepared: true, hash: glossaryHash(entries) };
 }
@@ -192,32 +215,207 @@ function terminologyIndex(glossary) {
   const result = { root, direct, sources }; indices.set(glossary, result); return result;
 }
 
-function matchingEntries(glossary, units, matches) {
+function* termMatches(root, value) {
+  let node = root;
+  for (let end = 0; end < value.length; end++) {
+    while (node !== root && !node.next.has(value[end])) node = node.fail;
+    node = node.next.get(value[end]) ?? root;
+    for (const match of node.values) yield { ...match, offset: end - match.source.length + 1 };
+  }
+}
+
+function matchingEntries(glossary, units, matches, { anyScope = false } = {}) {
   if (!glossary) return [];
   const { root, direct, sources } = terminologyIndex(glossary), found = new Set();
   for (const unit of units) {
     const add = entry => { found.add(entry); if (matches) { const ids = matches.get(entry) ?? new Set(); ids.add(unit.id); matches.set(entry, ids); } };
     const own = direct.get(unit.id) ?? new Set();
-    const value = text(unit.source); let node = root;
-    for (let end = 0; end < value.length; end++) {
-      while (node !== root && !node.next.has(value[end])) node = node.fail;
-      node = node.next.get(value[end]) ?? root;
-      for (const { source, entry } of node.values) {
-        if (!boundary(value, source, end - source.length + 1)) continue;
-        const identity = explicitIdentity(unit, source, sources.get(source).size > 1);
-        if (entry.scope?.semanticScope !== undefined && JSON.stringify(unit.context?.semanticScope) !== JSON.stringify(entry.scope.semanticScope)) continue;
-        if (identity && entry.scope?.identity && identity.identity !== entry.scope.identity) continue;
-        if (isTermField(unit) && plain(unit.source) === source && entry.category !== (isNameField(unit) ? 'name' : 'term')) continue;
-        if (sources.get(source).size > 1 && !own.has(entry)
-            && (!identity || !entry.scope?.identity || identity.identity !== entry.scope.identity)) continue;
-        add(entry);
-      }
+    const value = text(unit.source);
+    for (const { source, entry, offset } of termMatches(root, value)) {
+      if (!boundary(value, source, offset)) continue;
+      if (anyScope) { add(entry); continue; }
+      const identity = explicitIdentity(unit, source, sources.get(source).size > 1);
+      if (entry.scope?.semanticScope !== undefined && JSON.stringify(unit.context?.semanticScope) !== JSON.stringify(entry.scope.semanticScope)) continue;
+      if (identity && entry.scope?.identity && identity.identity !== entry.scope.identity) continue;
+      if (isTermField(unit) && plain(unit.source) === source && entry.category !== (isNameField(unit) ? 'name' : 'term')) continue;
+      if (sources.get(source).size > 1 && !own.has(entry)
+          && (!identity || !entry.scope?.identity || identity.identity !== entry.scope.identity)) continue;
+      add(entry);
     }
   }
   return [...found];
 }
 
 export const relevantGlossary = (glossary, units) => matchingEntries(glossary, units).filter(entry => entry.status === 'confirmed');
+
+export function samplingTerminologyRiskIds(units, glossary) {
+  const matches = new Map(), ids = new Set();
+  for (const entry of matchingEntries(glossary, units, matches, { anyScope: true })) {
+    if (entry.category === 'name' || entry.status !== 'confirmed' || entry.needsReview) for (const id of matches.get(entry)) ids.add(id);
+  }
+  return ids;
+}
+
+export const LOCKED_NAME_POLICY = 'pinhao-locked-name-1';
+const nameControls = /\{\{[^}]*\}\}|[\p{Cc}\p{Cf}]/gu;
+const nameText = value => String(value ?? '').replace(nameControls, '\u0000').normalize('NFKC');
+const nameWord = /[\p{L}\p{M}\p{N}_]/u;
+const eastAsian = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const wordJoiner = /^['’\u2010\u2011-]$/u;
+const honorifics = ['さん', 'さま', '様', 'サマ', 'ちゃん', 'チャン', 'くん', '君'];
+const englishModals = new Set(['can', 'could', 'may', 'might', 'must', 'shall', 'should', 'will', 'would']);
+const first = value => String.fromCodePoint(value.codePointAt(0) ?? 0);
+const last = value => /.$/su.exec(value)?.[0] ?? '';
+
+const sourceGraphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+
+function originalNameSegment(raw, normalized, offset, spelling) {
+  if (raw === normalized) return spelling;
+  let rawStart = 0, normalizedStart = 0;
+  for (const control of [...raw.matchAll(nameControls), { 0: '', index: raw.length }]) {
+    const chunk = raw.slice(rawStart, control.index), folded = chunk.normalize('NFKC');
+    const start = offset - normalizedStart, end = start + spelling.length;
+    if (start >= 0 && end <= folded.length) {
+      if (chunk === folded) return chunk.slice(start, end);
+      let position = 0, from, to;
+      for (const { index, segment } of sourceGraphemes.segment(chunk)) {
+        const next = position + segment.normalize('NFKC').length;
+        if (position <= start && start < next) from = index;
+        if (position < end && end <= next) { to = index + segment.length; break; }
+        position = next;
+      }
+      return from !== undefined && to !== undefined ? chunk.slice(from, to) : spelling;
+    }
+    rawStart = control.index + control[0].length;
+    normalizedStart += folded.length + 1;
+  }
+  return spelling;
+}
+
+function nameBoundary(value, source, offset, language, annotated) {
+  const before = value.slice(0, offset), after = value.slice(offset + source.length);
+  const left = last(before), right = first(after);
+  if (!eastAsian.test(source)) {
+    const leftBound = !nameWord.test(left) && !(wordJoiner.test(left) && nameWord.test(last(before.slice(0, -left.length))));
+    const possession = /^['’]s(?=$|[^\p{L}\p{M}\p{N}_])/u.exec(after)?.[0];
+    const tail = possession ? after.slice(possession.length) : after;
+    const next = first(tail);
+    const rightBound = !nameWord.test(next) && !(wordJoiner.test(next) && nameWord.test(first(tail.slice(next.length))));
+    return leftBound && rightBound ? source + (possession ?? '') : undefined;
+  }
+  if (annotated || !nameWord.test(left) && !nameWord.test(right)) return source;
+  if (nameWord.test(left) || /^(?:zh|yue)(?:-|$)/i.test(language ?? '')) return undefined;
+  const honorific = honorifics.find(value => after.startsWith(value) && !nameWord.test(first(after.slice(value.length))));
+  return honorific ? source + honorific : undefined;
+}
+
+function nameAnnotations(value, input) {
+  const result = [], source = String(value ?? '');
+  for (const mention of Array.isArray(input) ? input : []) {
+    const { start, end, text, identity } = mention ?? {};
+    if (typeof identity !== 'string' || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start
+        || end > source.length || source.slice(start, end) !== text || !validTerm(text) || nameText(text).includes('\u0000')) continue;
+    const offset = nameText(source.slice(0, start)).length, segment = nameText(text);
+    result.push({ start: offset, end: offset + segment.length, identity, segment: text });
+  }
+  return result;
+}
+
+function nameSegment(raw, term, language, annotations, identity) {
+  const source = nameText(term).trim(), value = nameText(raw);
+  if (!source || source.includes('\u0000')) return undefined;
+  for (let index = value.indexOf(source); index >= 0; index = value.indexOf(source, index + 1)) {
+    const matching = annotations.filter(mention => mention.start <= index && mention.end >= index + source.length);
+    if (matching.some(mention => mention.identity !== identity)) continue;
+    const segment = nameBoundary(value, source, index, language, matching.length > 0);
+    if (segment) return segment;
+  }
+}
+
+export function matchesLockedNameTranslation(unit, check, { aliasesOnly = false } = {}) {
+  const spellings = aliasesOnly ? check.approvedAliases ?? [] : [check.canonical, ...(check.approvedAliases ?? [])];
+  const annotations = nameAnnotations(unit.translation, unit.context?.translationNameMentions);
+  return spellings.some(spelling => nameSegment(unit.translation, spelling, check.targetLanguage, annotations, check.identity));
+}
+
+export function lockedNameReviewStamp(unit, check) {
+  return sha256([unit.id, unit.sourceHash ?? sha256(unit.source), sha256(unit.translation), check.termId, check.identity,
+    check.termRevision, check.targetLanguage, check.policyVersion]);
+}
+
+function addLowercaseWordEvidence(units, entries, ordinaryWords) {
+  // A cased name can share a spelling with a lowercase word even when translation supplied no term choices.
+  const spellings = new Set([...entries].map(entry => plain(entry.source)).filter(source => /\p{Script=Latin}/u.test(source)
+    && source !== source.toLowerCase()).map(source => source.toLowerCase()).filter(source => !ordinaryWords.has(source)));
+  if (!spellings.size) return;
+  const { root } = terminologyIndex({ entries: [...spellings].map(source => ({ id: source, source })) });
+  for (const unit of units) {
+    const value = nameText(unit.source);
+    for (const { source, offset } of termMatches(root, value)) {
+      const segment = nameBoundary(value, source, offset);
+      if (segment && /\p{L}/u.test(value.slice(0, offset) + value.slice(offset + segment.length))) {
+        ordinaryWords.add(source);
+        spellings.delete(source);
+      }
+    }
+    if (!spellings.size) return;
+  }
+}
+
+/** Deterministic per-position review evidence. No translation patch is inferred from a missing name. */
+export function lockedNameMismatches(units, glossary, targetLanguage = glossary?.targetLanguage, { sourceLanguage } = {}) {
+  if (!targetLanguage || glossary?.targetLanguage !== targetLanguage) return [];
+  const lockedEntries = (glossary.entries ?? []).filter(entry => entry.category === 'name' && entry.status === 'confirmed'
+    && entry.identityProven && entry.scope?.identity && validTerm(entry.translation) && locked(entry));
+  if (!lockedEntries.length) return [];
+  const { root, sources } = terminologyIndex(glossary), anchors = anchorIndex(units), matches = [];
+  const byId = new Map(units.map(unit => [unit.id, unit]));
+  const ordinaryWords = new Set((glossary.entries ?? []).filter(entry => entry.category === 'term').map(entry => plain(entry.source).toLowerCase()));
+  for (const [source, identities] of anchors) if ([...identities.values()].some(anchor => anchor.category !== 'name')) ordinaryWords.add(source.toLowerCase());
+  const names = new Set(lockedEntries.filter(entry => {
+    const source = plain(entry.source), identities = [...(anchors.get(source)?.values() ?? [])];
+    if (sources.get(source)?.size !== 1 || identities.some(anchor => anchor.category !== 'name' || anchor.scope.identity !== entry.scope.identity)) return false;
+    if (entry.lockSource?.kind !== 'unit') return explicitlyLocked(entry);
+    return entry.lockSource.unitIds?.some(id => {
+      const unit = byId.get(id);
+      return unit && accepted(unit) && inLanguage(unit, targetLanguage) && isNameField(unit) && isAutomationProtected(unit) && plain(unit.source) === source
+        && plain(unit.translation) === plain(entry.translation);
+    });
+  }));
+  if (!names.size) return matches;
+  addLowercaseWordEvidence(units, names, ordinaryWords);
+  for (const unit of units) {
+    if (!accepted(unit) || !inLanguage(unit, targetLanguage) || typeof unit.translation !== 'string' || !unit.translation.trim()) continue;
+    const context = unit.context ?? {}, value = nameText(unit.source), checked = new Set();
+    const annotations = nameAnnotations(unit.source, context.nameMentions);
+    const language = unit.sourceLanguage ?? context.sourceLanguage ?? sourceLanguage;
+    for (const { source, entry, offset } of termMatches(root, value)) {
+      if (!names.has(entry) || checked.has(entry)) continue;
+      const { identity, semanticScope } = entry.scope;
+      if (semanticScope !== undefined && JSON.stringify(context.semanticScope) !== JSON.stringify(semanticScope)) continue;
+      const wholeNameField = isNameField(unit) && plain(unit.source) === source;
+      if (isTermField(unit) && plain(unit.source) === source && !wholeNameField) continue;
+      // A speaker or actor assigned to the dialogue is not an annotation of this source span.
+      const matching = annotations.filter(mention => mention.start <= offset && mention.end >= offset + source.length);
+      if (matching.some(mention => mention.identity !== identity)) continue;
+      const lowercase = source.toLowerCase();
+      const ordinarySense = ordinaryWords.has(lowercase) || ((!language || /^en(?:-|$)/i.test(language)) && englishModals.has(lowercase));
+      if (ordinarySense && !wholeNameField && !matching.length) continue;
+      const sourceSegment = nameBoundary(value, source, offset, language, matching.length > 0);
+      if (!sourceSegment) continue;
+      checked.add(entry);
+      const approvedAliases = approvedNames(entry.approvedAliases);
+      const check = { unitId: unit.id, termId: entry.id, identity, sourceSegment: matching[0]?.segment ?? originalNameSegment(unit.source, value, offset, sourceSegment),
+        canonical: entry.translation, approvedAliases,
+        termRevision: entry.lockRevision ?? entry.revision ?? 0, targetLanguage, policyVersion: LOCKED_NAME_POLICY,
+        sourceHash: unit.sourceHash ?? sha256(unit.source), translationHash: sha256(unit.translation) };
+      if (matchesLockedNameTranslation(unit, check)) continue;
+      const stamp = lockedNameReviewStamp(unit, check);
+      if (!unit.lockedNameReviews?.some(item => item.stamp === stamp)) matches.push({ ...check, stamp });
+    }
+  }
+  return matches;
+}
 
 /** Advisory observations only; never publish these as canonical rules or normalization patches. */
 export function incrementalTerminologyCandidates(allUnits, targets, glossary, targetLanguage) {
@@ -254,7 +452,8 @@ export function terminologyUpdates(units, glossary) {
     if (entry.status !== 'confirmed' || (!entry.identityProven && !locked(entry))) continue;
     for (const id of entry.unitIds ?? []) {
       const unit = byId.get(id);
-      if (!unit || !accepted(unit) || !isTermField(unit) || locked(unit) || plain(unit.source) !== plain(entry.source) || plain(unit.translation) === plain(entry.translation) || (unit.tokens?.length ?? 0) || /\{\{/u.test(unit.source)) continue;
+      if (!unit || !accepted(unit) || !isTermField(unit) || isAutomationProtected(unit) || plain(unit.source) !== plain(entry.source) || plain(unit.translation) === plain(entry.translation) || (unit.tokens?.length ?? 0) || /\{\{/u.test(unit.source)) continue;
+      if (hasApprovedNameAlias(unit, unit.translation, entry, glossary.targetLanguage)) continue;
       const old = proposed.get(id);
       proposed.set(id, proposed.has(id) && old !== entry.translation ? null : entry.translation);
     }
@@ -272,10 +471,17 @@ export function terminologyUpdates(units, glossary) {
   return [...proposed].filter(([, translation]) => translation).map(([id, translation]) => ({ id, translation }));
 }
 
+function hasApprovedNameAlias(unit, translation, entry, targetLanguage) {
+  return entry.category === 'name' && locked(entry) && entry.approvedAliases?.length > 0
+    && matchesLockedNameTranslation({ ...unit, translation }, { identity: entry.scope?.identity,
+      approvedAliases: entry.approvedAliases, targetLanguage }, { aliasesOnly: true });
+}
+
 /** Informational consistency evidence only: never guess a name's alignment from a Chinese substring. */
 export function glossaryConflicts(unit, translation, glossary) {
   return relevantGlossary(glossary, [unit]).filter(entry => {
     if (reviewedTerm(unit, entry, translation)) return false;
+    if (hasApprovedNameAlias(unit, translation, entry, glossary.targetLanguage)) return false;
     if (isTermField(unit) && plain(unit.source) === plain(entry.source)) return plain(translation) !== plain(entry.translation);
     return (unit.termChoices ?? []).some(choice => plain(choice.source) === plain(entry.source) && containsTerm(unit.source, choice.source)
       && containsTerm(translation, choice.translation) && plain(choice.translation) !== plain(entry.translation));

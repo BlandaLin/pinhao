@@ -70,6 +70,20 @@ export async function runSettingsFeedbackChecks() {
       assert(text.includes('初翻完成后') && text.includes('文字模型校对译文、人物称呼和译名') && text.includes('翻译与校对共用文字模型'), 'The displayed preference must describe the actual initial-translation and shared-model review order');
       assert(text.includes('连接测试会发送一条简短的模型请求') && text.includes('费用按服务商规则计算'), 'The cost of a connection test must be visible before invoking it');
     }],
+    ['automatic sampling starts off, saves its percentage, and can be turned off again', async () => {
+      await mount();
+      const label = '低风险菜单抽审比例（%）';
+      const field = input(label);
+      assert(field.value === '' && field.min === '1' && field.max === '100' && field.step === '1', 'Sampling needs an opt-in integer percentage');
+      change('10', label); await wait(); button('保存设置').click(); await until(() => finish);
+      assert(submitted?.lowRiskMenuReviewPercent === 10, 'The automatic sampling percentage was omitted from settings');
+      finish!(submitted); await wait();
+      assert(input(label).value === '10' && button('保存设置').disabled, 'The saved sampling percentage should be visible');
+      finish = undefined; change('', label); await wait(); button('保存设置').click(); await until(() => finish);
+      assert(Number(submitted?.lowRiskMenuReviewPercent) === 0, 'Clearing the percentage should turn sampling off');
+      finish!(submitted); await wait();
+      assert(input(label).value === '' && button('保存设置').disabled, 'The disabled setting should stay blank after saving');
+    }],
     ['reasoning defaults to the recommended model setting without redundant helper text', async () => {
       await mount();
       assert(reasoning().value === 'auto', 'An existing connection without a reasoning preference must follow the model default');

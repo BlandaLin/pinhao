@@ -13,6 +13,25 @@ const units = [unit('unit-canonical-a'), unit('unit-canonical-b')];
 const refs = [unit('reference-canonical-c', 'A complete context sentence.')];
 const refFor = (wire, id) => wire.state.entries.find(entry => entry[1] === id)[0];
 
+test('the live review parser reads only target-specific locked-name decisions', () => {
+  const target = { id: 'private-target', source: 'Ask Rin.', translation: '问她。', revision: 1, kind: 'dialogue', tokens: [] };
+  const check = { unitId: target.id, termId: 'private-term-id', identity: 'actor:42', sourceSegment: 'Rin', canonical: '凛',
+    approvedAliases: ['小凛'], stamp: 'private-stamp', translationHash: 'private-hash' };
+  const { prompt, wire } = taskPrompt('proofreading', [target], 'zh-Hans', refs, [], {
+    reviewProtocol: true, reviewScope: { kind: 'locked-name', lockedNameChecks: [check, { ...check, unitId: refs[0].id }] },
+  });
+  assert.match(prompt, /逐句锁名疑点/);
+  assert.ok(prompt.includes('Rin') && prompt.includes('小凛'));
+  assert.doesNotMatch(prompt, /private-target|private-term-id|actor:42|private-hash|private-stamp/);
+  const raw = (targetRef, termRef) => `[完成]\n[附加信息]\n${JSON.stringify({ decisions: [[targetRef, termRef, 'retain_pronoun', '保留代词。']] })}`;
+  const targetRef = refFor(wire, target.id), termRef = refFor(wire, check.termId);
+  const result = receiveTextResponse(raw(targetRef, termRef), { wire, finishReason: 'stop' });
+  assert.deepEqual(result.review.nameReviews, [{ unitId: target.id, termId: check.termId, outcome: 'retain_pronoun', reason: '保留代词。' }]);
+  assert.equal(result.semanticDecisions, undefined);
+  assert.deepEqual(receiveTextResponse(raw(targetRef, targetRef), { wire, finishReason: 'stop' }).review.invalidEntries.map(row => row.unitId), [target.id]);
+  assert.throws(() => receiveTextResponse(raw(refFor(wire, refs[0].id), termRef), { wire, finishReason: 'stop' }), /只读参考/u);
+});
+
 test('existing notes remain non-authoritative commentary and cannot invent source protection markers', () => {
   const row = { id: 'action-suffix', source: 'is watching.', translation: '正在观察。', notes: 'Action message: {{name}} is watching.',
     tokens: [], kind: 'database_message1', context: { file: 'data/Skills.json', record: 7, field: 'message1', controlBindings: {} } };

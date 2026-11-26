@@ -1,12 +1,104 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION } from './glossary.mjs';
+import { scanTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, lockedNameMismatches } from './glossary.mjs';
 
 const unit = (id, source, translation, patch = {}) => ({ id, source, sourceHash: `hash-${id}`, translation, status: 'translated', kind: 'dialogue', tokens: [], context: {}, ...patch });
 const line = (id, translation = '米娜', patch = {}) => unit(id, `ミナ、場面${id}です。`, `${translation}，这是场景${id}。`, { termChoices: [{ source: 'ミナ', translation }], ...patch, context: { speaker: 'ミナ', ...patch.context } });
 const scan = (units, previous) => scanTerminology(units, previous, 'zh-Hans');
 const nineToTwo = () => [unit('name', 'ミナ', '美娜', { kind: 'character_name', context: { actorId: 1 } }),
   ...Array.from({ length: 9 }, (_, index) => line(`a${index}`)), line('b', '美娜')];
+const lockedName = (source, translation = '凛', patch = {}) => unit('locked-name', source, translation, {
+  kind: 'character_name', context: { actorId: 1 }, manualLock: true, ...patch,
+});
+
+test('a unique locked name without term choices routes once and ignores vote aliases until explicitly approved', () => {
+  const anchor = lockedName('Rin'), unmarked = unit('unmarked', 'Ask Rin.', '问「铃」。'), vote = unit('vote', 'Rin, over here!', '铃，来这里！', {
+    termChoices: [{ source: 'Rin', translation: '铃' }],
+  });
+  const rows = [anchor, unmarked, vote], glossary = scan(rows);
+  assert.deepEqual(glossary.entries[0].lockSource, { kind: 'unit', unitIds: [anchor.id] });
+  assert.deepEqual(glossary.entries[0].aliases, ['铃']);
+  const checks = lockedNameMismatches(rows, glossary);
+  assert.deepEqual(checks.map(check => check.unitId), [unmarked.id, vote.id]);
+  assert.deepEqual(checks[0].approvedAliases, []);
+  assert.deepEqual(lockedNameMismatches(rows, glossary, 'ja'), []);
+  const differentLanguage = rows.map(row => row.id === anchor.id ? { ...row, translationLanguage: 'ja' } : row);
+  assert.deepEqual(lockedNameMismatches(differentLanguage, glossary), []);
+  assert.deepEqual(lockedNameMismatches(differentLanguage, scan(differentLanguage)), []);
+  assert.deepEqual(terminologyUpdates(rows, glossary), []);
+  const retained = { ...unmarked, lockedNameReviews: [{ stamp: checks[0].stamp, outcome: 'retain_pronoun' }] };
+  assert.deepEqual(lockedNameMismatches([anchor, retained, vote], scan([anchor, retained, vote], glossary)).map(check => check.unitId), [vote.id]);
+  const changed = { ...retained, translation: '去问另一个人。' };
+  assert.notEqual(lockedNameMismatches([anchor, changed, vote], scan([anchor, changed, vote], glossary))[0].stamp, checks[0].stamp);
+  const approved = scan(rows, JSON.parse(JSON.stringify({ ...glossary, entries: [{ ...glossary.entries[0], approvedAliases: ['铃'] }] })));
+  assert.deepEqual(approved.entries[0].approvedAliases, ['铃']);
+  assert.notEqual(approved.entries[0].lockRevision, glossary.entries[0].lockRevision);
+  assert.deepEqual(lockedNameMismatches(rows, approved), []);
+  assert.deepEqual(glossaryConflicts(vote, vote.translation, approved), []);
+  const namedAlias = { ...anchor, id: 'alias-field', translation: '铃', manualLock: false };
+  const aliasGlossary = scan([anchor, namedAlias], approved);
+  assert.deepEqual(terminologyUpdates([anchor, namedAlias], aliasGlossary), []);
+});
+
+test('Latin locked names use Unicode word boundaries and only strip the full possessive ending', () => {
+  const anchor = lockedName('Rin');
+  const yes = ['Rin', 'Ask Rin.', 'Rin’s chair', "Rin's chair", 'Ask Ｒｉｎ.', 'a{{control}}Rin\u0001b'];
+  const no = ['Drink', 'Rinse', 'Rin_2', 'Rin2', 'Drin', 'rin', 'ÅRin', 'Rin\u0301', "O'Rin", 'Rin-Jane', "Rin's_2", 'Rin’s-chair', 'Ri{{control}}n'];
+  const rows = [anchor, ...[...yes, ...no].map((source, index) => unit(`latin-${index}`, source, '名字不对。'))];
+  const matches = lockedNameMismatches(rows, scan(rows));
+  assert.deepEqual(matches.map(row => row.unitId), rows.slice(1, 1 + yes.length).map(row => row.id));
+  assert.equal(matches[2].sourceSegment, 'Rin’s');
+  assert.equal(matches[4].sourceSegment, 'Ｒｉｎ');
+  assert.equal(rows[5].source, 'Ask Ｒｉｎ.');
+});
+
+test('Japanese and Chinese locked names require whole segments, full honorifics, or identity evidence', () => {
+  const kana = lockedName('リン');
+  const japanese = [kana, unit('honorific', 'リンさん、お願い。', '铃，拜托了。'), unit('pudding', 'プリン。', '布丁。'),
+    unit('particle', 'リンさんが来た', '铃来了。'), unit('annotated-particle', 'リンが来た', '铃来了。', {
+      context: { nameMentions: [{ start: 0, end: 2, text: 'リン', identity: 'actor:1' }] },
+    })];
+  assert.deepEqual(lockedNameMismatches(japanese, scan(japanese)).map(row => row.sourceSegment), ['リンさん', 'リン']);
+  assert.deepEqual(lockedNameMismatches(japanese, scan(japanese), 'zh-Hans', { sourceLanguage: 'zh-Hans' }).map(row => row.sourceSegment), ['リン']);
+  const han = lockedName('凛', '林');
+  const chinese = [han, unit('honorific-han', '凛様', '森林', { sourceLanguage: 'ja' }), unit('han-punctuation', '「凛」来了。', '森林。'),
+    unit('winter', '凛冬', '冷冬'), unit('small', '小凛', '小铃'), unit('annotated-small', '小凛到了。', '森林到了。', {
+      context: { nameMentions: [{ start: 0, end: 2, text: '小凛', identity: 'actor:1' }] },
+    }), unit('wrong-identity', '凛', '另一人', { context: { nameMentions: [{ start: 0, end: 1, text: '凛', identity: 'actor:9' }] } }),
+    unit('approved-target', '凛', '小林', {}), unit('approved-substring', '凛', '小林地', {}),
+    unit('target-evidence', '凛', '小林到了', { context: {
+      translationNameMentions: [{ start: 0, end: 2, text: '小林', identity: 'actor:1' }],
+    } })];
+  const glossary = scan(chinese);
+  glossary.entries[0].approvedAliases = ['小林'];
+  assert.deepEqual(lockedNameMismatches(chinese, scan(chinese, glossary)).map(row => [row.unitId, row.sourceSegment]), [
+    ['honorific-han', '凛様'], ['han-punctuation', '凛'], ['annotated-small', '小凛'], ['approved-substring', '凛'],
+  ]);
+});
+
+test('locked-name routing refuses ambiguous actor, item, ordinary word, scope and stale lock material', () => {
+  const anchor = lockedName('Rin');
+  const dialogue = unit('dialogue', 'Ask Rin.', '问他。', { context: { speaker: 'Rin', speakerId: 1, actorId: 1 } });
+  const homonyms = [anchor, dialogue, unit('other', 'Rin', '', { kind: 'character_name', status: 'pending', context: { actorId: 2 } })];
+  assert.deepEqual(lockedNameMismatches(homonyms, scan(homonyms)), []);
+  const homograph = [anchor, dialogue, unit('item', 'Rin', '', { kind: 'database_name', status: 'pending', legacyId: 'Items:1' })];
+  assert.deepEqual(lockedNameMismatches(homograph, scan(homograph)), []);
+  const word = [lockedName('Rose'), unit('potential-name', 'Rose petals.', '花瓣。'),
+    unit('common-word', 'There is a rose.', '有一朵玫瑰。', { termChoices: [{ source: 'rose', translation: '玫瑰' }] })];
+  assert.deepEqual(lockedNameMismatches(word, scan(word)), []);
+  const wordWithoutChoices = word.map(row => ({ ...row, termChoices: undefined }));
+  assert.deepEqual(lockedNameMismatches(wordWithoutChoices, scan(wordWithoutChoices)), []);
+  const modal = [lockedName('Will'), unit('ordinary', 'Will that work?', '能行吗？'), unit('person', 'Ask Will.', '问他。', {
+    context: { nameMentions: [{ start: 4, end: 8, text: 'Will', identity: 'actor:1' }] },
+  })];
+  assert.deepEqual(lockedNameMismatches(modal, scan(modal)).map(check => check.unitId), ['person']);
+  const scoped = [lockedName('Rin', '凛', { context: { actorId: 1, semanticScope: 'cast' } }), dialogue,
+    { ...dialogue, id: 'in-scope', context: { semanticScope: 'cast' } }];
+  assert.deepEqual(lockedNameMismatches(scoped, scan(scoped)).map(check => check.unitId), ['in-scope']);
+  const revoked = [{ ...anchor, manualLock: false }, dialogue];
+  assert.deepEqual(lockedNameMismatches(revoked, scan([anchor, dialogue])), []);
+  assert.deepEqual(lockedNameMismatches(revoked, scan(revoked, scan([anchor, dialogue]))), []);
+});
 
 test('accepted 9-to-2 decisions select a proven name and only normalize the complete name field', () => {
   const units = nineToTwo(), glossary = scan(units), entry = glossary.entries[0];

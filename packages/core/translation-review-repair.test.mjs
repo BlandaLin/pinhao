@@ -163,7 +163,7 @@ test('explicit user cancel immediately aborts sent review signals without waitin
   assert.equal((await f.texts()).filter(unit => unit.status === 'proofread').length, 0);
 });
 
-test('review-issues targets only saved needs-evidence text plus linked closure and retains prior questions', async t => {
+test('review-issues targets saved needs-evidence text with linked peers as read-only context', async t => {
   const units = rows(5);
   for (const unit of units.slice(1, 3)) unit.context.syncGroup = 'linked-issue-display';
   const question = 'Neutral saved identity question requires a new source.';
@@ -176,11 +176,11 @@ test('review-issues targets only saved needs-evidence text plus linked closure a
       calls.push({ ids: args.wire.payload.units.map(unit => unit.id), prompt: args.prompt });
       return review(args.wire.payload);
     } });
-  const initial = await f.texts(), expected = initial.slice(0, 3).map(unit => unit.id);
+  const initial = await f.texts(), expected = initial.slice(0, 2).map(unit => unit.id);
   await f.start('review-issues'); await completed(f);
   assert.deepEqual([...new Set(calls.flatMap(call => call.ids))].sort(), [...expected].sort());
   assert.ok(calls.every(call => call.prompt.includes(question)), 'Previous unresolved questions must accompany the targeted review');
   const final = await f.texts();
-  for (const unit of final.slice(3)) assert.deepEqual(unit, initial.find(previous => previous.id === unit.id), 'Unrelated reviewed text remains unchanged');
-  assert.ok(final.slice(0, 3).every(unit => unit.review?.status === 'proofread'));
+  for (const unit of final.slice(2)) assert.deepEqual(unit, initial.find(previous => previous.id === unit.id), 'Read-only and unrelated reviewed text remain unchanged');
+  assert.ok(final.slice(0, 2).every(unit => unit.review?.status === 'proofread'));
 });

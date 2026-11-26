@@ -841,7 +841,7 @@ export default function App() {
                     {tr("待翻译")} {(project.pending || 0).toLocaleString(uiLocale)} {tr("· 已翻译")} {(project.translated || 0).toLocaleString(uiLocale)} ·
                     {reviewing && progress?.review?.total !== null
                       ? tr`本阶段已审阅 ${(progress?.review?.reviewed || 0).toLocaleString(uiLocale)} 条`
-                      : tr`已校对 ${(project.proofread || 0).toLocaleString(uiLocale)}`}
+                      : tr`已校对 ${(project.reviewCoverage?.reviewed ?? project.proofread ?? 0).toLocaleString(uiLocale)}`}
                   </span>
                 </div>
                 <NameCheckSummary project={project} />
@@ -858,7 +858,7 @@ export default function App() {
                 <div className="button-row spaced">
                   {([
                     ["translation", tr("翻译待处理文字"), tr("翻译等待处理的文字，然后生成汉化版")],
-                    ["proofreading", tr("校对当前译文"), tr("检查并修订已有译文，然后生成汉化版")],
+                    ["proofreading", tr("全量校对当前译文"), tr("逐处核对可审译文，包括代表覆盖与抽样豁免的位置，然后生成汉化版")],
                     ["repair", tr("重试问题文字"), tr("重新处理翻译或校对失败的文字，以及人名和术语不一致的文字")],
                     ["review-issues", tr("定向重审疑点"), tr("只检查未解决的疑点和关联文字")],
                   ] as const).map(([mode, label, title]) => (

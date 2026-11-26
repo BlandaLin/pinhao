@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createStore } from './store.mjs';
 import { createStore as createWorkspaceStore } from './workspace-store.mjs';
 import { createService, defaultSettings } from './service.mjs';
+import { reviewCoverageFor } from './review-round.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
 const row = (id, status = 'proofread', needs = false) => ({ id, source: `Neutral source ${id}.`, translation: `中性译文 ${id}。`,
@@ -74,6 +75,29 @@ test('workspace empty display projections include the evidence count without cre
     assert.deepEqual(store.counts('missing'), { total: 0, proofread: 0, translated: 0, skipped: 0, needsEvidence: 0 });
     assert.deepEqual(store.unitProgress('missing'), []); assert.equal(store.unitProgress('missing', 'unit'), undefined);
   } finally { store.close(); }
+});
+
+test('coverage counts stay separate from proofreading status across rereads, rollback, and external edits', async t => {
+  const directory = await temporary(t), store = createStore(directory), external = createStore(directory);
+  const counts = () => store.counts('project', { reviewCoverage: true });
+  try {
+    const sampled = row('sampled', 'translated');
+    sampled.reviewCoverage = reviewCoverageFor({ id: 'r' }, sampled, 'representative', { groupKey: 'g', representativeId: 'reviewed' });
+    const reviewed = row('reviewed'), human = { ...row('human'), manualLock: true };
+    store.putUnit('project', sampled); store.putUnit('project', reviewed); store.putUnit('project', human);
+    const initial = { reviewed: 1, representative: 1, exempt: 0, needs_evidence: 0, human: 1 };
+    assert.deepEqual(counts().reviewCoverage, initial);
+    assert.deepEqual(store.counts('project'), { total: 3, proofread: 2, translated: 1, skipped: 0, needsEvidence: 0 });
+    assert.throws(() => store.transaction(() => {
+      store.putUnit('project', { ...sampled, revision: 1 });
+      assert.equal(counts().reviewCoverage.representative, 0);
+      throw new Error('rollback');
+    }), /rollback/);
+    assert.deepEqual(counts().reviewCoverage, initial);
+    external.putUnit('project', { ...sampled, review: { status: 'needs_evidence' } });
+    assert.deepEqual(counts().reviewCoverage, { ...initial, representative: 0, needs_evidence: 1 });
+    assert.equal(store.unit('project', sampled.id).status, 'translated');
+  } finally { store.close(); external.close(); }
 });
 
 test('pending package import and explicit confirmation change store display counts and filters while retaining terminal scheduling state', async t => {

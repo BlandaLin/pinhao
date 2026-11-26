@@ -37,7 +37,8 @@ async function fixture(t, options = {}) {
     if (command === 'assemble') { await mkdir(args.outputDir, { recursive: true }); await writeFile(path.join(args.outputDir, 'Game.exe'), 'neutral executable'); return { outputDir: args.outputDir, launchPath: path.join(args.outputDir, 'Game.exe') }; }
     throw new Error(`Unexpected fixture worker ${command}`);
   };
-  const service = await createService({ dataDir, worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'neutral technical fixture' }), provider: async (args) => {
+  const open = () => createService({ dataDir, worker, scriptTools: null, onChanged: options.onChanged,
+    technicalProvider: async () => ({ decision: 'native', summary: 'neutral technical fixture' }), provider: async (args) => {
     const payload = args.wire.payload; requests.push({ role: args.role, ...payload });
     if (options.provider) return options.provider(args, payload);
     if (args.role === 'proofreading') {
@@ -48,12 +49,14 @@ async function fixture(t, options = {}) {
     }
     return { records: payload.units.map((unit) => ({ id: unit.id, translation: `译文 ${unit.source}` })) };
   } });
+  let service = await open();
+  const reopen = async () => { await service.close(); service = await open(); return service; };
   await service.saveSettings({ ...defaultSettings(), connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-fixture', ...options.capacity }, concurrency: 1 });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); });
-  return { service, root, dataDir, gameDir, requests, commands, worker };
+  return { service, reopen, root, dataDir, gameDir, requests, commands, worker };
 }
 async function complete(service, id) { return eventually(async () => { const project = await service.getProject({ projectId: id }); return project.status === 'completed' && project; }); }
-async function accept(service, id, index, translation = '已有译文') { const unit = (await service.listText({ projectId: id })).units[index]; return service.saveText({ projectId: id, unitId: unit.id, translation, expectedRevision: unit.revision, action: 'confirm' }); }
+async function accept(service, id, index, translation = '已有译文', action = 'confirm') { const unit = (await service.listText({ projectId: id })).units[index]; return service.saveText({ projectId: id, unitId: unit.id, translation, expectedRevision: unit.revision, action }); }
 
 test('beginProject publishes a cancellable preparation and createProject retains its await-ready contract', async (t) => {
   let block = true, aborted = false;
@@ -193,7 +196,7 @@ test('translation-only preserves accepted text and emits no proofreading request
 
 test('proofreading-only works from current accepted translations and preserves pending originals', async (t) => {
   const f = await fixture(t), project = await f.service.createProject({ gameDir: f.gameDir });
-  await accept(f.service, project.id, 0, '首份译文'); await accept(f.service, project.id, 1, '次份译文');
+  await accept(f.service, project.id, 0, '首份译文', 'save'); await accept(f.service, project.id, 1, '次份译文', 'save');
   const before = (await f.service.listText({ projectId: project.id })).units;
   await f.service.startProject({ projectId: project.id, mode: 'proofreading' }); const result = await complete(f.service, project.id);
   assert.equal(result.pending, 1); assert.equal(result.runMode, 'proofreading');
@@ -222,7 +225,7 @@ test('paused proofreading resumes its persisted scope without proofreading accep
       issues: edits.map(edit => ({ unitId: edit.id, kind: 'correction', resolution: 'fixed', message: '补齐中性标点' })) } };
   } });
   const project = await f.service.createProject({ gameDir: f.gameDir });
-  await accept(f.service, project.id, 0); await accept(f.service, project.id, 1);
+  await accept(f.service, project.id, 0, '已有译文', 'save'); await accept(f.service, project.id, 1, '已有译文', 'save');
   await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
   await eventually(async () => (await f.service.getProject({ projectId: project.id })).status === 'paused');
   await f.service.cancelProject({ projectId: project.id });
@@ -242,7 +245,7 @@ test('paused proofreading resumes its persisted scope without proofreading accep
 test('repeating an unchanged proofreading pass completes without stranding translated units', async (t) => {
   const f = await fixture(t, { provider: async (args, payload) => ({ records: payload.units.map(unit => ({ id: unit.id, translation: unit.currentTranslation })) }) });
   const project = await f.service.createProject({ gameDir: f.gameDir });
-  const accepted = await accept(f.service, project.id, 0, '准确的既有译文');
+  const accepted = await accept(f.service, project.id, 0, '准确的既有译文', 'save');
   for (let pass = 0; pass < 3; pass++) {
     await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
     const result = await complete(f.service, project.id);
@@ -282,7 +285,7 @@ test('proofreading reviews accepted scenes without a paid glossary prerequisite'
     { id: 'accepted', kind: 'message', source: 'アルファ ready', tokens: [], context: { file: 'accepted' } },
     { id: 'pending', kind: 'message', source: 'ベータ ready', tokens: [], context: { file: 'pending' } },
   ], provider: async (args, payload) => ({ records: payload.units.map((unit) => ({ id: unit.id, translation: payload.reviewScope?.stage === 'consistency' ? unit.currentTranslation : `${unit.currentTranslation}。` })) }) });
-  const project = await f.service.createProject({ gameDir: f.gameDir }); await accept(f.service, project.id, 0, '已有译文');
+  const project = await f.service.createProject({ gameDir: f.gameDir }); await accept(f.service, project.id, 0, '已有译文', 'save');
   await f.service.startProject({ projectId: project.id, mode: 'proofreading' }); await complete(f.service, project.id);
   assert.equal(f.requests.length, 1); assert.ok(f.requests.every((request) => request.role === 'proofreading'));
   assert.deepEqual(f.requests.map(request => request.reviewScope?.stage), ['scene']);
@@ -443,12 +446,12 @@ test('proven Godot cancel buttons share one initial send and export three indepe
   assert.deepEqual(await Promise.all([pack, launcher].map(async file => sha256(await readFile(file)))), originalHashes);
 });
 
-function cancelButton(id, { source = 'Cancel', controls = {}, parameter, kind = 'ui_text', proven = true, context = {} } = {}) {
+function cancelButton(id, { source = 'Cancel', controls = {}, parameter, kind = 'ui_text', proven = true, context = {}, constraints = {} } = {}) {
   const file = `${id}.tscn`, target = { start: 100, end: 102 + source.length, render: 'quoted' };
   const row = { id, kind, source, tokens: source.match(/\{\{[^{}]+\}\}/g) ?? [], context: { file, ...context,
     ...(parameter ? { siteKind: 'format-template' } : {}) } };
   const proof = { version: 'godot-confirmation-cancel-1', controlClass: 'ConfirmationDialog', action: 'cancel',
-    semanticScope: 'confirmation-dialog', constraints: {}, locator: { file, target },
+    semanticScope: 'confirmation-dialog', constraints, locator: { file, target },
     ...(parameter ? { template: { type: 'format-template', parameterIdentities: { 0: parameter } } } : {}) };
   const native = { file, targets: [target], kind, source, controls, ...(proven ? { button_equivalence_proof: proof } : {}) };
   return { row, native };
@@ -463,6 +466,162 @@ function buttonFixture(t, buttons, provider) {
     return { units: buttons.map(({ row }) => row), workspaceDir: args.workspaceDir, sourceFingerprint: sha256('unchanged synthetic fixture assets') };
   } });
 }
+
+test('a frozen 10% menu sample discloses 2 reviewed, 2 representative and 36 exempt positions and full review buys all 40', async t => {
+  const buttons = Array.from({ length: 20 }, (_, group) => ['a', 'b'].map(member =>
+    cancelButton(`menu-${group}-${member}`, { constraints: { confirmationScope: `action-${group}`, register: 'neutral' } }))).flat();
+  buttons.push(cancelButton('branch-menu', { context: { condition: 'conditional' } }),
+    cancelButton('formatted-menu', { source: 'Cancel {0}', parameter: 'selection-id' }));
+  const reviewTargets = requests => requests.filter(request => request.role === 'proofreading').flatMap(request => request.units.map(unit => unit.id));
+  const f = await buttonFixture(t, buttons, async ({ role }, payload) => role === 'proofreading'
+    ? { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits: [], issues: [] } }
+    : { records: payload.units.map(unit => ({ id: unit.id, translation: unit.source.includes('{0}') ? '取消 {0}' : '取消' })) });
+  let service = f.service;
+  const settings = { ...defaultSettings(), concurrency: 1, connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-fixture' } };
+  assert.equal(settings.lowRiskMenuReviewPercent, 0);
+  await assert.rejects(service.saveSettings({ ...settings, lowRiskMenuReviewPercent: 101 }), /抽审比例/);
+  await service.saveSettings({ ...settings, lowRiskMenuReviewPercent: 10 });
+  const { id: projectId } = await service.beginProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+  await eventually(async () => (await service.getProject({ projectId })).status === 'ready');
+  const readUnits = async () => (await service.listText({ projectId })).units;
+  const before = await readUnits();
+  const menuIds = new Set(before.filter(unit => unit.legacyId.startsWith('menu-')).map(unit => unit.id));
+  const highRisk = before.filter(unit => !menuIds.has(unit.id)).map(unit => unit.id);
+  await service.startProject({ projectId });
+  const completed = await complete(service, projectId);
+  const sampled = (await readUnits()).filter(unit => menuIds.has(unit.id));
+  const count = kind => sampled.filter(unit => unit.reviewCoverage?.kind === kind).length;
+  assert.deepEqual(['reviewed', 'representative', 'exempt'].map(count), [2, 2, 36]);
+  assert.deepEqual(reviewTargets(f.requests).filter(id => highRisk.includes(id)).sort(), highRisk.sort());
+  assert.equal(reviewTargets(f.requests).filter(id => menuIds.has(id)).length, 2);
+  for (const unit of sampled) {
+    const stamp = unit.reviewCoverage;
+    assert.equal(stamp.revision, unit.revision);
+    assert.equal(stamp.sourceHash, unit.sourceHash);
+    assert.equal(unit.status, stamp.kind === 'reviewed' ? 'proofread' : 'translated');
+    assert.ok(stamp.groupKey && stamp.representativeId && stamp.reason && stamp.policyVersion);
+  }
+  assert.deepEqual(completed.reviewCoverage, { reviewed: 4, representative: 2, exempt: 36, needs_evidence: 0, human: 0 });
+  const usage = (await service.completionReport({ projectId })).textUsage.total.httpAttempts;
+  const sent = f.requests.length;
+  service = await f.reopen();
+  await service.startProject({ projectId });
+  await complete(service, projectId);
+  assert.equal(f.requests.length - sent, 0);
+  assert.equal((await service.completionReport({ projectId })).textUsage.total.httpAttempts, usage);
+
+  await service.startProject({ projectId, mode: 'proofreading' });
+  await complete(service, projectId);
+  const full = reviewTargets(f.requests.slice(sent));
+  assert.deepEqual(full.filter(id => menuIds.has(id)).sort(), [...menuIds].sort());
+  assert.deepEqual(full.sort(), before.map(unit => unit.id).sort());
+  assert.ok((await readUnits()).every(unit => unit.status === 'proofread' && unit.reviewCoverage?.kind === 'reviewed'));
+  assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'original');
+});
+
+test('an unannotated locked name buys one sentence judgment, persists a pronoun decision and preserves every protected origin', async t => {
+  const variants = [
+    ['actor', 'Rin', '凛', { kind: 'character_name', context: { actorId: 4 } }],
+    ['dialogue', 'Rin arrived.', '铃到了。', {}],
+    ['locked', 'Rin spoke.', '铃开口了。', { locked: true, context: { syncGroup: 'shared' } }],
+    ['manual-lock', 'Rin came back.', '铃回来了。', { manualLock: true }],
+    ['human', 'Rin sat down.', '铃坐下了。', { confirmation: { source: 'human' } }],
+    ['external', 'Rin gave a nod.', '铃点头了。', { confirmation: { source: 'external', stage: 'proofreading', packageId: 'synthetic' } }],
+    ['linked', 'We heard someone speak.', '铃开口了。', { context: { syncGroup: 'shared' } }],
+    ['linked-peer', 'Someone spoke.', '铃开口了。', { context: { syncGroup: 'shared', file: 'other-scene' } }],
+  ];
+  const rows = variants.map(([id, source, , unit]) => ({ id, source, kind: unit.kind ?? 'message', tokens: [],
+    context: { file: 'fixture-scene', ...unit.context } }));
+  let disposition = 'correction';
+  let service, projectId, dataDir, waitingForReceipt = false, interrupted;
+  const directed = [];
+  const f = await fixture(t, { units: rows, onChanged: () => {
+    if (!waitingForReceipt) return;
+    const inspector = createStore(dataDir);
+    let saved;
+    try {
+      saved = inspector.tasks(projectId, { statuses: ['running'] }).some(task => task.reviewStage === 'consistency'
+        && task.candidateRecords?.some(record => record.terminalValidated && record.lockedNameReviews?.length)
+        && !task.reviewChangedIds?.length);
+    } finally { inspector.close(); }
+    if (saved) {
+      waitingForReceipt = false;
+      interrupted = service.pauseProject({ projectId });
+    }
+  }, provider: async (_args, payload) => {
+    const checks = payload.lockedNameChecks ?? [];
+    directed.push(...checks);
+    if (disposition === 'correction' && checks.length) waitingForReceipt = true;
+    return { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id),
+      issues: disposition === 'correction' ? checks.map(check => ({ unitId: check.unitId, kind: 'correction', resolution: 'fixed', message: '该句明示姓名。' })) : [],
+      edits: disposition === 'correction' ? checks.map(check => ({ id: check.unitId, translation: '凛，到了。' })) : [],
+      nameReviews: checks.map(({ unitId, termId }) => ({ unitId, termId, outcome: disposition,
+        reason: disposition === 'correction' ? '该句明示姓名。' : '上一句已经给出主语，保留代词。' })) } };
+  } });
+  service = f.service; dataDir = f.dataDir;
+  ({ id: projectId } = await service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' }));
+  const readUnits = async () => (await service.listText({ projectId })).units;
+  const finished = () => eventually(async () => {
+    const project = await service.getProject({ projectId });
+    assert.ok(!['paused', 'failed'].includes(project.status), [project.lastError ?? project.stage, ...project.tasks.map(task => task.error)].filter(Boolean).join(' | '));
+    return project.status === 'completed' && project;
+  });
+  const initial = await readUnits();
+  const seed = createStore(f.dataDir);
+  try {
+    for (const [index, [, , translation, { kind, context, ...protection }]] of variants.entries()) {
+      const row = initial[index];
+      const unit = { ...row, ...protection, status: 'translated', translation, revision: 1,
+        ...(row.legacyId === 'actor' ? { manualLock: true } : {}) };
+      seed.transaction(projectId, () => { seed.putUnit(projectId, unit); seed.addRevision(projectId, unit); });
+    }
+  } finally { seed.close(); }
+  const protectedIds = new Set(initial.slice(0, 6).filter(unit => unit.legacyId !== 'dialogue').map(unit => unit.id));
+  const baseline = (await readUnits()).filter(unit => protectedIds.has(unit.id));
+  const targetId = initial.find(unit => unit.legacyId === 'dialogue').id;
+  await service.startProject({ projectId });
+  await eventually(() => interrupted);
+  const paidBeforeReopen = f.requests.length;
+  service = await f.reopen();
+  await service.startProject({ projectId });
+  const first = await finished();
+  assert.equal(f.requests.length - paidBeforeReopen, 0, 'A paid correction survives interruption before review task finalization');
+  assert.deepEqual(directed.map(check => [check.unitId, check.identity, check.sourceSegment, check.canonical]), [[targetId, 'actor:4', 'Rin', '凛']]);
+  assert.equal(first.issues.filter(issue => issue.category === 'locked-name-protected' && !issue.resolvedAt).length, 4);
+  const corrected = (await readUnits()).find(unit => unit.id === targetId);
+  assert.deepEqual([corrected.translation, corrected.revision, corrected.termChoices], ['凛，到了。', 2, undefined]);
+  assert.ok(corrected.lockedNameReviews.some(receipt => receipt.outcome === 'correction'));
+  assert.deepEqual((await readUnits()).filter(unit => protectedIds.has(unit.id)), baseline);
+
+  disposition = 'retain_pronoun';
+  await service.saveText({ projectId, unitId: targetId, expectedRevision: corrected.revision, translation: '她到了。' });
+  await service.startProject({ projectId, mode: 'proofreading' });
+  await finished();
+  const pronounced = (await readUnits()).find(unit => unit.id === targetId);
+  assert.equal(pronounced.translation, '她到了。');
+  assert.equal(pronounced.lockedNameReviews.filter(receipt => receipt.outcome === 'retain_pronoun').length, 1);
+  assert.equal(directed.length, 2);
+  assert.ok(f.requests.every(request => request.units.every(unit => !protectedIds.has(unit.id))));
+  assert.deepEqual((await readUnits()).filter(unit => protectedIds.has(unit.id)), baseline);
+  service = await f.reopen();
+  const sent = f.requests.length;
+  await service.startProject({ projectId });
+  await finished();
+  assert.equal(f.requests.length - sent, 0);
+  assert.equal(directed.length, 2);
+  assert.deepEqual((await readUnits()).filter(unit => protectedIds.has(unit.id)), baseline);
+
+  const linked = initial.find(unit => unit.legacyId === 'linked').id;
+  const saved = await readUnits();
+  const issueStore = createStore(f.dataDir);
+  try {
+    issueStore.put('issues', { id: 'one-open-question', unitId: linked, category: 'text-question', message: '确认关联字幕的语气', severity: 'warning' }, projectId);
+  } finally { issueStore.close(); }
+  await service.startProject({ projectId, mode: 'review-issues' });
+  await finished();
+  assert.deepEqual(f.requests.slice(sent).flatMap(request => request.units.map(unit => unit.id)), [linked]);
+  assert.deepEqual((await readUnits()).filter(unit => unit.id !== linked), saved.filter(unit => unit.id !== linked));
+});
 
 test('a human racing the representative keeps their independent revision and an incremental position consumes the frozen machine result', async t => {
   const buttons = ['a', 'b', 'c'].map(id => cancelButton(id));

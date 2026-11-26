@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { estimateTextTokens } from './text-capacity.mjs';
 import { readTextBlockMarker } from './text-blocks.mjs';
+import { LOCKED_NAME_OUTCOMES } from './review-contract.mjs';
 
 export const TEXT_WIRE_VERSION = 'pinhao-text-blocks-3';
 export { textBlockScanner as textWireScanner } from './text-blocks.mjs';
@@ -27,6 +28,11 @@ export function createTextWire(payload, previous = {}) {
     return byId.get(id);
   };
   for (const unit of [...payload.units, ...payload.referenceOnly]) register(unit.id, true);
+  const lockedNameChecks = (payload.lockedNameChecks ?? []).filter(check => targets.has(check.unitId));
+  const nameChecks = lockedNameChecks.map(({ unitId, termId, identity, sourceSegment, canonical, approvedAliases }) => ({
+    unitId: register(unitId, true), termId: register(termId), identity: register(`name:${identity}`), sourceSegment, canonical, approvedAliases,
+  }));
+  if (payload.lockedNameChecks) payload = { ...payload, lockedNameChecks };
   // Full ledgers stay local; one accepted example per variant remains directly queryable.
   const terminologyCandidates = payload.terminologyCandidates?.map(entry => ({ source: entry.source, category: entry.category,
     scope: entry.scope, unitIds: (entry.unitIds ?? []).filter(id => targets.has(id)),
@@ -171,6 +177,7 @@ export function createTextWire(payload, previous = {}) {
     sharedContext.size ? `【共用语境原文，只读】\nreadOnlyText 引用以下完整原文；这些标记不是待处理文字或单元 ID。\n${[...sharedContext.values()].map(item => `[${item.ref}]\n${item.source}`).join('\n\n')}` : '',
     commonContexts.size ? commonContextHeader + [...commonContexts.values()].map(item => `[${item.ref}]\n${JSON.stringify(encode(item.context))}`).join('\n\n') : '',
     section('本轮校对范围', payload.reviewScope), section('本次补充材料', payload.evidenceResults),
+    section('逐句锁名疑点', nameChecks),
     section('已读页面收据', payload.evidenceHistory), section('累计阅读笔记', payload.readingNotes),
     payload.referenceOnly.length ? `【参考文字，只读】\n${payload.referenceOnly.map(block).join('\n\n')}` : '',
     `【待处理文字】\n${payload.units.map(unit => block(unit).replace(`[${register(unit.id, true)}]\n`, `${marker(register(unit.id, true))}\n`)).join('\n\n')}`].filter(Boolean).join('\n');
@@ -297,7 +304,8 @@ export function decodeTextResponse(value, wire, { allowPartialReview = false } =
       return { query: decode(spec), reason };
     });
   });
-  if (value.decisions !== undefined) auxiliary(() => {
+  const nameChecks = wire.review ? wire.payload.lockedNameChecks ?? [] : [];
+  if (value.decisions !== undefined && !nameChecks.length) auxiliary(() => {
     if (!Array.isArray(value.decisions)) fail('语义决定需要列表。');
     result.semanticDecisions = value.decisions.map(decision => {
       if (!decision || typeof decision !== 'object' || Object.keys(decision).some(key => !['ref', 'entity', 'sense', 'scope', 'translation', 'evidenceIds', 'equivalence', 'status'].includes(key))) fail('语义决定只包含含义、适用文字和证据；工程身份由软件保存。');
@@ -310,10 +318,11 @@ export function decodeTextResponse(value, wire, { allowPartialReview = false } =
   if (wire.review && !result.evidenceRequests?.length) {
     const changes = value.changes === undefined ? [] : value.changes;
     const questions = value.questions === undefined ? [] : value.questions;
-    if (!Array.isArray(changes) || !Array.isArray(questions)) fail('校对修改和疑点需要可定位的列表。');
+    const nameRows = nameChecks.length ? value.decisions ?? [] : [];
+    if (!Array.isArray(changes) || !Array.isArray(questions) || !Array.isArray(nameRows)) fail('校对修改、疑点和锁名裁决需要可定位的列表。');
     const explicit = value.complete === true && !value.responseRepair && !reviewAuxiliaryFailed;
     const reviewedRefs = explicit ? wire.state.entries.filter(([, key]) => targets.has(key)).map(([ref]) => ref)
-      : Array.isArray(value.reviewed) ? value.reviewed : [...new Set([...changes, ...questions].map(row => row?.[0]))];
+      : Array.isArray(value.reviewed) ? value.reviewed : [...new Set([...changes, ...questions, ...nameRows].map(row => row?.[0]))];
     if (!explicit && !Array.isArray(value.reviewed) && !reviewedRefs.length) fail('校对尚未明确完成，请在审完本批后独占一行返回完成标记。');
     const reviewedIds = reviewedRefs.map(ref => id(ref, true));
     if (!explicit && !Array.isArray(value.reviewed)) result.responseRepair ??= { code: 'INVALID_RESPONSE', message: '本批尚未明确审完，仅保留已明确处理的条目，其余文字未确认。' };
@@ -341,7 +350,15 @@ export function decodeTextResponse(value, wire, { allowPartialReview = false } =
       if (!Array.isArray(row) || row.length !== 3 || !['needs_evidence', 'source_ambiguity'].includes(row[1]) || typeof row[2] !== 'string') fail('疑点使用 [短标记,needs_evidence或source_ambiguity,说明]。');
       issues.push({ unitId, kind: row[1], message: row[2], resolution: row[1] === 'needs_evidence' ? 'open' : 'retained' });
     });
+    const nameReviews = nameRows.map(row => entry(row, unitId => {
+      if (row.length !== 4 || !LOCKED_NAME_OUTCOMES.includes(row[2]) || typeof row[3] !== 'string' || !row[3].trim())
+        fail('锁名裁决使用 [文字标记,术语标记,结论,依据]。');
+      const termId = id(row[1], false, false);
+      if (!nameChecks.some(check => check.unitId === unitId && check.termId === termId)) fail('锁名裁决只处理指定文字和术语。');
+      return { unitId, termId, outcome: row[2], reason: row[3].trim() };
+    })).filter(Boolean);
     result.records = []; result.review = { protocol: 'pinhao-review-1', reviewedIds, edits, issues,
+      ...(nameReviews.length ? { nameReviews } : {}),
       ...(invalidEntries.length ? { invalidEntries } : {}) };
   } else result.records ??= textWireRecords(value.text ?? (result.evidenceRequests?.length ? [] : undefined), wire);
   attachTermChoices(value.terms, result, wire);

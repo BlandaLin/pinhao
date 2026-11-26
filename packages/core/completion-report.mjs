@@ -1,4 +1,6 @@
 import { contentFault } from '../exchange/quality.mjs';
+import { isAutomationProtected } from './review-contract.mjs';
+import { currentReviewCoverage } from './review-round.mjs';
 
 // 成品完整度清单：把文字单元状态、引擎位置和术语使用情况整理成一份人能读的清单。
 // 纯函数模块：不读文件、不访问数据库、无副作用。
@@ -15,6 +17,7 @@ const LABEL_WIDTH = 12;
 const BLOCK_ORDER = ['untranslated', 'empty', 'identical', 'image-untouched', 'skipped', 'blank-source', 'open-issue'];
 const BLOCK_LABELS = { untranslated: '未翻译', empty: '译文为空', identical: '疑似漏译', 'image-untouched': '图片未处理', skipped: '已跳过', 'blank-source': '原文为空', 'open-issue': '未解决错误' };
 const VERDICTS = { complete: 'complete', mostly: 'mostly-complete', partial: 'partial', unfinished: 'unfinished' };
+const REVIEW_COVERAGE_LABELS = { reviewed: '逐处实审', representative: '代表覆盖', exempt: '抽样豁免', needs_evidence: '待补证', human: '人工定稿' };
 
 /** 引擎位置字段与中文说法，顺序即拼接顺序（由外到内：地图 → 事件 → 页 → 公共事件 …）。 */
 const LOCATION_FIELDS = [['map', '地图'], ['event', '事件'], ['page', '事件页'], ['common_event', '公共事件'], ['troop', '敌群'],
@@ -163,6 +166,18 @@ function openIssueBlocker(issues, units) {
   };
 }
 
+export function summarizeReviewCoverage(units) {
+  const counts = Object.fromEntries(Object.keys(REVIEW_COVERAGE_LABELS).map(kind => [kind, 0]));
+  for (const unit of units) {
+    const coverage = currentReviewCoverage(unit)?.kind;
+    const kind = unit.review?.status === 'needs_evidence' || coverage === 'needs_evidence' ? 'needs_evidence'
+      : isAutomationProtected(unit) ? 'human'
+        : coverage ?? (unit.status === 'proofread' ? 'reviewed' : undefined);
+    if (Object.hasOwn(counts, kind)) counts[kind]++;
+  }
+  return counts;
+}
+
 /**
  * 生成成品完整度清单。
  * @param {Array<{id: string, kind: string, source: string, translation: string, status?: string, context?: object}>} units
@@ -205,6 +220,7 @@ export function buildCompletionReport(units, { glossary = [], issues = [], build
     blockers,
     sections: [...sections.values()].sort((left, right) => right.untranslated - left.untranslated || right.total - left.total || left.kind.localeCompare(right.kind)),
     glossaryUsage: glossaryUsageOf(glossary, list),
+    reviewCoverage: summarizeReviewCoverage(list),
     latestBuild: latest ? { id: text(latest.id), createdAt: text(latest.createdAt), runtimeVerified: Boolean(latest.runtimeVerified), outputModified: Boolean(latest.outputModified),
       checks: (latest.checks ?? []).map(({ name, status, detail }) => ({ name, status, detail })) } : null,
   };
@@ -223,6 +239,10 @@ export function completionReportText(report) {
   const total = summary.total ?? 0;
   const lines = [`已提取文字完整度 ${(Number(summary.completeness) || 0).toFixed(1)}%（${summary.verdict ?? VERDICTS.unfinished}）`];
   lines.push(`  已译 ${groupDigits(summary.translated)} / ${groupDigits(total)} · 未译 ${groupDigits(summary.untranslated)}${summary.skipped ? ` · 已跳过 ${groupDigits(summary.skipped)}` : ''}`);
+  const coverage = report?.reviewCoverage;
+  if (coverage && Object.values(coverage).some(count => count > 0)) {
+    lines.push('校对覆盖', `  ${Object.entries(REVIEW_COVERAGE_LABELS).map(([kind, label]) => `${label} ${groupDigits(coverage[kind])}`).join(' · ')}`);
+  }
   if (!total) lines.push('  未发现文字单元，请先完成文字提取');
   const blockers = (Array.isArray(report?.blockers) ? report.blockers : []).filter(blocker => (blocker?.count ?? 0) > 0);
   if (!blockers.length) lines.push(total ? '已提取的文字条目检查完成' : '文字检查：等待提取');

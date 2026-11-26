@@ -1,7 +1,7 @@
 import { tr, uiMessage, uiLanguage, uiLocale } from "../shared/ui-language.js";
 import { useState } from "react";
 import { Check, CircleAlert } from "lucide-react";
-import type { ProjectDetail } from "../../../packages/contracts/index";
+import type { ProjectDetail, ReviewCoverageKind, ReviewCoverageSummary, TextUnit } from "../../../packages/contracts/index";
 import { api, errorMessage } from "./api";
 import { Button, Modal } from "./components";
 
@@ -61,6 +61,7 @@ export type ProgressInfo = {
   phaseLabel: string;
   runtime: RuntimeInfo | null;
   review?: { stage: string; total: number | null; reviewed: number; skipped: number };
+  reviewCoverage?: ReviewCoverageSummary;
 };
 
 const reviewLabels: Record<string, string> = {
@@ -101,6 +102,7 @@ export type CompletionInfo = {
   sections: CompletionSection[];
   glossaryUsage: { entries: number; missing: { source: string; translation: string; category: string }[] };
   latestBuild: { id: string; runtimeVerified: boolean; outputModified: boolean } | null;
+  reviewCoverage?: ReviewCoverageSummary;
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -133,6 +135,45 @@ function strings(value: unknown): string[] {
   return list(value).filter(
     (item): item is string => typeof item === "string" && item.trim() !== "",
   );
+}
+
+const reviewCoverageNames: Record<ReviewCoverageKind, string> = {
+  reviewed: tr("逐处实审"),
+  representative: tr("代表覆盖"),
+  exempt: tr("抽样豁免"),
+  needs_evidence: tr("待补证"),
+  human: tr("人工定稿"),
+};
+const reviewCoverageKinds = Object.keys(reviewCoverageNames) as ReviewCoverageKind[];
+
+function normalizeReviewCoverage(value: unknown): ReviewCoverageSummary | undefined {
+  const fields = record(value);
+  if (!fields) return undefined;
+  return Object.fromEntries(reviewCoverageKinds.map(kind => [kind, Math.max(0, Math.trunc(count(fields[kind])))])) as ReviewCoverageSummary;
+}
+
+function reviewCoverageLine(coverage: ReviewCoverageSummary | undefined): string {
+  if (!coverage || !reviewCoverageKinds.some(kind => coverage[kind] > 0)) return "";
+  return reviewCoverageKinds.map(kind => `${reviewCoverageNames[kind]} ${coverage[kind].toLocaleString(uiLocale)}`).join(" · ");
+}
+
+export function ReviewCoverageStatus({ coverage }: { coverage?: ReviewCoverageSummary }) {
+  const line = reviewCoverageLine(coverage);
+  return line ? <p className="status-progress-note" aria-label={tr("校对覆盖")}>{line}</p> : null;
+}
+
+export function reviewCoverageLabel(unit: TextUnit): string {
+  const { reviewCoverage } = unit;
+  const current = reviewCoverage && typeof reviewCoverage.roundId === "string" && reviewCoverage.sourceHash === unit.sourceHash
+    && reviewCoverage.revision === unit.revision ? reviewCoverage.kind : undefined;
+  const human = current === "human" || unit.locked || unit.manualLock || unit.confirmation?.source === "human"
+    || unit.confirmation?.source === "external" && unit.confirmation.stage === "proofreading";
+  const evidence = current === "needs_evidence" ? reviewCoverageNames.needs_evidence : unit.review?.status === "needs_evidence"
+    ? unit.review.reviewId?.startsWith("external-question-") ? tr("待确认 · 需再核对") : tr("已审阅 · 需再核对") : "";
+  if (human) return evidence ? `${reviewCoverageNames.human} · ${evidence}` : reviewCoverageNames.human;
+  if (evidence) return evidence;
+  if ((current === "representative" || current === "exempt") && unit.status !== "translated") return "";
+  return current && Object.hasOwn(reviewCoverageNames, current) ? reviewCoverageNames[current] : "";
 }
 
 export function NameCheckSummary({ project }: {
@@ -197,6 +238,7 @@ export function readProgress(
     finished: source.finished === true,
     phaseLabel: uiMessage(text(source.phaseLabel)),
     runtime: readRuntime(project),
+    reviewCoverage: normalizeReviewCoverage(project?.reviewCoverage),
     ...(isReview && { review: {
       stage: reviewStage,
       total: optionalCount(review?.total),
@@ -284,6 +326,7 @@ function normalizeCompletion(value: unknown): CompletionInfo | null {
         return entry ? [{ source: text(entry.source), translation: text(entry.translation), category: text(entry.category) }] : [];
       }),
     },
+    reviewCoverage: normalizeReviewCoverage(source.reviewCoverage),
     latestBuild: record(source.latestBuild) ? { id: text(record(source.latestBuild)?.id),
       runtimeVerified: record(source.latestBuild)?.runtimeVerified === true, outputModified: record(source.latestBuild)?.outputModified === true } : null,
   };
@@ -309,6 +352,8 @@ function englishCompletionReport(report: CompletionInfo): string {
   const lines = ["Extracted-text checklist", "",
     `Translated: ${summary.translated}; untranslated: ${summary.untranslated}; skipped: ${summary.skipped}`,
     `Coverage of extracted text: ${summary.completeness.toFixed(1)}%`];
+  const reviewLine = reviewCoverageLine(report.reviewCoverage);
+  if (reviewLine) lines.push("", tr("校对覆盖"), reviewLine);
   for (const blocker of report.blockers) {
     lines.push("", `${blockerNames[blocker.kind] || blocker.kind}: ${blocker.count}`);
     for (const sample of blocker.samples) {
@@ -428,6 +473,7 @@ export function ProgressPanel({
       <p className="status-progress-note">{review
         ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存，收尾后更新译文。")
         : tr("统计范围：已提取文字。")}</p>
+      <ReviewCoverageStatus coverage={progress.reviewCoverage} />
       {review && review.stage !== "committed" && onViewSceneReview && <Button
         variant="ghost" onClick={onViewSceneReview}
       >{tr("查看场景审阅结果")}</Button>}
@@ -562,6 +608,7 @@ export function CompletionCard({
         {summary.skipped.toLocaleString()}
       </p>
       <p className="muted">{tr("统计范围：已提取文字。")}</p>
+      <ReviewCoverageStatus coverage={completion.reviewCoverage} />
       {completion.blockers.length === 0 ? (
         <p className="completion-clear">
           <Check size={15} aria-hidden="true" />{tr("已提取的文字条目检查完成")}</p>

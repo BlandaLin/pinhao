@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildCompletionReport, completionReportText } from './completion-report.mjs';
+import { reviewCoverageFor } from './review-round.mjs';
 
 test('complete extracted text does not imply a publishable or runtime-verified game', () => {
   const report = buildCompletionReport([{ id: 'line', source: 'The gate is open.', translation: '大门已打开。', status: 'proofread' }],
@@ -23,4 +24,24 @@ test('completion uses the same missing-translation rule as accepted text rather 
   const missing = report.blockers.find(blocker => blocker.kind === 'identical');
   assert.equal(missing.count, 1);
   assert.deepEqual(missing.samples.map(sample => sample.id), ['sentence']);
+});
+
+test('completion itemizes review records and ignores a stale sampling stamp', () => {
+  const round = { id: 'round' };
+  const reviewed = { id: 'a', source: 'Cancel', translation: '取消', sourceHash: 'a-source', revision: 4, status: 'proofread' };
+  const covered = { ...reviewed, id: 'b', status: 'translated' };
+  const exempt = { ...covered, id: 'c' };
+  const stale = { ...covered, id: 'old', revision: 5 };
+  const states = [
+    { ...reviewed, reviewCoverage: reviewCoverageFor(round, reviewed, 'reviewed') },
+    { ...covered, reviewCoverage: reviewCoverageFor(round, covered, 'representative', { groupKey: 'group', representativeId: reviewed.id }) },
+    { ...exempt, reviewCoverage: reviewCoverageFor(round, exempt, 'exempt', { groupKey: 'other-group', representativeId: exempt.id }) },
+    { ...covered, id: 'd', review: { status: 'needs_evidence' } },
+    { ...reviewed, id: 'e', confirmation: { source: 'external', stage: 'proofreading' } },
+    { ...stale, reviewCoverage: reviewCoverageFor(round, { ...stale, revision: 4 }, 'exempt', { groupKey: 'old-group', representativeId: stale.id }) },
+  ];
+  const report = buildCompletionReport(states);
+  assert.equal(report.summary.translated, 6);
+  assert.deepEqual(report.reviewCoverage, { reviewed: 1, representative: 1, exempt: 1, needs_evidence: 1, human: 1 });
+  assert.match(completionReportText(report), /逐处实审 1 · 代表覆盖 1 · 抽样豁免 1 · 待补证 1 · 人工定稿 1/);
 });

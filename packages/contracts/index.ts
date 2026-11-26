@@ -42,12 +42,25 @@ export interface Settings {
   pauseOnLocalFailure: boolean;
   processImages: boolean;
   proofreading: boolean;
+  lowRiskMenuReviewPercent?: number;
   targetLanguage: string;
   fontPath: string;
 }
 export interface EngineCapability {
   id: string; name: string; extract: boolean; build: boolean; assist: boolean; detail: string;
   assistModes?: ('live' | 'save')[];
+}
+export type ReviewCoverageKind = 'reviewed' | 'representative' | 'exempt' | 'needs_evidence' | 'human';
+export type ReviewCoverageSummary = Record<ReviewCoverageKind, number>;
+export interface ReviewCoverage {
+  kind: ReviewCoverageKind;
+  roundId: string;
+  policyVersion: string;
+  groupKey: string | null;
+  representativeId: string | null;
+  sourceHash: string;
+  revision: number;
+  reason: string;
 }
 export interface ProjectSummary {
   id: string; name: string; gameDir: string; workspaceDir: string; engine: string;
@@ -57,6 +70,7 @@ export interface ProjectSummary {
   lcfEngineEvidence?: string;
   status: ProjectStatus; stage: string; total: number; done: number; skipped: number;
   runMode?: RunMode; translated: number; proofread: number; pending: number; needsEvidence?: number;
+  reviewCoverage?: ReviewCoverageSummary;
   createdAt: string; updatedAt: string; textVersion?: number; lastError?: string;
 }
 export interface TextUnit {
@@ -65,6 +79,10 @@ export interface TextUnit {
   revision: number; sourceHash: string;
   wolfExportDecision?: WolfExportDecision;
   status: 'pending' | 'translated' | 'proofread' | 'skipped';
+  locked?: boolean;
+  manualLock?: boolean;
+  confirmation?: { source: 'human' | 'external'; stage?: 'translation' | 'proofreading' };
+  reviewCoverage?: ReviewCoverage;
   review?: { reviewId: string; reviewedAt: string; status: 'proofread' | 'needs_evidence'; issues: { unitId: string; kind: string; message: string; resolved: boolean }[] };
 }
 export interface WolfExportDecision {
@@ -97,6 +115,7 @@ export interface CompletionReport {
   blockers: { kind: string; count: number; samples: { id: string; source: string; where: string }[] }[];
   sections: { kind: string; total: number; untranslated: number; names: string[] }[];
   glossaryUsage: { entries: number; missing: { source: string; translation: string; category: string }[] };
+  reviewCoverage?: ReviewCoverageSummary;
   latestBuild: { id: string; createdAt: string; runtimeVerified: boolean; outputModified: boolean } | null;
 }
 export interface TaskRecord {

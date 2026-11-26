@@ -312,6 +312,13 @@ export default function SettingsPage({
                 }
               />
             </label>
+            <label className="field">
+              <span>{tr("低风险菜单抽审比例（%）")}</span>
+              <input type="number" min="1" max="100" step="1" aria-label={tr("低风险菜单抽审比例（%）")}
+                value={draft.lowRiskMenuReviewPercent || ""} placeholder={tr("已关闭")}
+                onChange={event => update({ ...draft, lowRiskMenuReviewPercent: optionalNumber(event.target.value) ?? 0 })} />
+              <small>{tr("只用于翻译后的自动校对。留空默认关闭，逐处校对。填写 1–100 时，按比例抽查有等价证明的低风险菜单组，高风险文字仍逐处校对。")}</small>
+            </label>
             <label className="toggle-line">
               <div>
                 <strong>{tr("个别任务失败时暂停")}</strong>

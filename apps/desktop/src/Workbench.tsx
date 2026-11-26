@@ -19,7 +19,7 @@ import type {
 } from "../../../packages/contracts/index";
 import { api, errorMessage } from "./api";
 import { Button, Empty, Heading, LoadingState, Modal, PathField } from "./components";
-import { ProgressPanel, readProgress } from "./status";
+import { ProgressPanel, ReviewCoverageStatus, readProgress, reviewCoverageLabel } from "./status";
 import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
 
 const pageSize = 40;
@@ -382,6 +382,8 @@ export default function Workbench({
     }
   }
 
+  const progress = readProgress(project);
+  const selectedCoverage = selected && !viewingReview ? reviewCoverageLabel(selected) : "";
   return (
     <>
       <Heading
@@ -397,7 +399,8 @@ export default function Workbench({
           {tr("导出文字工作包")}
         </Button>
       </Heading>
-      <ProgressPanel progress={readProgress(project)} compact onViewSceneReview={viewSceneResults} />
+      <ProgressPanel progress={progress} compact onViewSceneReview={viewSceneResults} />
+      {!progress && <ReviewCoverageStatus coverage={project.reviewCoverage} />}
       <WolfEncodingIssues key={project.id} issues={project.issues ?? []} onLocate={locate} />
       <div className="workbench-toolbar">
         <label className="search-field">
@@ -468,7 +471,7 @@ export default function Workbench({
                         unit.status === "pending" ? "muted" : "accent-text"
                       }
                     >
-                      {viewingReview ? tr("场景已审阅 · 已保存") : unit.review?.status === "needs_evidence" ? unit.review.reviewId.startsWith('external-question-') ? tr("待确认 · 需再核对") : tr("已审阅 · 需再核对") : statusNames[unit.status]}
+                      {viewingReview ? tr("场景已审阅 · 已保存") : reviewCoverageLabel(unit) || statusNames[unit.status]}
                     </small>
                   </div>
                   <strong>
@@ -541,6 +544,7 @@ export default function Workbench({
                       {kindNames[selected.kind] || tr("其他游戏文字")}
                     </span>
                     <small>{tr("版本")} {selected.revision}</small>
+                    {selected.review?.status !== "needs_evidence" && selectedCoverage && <small>{selectedCoverage}</small>}
                     {!viewingReview && selected.review?.status === "needs_evidence" && <small>{tr("此条有疑点。请修改后确认，或到总览重审疑点。")}</small>}
                   </div>
                   {!viewingReview && <Button

@@ -184,3 +184,16 @@ test('completion data retains missing term objects and asks for runtime checks r
 test('the completion report caller returns the project checklist', async () => {
   assert.equal((await view.requestCompletionReport({ projectId: 'project' })).text, '中性检查清单');
 });
+
+test('status and completion separate individual review from coverage, exemptions, and human finalization', () => {
+  const reviewCoverage = { reviewed: 2, representative: 2, exempt: 36, needs_evidence: 1, human: 1 };
+  const progress = view.readProgress({ reviewCoverage, progress: { total: 42, done: 42 } });
+  const completion = view.completionFrom({ completion: { ...report, reviewCoverage } });
+  assert.deepEqual(progress.reviewCoverage, reviewCoverage);
+  assert.deepEqual(completion.reviewCoverage, reviewCoverage);
+  for (const html of [renderToStaticMarkup(createElement(view.ProgressPanel, { progress })),
+    renderToStaticMarkup(createElement(view.CompletionCard, { projectId: 'project', completion }))]) {
+    assert.match(html, /aria-label="校对覆盖"/);
+    assert.match(html, /逐处实审 2 · 代表覆盖 2 · 抽样豁免 36 · 待补证 1 · 人工定稿 1/);
+  }
+});

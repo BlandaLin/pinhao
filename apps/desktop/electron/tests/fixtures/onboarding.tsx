@@ -40,6 +40,7 @@ let currentProject: ProjectDetail | undefined;
 let releaseWorkspace: (() => void) | undefined;
 let savedSettings: Settings | undefined;
 let starts = 0;
+let startedMode: Parameters<DesktopApi["startProject"]>[0]["mode"];
 let availableStarts = 0;
 let adaptationRetries = 0;
 let executionChanges: { projectId: string; granted: boolean }[] = [];
@@ -54,7 +55,7 @@ window.pinhao = {
   snapshot: () => { snapshotReads++; return workspace; },
   getProject: async () => { detailReads++; return currentProject!; },
   listText: async () => ({ units: [], total: 0 }),
-  startProject: async () => { starts++; return currentProject!; },
+  startProject: async (input) => { starts++; startedMode = input.mode; return currentProject!; },
   continueAvailableText: async () => {
     availableStarts++;
     currentProject = { ...currentProject!, adaptationPending: false, adaptationAvailable: true, adaptationDeferred: true, lastError: undefined, status: "running", stage: "翻译已验证文字" };
@@ -132,6 +133,7 @@ async function mount(options: {
   currentProject = options.project;
   savedSettings = undefined;
   starts = 0;
+  startedMode = undefined;
   availableStarts = 0;
   adaptationRetries = 0;
   executionChanges = [];
@@ -576,7 +578,7 @@ export async function runOnboardingChecks() {
       const hero = document.querySelector(".overview-hero")?.textContent ?? "";
       assert(hero.includes("模型上下文容量不足") && hero.includes("检查模型设置，保存后重试"), "A model-capacity blocker needs its reason and a matching settings action");
       assert(![...document.querySelectorAll("button")].some(item => item.textContent?.trim() === "重试文字提取"), "A blocked round should not expose another identical retry");
-      for (const label of ["翻译待处理文字", "校对当前译文", "重试问题文字"]) {
+      for (const label of ["翻译待处理文字", "全量校对当前译文", "重试问题文字"]) {
         assert(button(label).disabled, "Text phase actions should wait for resource adaptation");
       }
       button("检查模型设置").click();
@@ -710,6 +712,17 @@ export async function runOnboardingChecks() {
       await mount({ project: detail });
       assert(![...document.querySelectorAll("button")].some(item => item.textContent?.trim() === "先处理已提取文字"), "Native validation eligibility must come from the backend");
     }],
+    ["the full proofreading action explicitly requests the per-location review mode", async () => {
+      localStorage.setItem(welcomeKey, "seen");
+      const detail = project("paused");
+      detail.reviewCoverage = { reviewed: 2, representative: 2, exempt: 6, needs_evidence: 0, human: 0 };
+      await mount({ project: detail });
+      const fullReview = button("全量校对当前译文");
+      assert(fullReview.title.includes("代表覆盖与抽样豁免"), "The action should explicitly include the sampled locations");
+      fullReview.click();
+      await until(() => startedMode === "proofreading");
+      assert(starts === 1, "The full review action should issue one explicit request");
+    }],
     ["deferred coverage permits text stages and offers a resource-only retry", async () => {
       localStorage.setItem(welcomeKey, "seen");
       const detail = project("paused");
@@ -717,7 +730,7 @@ export async function runOnboardingChecks() {
       detail.adaptationDeferred = detail.adaptationAvailable = true;
       detail.adaptation = { status: "needs-review", processedJobs: 8, totalJobs: 8, verifiedJobs: 6, pendingJobs: 2, remainingCandidates: 7, reason: "两项资源等待下一轮验证" };
       await mount({ project: detail });
-      for (const label of ["翻译待处理文字", "校对当前译文", "重试问题文字"]) {
+      for (const label of ["翻译待处理文字", "全量校对当前译文", "重试问题文字"]) {
         assert(!button(label).disabled, "Deferred coverage should allow text stages to continue");
       }
       const outcome = document.querySelector(".technical-outcome")?.textContent ?? "";

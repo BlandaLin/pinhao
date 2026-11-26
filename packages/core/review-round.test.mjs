@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
-  reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary } from './review-round.mjs';
+  reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary,
+  currentReviewCoverage, isReviewCovered } from './review-round.mjs';
 import { REQUEST_BATCH_LIMITS } from './provider.mjs';
-import { glossaryHash } from './glossary.mjs';
+import { glossaryHash, scanTerminology } from './glossary.mjs';
 
 const unit = (id, event, extra = {}) => ({ id, revision: 1, sourceHash: `source-${id}`, source: `Source ${id}`,
   translation: `Current ${id}`, notes: '', kind: 'dialogue', context: { file: 'neutral.json', event, page: 0 }, ...extra });
@@ -414,4 +416,133 @@ test('retained paid partial work contributes only reconciled text and issues, no
   assert.equal(outcome.units[0].translation, 'Paid validated value');
   assert.equal(outcome.units[1].translation, 'Current streamed');
   assert.deepEqual(outcome.issues.map(issue => issue.unitId), ['saved']);
+});
+
+const menuOptions = { projectId: 'neutral', sourceLanguage: 'en', targetLanguage: 'zh-Hans' };
+function menuUnit(group, member, { source = 'Cancel', translation = '取消', context = {}, proof = {}, ...extra } = {}) {
+  const id = `${group}-${member}`, file = `${id}.tscn`;
+  return unit(id, 0, { status: 'translated', kind: 'ui_text', source, sourceHash: sha256(source), translation, tokens: [],
+    context: { file, protectedControlSyntax: 'rpgmaker-v1', ...context }, nativeButtonProof: {
+      version: 'godot-confirmation-cancel-1', controlClass: 'ConfirmationDialog', action: 'cancel', semanticScope: 'confirmation-dialog',
+      locator: { file, target: { start: 10, end: 30, render: 'quoted' } }, constraints: { presentation: group }, ...proof,
+    }, ...extra });
+}
+function checkScene(round, { editedId, issueId } = {}) {
+  const byId = new Map(round.units.map(unit => [unit.id, unit]));
+  return reviewScopes(round, 'scene').map(scope => {
+    const records = scope.unitIds.map(id => ({ id, translation: id === editedId ? '放弃' : byId.get(id).translation, notes: byId.get(id).notes }));
+    return task(round, scope, 'scene', [], records, { reviewedUnitIds: scope.unitIds, reviewChangedIds: scope.unitIds.includes(editedId) ? [editedId] : [],
+      reviewCandidate: { issues: scope.unitIds.includes(issueId) ? [{ unitId: issueId, kind: 'needs_evidence', resolution: 'open', message: '菜单动作需要证据' }] : [] } });
+  });
+}
+const coverageCounts = coverage => Object.fromEntries(Object.entries(Object.groupBy(Object.values(coverage), stamp => stamp.kind))
+  .map(([kind, stamps]) => [kind, stamps.length]));
+
+test('freezes 20 equivalent pairs at ten percent, sends four physical targets including two high-risk menus, and keeps coverage fresh on reopen', () => {
+  const menus = Array.from({ length: 20 }, (_, group) => ['a', 'b'].map(member => menuUnit(group, member))).flat();
+  const risky = [menuUnit('risk', 'condition', { context: { condition: 'Door is unlocked.' } }),
+    menuUnit('risk', 'unproven', { nativeButtonProof: undefined })];
+  const units = [...menus, ...risky];
+  assert.equal(checkScene(roundFor(units, { buttonOptions: menuOptions })).flatMap(value => value.unitIds).length, 42);
+  const round = roundFor(units, { lowRiskMenuReviewPercent: 10, buttonOptions: menuOptions });
+  assert.equal(round.menuReview.groups.length, 20);
+  assert.equal(round.menuReview.groups.filter(group => group.selected).length, 2);
+  const sceneTasks = checkScene(round), reviewed = sceneTasks.flatMap(value => value.unitIds);
+  assert.equal(reviewed.length, 4);
+  assert.ok(risky.every(unit => reviewed.includes(unit.id)));
+  assert.deepEqual(reviewScopes(round, 'consistency', sceneTasks), []);
+  const outcome = reviewOutcome(round, sceneTasks);
+  assert.deepEqual(coverageCounts(outcome.coverage), { reviewed: 4, representative: 2, exempt: 36 });
+  assert.deepEqual(coverageCounts(Object.fromEntries(menus.map(unit => [unit.id, outcome.coverage[unit.id]]))), { reviewed: 2, representative: 2, exempt: 36 });
+  const reopened = JSON.parse(JSON.stringify({ round, sceneTasks }));
+  assert.equal(reviewStageComplete(reopened.round, reopened.sceneTasks, 'scene'), true);
+  assert.deepEqual(reviewScopes(reopened.round, 'consistency', reopened.sceneTasks), []);
+  const finished = menus.map(unit => ({ ...unit, status: outcome.coverage[unit.id].kind === 'reviewed' ? 'proofread' : 'translated', reviewCoverage: outcome.coverage[unit.id] }));
+  assert.equal(finished.filter(unit => !isReviewCovered(unit, 'all', menuOptions)).length, 0);
+  assert.ok(finished.every(unit => currentReviewCoverage(unit)?.roundId === round.id));
+  const full = roundFor(finished, { mode: 'proofreading', lowRiskMenuReviewPercent: 10, buttonOptions: menuOptions });
+  assert.equal(full.menuReview, undefined);
+  assert.equal(finished.filter(unit => !isReviewCovered(unit, 'proofreading')).length, 40);
+  assert.equal(checkScene(full).flatMap(value => value.unitIds).length, 40);
+});
+
+test('a representative correction or open evidence question requires independent review of its peer', () => {
+  const units = [menuUnit('single', 'a'), menuUnit('single', 'b')];
+  const round = roundFor(units, { lowRiskMenuReviewPercent: 100, buttonOptions: menuOptions });
+  const [group] = round.menuReview.groups;
+  const peer = units.find(unit => unit.id !== group.representativeId);
+  for (const change of [{ editedId: group.representativeId }, { issueId: group.representativeId }]) {
+    const sceneTasks = checkScene(round, change);
+    const scopes = reviewScopes(round, 'consistency', sceneTasks);
+    assert.ok(scopes.flatMap(scope => scope.unitIds).includes(peer.id));
+    assert.notEqual(reviewOutcome(round, sceneTasks).coverage[peer.id]?.kind, 'representative');
+    const consistency = scopes.map(scope => task(round, scope, 'consistency', sceneTasks,
+      scope.unitIds.map(id => ({ id, translation: '取消', notes: '' })), { reviewedUnitIds: scope.unitIds }));
+    assert.equal(reviewOutcome(round, [...sceneTasks, ...consistency]).coverage[peer.id].kind, 'reviewed');
+  }
+  const terminalOnly = checkScene(round).map(task => ({ ...task, reviewedUnitIds: [] }));
+  assert.equal(reviewOutcome(round, terminalOnly).coverage[group.representativeId].kind, 'needs_evidence');
+  assert.ok(reviewScopes(round, 'consistency', terminalOnly).flatMap(scope => scope.unitIds).includes(peer.id));
+});
+
+test('host-only button proof leaves an existing unsampled paid scope reusable', () => {
+  const menu = menuUnit('no-sampling', 'a');
+  const round = roundFor([{ ...menu, nativeButtonProof: undefined }]);
+  const [paid] = checkScene(round);
+  const reopened = refreshReviewRound(round, [menu]).round;
+  assert.deepEqual(currentReviewTasks(reopened, [paid], 'scene'), [paid]);
+});
+
+test('sampling peels per-position doubts, refuses weak equivalence and takes a ceiling within each register', () => {
+  const safe = [menuUnit('formal-a', 'a', { proof: { constraints: { register: 'formal', presentation: 'a' } } }),
+    menuUnit('formal-a', 'b', { proof: { constraints: { register: 'formal', presentation: 'a' } }, notes: '人工备注', notesOrigin: 'human' }),
+    menuUnit('formal-b', 'a', { proof: { constraints: { register: 'formal', presentation: 'b' } } }), menuUnit('plain-a', 'a'), menuUnit('plain-b', 'a')];
+  const risky = [menuUnit('diff', 'a'), menuUnit('diff', 'b', { translation: '放弃' }), menuUnit('marked', 'a', { context: { itemAmbiguity: true } }),
+    menuUnit('long', 'a', { translation: '一'.repeat(17) }), menuUnit('lines', 'a', { translation: '取\n消' }),
+    menuUnit('custom', 'a', { source: 'The prince' }), menuUnit('translated-plot', 'a', { translation: '前往下一章' }),
+    menuUnit('controlled', 'a', { source: 'Cancel{{LINE1}}', tokens: ['{{LINE1}}'], controls: { '{{LINE1}}': '\n' } })];
+  const round = roundFor([...safe, ...risky], { lowRiskMenuReviewPercent: 1, buttonOptions: menuOptions });
+  assert.equal(round.menuReview.groups.length, 4);
+  assert.equal(round.menuReview.groups.filter(group => group.selected).length, 2);
+  const reviewed = new Set(checkScene(round).flatMap(value => value.unitIds));
+  assert.ok(risky.every(unit => reviewed.has(unit.id)));
+  assert.ok(reviewed.has('formal-a-b'));
+  const unchecked = round.menuReview.groups.find(group => !group.selected).members[0].id;
+  const refreshed = refreshReviewRound(round, round.units, undefined, undefined, { reviewIssueUnitIds: [unchecked] }).round;
+  assert.deepEqual(refreshed.menuReview, round.menuReview);
+  assert.ok(reviewScopes(refreshed, 'consistency', checkScene(refreshed)).flatMap(scope => scope.unitIds).includes(unchecked));
+});
+
+test('consistency routes an omitted term choice only if the current scene candidate still misses the locked name', () => {
+  const locked = unit('locked', 0, { status: 'proofread', kind: 'character_name', source: 'Rin', translation: '凛',
+    confirmation: { source: 'human' }, context: { actorId: 1 } });
+  const line = unit('line', 0, { status: 'translated', source: 'Rin speaks.', translation: '铃开口。' });
+  const units = [locked, line];
+  const glossary = scanTerminology(units, undefined, 'zh-Hans');
+  const round = roundFor(units, { glossary });
+  const [scene] = reviewScopes(round, 'scene');
+  assert.deepEqual(scene.unitIds, ['line']);
+  const [scope] = reviewScopes(round, 'consistency', [task(round, scene, 'scene')]);
+  assert.deepEqual(scope.unitIds, ['line']);
+  assert.equal(scope.lockedNameChecks[0].canonical, '凛');
+  assert.equal(scope.lockedNameChecks[0].sourceSegment, 'Rin');
+  const corrected = task(round, scene, 'scene', [], [{ id: 'line', translation: '「凛」开口。', notes: '' }]);
+  assert.deepEqual(reviewScopes(round, 'consistency', [corrected]), []);
+  const adjudicatedUnits = [locked, { ...line, lockedNameReviews: [{ stamp: scope.lockedNameChecks[0].stamp, outcome: 'retain_pronoun' }] }];
+  assert.deepEqual(reviewScopes(roundFor(adjudicatedUnits, { glossary }), 'consistency'), []);
+});
+
+test('a directed name check reads linked display siblings without adding unsolicited targets', () => {
+  const canon = unit('canon', 0, { status: 'proofread', kind: 'character_name', source: 'Rin', translation: '凛', manualLock: true, context: { actorId: 1 } });
+  const line = unit('question', 0, { status: 'translated', source: 'Rin speaks.', translation: '铃开口。', context: { file: 'a.json', syncGroup: 'linked' } });
+  const sibling = unit('sibling', 0, { status: 'translated', source: 'She speaks.', translation: line.translation, context: { file: 'b.json', syncGroup: 'linked' } });
+  const units = [canon, line, sibling];
+  const round = roundFor(units, { glossary: scanTerminology(units, undefined, 'zh-Hans') });
+  const [scope] = reviewScopes(round, 'consistency', checkScene(round));
+  assert.deepEqual(scope.unitIds, [line.id]);
+  assert.deepEqual(new Set(scope.readIds), new Set([line.id, sibling.id]));
+  const issueRound = roundFor(units, { mode: 'review-issues', targetIds: [line.id] });
+  const [scene] = reviewScopes(issueRound, 'scene');
+  assert.deepEqual(scene.unitIds, [line.id]);
+  assert.ok(scene.readIds.includes(sibling.id));
 });
