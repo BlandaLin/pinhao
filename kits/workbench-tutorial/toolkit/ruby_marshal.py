@@ -1,5 +1,20 @@
 """Read Marshal without loading Ruby classes; edit only string byte spans."""
+from collections import Counter
+import codecs
 from dataclasses import dataclass, field
+import re
+
+
+# In RGSS3's Ruby 1.9.2, SJIS still denotes standard Shift_JIS.
+WINDOWS_31J_ALIASES = {'windows-31j', 'cswindows31j', 'pck', 'cp-932'}
+# Canonical Python names for Ruby text encodings. Python also registers transforms
+# such as unicode_escape, which can round-trip text but produce non-Ruby wire bytes.
+WRITABLE_TEXT_CODECS = {
+    'ascii', 'utf-8', 'cp932', 'shift_jis', 'euc_jp', 'gb2312', 'gbk', 'gb18030',
+    'big5', 'big5hkscs', 'cp950', 'euc_kr', 'cp949', 'koi8-r', 'koi8-u',
+    *(f'cp{page}' for page in range(1250, 1259)),
+    *(f'iso8859-{page}' for page in (*range(1, 12), 13, 14, 15, 16)),
+}
 
 
 @dataclass(eq=False)
@@ -10,11 +25,51 @@ class RString:
     index: int
     ivars: dict = field(default_factory=dict)
 
+    def _encoding(self):
+        if 'encoding' not in self.ivars:
+            flag = self.ivars.get('E', True)
+            if type(flag) is not bool:
+                raise ValueError(f'Invalid Marshal encoding flag on string #{self.index}')
+            label = 'UTF-8' if flag else 'US-ASCII'
+        else:
+            label = self.ivars['encoding']
+            if isinstance(label, RString):
+                label = label.raw.decode('ascii')
+            if ('E' in self.ivars or not isinstance(label, str)
+                    or not re.fullmatch(r'[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*', label)):
+                raise ValueError(f'Invalid Marshal encoding label on string #{self.index}')
+        name = label.lower().replace('_', '-')
+        try:
+            codec = codecs.lookup('cp932' if name in WINDOWS_31J_ALIASES else label).name
+        except LookupError as error:
+            raise ValueError(f'Unsupported Marshal encoding {label!r} on string #{self.index}') from error
+        return label, codec
+
     def text(self):
-        encoding = self.ivars.get('encoding')
-        if isinstance(encoding, RString):
-            encoding = encoding.raw.decode('ascii')
-        return self.raw.decode('ascii' if self.ivars.get('E') is False else encoding or 'utf-8')
+        _, codec = self._encoding()
+        return self.raw.decode(codec)
+
+    def encode_text(self, text):
+        label, codec = self._encoding()
+        if text == self.raw.decode(codec):
+            return self.raw  # Some CP932 characters have multiple byte representations.
+        if codec not in WRITABLE_TEXT_CODECS:
+            raise ValueError(f'Marshal encoding {label!r} on string #{self.index} is read-only. '
+                             'Keep the original text or use a verified adapter for this encoding.')
+        try:
+            encoded = text.encode(codec)
+        except UnicodeEncodeError as error:
+            index = error.start
+        else:
+            decoded = encoded.decode(codec)
+            if decoded == text:
+                return encoded
+            # CP932 can encode U+301C yet decode the same bytes as U+FF5E.
+            index = next((i for i, (a, b) in enumerate(zip(text, decoded)) if a != b),
+                         min(len(text), len(decoded)))
+        char = f'U+{ord(text[index]):04X} ' if index < len(text) else ''
+        raise ValueError(f'Marshal string #{self.index}: {char}is not representable losslessly '
+                         f'in {label}. Choose text that reads back unchanged in {label}.')
 
 
 @dataclass(eq=False)
@@ -42,6 +97,8 @@ def long_bytes(n):
 class Reader:
     def __init__(self, raw):
         self.raw, self.pos, self.objects, self.symbols, self.strings = raw, 2, [], [], []
+        self.object_links = Counter()
+        self._hash_defaults = {}
         if raw[:2] != b'\x04\x08':
             raise ValueError('Not Marshal 4.8')
         self.root = self.read()
@@ -74,6 +131,8 @@ class Reader:
         index = self.long()
         if not 0 <= index < len(table):
             raise ValueError('Invalid Marshal link')
+        if table is self.objects:
+            self.object_links[index] += 1
         return table[index]
 
     def pairs(self, target):
@@ -118,7 +177,8 @@ class Reader:
         if tag in (b'{', b'}'):
             result = self.register({})
             self.pairs(result)
-            if tag == b'}': self.read()
+            if tag == b'}':
+                self._hash_defaults[id(result)] = self.read()
             return result
         if tag == b'o':
             value = self.register(RObject(self.read()))
@@ -140,33 +200,52 @@ class Reader:
             return self.read()
         raise ValueError('Unsupported Marshal tag %r at %d' % (tag, self.pos - 1))
 
-    def patch(self, replacements):
-        spans = []
-        for string in self.strings:
-            if string.index not in replacements: continue
-            encoded = replacements[string.index].encode('utf-8')
-            if string.ivars.get('E') is False and not encoded.isascii():
-                raise ValueError('Chinese cannot replace an ASCII-only Marshal string')
-            encoding = string.ivars.get('encoding')
-            if encoding is not None and (not isinstance(encoding, RString) or
-                                        encoding.raw.lower() not in (b'utf-8', b'utf8')):
-                raise ValueError('Only UTF-8 Marshal reinsertion is supported')
-            spans.append((string.start, string.end, long_bytes(len(encoded)) + encoded))
-        if len(spans) != len(replacements):
+    def shared_container_strings(self):
+        """Find strings reachable through a linked container, including implicit owners."""
+        # A direct string link aliases its metadata too; callers count the string itself separately.
+        linked = (self.objects[index] for index in self.object_links)
+        pending = [value.ivars if isinstance(value, RString) else value for value in linked]
+        seen, strings = set(), set()
+        while pending:
+            value = pending.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            if isinstance(value, RString):
+                strings.add(value.index)
+                pending.append(value.ivars)
+            elif isinstance(value, RObject):
+                pending.extend((value.attrs, value.data))
+            elif isinstance(value, list):
+                pending.extend(value)
+            elif isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+                if id(value) in self._hash_defaults:
+                    pending.append(self._hash_defaults[id(value)])
+        return strings
+
+    def _string(self, index):
+        if type(index) is not int or not 0 <= index < len(self.objects):
             raise ValueError('Unknown Marshal string target')
-        result, pos = [], 0
-        for start, end, replacement in sorted(spans):
-            result.extend((self.raw[pos:start], replacement))
-            pos = end
-        result.append(self.raw[pos:])
-        return b''.join(result)
+        value = self.objects[index]
+        if not isinstance(value, RString):
+            raise ValueError('Unknown Marshal string target')
+        return value
+
+    def patch(self, replacements):
+        encoded = {index: self._string(index).encode_text(text) for index, text in replacements.items()}
+        return self.patch_raw(encoded)
 
     def patch_raw(self, replacements):
-        """Replace binary payload slots without treating compressed data as UTF-8."""
-        spans = [(value.start, value.end, long_bytes(len(replacements[value.index])) + replacements[value.index])
-                 for value in self.strings if value.index in replacements]
-        if len(spans) != len(replacements):
-            raise ValueError('Native script slot was not found')
+        """Patch length-prefixed bytes and verify the graph against those same bytes."""
+        spans = []
+        for index, payload in replacements.items():
+            value = self._string(index)
+            if payload != value.raw:
+                spans.append((value.start, value.end, long_bytes(len(payload)) + payload))
+        if not spans:
+            return self.raw
         output, pos = [], 0
         for start, end, replacement in sorted(spans):
             output.extend((self.raw[pos:start], replacement))
@@ -174,7 +253,7 @@ class Reader:
         output.append(self.raw[pos:])
         raw = b''.join(output)
         if structure(Reader(raw).root) != structure(self.root, replacements):
-            raise ValueError('Script container changed beyond the selected payload')
+            raise ValueError('Marshal graph changed beyond the selected strings')
         return raw
 
 

@@ -7,7 +7,7 @@ import zlib
 
 import rgss_display
 import worker
-from ruby_marshal import Reader
+from ruby_marshal import Reader, long_bytes
 from test_worker import ruby_game, ruby_value
 
 
@@ -43,6 +43,180 @@ end
 
 def selected(*texts):
     return rgss_display.display_constants([{'file': 'slot%d.rb' % i, 'text': text} for i, text in enumerate(texts)])
+
+
+def encoded_actors(name, encoding=b'CP932', *, alias=('@nickname', 2)):
+    """Build Marshal wire bytes independently, including Ruby object and symbol links."""
+    def string(raw):
+        return b'"' + long_bytes(len(raw)) + raw
+
+    def symbol(key):
+        raw = key.encode('ascii')
+        return b':' + long_bytes(len(raw)) + raw
+
+    def link(index):
+        return b'@' + long_bytes(index)
+
+    # Object indices: array 0, actor 1, name 2, encoding 3, description 4, note 5.
+    fields = [
+        symbol('@name') + b'I' + string(name) + long_bytes(1) + symbol('encoding') + string(encoding),
+        symbol(alias[0]) + link(alias[1]),
+        symbol('@description') + b'I' + string(b'Unchanged') + long_bytes(1) + b';' + long_bytes(2) + link(3),
+        symbol('@note') + string(b'<internal>'),
+        symbol('@internal_note') + link(5),
+    ]
+    return (b'\x04\x08[' + long_bytes(2) + b'0o' + symbol('RPG::Actor')
+            + long_bytes(len(fields)) + b''.join(fields))
+
+
+class RgssDatabaseEncodingTests(unittest.TestCase):
+    def extract_actor(self, root, engine, encoding=b'CP932', **options):
+        game = ruby_game(root / 'game', engine)
+        carrier, = (game / 'Data').glob('Actors.*')
+        controls = br'\V[1]\N[1]\C[2]'
+        carrier.write_bytes(encoded_actors('名前'.encode('cp932') + controls, encoding, **options))
+        work = root / 'work'
+        extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        name, = [row for row in extracted['units'] if row['kind'] == 'database_name']
+        self.assertEqual(name['source'], '名前{{CTRL0001}}{{CTRL0002}}{{CTRL0003}}')
+        return carrier, work, name
+
+    def test_three_engines_export_long_cp932_field_without_changing_links_or_controls(self):
+        for engine, encoding in (('XP', b'CP932'), ('VX', b'Windows-31J'), ('VX Ace', b'CP932')):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                carrier, work, name = self.extract_actor(root, engine, encoding)
+                original_hash = hashlib.sha256(carrier.read_bytes()).digest()
+                self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+                # Cross the small Marshal integer boundary for the byte length.
+                chinese = '中文' * 35 + '髙'
+                translation = name['source'].replace('名前', chinese)
+                output = root / 'build'
+                worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                              'translations': [{'legacyId': name['id'], 'translation': translation}]})
+                data = (output / 'Data' / carrier.name).read_bytes()
+                expected = chinese + r'\V[1]\N[1]\C[2]'
+                self.assertEqual(data, encoded_actors(expected.encode('cp932'), encoding))
+                actor = Reader(data).root[1].attrs
+                self.assertEqual(actor['@name'].text(), expected)
+                self.assertIs(actor['@name'], actor['@nickname'])
+                self.assertIs(actor['@note'], actor['@internal_note'])
+                self.assertIs(actor['@name'].ivars['encoding'], actor['@description'].ivars['encoding'])
+                self.assertEqual(hashlib.sha256(carrier.read_bytes()).digest(), original_hash)
+
+    def test_explicit_ruby_encoding_selects_original_codec(self):
+        for label, codec, visible in ((b'Windows-31J', 'cp932', '髙'), (b'Shift_JIS', 'shift_jis', '\u301c'),
+                                      (b'EUC-JP', 'euc_jp', '中文'), (b'UTF-8', 'utf-8', '龙'),
+                                      (b'GB18030', 'gb18030', '龙𠀀')):
+            with self.subTest(label=label):
+                reader = Reader(encoded_actors('名前'.encode(codec), label))
+                name = reader.root[1].attrs['@name']
+                self.assertEqual(name.text(), '名前')
+                patched = reader.patch({name.index: visible})
+                self.assertEqual(patched, encoded_actors(visible.encode(codec), label))
+                self.assertEqual(Reader(patched).root[1].attrs['@name'].text(), visible)
+        reader = Reader(encoded_actors(b'Name', b'Shift_JIS'))
+        with self.assertRaisesRegex(ValueError, '(?i)Shift_JIS'):
+            reader.patch({reader.root[1].attrs['@name'].index: '髙'})
+        reader = Reader(encoded_actors(b'Name', b'unicode_escape'))
+        with self.assertRaisesRegex(ValueError, 'unicode_escape'):
+            reader.patch({reader.root[1].attrs['@name'].index: '中文'})
+
+    def test_explicit_cp932_invalid_source_bytes_refused_on_read(self):
+        # A single lead byte cannot represent a character in CP932.
+        reader = Reader(encoded_actors(b'\x82'))
+        with self.assertRaises(ValueError):
+            reader.root[1].attrs['@name'].text()
+
+    def test_unchanged_cp932_spelling_preserves_noncanonical_bytes(self):
+        original = encoded_actors(b'\xfb\xfc')
+        reader = Reader(original)
+        actor = reader.root[1].attrs
+        name = actor['@name']
+        self.assertEqual(name.text(), '髙')
+        self.assertNotEqual(name.text().encode('cp932'), name.raw)
+        patched = reader.patch({name.index: name.text(), actor['@description'].index: '中文'})
+        self.assertEqual(patched, original.replace(ruby_value(b'Unchanged'), ruby_value('中文'.encode('cp932'))))
+
+    def test_shared_choice_and_branch_label_export_once(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            game = ruby_game(root / 'game', 'VX')
+            carrier = game / 'Data' / 'Map001.rvdata'
+            raw = carrier.read_bytes()
+            entries = Reader(raw).root.attrs['@events'][1].attrs['@pages'][0].attrs['@list']
+            choice = next(cmd for cmd in entries if cmd.attrs['@code'] == 102)
+            yes_index = choice.attrs['@parameters'][0][0].index
+            # Replace the two independent "Yes" strings in this fixture with one
+            # tagged string on command 102 and its object link on command 402.
+            head, middle, tail = raw.split(ruby_value('Yes'))
+
+            def map_bytes(label):
+                tagged = b'I' + ruby_value(label.encode('cp932')) + long_bytes(1)
+                tagged += b':' + long_bytes(len(b'encoding')) + b'encoding' + ruby_value(b'CP932')
+                return head + tagged + middle + b'@' + long_bytes(yes_index) + tail
+
+            source = map_bytes('Yes')
+            carrier.write_bytes(source)
+            work, output = root / 'work', root / 'build'
+            result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+            yes, = [row for row in result['units'] if row['kind'] == 'choice' and row['source'] == 'Yes']
+            # A previously sealed project stored one index for the shared slot.
+            manifest = worker.native.read(work / 'manifest.json')
+            self.assertEqual(manifest['units'][yes['id']]['targets'], [yes_index])
+            worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                          'translations': [{'legacyId': yes['id'], 'translation': '中文'}]})
+            self.assertEqual((output / 'Data' / carrier.name).read_bytes(), map_bytes('中文'))
+            self.assertEqual(carrier.read_bytes(), source)
+
+            # An additional, private map field refers to that same choice. Its
+            # link cannot be covered by counting the confirmed 402 label twice.
+            map_class = b'RPG::Map'
+            header = b'\x04\x08o:' + long_bytes(len(map_class)) + map_class
+            self.assertTrue(source.startswith(header + long_bytes(3)))
+            hidden = b'@internal_key'
+            private_source = (header + long_bytes(4) + source[len(header) + 1:]
+                              + b':' + long_bytes(len(hidden)) + hidden + b'@' + long_bytes(yes_index))
+            carrier.write_bytes(private_source)
+            private_work, rejected = root / 'private-work', root / 'rejected'
+            result = worker.extract({'gameDir': str(game), 'workspaceDir': str(private_work)})
+            yes, = [row for row in result['units'] if row['kind'] == 'choice' and row['source'] == 'Yes']
+            with self.assertRaisesRegex(ValueError, '(?i)shared'):
+                worker.build({'workspaceDir': str(private_work), 'outputDir': str(rejected),
+                              'translations': [{'legacyId': yes['id'], 'translation': '中文'}]})
+            self.assertFalse(rejected.exists())
+            self.assertEqual(carrier.read_bytes(), private_source)
+
+    def test_unrepresentable_and_non_roundtripping_characters_leave_no_output(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            carrier, work, name = self.extract_actor(root, 'VX Ace')
+            original = carrier.read_bytes()
+            for bad_character in ('龙', '\u301c'):
+                with self.subTest(character=bad_character):
+                    output = root / 'build'
+                    translation = name['source'].replace('名前', '中文' + bad_character)
+                    with self.assertRaisesRegex(ValueError, '(?i)CP932') as caught:
+                        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                                      'translations': [{'legacyId': name['id'], 'translation': translation}]})
+                    self.assertIn('U+%04X' % ord(bad_character), str(caught.exception))
+                    self.assertFalse(output.exists())
+                    self.assertEqual(carrier.read_bytes(), original)
+
+    def test_display_name_shared_with_internal_field_refuses_write(self):
+        # The internal field links to either the string or the actor containing it.
+        for alias in (('@internal_key', 2), ('@internal_actor', 1)):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                carrier, work, name = self.extract_actor(root, 'XP', alias=alias)
+                original = carrier.read_bytes()
+                output = root / 'build'
+                translation = name['source'].replace('名前', '中文')
+                with self.assertRaisesRegex(ValueError, '(?i)shared'):
+                    worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                                  'translations': [{'legacyId': name['id'], 'translation': translation}]})
+                self.assertFalse(output.exists())
+                self.assertEqual(carrier.read_bytes(), original)
 
 
 class RgssDisplayTests(unittest.TestCase):

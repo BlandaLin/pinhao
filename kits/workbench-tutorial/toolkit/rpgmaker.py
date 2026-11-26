@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 from rgss_archive import destination, unpack
-from ruby_marshal import Reader, RObject, RString, structure
+from ruby_marshal import Reader, RObject, RString
 
 VERSION = '0.2.0'
 TOKEN = re.compile(r'\{\{(?:CTRL|LINE)\d{4}\}\}')
@@ -652,6 +652,62 @@ def merge(work, patches, output):
     return {**report, 'patch_ids': len(changes), 'notes': len(notes)}
 
 
+def marshal_choice_labels(root, context):
+    """Read matching 402 labels for this exact 102 option from the sealed database."""
+    if 'map' in context:
+        event = attr(root, 'events')[context['event']]
+        owner = attr(event, 'pages')[context['page']]
+    elif 'troop' in context:
+        owner = attr(root[context['troop']], 'pages')[context['page']]
+    else:
+        owner = root[context['common_event']]
+    entries = attr(owner, 'list')
+    start, option = context['command'], context['choice']
+    command = entries[start]
+    if attr(command, 'code') != 102:
+        raise ValueError('Marshal choice context no longer identifies command 102')
+    choice = attr(command, 'parameters')[0][option]
+    for position in range(start + 1, len(entries)):
+        branch = entries[position]
+        if attr(branch, 'indent', 0) != attr(command, 'indent', 0): continue
+        code = attr(branch, 'code')
+        if code in (102, 404): break
+        if code == 402:
+            index, label = attr(branch, 'parameters')[:2]
+            if index == option and label.text() == choice.text():
+                yield choice.index, label.index
+
+
+def patch_marshal_file(file, raw, plan, changed_units):
+    reader = Reader(raw)
+    indirect = reader.shared_container_strings()
+    linked = reader.object_links.keys() & plan.keys()
+    display_uses = collections.Counter()
+    for unit in changed_units:
+        targets = unit['targets']
+        if linked.isdisjoint(targets): continue
+        contexts = unit['contexts']
+        choices = [ctx for ctx in contexts if ctx.get('code') == 102 and 'choice' in ctx]
+        for target in (targets[:1] if choices else targets):
+            display_uses[target] += len(contexts)
+        # Manifests deduplicate branch targets. Count physical label uses from
+        # the original command list, including links omitted in older workspaces.
+        for context in choices:
+            for primary, label in marshal_choice_labels(reader.root, context):
+                if primary == targets[0] and label in targets:
+                    display_uses[label] += 1
+    for index, text in plan.items():
+        if index not in reader.object_links and index not in indirect: continue
+        if reader.objects[index].text() == text: continue
+        if index in indirect or display_uses[index] != 1 + reader.object_links[index]:
+            raise ValueError(f'{file}: Marshal string #{index} has a shared reference outside the '
+                             'confirmed display slots. Keep the source text or isolate the shared field.')
+    try:
+        return reader.patch(plan)
+    except ValueError as error:
+        raise ValueError(f'{file}: {error}') from error
+
+
 def expected_files(work, manifest, values, *, baseline_files=None):
     if manifest['backend'] == 'spans':
         from text_formats import build_spans
@@ -663,12 +719,17 @@ def expected_files(work, manifest, values, *, baseline_files=None):
         script_files = rgss_scripts.build_native_files(raw_files, manifest, values,
                                                       lambda reader, changes: reader.patch_raw(changes))
     plans = collections.defaultdict(dict)
+    marshal_units = collections.defaultdict(list)
     event_messages = collections.defaultdict(set)
     for ident, unit in manifest['units'].items():
         if unit.get('rgss_script'): continue
         parts = values[ident]
         if parts == restore(unit.get('initial_value', unit['source']), unit): continue
         targets = unit['targets']
+        is_choice = unit['kind'] == 'choice'
+        if manifest['backend'] == 'marshal':
+            marshal_units[unit['file']].append(unit)
+            is_choice = is_choice or any(ctx.get('code') == 102 and 'choice' in ctx for ctx in unit['contexts'])
         if unit.get('event_script_message'):
             event_messages[unit['file']].update(tuple(target) for target in targets)
         if unit.get('embedded'):
@@ -683,7 +744,7 @@ def expected_files(work, manifest, values, *, baseline_files=None):
             if mapping['mode'] == 'one-argument' and ' ' in parts[0]:
                 raise ValueError('A single command argument cannot contain a space')
             parts = [segment['prefix'] + parts[0] + segment['suffix']]
-        if unit['kind'] == 'choice': parts = parts * len(targets)
+        if is_choice: parts = parts * len(targets)
         if len(parts) != len(targets): raise ValueError('Changed physical line count: ' + ident)
         for target, text in zip(targets, parts):
             key = target if manifest['backend'] == 'marshal' else tuple(target)
@@ -710,12 +771,7 @@ def expected_files(work, manifest, values, *, baseline_files=None):
             if reloaded != doc: raise ValueError('Non-text structure changed: ' + file)
             prepared[file] = encoded
         else:
-            reader = Reader(raw)
-            patched = reader.patch(plans[file])
-            replacement_bytes = {index: text.encode('utf-8') for index, text in plans[file].items()}
-            if structure(Reader(patched).root) != structure(reader.root, replacement_bytes):
-                raise ValueError('Marshal graph changed beyond allowed strings: ' + file)
-            prepared[file] = patched
+            prepared[file] = patch_marshal_file(file, raw, plans[file], marshal_units[file])
     return prepared
 
 
