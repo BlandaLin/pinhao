@@ -10,7 +10,7 @@ import { createStore } from './workspace-store.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
-const parent = path.resolve('local/core-tests');
+const parent = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/core-tests');
 await mkdir(parent, { recursive: true });
 const defer = () => {
   let resolve;
@@ -49,7 +49,7 @@ async function fixture(t, { phase, provider, count = 3, sampleReady = true, fail
   const dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original'), cleanups = [];
   const units = scenes(count);
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'Immutable neutral original.');
-  const service = await createService({ dataDir, provider, scriptTools: null,
+  const open = () => createService({ dataDir, provider, scriptTools: null,
     technicalProvider: async () => ({ decision: 'native', summary: 'Neutral verified native route', selectedCandidateIds: [] }),
     worker: async (command, input) => {
       if (command === 'probe') return { engine: 'MV' };
@@ -66,6 +66,7 @@ async function fixture(t, { phase, provider, count = 3, sampleReady = true, fail
       }
       throw new Error(`Unsupported neutral worker command ${command}`);
     } });
+  let service = await open();
   t.after(async () => {
     for (const release of cleanups) release();
     await service.close();
@@ -87,7 +88,8 @@ async function fixture(t, { phase, provider, count = 3, sampleReady = true, fail
     }
   }
   return {
-    service, projectId: project.id,
+    get service() { return service; }, projectId: project.id,
+    async reopen() { await service.close(); service = await open(); },
     start: () => service.startProject({ projectId: project.id, mode: phase }),
     detail: () => service.getProject({ projectId: project.id }),
     rows: async () => (await service.listText({ projectId: project.id, limit: 100 })).units,
@@ -392,7 +394,7 @@ test('native sample write failure retains the safety pause before a translated r
 });
 
 for (const phase of ['translation', 'proofreading']) {
-  test(`${phase}: actual SDK recovers a localhost socket destruction while other HTTP requests finish once`, async t => {
+  test(`${phase}: an unconfirmed SDK dispatch remains pending across reopen while siblings finish once`, async t => {
     const entered = defer(), prepared = new Map(), calls = [], first = new Set(), serverErrors = [];
     const targetStage = phase === 'proofreading' ? 'scene' : 'translation';
     let initial = 0, dropped = false;
@@ -439,16 +441,13 @@ for (const phase of ['translation', 'proofreading']) {
     f.cleanup(entered.resolve);
     t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
     await f.start();
-    const done = await until(async () => {
-      const detail = await f.detail();
-      if (detail.status === 'paused') assert.fail(`The actual SDK socket failure paused the project: ${detail.lastError}`);
-      return detail.status === 'completed' && detail;
-    }, 'The actual HTTP socket recovery did not finish', 20000);
+    const paused = () => until(async () => (await f.detail()).status === 'paused', 'Unconfirmed HTTP did not pause', 20000);
+    await paused();
     assert.deepEqual(serverErrors, []);
     const main = calls.filter(call => call.stage === targetStage);
     assert.equal(initial, 3, 'Three separate HTTP requests reached localhost before disconnecting one');
-    assert.equal(main.length, 4, 'The failed stage must make exactly four real HTTP requests');
-    assert.equal(main.filter(call => call.scene === 'alpha').length, 2);
+    assert.equal(main.length, 3, 'The missing receipt must not buy a second actual dispatch');
+    assert.equal(main.filter(call => call.scene === 'alpha').length, 1);
     assert.equal(main.filter(call => call.scene === 'beta').length, 1);
     assert.equal(main.filter(call => call.scene === 'gamma').length, 1);
     assert.equal(calls.filter(call => call.dropped).length, 1);
@@ -457,11 +456,17 @@ for (const phase of ['translation', 'proofreading']) {
     assert.equal(history.filter(request => request.status === 'cancelled').length, 0);
     assert.ok(history.some(request => request.status === 'failed' && ['UND_ERR_SOCKET', 'ECONNRESET'].includes(request.code)),
       'The real fetch/SDK failure must be recorded as a socket/connection failure');
-    assert.equal(phase === 'proofreading' ? done.proofread : done.translated, 48);
-    assert.equal(done.skipped, 0);
-    assert.equal(calls.length, 4, 'A completed no-disagreement scene review needs no extra consistency HTTP requests');
-    assert.ok(calls.every(call => call.stage === targetStage), 'Local final checks must not turn into a second full model review');
-    t.diagnostic(JSON.stringify({ phase, mainStageHttpRequests: main.length, totalHttpRequests: calls.length,
-      droppedSockets: 1, cancelledSiblingResponses: 0, formallySavedText: 48 }));
+    const kept = async () => phase === 'proofreading'
+      ? new Set(f.tasks().flatMap(task => task.reviewedUnitIds ?? [] )).size
+      : (await f.rows()).filter(unit => unit.status === 'translated').length;
+    assert.equal(await kept(), 32);
+    const report = async () => (await f.service.completionReport({ projectId: f.projectId })).textUsage.total;
+    const before = await report();
+    assert.deepEqual([before.httpAttempts, before.unknownUsageAttempts, before.unresolvedRequests], [3, 1, 1]);
+    await f.reopen(); await f.start(); await paused();
+    assert.equal(calls.length, 3);
+    assert.equal(await kept(), 32);
+    assert.deepEqual(await report(), before);
+    t.diagnostic(JSON.stringify({ phase, httpAttempts: calls.length, unresolvedRequests: 1, siblingTargetsSaved: 32, additionalSendsAfterReopen: 0 }));
   });
 }

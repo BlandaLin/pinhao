@@ -41,12 +41,14 @@ function usageFields(source, hasProvenance = false) {
 }
 
 /** Combine two views of one response. Keep explicitly reported fields and infer a total only after merging. */
-export function mergeUsage(rawUsage, sdkUsage, { cost } = {}) {
+export function mergeUsage(rawUsage, sdkUsage, { cost, fallbackRaw, fallbackUsage } = {}) {
   const raw = usageFields(rawUsage);
   const provenance = record(sdkUsage?.raw);
   const sdkRaw = usageFields(provenance);
   const sdk = usageFields(sdkUsage, provenance !== undefined);
-  const reported = key => raw[key] ?? sdkRaw[key] ?? sdk[key];
+  const fallback = [usageFields(fallbackRaw), usageFields(fallbackUsage?.raw),
+    usageFields(fallbackUsage, record(fallbackUsage?.raw) !== undefined)];
+  const reported = key => raw[key] ?? sdkRaw[key] ?? sdk[key] ?? fallback.find(view => view[key] !== undefined)?.[key];
   const promptTokens = reported('promptTokens'), completionTokens = reported('completionTokens');
   const totalTokens = reported('totalTokens')
     ?? (promptTokens === undefined && completionTokens === undefined ? null : (promptTokens ?? 0) + (completionTokens ?? 0));
@@ -55,8 +57,8 @@ export function mergeUsage(rawUsage, sdkUsage, { cost } = {}) {
     completionTokens: completionTokens ?? null,
     reasoningTokens: reported('reasoningTokens') ?? null,
     totalTokens,
-    cacheReadTokens: maxReported(raw.cacheReadTokens, sdkRaw.cacheReadTokens, sdk.cacheReadTokens) ?? null,
-    cacheWriteTokens: maxReported(raw.cacheWriteTokens, sdkRaw.cacheWriteTokens, sdk.cacheWriteTokens) ?? null,
+    cacheReadTokens: maxReported(raw.cacheReadTokens, sdkRaw.cacheReadTokens, sdk.cacheReadTokens, ...fallback.map(view => view.cacheReadTokens)) ?? null,
+    cacheWriteTokens: maxReported(raw.cacheWriteTokens, sdkRaw.cacheWriteTokens, sdk.cacheWriteTokens, ...fallback.map(view => view.cacheWriteTokens)) ?? null,
     cost: finite(cost) ?? reported('cost') ?? null,
   };
   return TOKEN_KEYS.every(key => normalized[key] === null) && normalized.cost === null ? undefined : normalized;
@@ -116,44 +118,115 @@ export function resetUsage() {
   Object.assign(ledger.total, emptyTotals());
 }
 
-/** Rebuild observations from saved request artifacts; receiving text is not accepting a translation. */
-export function summarizeRequestArtifacts(artifacts = []) {
-  const empty = () => ({ requests: 0, httpAttempts: 0, receivedRequests: 0, failedRequests: 0, cancelledRequests: 0,
-    uncertainDispatchAttempts: 0, incompleteRequests: 0, evidenceRequests: 0, unknownCostAttempts: 0, unknownUsageAttempts: 0,
-    unknownCostRequests: 0, unknownUsageRequests: 0, knownCost: null,
-    ...unknownTokens() });
-  const total = empty(), byProject = {}, byTask = {}, seen = new Set();
-  for (const artifact of artifacts) {
-    const { request = {}, result = {}, events = [] } = artifact;
-    const context = request.requestContext ?? result.requestContext ?? {};
-    const projectId = context.projectId ?? 'unknown', taskId = context.taskId ?? context.jobId ?? 'unknown';
-    const id = result.id ?? artifact.id ?? request.requestId;
-    if (typeof id !== 'string') throw new Error('持久用量汇总需要请求工件身份');
-    const identity = JSON.stringify([projectId, id]);
-    if (seen.has(identity)) continue;
-    seen.add(identity);
-    const summary = result.summary ?? {};
-    const sends = new Set(events.filter(event => event.type === 'send').map(event => event.index ?? 1));
-    const headers = new Set(events.filter(event => event.type === 'headers').map(event => event.index ?? 1));
-    const declaredAttempts = finite(summary.transportRequests) ?? (typeof summary.fetchStarted === 'boolean' ? Number(summary.fetchStarted) : undefined);
-    const attempts = declaredAttempts ?? headers.size;
-    const uncertain = declaredAttempts === undefined ? Math.max(0, sends.size - attempts) : 0;
-    const exposed = attempts + uncertain;
-    let usage = mergeUsage(summary.rawUsage, summary.usage);
-    const failure = result.status === 'failed' ? events.findLast(event => event.type === 'failure') : undefined;
-    // Older failed receipts can omit usage already captured in the terminal event.
-    if (failure) usage = mergeUsage(usage, mergeUsage(failure.rawUsage, failure.usage));
-    const groups = [total, byProject[projectId] ??= empty(), byTask[JSON.stringify([projectId, taskId])] ??= empty()];
+const nonnegative = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+const sendIndex = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
+const actuallySent = send => send.dispatched === true || send.headers === true;
+const occupied = send => actuallySent(send) || send.intent === true && !send.cancelledBeforeSend;
+const microUnits = 1_000_000;
+const safeCost = value => nonnegative(value) && value <= Number.MAX_SAFE_INTEGER / microUnits;
+const costUnits = (value, upper) => {
+  const nearest = Math.round(value * microUnits), represented = nearest / microUnits;
+  return BigInt(nearest) + (upper && represented < value ? 1n : !upper && represented > value ? -1n : 0n);
+};
+
+export function mergeTextRequest(prior = {}, evidence) {
+  const { index, intent, dispatched, headers, sendStatusCode, reservation,
+    transportRequests, fetchStarted, sends: observations, usage, costCurrency, evidenceContinuation, artifactFinalized,
+    evidenceRounds, evidenceQueries, localPages, pageHits, ...fields } = evidence;
+  const sends = { ...prior.sends };
+  const mark = (key, value) => {
+    if (sendIndex(Number(key))) sends[key] = { ...sends[key], ...value };
+  };
+  for (const [key, send] of Object.entries(observations ?? {})) mark(key, send);
+  if (index !== undefined) mark(index, {
+    ...(intent ? { intent: true } : {}),
+    ...(dispatched ? { dispatched: true } : {}),
+    ...(headers ? { headers: true } : {}),
+    ...(count(sendStatusCode) !== undefined ? { statusCode: sendStatusCode } : {}),
+    ...(reservation ? { reservation } : {}),
+  });
+  const declared = count(transportRequests) ?? (typeof fetchStarted === 'boolean' ? Number(fetchStarted) : undefined);
+  if (declared !== undefined) {
+    // Indexed observations take precedence. Older terminal summaries can supply the missing indexes.
+    let missing = declared - Object.values(sends).filter(actuallySent).length;
+    for (const key of Object.keys(sends).filter(key => !actuallySent(sends[key]))) {
+      if (missing > 0) { mark(key, { dispatched: true, journalOnly: false }); missing--; }
+      else mark(key, { cancelledBeforeSend: true });
+    }
+    for (let key = 1; missing > 0; key++) {
+      if (!sends[key]) { mark(key, { dispatched: true }); missing--; }
+    }
+  }
+  // A currency belongs to its amount. Duplicate receipts with conflicting currencies cannot
+  // release a reservation, even when either amount is individually usable for the report.
+  const priorCost = prior.usage?.cost, nextCost = usage?.cost;
+  const ambiguousCurrency = prior.costCurrency === null || safeCost(priorCost) && safeCost(nextCost)
+    && prior.costCurrency && costCurrency && prior.costCurrency !== costCurrency;
+  const settledCurrency = ambiguousCurrency ? null : safeCost(priorCost)
+    ? prior.costCurrency ?? (priorCost === nextCost ? costCurrency : undefined)
+    : costCurrency ?? prior.costCurrency;
+  return { ...prior, ...Object.fromEntries(Object.entries(fields).filter(([, value]) => value !== undefined)), sends,
+    ...(usage ? { usage: prior.usage && JSON.stringify(prior.usage) !== JSON.stringify(usage) ? mergeUsage(prior.usage, usage) : usage } : {}),
+    ...(settledCurrency !== undefined ? { costCurrency: settledCurrency } : {}),
+    ...(typeof evidenceContinuation === 'boolean' ? { evidenceContinuation: Boolean(prior.evidenceContinuation || evidenceContinuation) } : {}),
+    ...(typeof artifactFinalized === 'boolean' ? { artifactFinalized: Boolean(prior.artifactFinalized || artifactFinalized) } : {}),
+    ...Object.fromEntries(Object.entries({ evidenceRounds, evidenceQueries, localPages, pageHits })
+      .filter(([key, value]) => count(prior[key]) !== undefined || count(value) !== undefined)
+      .map(([key, value]) => [key, Math.max(prior[key] ?? 0, count(value) ?? 0)])),
+  };
+}
+
+function lastActualSend(entry) {
+  return Object.entries(entry.sends ?? {}).findLast(([, send]) => actuallySent(send))?.[0];
+}
+
+export function textRequestAwaiting(entry) {
+  if (entry.locallyResolved) return false;
+  const interrupted = ['transport', 'timeout', 'cancelled'].includes(entry.errorCategory)
+    || entry.status === 'failed' && !entry.errorCategory;
+  const last = lastActualSend(entry);
+  return Object.entries(entry.sends ?? {}).some(([index, send]) => {
+    if (!occupied(send)) return false;
+    if (!actuallySent(send)) return true;
+    const statusCode = send.statusCode ?? (index === last ? entry.statusCode : undefined);
+    if (statusCode >= 300) return false;
+    return !entry.status || entry.artifactFinalized === false || interrupted && !entry.transportCompleted && !entry.usage;
+  });
+}
+
+const emptyTextTotals = () => ({ requests: 0, httpAttempts: 0, receivedRequests: 0, failedRequests: 0, cancelledRequests: 0,
+  uncertainDispatchAttempts: 0, incompleteRequests: 0, unresolvedRequests: 0, evidenceRequests: 0, evidenceRounds: 0,
+  evidenceQueries: 0, localPages: 0, pageHits: 0, paidEvidenceContinuations: 0, reservedEvidenceContinuations: 0,
+  historicalUnassignedRequests: 0, historicalUnknownContinuationRequests: 0, unknownCostAttempts: 0, unknownUsageAttempts: 0,
+  unknownCostRequests: 0, unknownUsageRequests: 0, knownCost: null, ...unknownTokens() });
+export const emptyTextEvidenceQuality = () => ({ excludedRequests: 0, unassignedRequests: 0, warnings: [], evidenceComplete: true });
+
+export function summarizeTextRequests(entries, { basis = 'persistent-text-request-ledger' } = {}) {
+  const total = emptyTextTotals(), byProject = Object.create(null), byTask = Object.create(null);
+  for (const entry of entries) {
+    const { projectId = 'unknown', taskId = 'unknown', status, errorCategory, usage } = entry;
+    const sends = Object.values(entry.sends ?? {});
+    const attempts = sends.filter(actuallySent).length, exposed = sends.filter(occupied).length;
+    const groups = [total, byProject[projectId] ??= emptyTextTotals(), byTask[JSON.stringify([projectId, taskId])] ??= emptyTextTotals()];
     for (const group of groups) {
       group.requests++; group.httpAttempts += attempts;
-      group.uncertainDispatchAttempts += uncertain;
-      if (result.status === 'received') group.receivedRequests++;
-      if (result.status === 'failed') group.failedRequests++;
-      if (!result.status) group.incompleteRequests++;
-      if (result.error?.category === 'cancelled' || result.status === 'cancelled') group.cancelledRequests++;
-      if (summary.evidenceRequests > 0) group.evidenceRequests++;
-      // A compatible retry has its own send, but terminal usage describes only the reported response.
-      const reported = exposed > 0 && usage ? 1 : 0;
+      group.uncertainDispatchAttempts += exposed - attempts;
+      if (status === 'received') group.receivedRequests++;
+      if (status === 'failed') group.failedRequests++;
+      if (!status) group.incompleteRequests++;
+      if (textRequestAwaiting(entry)) group.unresolvedRequests++;
+      if (errorCategory === 'cancelled' || status === 'cancelled') group.cancelledRequests++;
+      if (!entry.logicalStepId) group.historicalUnassignedRequests++;
+      if (attempts && entry.evidenceContinuation === undefined) group.historicalUnknownContinuationRequests++;
+      if (entry.evidenceContinuation && attempts) group.paidEvidenceContinuations++;
+      if (entry.evidenceContinuation && exposed) group.reservedEvidenceContinuations++;
+      if (entry.evidenceQueries) group.evidenceRequests++;
+      group.evidenceRounds += entry.evidenceRounds ?? (attempts && entry.evidenceQueries ? 1 : 0);
+      group.evidenceQueries += entry.evidenceQueries ?? 0;
+      group.localPages += entry.localPages ?? 0;
+      group.pageHits += entry.pageHits ?? 0;
+      const reported = attempts > 0 && usage ? 1 : 0;
       const unknownUsage = exposed - (reported && TOKEN_KEYS.some(key => usage[key] !== null) ? 1 : 0);
       const unknownCost = exposed - (reported && usage.cost !== null ? 1 : 0);
       group.unknownUsageAttempts += unknownUsage; group.unknownCostAttempts += unknownCost;
@@ -164,5 +237,103 @@ export function summarizeRequestArtifacts(artifacts = []) {
       for (const key of TOKEN_KEYS) if (usage[key] !== null) group[key] = (group[key] ?? 0) + usage[key];
     }
   }
-  return { basis: 'persistent-request-artifacts', total, byProject, byTask };
+  return { basis, total, byProject: { ...byProject }, byTask: { ...byTask } };
+}
+
+/** Decide admission from the same durable sends underlying the report. Unknowns retain their reservations. */
+export function textSendStopReason(entries, current, { index, evidenceContinuation, budget = {}, reservation } = {}) {
+  const { maxActualSends = 32, maxEvidenceContinuations = 24, maxTokens, maxCost, currency } = budget;
+  if (current?.sends?.[index]) return 'text-send-already-reserved';
+  const { total } = summarizeTextRequests(entries);
+  if (total.httpAttempts + total.uncertainDispatchAttempts >= maxActualSends) return 'text-send-limit';
+  if (evidenceContinuation && !Object.values(current?.sends ?? {}).some(occupied)
+      && total.reservedEvidenceContinuations >= maxEvidenceContinuations) return 'text-evidence-limit';
+  if (maxTokens === undefined && maxCost === undefined) return;
+  if (maxTokens !== undefined && count(reservation?.tokens) === undefined) return 'text-token-bound-unavailable';
+  if (maxCost !== undefined && (!currency || currency !== reservation?.currency || !safeCost(reservation?.cost))) return 'text-cost-bound-unavailable';
+  let tokens = maxTokens === undefined ? 0n : BigInt(reservation.tokens);
+  let cost = maxCost === undefined ? 0n : costUnits(reservation.cost, true);
+  for (const entry of entries) {
+    const last = lastActualSend(entry);
+    for (const [key, send] of Object.entries(entry.sends ?? {})) {
+      if (!occupied(send)) continue;
+      const terminalUsage = key === last && (entry.status || entry.transportCompleted) ? entry.usage : undefined;
+      if (maxTokens !== undefined) {
+        // A partial usage report can have an inferred total; keep the bound unless both components exist.
+        const input = count(terminalUsage?.promptTokens), output = count(terminalUsage?.completionTokens);
+        if (input !== undefined && output !== undefined) {
+          const components = BigInt(input) + BigInt(output), reported = BigInt(count(terminalUsage.totalTokens) ?? 0);
+          tokens += reported > components ? reported : components;
+        } else {
+          const bound = count(send.reservation?.tokens);
+          if (bound === undefined) return 'text-token-bound-unavailable';
+          tokens += BigInt(bound);
+        }
+      }
+      if (maxCost !== undefined) {
+        const amount = entry.costCurrency === currency && terminalUsage?.cost != null ? terminalUsage.cost
+          : send.reservation?.currency === currency ? send.reservation.cost
+          : undefined;
+        if (!safeCost(amount)) return 'text-cost-bound-unavailable';
+        cost += costUnits(amount, true);
+      }
+    }
+  }
+  if (maxTokens !== undefined && tokens > BigInt(maxTokens)) return 'text-token-limit';
+  if (maxCost !== undefined && cost > costUnits(maxCost, false)) return 'text-cost-limit';
+}
+
+/** Rebuild observations from saved request artifacts; receiving text is not accepting a translation. */
+export function textRequestFromArtifact(artifact, fallbackProjectId) {
+  const { request = {}, result = {}, events = [] } = artifact;
+  const context = { ...result.requestContext, ...request.requestContext };
+  const projectId = context.projectId ?? request.projectId ?? fallbackProjectId;
+  const taskId = context.taskId ?? request.taskId ?? context.jobId;
+  const requestId = [result.id, request.requestId, fallbackProjectId ? artifact.id?.split('/').at(-1) : artifact.id]
+    .find(value => typeof value === 'string' && value.length);
+  if (typeof requestId !== 'string') throw new Error('持久用量汇总需要请求工件身份');
+  const summary = result.summary ?? {};
+  const sends = {};
+  for (const event of events) {
+    const index = event.index ?? 1;
+    if (!sendIndex(index) || !['send-intent', 'send', 'headers'].includes(event.type)) continue;
+    const { reservedTokens, reservedCost, reservedCurrency } = event;
+    sends[index] = { ...sends[index], ...(event.type === 'headers' ? { headers: true } : { intent: true }),
+      journalOnly: event.type === 'send-intent' && (sends[index]?.journalOnly ?? true),
+      ...(event.type === 'headers' && count(event.statusCode) !== undefined ? { statusCode: event.statusCode } : {}),
+      ...(event.dispatched === true ? { dispatched: true } : {}),
+      ...(reservedTokens !== undefined || reservedCost !== undefined ? {
+        reservation: { tokens: reservedTokens, cost: reservedCost, currency: reservedCurrency },
+      } : {}),
+    };
+  }
+  const terminal = events.findLast(event => ['failure', 'parsed'].includes(event.type));
+  const failure = result.status !== 'received' && terminal?.type === 'failure' ? terminal : undefined;
+  const parsed = terminal?.type === 'parsed' ? terminal : undefined;
+  // Keep raw and SDK provenance together until normalizing the terminal receipt.
+  const usage = mergeUsage(summary.rawUsage, summary.usage, { fallbackRaw: terminal?.rawUsage, fallbackUsage: terminal?.usage });
+  const evidence = events.findLast(event => event.type === 'evidence-processed') ?? {};
+  const locallyResolved = events.some(event => event.type === 'locally-resolved') || undefined;
+  return mergeTextRequest({}, {
+    projectId, requestId, taskId, logicalStepId: context.logicalStepId ?? request.logicalStepId,
+    role: request.role ?? context.purpose, stage: request.stage ?? context.stage, targetUnitIds: request.targetUnitIds,
+    status: result.status ?? (failure ? 'failed' : undefined),
+    artifactFinalized: result.status ? true : terminal ? false : undefined,
+    statusCode: summary.statusCode ?? result.error?.statusCode ?? terminal?.statusCode,
+    errorCategory: result.error?.category ?? failure?.category, transportRequests: summary.transportRequests ?? terminal?.transportRequests,
+    fetchStarted: summary.fetchStarted ?? terminal?.fetchStarted, transportCompleted: parsed ? true : undefined,
+    sends, usage, locallyResolved, evidenceContinuation: request.evidenceContinuation, costCurrency: summary.costCurrency ?? terminal?.costCurrency,
+    evidenceRounds: evidence.evidenceRounds, evidenceQueries: evidence.evidenceQueries ?? count(summary.evidenceRequests),
+    localPages: evidence.localPages, pageHits: evidence.pageHits,
+  });
+}
+
+export function summarizeRequestArtifacts(artifacts = []) {
+  const requests = new Map();
+  for (const artifact of artifacts) {
+    const entry = textRequestFromArtifact(artifact);
+    const key = JSON.stringify([entry.projectId, entry.requestId]);
+    requests.set(key, mergeTextRequest(requests.get(key), entry));
+  }
+  return summarizeTextRequests(requests.values(), { basis: 'persistent-request-artifacts' });
 }

@@ -55,7 +55,7 @@ async function eventually(read) {
 
 async function nativeFixture(t, { respond, raw = rows().map(({ translation, revision, ...unit }) => unit),
   onFailure, unavailable = true, concurrency = 1, connectionOptions = {} } = {}) {
-  const testRoot = path.resolve('local/plain-text-flow-tests'); await mkdir(testRoot, { recursive: true });
+  const testRoot = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/plain-text-flow-tests'); await mkdir(testRoot, { recursive: true });
   const root = await mkdtemp(path.join(testRoot, 'neutral-')), dataDir = path.join(root, 'data'), gameDir = path.join(root, 'game');
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'neutral original');
   let service, sampleCalls = 0;
@@ -405,8 +405,8 @@ test('a process crash immediately after artifact completion cannot lose terminal
   const timer = setTimeout(() => child.kill(), 10000); t.after(() => { clearTimeout(timer); child.kill(); });
   const code = await new Promise((resolve, reject) => { child.on('error', reject); child.on('exit', resolve); });
   clearTimeout(timer); assert.equal(code, 73, errors);
-  const saved = f.tasks().find(task => task.candidateRecords?.length || task.evidenceReplies?.length);
-  if (evidence) { assert.equal(saved.evidenceReplies.length, 1); assert.ok(saved.dependencies.receipts.length); }
+  const saved = f.tasks().find(task => task.candidateRecords?.length || task.pendingEvidencePage);
+  if (evidence) { assert.equal(saved.pendingEvidencePage.answers.length, 1); assert.ok(saved.pendingEvidencePage.receipts.length); }
   else assert.equal(saved.candidateRecords.length, 2);
   assert.equal(saved.requestHistory.at(-1).status, 'received');
   assert.equal(JSON.parse(await readFile(path.join(saved.requestHistory.at(-1).artifact.directory, 'result.json'), 'utf8')).status, 'received');
@@ -491,7 +491,54 @@ test('host evidence content, not changing offsets or notes, determines reading p
     const result = await settled(f);
     assert.equal(result.status, distinct ? 'completed' : 'paused', result.lastError);
     assert.equal(f.requests.length, distinct ? 7 : 4);
+    if (!distinct) {
+      const stopped = f.tasks().find(task => task.textStop?.code === 'TEXT_READING_STOP');
+      assert.equal(stopped.textStop.reason, 'no-progress-limit');
+      assert.equal(stopped.readNoProgress, 3);
+      assert.deepEqual(stopped.pendingEvidencePage.answers[0].readRanges, [[3, 4]]);
+      assert.equal(stopped.pendingEvidencePage.answers[0].rawEvidence, undefined);
+    }
   }
+});
+
+test('a compatibility-rejected page stays staged when its replacement cannot reserve a send', async t => {
+  const raw = rows().map(({ translation, revision, ...unit }) => ({ ...unit, context: { ...unit.context,
+    references: ['First material', 'Second material', 'Third material', 'Fourth material'] } }));
+  const delivered = [];
+  const read = offset => `[附加信息]\n${JSON.stringify({ read: [{ evidence: { unitId: 'u1', section: 'references' }, offset, limit: 2 }] })}`;
+  const f = await nativeFixture(t, { raw, unavailable: false, respond: (response, input, index) => {
+    if (index === 2) {
+      assert.ok(Number.isInteger(input.max_tokens));
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'Unsupported parameter: max_tokens' } }));
+      return;
+    }
+    start(response);
+    if (index > 1) {
+      const answer = f.materials.at(-1).payload.evidenceResults.at(-1);
+      delivered.push({ ranges: answer.readRanges, records: answer.rawEvidence });
+    }
+    chunk(response, index === 1 ? read(0) : index === 3 ? read(2) : '[u1]\n完成一 {{CTRL_0}}\n[u2]\n完成二 {{CTRL_0}}\n[完成]');
+    finish(response);
+  } });
+  const settings = (await f.service.snapshot()).settings;
+  await f.service.saveSettings({ ...settings, textRequestBudget: { ...settings.textRequestBudget, maxActualSends: 2 } });
+  await f.service.startProject({ projectId: f.project.id });
+  assert.equal((await settled(f)).status, 'paused');
+  assert.equal(f.requests.length, 2);
+  assert.deepEqual(f.tasks().find(task => task.pendingEvidencePage).pendingEvidencePage.answers[0].readRanges, [[0, 2]]);
+
+  await f.service.startProject({ projectId: f.project.id });
+  assert.equal((await settled(f)).status, 'paused');
+  assert.equal(f.requests.length, 2);
+  await f.service.saveSettings({ ...settings, textRequestBudget: { ...settings.textRequestBudget, maxActualSends: 4 } });
+  await f.service.startProject({ projectId: f.project.id });
+  assert.equal((await settled(f)).status, 'completed');
+  assert.equal(f.requests.length, 4);
+  assert.deepEqual(delivered, [
+    { ranges: [[0, 2]], records: ['First material', 'Second material'] },
+    { ranges: [[2, 4]], records: ['Third material', 'Fourth material'] },
+  ]);
 });
 
 test('a late duplicate revokes only its ambiguous saved candidate before pause and local recovery', async t => {

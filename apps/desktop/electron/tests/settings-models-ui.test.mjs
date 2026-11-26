@@ -76,3 +76,17 @@ test('model capacity controls preserve independent shared and role values withou
   assert.match(html, /修改时填写服务商给出的容量/);
   assert.doesNotMatch(html, /这两项只用于技术 Agent/);
 });
+
+test('the text budget renders the configured limits and the billing guarantee for the selected text connection', () => {
+  const configured = structuredClone(settings);
+  configured.textRequestBudget = { maxActualSends: 48, maxEvidenceContinuations: 33, maxTokens: 89000, maxCost: 0.125, currency: 'USD' };
+  configured.roles.translation.connection.verifiedBilling = { maxInputTokens: 44444, outputLimitField: 'max_completion_tokens',
+    currency: 'USD', inputPerMillion: 1.25, outputPerMillion: 2.5 };
+  const html = renderToStaticMarkup(createElement(view.default, { settings: configured, fonts: [], busy: '', onSave() {}, onTest() {}, onError() {} }));
+  assert.match(html, /实际发送次数上限.*placeholder="32" value="48"/);
+  assert.match(html, /补查续询次数上限.*placeholder="24" value="33"/);
+  assert.match(html, /Token 上限（可选）.*value="89000"/);
+  assert.match(html, /硬金额上限（可选）.*value="0.125"/);
+  assert.match(html, /经核实的单次输入上限（tokens）.*value="44444"/);
+  assert.equal(html.match(/我已核实当前连接的服务商计费资料/g)?.length, 2);
+});

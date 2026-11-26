@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeUsage, normalizeUsage, summarizeRequestArtifacts, recordUsage, resetUsage, usageSummary } from './usage.mjs';
+import { mergeUsage, mergeTextRequest, normalizeUsage, summarizeRequestArtifacts, textSendStopReason, recordUsage, resetUsage, usageSummary } from './usage.mjs';
 import { loadRequestUsageSummary } from './request-artifacts.mjs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -118,6 +118,58 @@ test('a persisted send intention is not proof of an HTTP attempt or a paid cance
   const interrupted = summarizeRequestArtifacts([{ id: 'unfinished', events: [{ type: 'send', index: 1 }] }]);
   assert.equal(interrupted.total.httpAttempts, 0); assert.equal(interrupted.total.uncertainDispatchAttempts, 1);
   assert.equal(interrupted.total.unknownCostAttempts, 1); assert.equal(interrupted.total.knownCost, null);
+});
+
+test('a disconnect after successful headers stays unresolved while a received rejection does not', () => {
+  const artifact = (id, statusCode) => ({ id,
+    events: [{ type: 'send', dispatched: true, index: 1 }, { type: 'headers', index: 1, statusCode }],
+    result: { status: 'failed', error: { category: 'transport' }, summary: { transportRequests: 1 } },
+  });
+  const { total } = summarizeRequestArtifacts([artifact('lost', 200), artifact('rejected', 400)]);
+  assert.equal(total.httpAttempts, 2);
+  assert.equal(total.unresolvedRequests, 1);
+  assert.equal(total.unknownCostAttempts, 2);
+  assert.equal(total.uncertainDispatchAttempts, 0);
+});
+
+test('an unfinished send-intent is reconstructed as pending unless later evidence settles it', () => {
+  const rejection = { type: 'headers', index: 1, statusCode: 422 }, intent = { type: 'send-intent', index: 1 };
+  const { total } = summarizeRequestArtifacts([{ id: 'intent-only', events: [intent] },
+    { id: 'rejected-before-result', events: [intent, rejection] },
+    { id: 'blocked', events: [intent], result: { status: 'failed', summary: { transportRequests: 0 } } }]);
+  assert.deepEqual([total.httpAttempts, total.uncertainDispatchAttempts, total.unresolvedRequests], [1, 1, 1]);
+});
+
+test('token and amount admission retain unknowns, price exact boundary, and count each compatibility send', () => {
+  const budget = { maxActualSends: 4, maxEvidenceContinuations: 1, maxTokens: 100, maxCost: 0.3, currency: 'USD' };
+  const reservation = { tokens: 50, cost: 0.1, currency: 'USD' };
+  const first = mergeTextRequest({}, { requestId: 'r', index: 1, intent: true, dispatched: true, evidenceContinuation: true,
+    reservation, status: 'received', usage: normalizeUsage({ inputTokens: 1, cost: 0 }) });
+  const check = (entry, patch) => textSendStopReason([entry], patch.current ?? entry, {
+    index: 2, evidenceContinuation: true, budget, reservation: { tokens: 50, cost: 0.2, currency: 'USD' }, ...patch,
+  });
+  assert.equal(check(first, {}), undefined, 'same logical continuation and exact upper bounds are allowed');
+  assert.equal(check(first, { current: {} }), 'text-evidence-limit');
+  assert.equal(check(first, { reservation: { tokens: 51, cost: 0.1, currency: 'USD' } }), 'text-token-limit');
+  assert.equal(check(first, { reservation: { tokens: 1, cost: 0.200001, currency: 'USD' } }), 'text-cost-limit');
+  assert.equal(check(first, { reservation: { tokens: 1, cost: 0, currency: 'EUR' } }), 'text-cost-bound-unavailable');
+  const priced = mergeTextRequest(first, { costCurrency: 'USD', usage: normalizeUsage({ cost: 0 }) });
+  assert.equal(check(priced, { reservation: { tokens: 1, cost: 0.3, currency: 'USD' } }), undefined, 'explicit same-currency zero releases its bound');
+  const inconsistent = mergeTextRequest({}, { index: 1, dispatched: true, reservation, status: 'received',
+    usage: normalizeUsage({ inputTokens: 80, outputTokens: 5, totalTokens: 1 }) });
+  assert.equal(check(inconsistent, { reservation: { tokens: 20, cost: 0.1, currency: 'USD' } }), 'text-token-limit',
+    'an understated reported total cannot override the reported component sum');
+  const old = mergeTextRequest({}, { index: 1, dispatched: true });
+  assert.equal(check(old, {}), 'text-token-bound-unavailable');
+  assert.equal(check(old, { budget: { maxCost: 0.3, currency: 'USD' } }), 'text-cost-bound-unavailable');
+  const oldPriced = mergeTextRequest(old, { status: 'received', costCurrency: 'USD', usage: normalizeUsage({ cost: 0.1 }) });
+  assert.equal(check(oldPriced, { budget: { maxCost: 0.3, currency: 'USD' } }), undefined,
+    'a historical same-currency charge can settle without a historical reservation');
+  assert.equal(check(oldPriced, { budget: { maxCost: 0.2, currency: 'USD' } }), 'text-cost-limit');
+  const conflicting = mergeTextRequest(oldPriced, { costCurrency: 'EUR', usage: normalizeUsage({ cost: 0.2 }) });
+  assert.equal(conflicting.costCurrency, null);
+  assert.equal(check(conflicting, { budget: { maxCost: 1, currency: 'USD' } }), 'text-cost-bound-unavailable',
+    'conflicting receipts cannot change the currency of the retained amount');
 });
 
 test('text-only artifact projections exclude other channels and explicitly expose unassigned historical evidence', async t => {

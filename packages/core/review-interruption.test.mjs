@@ -224,8 +224,8 @@ test('normal service saves independent explicit review edits on pause and resume
   const resumed = f.materials.slice(1).filter(wire => wire.payload.reviewScope?.stage === 'scene');
   assert.deepEqual([...new Set(resumed.flatMap(wire => wire.targetIds))].sort(), [f.units[1].id, f.units[2].id, f.units[3].id].sort());
   for (const wire of resumed) for (const id of wire.targetIds) assert.equal(refFor(wire, id), refFor(f.firstWire, id), 'Resume keeps the frozen short-marker map');
-  assert.ok(resumed[0].payload.referenceOnly.some(unit => unit.id === f.units[0].id && unit.currentTranslation === '保留独立修改零 {{CTRL_0}}'),
-    'Saved revisions are available as read-only context, not repurchased targets');
+  assert.ok(resumed.every(wire => !wire.payload.referenceOnly.some(unit => [f.units[0].id, f.units[4].id].includes(unit.id))),
+    'Accepted review edits stay out of the retry references');
   const final = (await f.service.listText({ projectId: f.project.id })).units;
   assert.ok(final.every(unit => unit.status === 'proofread'));
   assert.equal(final[0].translation, '保留独立修改零 {{CTRL_0}}');

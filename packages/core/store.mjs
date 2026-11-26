@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { translationTaskCredit } from './progress.mjs';
+import { emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting, textSendStopReason } from './usage.mjs';
 
 // 这些表达式文本必须与 units_projection 索引定义逐字一致，SQLite 才能把它们当作索引列求值
 // （表达式索引按 SQL 文本匹配），从而把状态筛选、计数和轻量投影变成只读索引的覆盖扫描。
@@ -133,6 +134,13 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS acceptance_receipts (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS acceptance_pending ON acceptance_receipts(project_id,json_extract(body,'$.status'));
+  `);
+  if (fileName === 'pinhao.sqlite') db.exec(`
+    CREATE TABLE IF NOT EXISTS text_request_ledger (
+      project_id TEXT NOT NULL, request_id TEXT NOT NULL, logical_id TEXT, body TEXT NOT NULL,
+      PRIMARY KEY(project_id, request_id)
+    );
+    CREATE INDEX IF NOT EXISTS text_request_ledger_logical ON text_request_ledger(project_id, logical_id);
   `);
   // Cold extraction facts have one owner in the same database; progress never rewrites them.
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_resources'").get()) {
@@ -285,8 +293,70 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     }
     return taskViews.get(projectId);
   };
+  const textRequestRows = (projectId, logicalStepId) => logicalStepId === undefined
+    ? parse(prepare('SELECT body FROM text_request_ledger WHERE project_id=? ORDER BY rowid').all(projectId))
+    : parse(prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND logical_id=? ORDER BY rowid').all(projectId, logicalStepId));
+  const loadTextRequest = (projectId, requestId) => {
+    const row = prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND request_id=?').get(projectId, requestId);
+    return row && JSON.parse(row.body);
+  };
+  const overlappingTextSend = (projectId, { requestId, stage, role, targetUnitIds }) => {
+    if (!targetUnitIds?.length || !(stage ?? role)) return false;
+    const rows = prepare(`SELECT ledger.body FROM text_request_ledger ledger
+      WHERE project_id=? AND request_id<>?
+        AND COALESCE(json_extract(body,'$.stage'),json_extract(body,'$.role'))=?
+        AND json_extract(body,'$.locallyResolved') IS NOT 1
+        AND (json_extract(body,'$.status') IS NULL OR json_extract(body,'$.status') IN ('failed','cancelled')
+          OR json_extract(body,'$.artifactFinalized')=0)
+        AND EXISTS (SELECT 1 FROM json_each(ledger.body,'$.targetUnitIds') owned
+          JOIN json_each(?) requested ON owned.value=requested.value)`).all(projectId, requestId, stage ?? role, JSON.stringify(targetUnitIds));
+    return parse(rows).some(textRequestAwaiting);
+  };
+  const writeTextRequest = (projectId, entry) => prepare(`INSERT INTO text_request_ledger(project_id,request_id,logical_id,body)
+    VALUES(?,?,?,?) ON CONFLICT(project_id,request_id) DO UPDATE SET logical_id=excluded.logical_id,body=excluded.body
+    WHERE body<>excluded.body`).run(projectId, entry.requestId, entry.logicalStepId ?? null, JSON.stringify(entry));
+  const observeTextRequest = (projectId, patch) => {
+    const prior = loadTextRequest(projectId, patch.requestId);
+    const entry = mergeTextRequest(prior, { ...patch, projectId, logicalStepId: prior?.logicalStepId ?? patch.logicalStepId });
+    writeTextRequest(projectId, entry);
+    return entry;
+  };
+  const textEvidenceQuality = new Map();
   return {
     db, one, put, patchProject, counts,
+    reserveTextSend(projectId, { budget, reservation, ...intent }) {
+      return projectWrite(() => {
+        const { requestId, logicalStepId } = intent;
+        const rows = textRequestRows(projectId, logicalStepId);
+        const prior = loadTextRequest(projectId, requestId);
+        const reason = prior?.logicalStepId && prior.logicalStepId !== logicalStepId ? 'text-request-binding-mismatch'
+          : overlappingTextSend(projectId, intent) ? 'text-target-awaiting'
+            : textSendStopReason(rows, prior, { ...intent, budget, reservation });
+        if (reason) return { ok: false, reason };
+        observeTextRequest(projectId, { ...intent, reservation, intent: true });
+        return { ok: true };
+      });
+    },
+    observeTextRequest: (projectId, patch) => projectWrite(() => observeTextRequest(projectId, patch)),
+    backfillTextRequests(projectId, { entries, ...quality }) {
+      projectWrite(() => {
+        for (const entry of entries) {
+          if (entry.projectId !== projectId) continue;
+          const existing = loadTextRequest(projectId, entry.requestId);
+          // A preflight journal is written before admission. When live SQLite survived, it
+          // proves whether that index got a reservation. Artifact-only recovery stays pending.
+          const sends = existing ? Object.fromEntries(Object.entries(entry.sends ?? {})
+            .filter(([index, send]) => !send.journalOnly || existing.sends?.[index])) : entry.sends;
+          const task = !entry.logicalStepId && entry.taskId ? prepare('SELECT body FROM tasks WHERE project_id=? AND id=?').get(projectId, entry.taskId) : undefined;
+          const logicalStepId = entry.logicalStepId ?? (task ? JSON.parse(task.body).logicalStepId ?? entry.taskId : undefined);
+          observeTextRequest(projectId, { ...entry, logicalStepId, sends });
+        }
+      });
+      textEvidenceQuality.set(projectId, { ...emptyTextEvidenceQuality(), ...quality });
+    },
+    textRequestUsage: (projectId, logicalStepId) => ({ ...summarizeTextRequests(textRequestRows(projectId, logicalStepId)),
+      ...(textEvidenceQuality.get(projectId) ?? emptyTextEvidenceQuality()) }),
+    textRequestAwaiting: (projectId, logicalStepId) => textRequestRows(projectId, logicalStepId).filter(textRequestAwaiting),
     rowVersion: (table, id) => { syncExternal(); return versions.get(versionKey(table, id)) ?? externalEpoch; },
     unitVersion: id => { syncExternal(); return versions.get(versionKey('units', id)) ?? externalEpoch; },
     unitChangesSince: (id, version) => {
@@ -302,6 +372,8 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     removeProject: (projectId) => {
       syncExternal();
       for (const table of ['units', 'revisions', 'tasks', 'issues', 'builds', 'imports', 'acceptance_receipts']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
+      if (fileName === 'pinhao.sqlite') prepare('DELETE FROM text_request_ledger WHERE project_id=?').run(projectId);
+      textEvidenceQuality.delete(projectId);
       prepare('DELETE FROM projects WHERE id=?').run(projectId);
       countCache.delete(projectId);
       unitChanges.delete(projectId);

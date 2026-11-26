@@ -5,7 +5,22 @@ export type LcfEngine = '2k' | '2k3';
 export interface ProjectImport {
   gameDir: string; name?: string; outputDir?: string; workspaceParent?: string; lcfEngine?: LcfEngine;
 }
-export interface ModelConnection { baseUrl: string; model: string; apiKey?: string; hasKey?: boolean; reasoning?: 'auto' | 'enabled' | 'disabled'; contextWindow?: number; maxOutputTokens?: number; }
+export interface VerifiedModelBilling {
+  binding?: string;
+  maxInputTokens?: number;
+  outputLimitField?: 'max_tokens' | 'max_completion_tokens';
+  currency?: string;
+  inputPerMillion?: number;
+  outputPerMillion?: number;
+}
+export interface ModelConnection { baseUrl: string; model: string; apiKey?: string; hasKey?: boolean; reasoning?: 'auto' | 'enabled' | 'disabled'; contextWindow?: number; maxOutputTokens?: number; verifiedBilling?: VerifiedModelBilling; }
+export interface TextRequestBudget {
+  maxActualSends?: number;
+  maxEvidenceContinuations?: number;
+  maxTokens?: number;
+  maxCost?: number;
+  currency?: string;
+}
 export interface TechnicalBlockedNeed {
   requirementRef: string; kind: string; missingEvidence?: Record<string, unknown>;
   nextActions?: string[]; satisfiedBy?: string | null;
@@ -23,6 +38,7 @@ export interface Settings {
   connection: ModelConnection;
   roles: Record<Role, { useShared: boolean; connection: ModelConnection }>;
   concurrency: number;
+  textRequestBudget?: TextRequestBudget;
   pauseOnLocalFailure: boolean;
   processImages: boolean;
   proofreading: boolean;

@@ -3,6 +3,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { createStore as createDatabaseStore } from './store.mjs';
 import { PROJECT_LAYOUT, readProjectWorkspace } from './project-layout.mjs';
+import { emptyTextEvidenceQuality, summarizeTextRequests } from './usage.mjs';
 
 const projectMethods = ['counts', 'hasUnits', 'unitVersion', 'unitChangesSince', 'taskByFingerprint', 'taskStats', 'diagnosticStats',
   'taskSummaries', 'buildSummaries', 'latestBuild', 'units', 'unitIndex', 'unitProgress', 'page', 'unit', 'revision'];
@@ -140,6 +141,11 @@ export function createStore(dataDir) {
     putUnit: (id, unit, position) => writable(id).putUnit(id, unit, position),
     addRevision: (id, unit) => writable(id).addRevision(id, unit),
     putTask(id, task) { remember('tasks', id, task); return writable(id).putTask(id, task); },
+    reserveTextSend: (id, intent) => writable(id).reserveTextSend(id, intent),
+    observeTextRequest: (id, patch) => writable(id).observeTextRequest(id, patch),
+    backfillTextRequests: (id, history) => writable(id).backfillTextRequests(id, history),
+    textRequestUsage: (id, logicalStepId) => get(id)?.textRequestUsage(id, logicalStepId) ?? { ...summarizeTextRequests([]), ...emptyTextEvidenceQuality() },
+    textRequestAwaiting: (id, logicalStepId) => get(id)?.textRequestAwaiting(id, logicalStepId) ?? [],
     taskOrder: id => locate('tasks', id)?.store.taskOrder(id),
     removeBuild: (id, buildId) => writable(id).removeBuild(id, buildId),
     transaction(id, action) {

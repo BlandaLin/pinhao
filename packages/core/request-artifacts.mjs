@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile, appendFile, rename, unlink, lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { mergeUsage, summarizeRequestArtifacts } from './usage.mjs';
+import { mergeUsage, summarizeRequestArtifacts, textRequestFromArtifact } from './usage.mjs';
 
 const privateField = /^(?:authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret)$/i;
 const contentHash = value => createHash('sha256').update(value).digest('hex');
@@ -98,19 +98,24 @@ export async function readUnfinishedTextArtifact({ directory, expectedRequestHas
     const prefix = body.subarray(0, capture.bytes);
     if (contentHash(prefix) !== capture.digest) return;
     const text = new TextDecoder('utf-8', { fatal: true }).decode(prefix);
-    return { text, finishReason: 'interrupted', exact: true, tailMayBeMissing: true };
+    const complete = body.length === capture.bytes && typeof capture.parsedFinishReason === 'string' && capture.parsedFinishReason.length > 0;
+    return { text, finishReason: complete ? capture.parsedFinishReason : 'interrupted', exact: true, tailMayBeMissing: !complete };
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code) || error instanceof SyntaxError || error instanceof TypeError) return;
     throw error;
   }
 }
 
-/** An on-demand projection of existing evidence, not another mutable billing ledger. */
-export async function loadRequestUsageSummary(directory, { roles } = {}) {
+async function loadRequestEvidence(directory, { roles } = {}) {
   const artifacts = [], warnings = [];
   let excludedRequests = 0, unassignedRequests = 0;
   const selectedRoles = roles === undefined ? undefined : new Set(roles);
   const knownRoles = new Set(['translation', 'proofreading', 'technical', 'glossary', 'recollection', 'image', 'images', 'image-ocr']);
+  const evidenceObject = text => {
+    const value = JSON.parse(text);
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('请求证据需要对象记录');
+    return value;
+  };
   const read = async file => {
     try { return await readFile(file, 'utf8'); }
     catch (error) { if (error.code === 'ENOENT') return; throw error; }
@@ -122,11 +127,11 @@ export async function loadRequestUsageSummary(directory, { roles } = {}) {
       for (const name of ['request', 'result']) {
         const text = name === 'request' ? requestText : await read(path.join(root, `${name}.json`));
         if (text === undefined) continue;
-        try { artifact[name] = JSON.parse(text); }
+        try { artifact[name] = evidenceObject(text); }
         catch { warnings.push({ id: artifact.id, code: 'UNREADABLE_REQUEST_EVIDENCE', file: `${name}.json` }); }
       }
       for (const line of (await read(path.join(root, 'events.jsonl')) ?? '').split(/\r?\n/).filter(line => line.trim())) {
-        try { artifact.events.push(JSON.parse(line)); }
+        try { artifact.events.push(evidenceObject(line)); }
         catch { warnings.push({ id: artifact.id, code: 'UNREADABLE_REQUEST_EVIDENCE', file: 'events.jsonl' }); }
       }
       if (selectedRoles) {
@@ -147,9 +152,32 @@ export async function loadRequestUsageSummary(directory, { roles } = {}) {
     for (const entry of entries) if (entry.isDirectory() && !['.request-content', 'request-content'].includes(entry.name)) await visit(path.join(root, entry.name));
   };
   const info = await lstat(directory).catch(error => { if (error.code !== 'ENOENT') throw error; });
-  if (info?.isSymbolicLink() || info && !info.isDirectory()) throw new Error('用量证据入口需要本工程普通目录');
+  if (info?.isSymbolicLink() || info && !info.isDirectory()) {
+    throw Object.assign(new Error('用量证据入口需要本工程普通目录'), { code: 'REQUEST_EVIDENCE_DIRECTORY_INVALID' });
+  }
   if (info) await visit(path.resolve(directory));
-  return { ...summarizeRequestArtifacts(artifacts), excludedRequests, unassignedRequests, warnings, evidenceComplete: !warnings.length };
+  return { artifacts, excludedRequests, unassignedRequests, warnings, evidenceComplete: !warnings.length };
+}
+
+/** An on-demand projection for channels without a project text ledger. */
+export async function loadRequestUsageSummary(directory, options) {
+  const { artifacts, ...quality } = await loadRequestEvidence(directory, options);
+  return { ...summarizeRequestArtifacts(artifacts), ...quality };
+}
+
+/** Read only evidence from this project's text request directories for an idempotent backfill. */
+export async function loadTextRequestLedger(directory, { projectId }) {
+  const { artifacts, ...quality } = await loadRequestEvidence(directory, { roles: ['translation', 'proofreading'] }).catch(error => {
+    if (!['EACCES', 'EPERM', 'EIO', 'ENOTDIR', 'REQUEST_EVIDENCE_DIRECTORY_INVALID'].includes(error.code)) throw error;
+    return { artifacts: [], excludedRequests: 0, unassignedRequests: 0, warnings: [{ code: 'REQUEST_EVIDENCE_DIRECTORY_UNAVAILABLE' }] };
+  });
+  const entries = [];
+  for (const artifact of artifacts) {
+    const entry = textRequestFromArtifact(artifact, projectId);
+    if (entry.projectId === projectId) entries.push(entry);
+    else quality.warnings.push({ id: artifact.id, code: 'REQUEST_PROJECT_MISMATCH' });
+  }
+  return { entries, ...quality, evidenceComplete: !quality.warnings.length };
 }
 export function redactRequestMaterial(value, secrets = []) {
   const redact = text => {
@@ -194,12 +222,12 @@ function textSink(file, secrets, captured) {
 function responseSummary(value, secrets, observedFailure) {
   const summary = {};
   if (typeof value?.fetchStarted === 'boolean') summary.fetchStarted = value.fetchStarted;
-  for (const key of ['statusCode', 'finishReason', 'receivedBytes', 'requestId', 'transportRequests', 'textCharacters', 'reasoningCharacters']) {
+  for (const key of ['statusCode', 'finishReason', 'receivedBytes', 'requestId', 'transportRequests', 'textCharacters', 'reasoningCharacters', 'costCurrency']) {
     if (typeof value?.[key] === 'number') summary[key] = value[key];
     else if (typeof value?.[key] === 'string') summary[key] = redactRequestMaterial(value[key], secrets).slice(0, 1024);
   }
   for (const key of ['records', 'evidenceRequests', 'decisions', 'equivalences']) if (Array.isArray(value?.[key])) summary[key] = value[key].length;
-  const usage = mergeUsage(value?.rawUsage ?? observedFailure?.rawUsage, value?.usage ?? observedFailure?.usage);
+  const usage = mergeUsage(value?.rawUsage, value?.usage, { fallbackRaw: observedFailure?.rawUsage, fallbackUsage: observedFailure?.usage });
   if (usage) summary.usage = usage;
   return summary;
 }
@@ -211,6 +239,16 @@ function eventSummary(value, secrets) {
     else if (typeof value?.[key] === 'string') summary[key] = redactRequestMaterial(value[key], secrets).slice(0, 1024);
   }
   if (value.error) summary.error = errorSummary(value.error, secrets);
+  if (value.dispatched === true) summary.dispatched = true;
+  for (const key of ['evidenceRounds', 'evidenceQueries', 'localPages', 'pageHits']) {
+    if (Number.isSafeInteger(value[key]) && value[key] >= 0) summary[key] = value[key];
+  }
+  if (value.reservation) {
+    const { tokens, cost, currency } = value.reservation;
+    if (Number.isFinite(tokens) && tokens >= 0) summary.reservedTokens = tokens;
+    if (Number.isFinite(cost) && cost >= 0) summary.reservedCost = cost;
+    if (typeof currency === 'string' && /^[A-Z]{3}$/.test(currency)) summary.reservedCurrency = currency;
+  }
   return summary;
 }
 
@@ -222,13 +260,13 @@ function errorSummary(error, secrets) {
 }
 
 /** Private request evidence lives beside the project, never in its exchange or product output. */
-export async function createRequestArtifact({ directory, contentDirectory = path.join(directory, '.request-content'), requestId, request, requestContext, secrets = [], diagnostics = false, clock = () => new Date().toISOString() }) {
+export async function createRequestArtifact({ directory, contentDirectory = path.join(directory, '.request-content'), requestId, request, requestContext, onLedger, secrets = [], diagnostics = false, clock = () => new Date().toISOString() }) {
   if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]+$/.test(requestId)) throw new Error('请求工件需要有效 ID');
   await mkdir(directory, { recursive: true });
   const root = path.join(directory, requestId);
   await mkdir(root, { recursive: false });
   const clean = value => redactRequestMaterial(value, secrets);
-  const correlation = requestContext ? Object.fromEntries(['projectId', 'adaptationRequestId', 'jobId', 'windowId', 'purpose', 'httpAttemptId', 'retryOf', 'taskId', 'logicalStepId']
+  const correlation = requestContext ? Object.fromEntries(['projectId', 'adaptationRequestId', 'jobId', 'windowId', 'purpose', 'httpAttemptId', 'retryOf', 'taskId', 'logicalStepId', 'stage']
     .filter(key => typeof requestContext[key] === 'string').map(key => [key, requestContext[key]])) : undefined;
   const contentStore = requestContentStore(contentDirectory);
   const json = async (file, value) => {
@@ -239,13 +277,13 @@ export async function createRequestArtifact({ directory, contentDirectory = path
   const requestDigest = contentHash(await readFile(path.join(root, 'request.json'), 'utf8'));
   const captureHash = createHash('sha256');
   const bindingHash = textRequestBindingHash(request);
-  let captureBytes = 0, captureExact = true, publishedBytes = 0, publishedAt = 0;
+  let captureBytes = 0, captureExact = true, publishedBytes = 0, publishedAt = 0, parsedFinishReason;
   const captured = async ({ text, redacted, flush }) => {
     if (redacted) captureExact = false;
     if (text !== undefined) { captureHash.update(text); captureBytes += Buffer.byteLength(text); }
     if (!redacted && !flush && captureBytes - publishedBytes < 65536 && Date.now() - publishedAt < 250) return;
     await json('capture.json', { schema: 'pinhao-text-capture-1', requestDigest, bindingHash, bytes: captureBytes,
-      digest: captureHash.copy().digest('hex'), exact: captureExact });
+      digest: captureHash.copy().digest('hex'), exact: captureExact, parsedFinishReason });
     if (!files.includes('capture.json')) files.push('capture.json');
     publishedBytes = captureBytes; publishedAt = Date.now();
   };
@@ -281,8 +319,25 @@ export async function createRequestArtifact({ directory, contentDirectory = path
       if (type === 'failure') observedFailure = { usage: details.usage, rawUsage: details.rawUsage };
       const timeKeys = { queued: 'queuedAt', cooldown: 'cooldownAt', prepared: 'preparedAt', send: 'sentAt', headers: 'responseAt', 'body-start': 'firstBodyAt', 'body-end': 'bodyEndedAt', parsed: 'parsedAt', accepted: 'acceptedAt' };
       if (timeKeys[type]) times[timeKeys[type]] ??= at;
-      const record = clean({ type, at, ...(diagnostics ? details : eventSummary(details, secrets)) });
+      const summary = eventSummary(details, secrets);
+      if (type === 'parsed' && finalBodyCaptured && typeof summary.finishReason === 'string') {
+        // Seal the last buffered text token before asserting local recovery has a complete response.
+        parsedFinishReason = summary.finishReason;
+        await sinks.get('final.txt')('', true);
+      }
+      const record = clean({ type, at, ...summary, ...(diagnostics ? details : {}) });
       await appendFile(path.join(root, 'events.jsonl'), `${JSON.stringify(diagnostics ? await storeRequestMaterial(record, contentStore) : record)}\n`, 'utf8');
+      const index = summary.index ?? 1;
+      if (type === 'queued') await onLedger?.({});
+      if (type === 'send') await onLedger?.({ index, intent: true, dispatched: summary.dispatched });
+      if (type === 'headers') await onLedger?.({ index, headers: true, sendStatusCode: summary.statusCode });
+      if (type === 'parsed' || type === 'failure') {
+        const { usage, transportRequests, fetchStarted, statusCode, costCurrency } = summary;
+        await onLedger?.({ usage, transportRequests, fetchStarted, statusCode, costCurrency, artifactFinalized: false,
+          ...(type === 'failure' ? { status: 'failed', errorCategory: summary.category } : { transportCompleted: true }) });
+      }
+      if (type === 'evidence-processed') await onLedger?.(summary);
+      if (type === 'locally-resolved') await onLedger?.({ locallyResolved: true });
     }
   });
   const complete = (status, value, responseMetadata = {}) => serial(async () => {
@@ -297,6 +352,9 @@ export async function createRequestArtifact({ directory, contentDirectory = path
     files.push('result.json');
     const summary = responseSummary({ ...value, ...responseMetadata }, secrets, status === 'failed' ? observedFailure : undefined);
     await json('result.json', { status, ...(error ? { error } : {}), summary, ...reference() });
+    const { usage, transportRequests, fetchStarted, statusCode, costCurrency, evidenceRequests } = summary;
+    await onLedger?.({ status, usage, transportRequests, fetchStarted, costCurrency, artifactFinalized: true, statusCode: statusCode ?? error?.statusCode,
+      errorCategory: error?.category, evidenceQueries: evidenceRequests });
     return reference();
   });
   return { observe, reference, finish: value => complete('received', value), fail: (error, responseMetadata) => complete('failed', error, responseMetadata) };

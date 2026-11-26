@@ -6,6 +6,8 @@ import type {
   FontPreset,
   Role,
   Settings,
+  TextRequestBudget,
+  VerifiedModelBilling,
 } from "../../../packages/contracts/index";
 import { Button, Heading, PathField } from "./components";
 import { api, errorMessage } from "./api";
@@ -78,6 +80,9 @@ export default function SettingsPage({
       roles: { ...draft.roles, [id]: { ...draft.roles[id], connection } },
     });
   }
+  function updateTextBudget(patch: Partial<TextRequestBudget>) {
+    update({ ...draft, textRequestBudget: { ...draft.textRequestBudget, ...patch } });
+  }
   async function chooseCustomFont() {
     try {
       const fontPath = await api.chooseFile({ kind: 'font', title: tr('选择游戏字体') });
@@ -128,6 +133,7 @@ export default function SettingsPage({
             value={draft.connection}
             onChange={updateConnection}
             label={tr("共享连接")}
+            textBilling
           />
           <div className="settings-test">
             <Button
@@ -229,6 +235,7 @@ export default function SettingsPage({
                       value={draft.roles[role.id].connection}
                       onChange={(connection) => updateRole(role.id, connection)}
                       label={role.name}
+                      textBilling={role.id === "translation"}
                     />
                     <Button
                       busy={busy === `test-${role.id}`}
@@ -247,6 +254,42 @@ export default function SettingsPage({
               </section>
             ))}
           </div>
+          <details className="advanced">
+            <summary>{tr("翻译与校对预算")}</summary>
+            <p className="muted">{tr("按每个文字任务累计。达到上限时保留进度，提高额度后可继续。")}</p>
+            <div className="settings-grid">
+              <label className="field">
+                <span>{tr("实际发送次数上限")}</span>
+                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder="32"
+                  value={draft.textRequestBudget?.maxActualSends ?? ""}
+                  onChange={event => updateTextBudget({ maxActualSends: optionalNumber(event.target.value) })} />
+              </label>
+              <label className="field">
+                <span>{tr("补查续询次数上限")}</span>
+                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder="24"
+                  value={draft.textRequestBudget?.maxEvidenceContinuations ?? ""}
+                  onChange={event => updateTextBudget({ maxEvidenceContinuations: optionalNumber(event.target.value) })} />
+              </label>
+              <label className="field">
+                <span>{tr("Token 上限（可选）")}</span>
+                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER}
+                  value={draft.textRequestBudget?.maxTokens ?? ""}
+                  onChange={event => updateTextBudget({ maxTokens: optionalNumber(event.target.value) })} />
+              </label>
+              <label className="field">
+                <span>{tr("硬金额上限（可选）")}</span>
+                <input type="number" min="0" step="any" value={draft.textRequestBudget?.maxCost ?? ""}
+                  onChange={event => updateTextBudget({ maxCost: optionalNumber(event.target.value) })} />
+              </label>
+              <label className="field">
+                <span>{tr("预算币种")}</span>
+                <input maxLength={3} pattern="[A-Za-z]{3}" required={draft.textRequestBudget?.maxCost !== undefined}
+                  placeholder="USD" value={draft.textRequestBudget?.currency ?? ""}
+                  onChange={event => updateTextBudget({ currency: event.target.value.toUpperCase() })} />
+              </label>
+            </div>
+            <p className="muted">{tr("设置 token 或金额上限时，请在文字模型连接中核实计费资料。")}</p>
+          </details>
         </section>
         <section className="panel">
           <div className="panel-heading">
@@ -351,17 +394,22 @@ export default function SettingsPage({
   );
 }
 
+const optionalNumber = (value: string) => value === "" ? undefined : Number(value);
+
 function ConnectionFields({
   value,
   onChange,
   label,
   compact = false,
+  textBilling = false,
 }: {
   value: ModelConnection;
   onChange: (connection: ModelConnection) => void;
   label: string;
   compact?: boolean;
+  textBilling?: boolean;
 }) {
+  const updateBilling = (patch: Partial<VerifiedModelBilling>) => onChange({ ...value, verifiedBilling: { ...value.verifiedBilling, ...patch } });
   return (
     <div className={compact ? "connection compact" : "connection"}>
       <label className="field">
@@ -371,7 +419,7 @@ function ConnectionFields({
           autoComplete="off"
           value={value.baseUrl}
           onChange={(event) =>
-            onChange({ ...value, baseUrl: event.target.value })
+            onChange({ ...value, baseUrl: event.target.value, verifiedBilling: undefined })
           }
           placeholder="https://api.example.com/v1"
         />
@@ -384,7 +432,7 @@ function ConnectionFields({
           autoComplete="off"
           value={value.model}
           onChange={(event) =>
-            onChange({ ...value, model: event.target.value })
+            onChange({ ...value, model: event.target.value, verifiedBilling: undefined })
           }
           placeholder={tr("填写服务商列出的完整模型名称")}
         />
@@ -403,7 +451,7 @@ function ConnectionFields({
           autoComplete="new-password"
           value={value.apiKey || ""}
           onChange={(event) =>
-            onChange({ ...value, apiKey: event.target.value })
+            onChange({ ...value, apiKey: event.target.value, verifiedBilling: undefined })
           }
           placeholder={
             value.hasKey ? tr("留空保留已保存密钥，输入新密钥可替换") : tr("填写模型服务商提供的 API 密钥")
@@ -446,6 +494,49 @@ function ConnectionFields({
           </label>
         </div>
       </details>
+      {textBilling && <details className="advanced" style={{ gridColumn: "1 / -1" }}>
+        <summary>{tr("文字模型计费资料")}</summary>
+        <label className="toggle-line">
+          <span>{tr("我已核实当前连接的服务商计费资料")}</span>
+          <input type="checkbox" checked={Boolean(value.verifiedBilling)}
+            onChange={event => onChange({ ...value, verifiedBilling: event.target.checked ? {} : undefined })} />
+        </label>
+        {value.verifiedBilling && <>
+          <p className="muted">{tr("输入上限须覆盖完整计费输入。输出字段须限制正文与推理。输入单价须覆盖缓存写入等较高费率。")}</p>
+          <div className="settings-grid">
+            <label className="field">
+              <span>{tr("经核实的单次输入上限（tokens）")}</span>
+              <input type="number" min="1" step="1" max={Number.MAX_SAFE_INTEGER}
+                value={value.verifiedBilling.maxInputTokens ?? ""}
+                onChange={event => updateBilling({ maxInputTokens: optionalNumber(event.target.value) })} />
+            </label>
+            <label className="field">
+              <span>{tr("服务商执行的输出上限字段")}</span>
+              <select value={value.verifiedBilling.outputLimitField ?? ""}
+                onChange={event => updateBilling({ outputLimitField: (event.target.value || undefined) as VerifiedModelBilling["outputLimitField"] })}>
+                <option value="">{tr("选择字段")}</option>
+                <option value="max_tokens">max_tokens</option>
+                <option value="max_completion_tokens">max_completion_tokens</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>{tr("计费币种")}</span>
+              <input maxLength={3} pattern="[A-Za-z]{3}" placeholder="USD" value={value.verifiedBilling.currency ?? ""}
+                onChange={event => updateBilling({ currency: event.target.value.toUpperCase() })} />
+            </label>
+            <label className="field">
+              <span>{tr("每百万输入 token 最高单价")}</span>
+              <input type="number" min="0" step="any" value={value.verifiedBilling.inputPerMillion ?? ""}
+                onChange={event => updateBilling({ inputPerMillion: optionalNumber(event.target.value) })} />
+            </label>
+            <label className="field">
+              <span>{tr("每百万输出 token 最高单价")}</span>
+              <input type="number" min="0" step="any" value={value.verifiedBilling.outputPerMillion ?? ""}
+                onChange={event => updateBilling({ outputPerMillion: optionalNumber(event.target.value) })} />
+            </label>
+          </div>
+        </>}
+      </details>}
     </div>
   );
 }

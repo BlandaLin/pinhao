@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile, cp, rm, readdir } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { sha256 } from '../exchange/index.mjs';
@@ -9,7 +11,7 @@ import { createStore } from './workspace-store.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, reviewScopes, reviewScopeVersion } from './review-round.mjs';
 
-const rootPath = path.resolve('local/core-tests');
+const rootPath = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/core-tests');
 await mkdir(rootPath, { recursive: true });
 const secrets = { encrypt: value => `neutral:${value}`, decrypt: value => value.slice(8) };
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -342,7 +344,7 @@ for (const policy of ['continue', 'strict', 'global-api-failure']) test(`transla
   }
 });
 
-test('a 137-unit scene retains older page history with reading notes without consuming the failure-evidence allowance', async t => {
+test('a 137-unit scene retains older page history and meters every reading round', async t => {
   const readPages = [], f = await fixture(t, { units: rows(137, 137), provider: async ({ role, wire }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `中性 ${unit.source}`, notes: '' })) };
@@ -364,7 +366,7 @@ test('a 137-unit scene retains older page history with reading notes without con
   const inspect = createStore(path.join(f.root, 'data'));
   try {
     const sceneTask = inspect.tasks(done.id).find(task => task.reviewStage === 'scene');
-    assert.equal(sceneTask.evidenceRounds ?? 0, 0); assert.equal(sceneTask.readUnitIds.length, 137);
+    assert.equal(sceneTask.evidenceRounds, readPages.length); assert.equal(sceneTask.readUnitIds.length, 137);
     const pages = sceneTask.storyReadingReceipts.filter(receipt => receipt.scopeKind === 'scene');
     assert.deepEqual(pages.map(receipt => receipt.offset), readPages);
     for (let index = 1; index < pages.length; index++) assert.equal(pages[index].offset, pages[index - 1].nextOffset);
@@ -398,10 +400,167 @@ test('compact terminology evidence can read beyond four pages through the normal
   const store = createStore(path.join(f.root, 'data'));
   try {
     const task = store.tasks(project.id).find(task => task.reviewStage === 'scene');
-    assert.equal(task.evidenceRounds ?? 0, 0, 'Cursor reading is not a repeated semantic failure');
+    assert.equal(task.evidenceRounds, 6);
     assert.equal(new Set(task.evidenceReplies.flatMap(answer => answer.returnedIds)).size, 170);
     assert.equal(store.units(project.id).every(unit => unit.status === 'proofread'), true);
   } finally { store.close(); }
+});
+
+test('duplicate evidence is a local hit with zero additional paid continuations', async t => {
+  let calls = 0;
+  const f = await fixture(t, { units: rows(1).map(unit => ({ ...unit, context: { ...unit.context, evidence: [{ detail: 'neutral material' }] } })),
+    provider: async ({ wire }) => {
+      const unitId = wire.payload.units[0].id;
+      return { readingNotes: `Reworded note ${++calls}`, evidenceRequests: [
+        { query: { evidence: { unitId, section: 'evidence' }, offset: 0, limit: 16 }, reason: `Changed reason ${calls}` },
+      ] };
+    } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await until(async () => (await f.service.getProject({ projectId: project.id })).status === 'paused', 'Duplicate did not stop locally');
+  const { total } = (await f.service.completionReport({ projectId: project.id })).textUsage;
+  assert.equal(calls, 2);
+  assert.deepEqual([total.httpAttempts, total.evidenceRounds, total.evidenceQueries, total.localPages, total.pageHits,
+    total.paidEvidenceContinuations], [2, 2, 2, 1, 1, 1]);
+  const inspect = createStore(path.join(f.root, 'data'));
+  try {
+    const task = inspect.tasks(project.id).find(task => task.role === 'translation');
+    assert.equal(task.evidenceReplies.length, 1);
+    assert.equal(task.textStop.reason, 'no-unread-page');
+    assert.equal(task.localReadingReceipts[0].cached, true);
+  } finally { inspect.close(); }
+});
+
+test('three no-progress readings persist stop, EOF and cursor across service restart with zero new sends', async t => {
+  let calls = 0;
+  const units = rows(1).map(unit => ({ ...unit, context: { ...unit.context, evidence: ['neutral material'] } }));
+  const provider = async ({ wire }) => {
+    const unitId = wire.payload.units[0].id;
+    const query = calls++ ? { term: `absent-word-${calls}`, offset: 0, limit: 8 } : { evidence: { unitId, section: 'evidence' } };
+    return { readingNotes: `Reworded note ${calls}`, evidenceRequests: [{ query, reason: 'neutral request' }] };
+  };
+  const f = await fixture(t, { units, provider });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const waitPaused = service => until(async () => (await service.getProject({ projectId: project.id })).status === 'paused', 'Reading did not stop');
+  await f.service.startProject({ projectId: project.id, mode: 'translation' }); await waitPaused(f.service);
+  const readTask = () => {
+    const db = createStore(path.join(f.root, 'data'));
+    try { return db.tasks(project.id).find(task => task.role === 'translation' && task.status === 'paused'); }
+    finally { db.close(); }
+  };
+  const before = readTask();
+  assert.equal(calls, 4);
+  assert.equal(before.readNoProgress, 3);
+  assert.equal(before.textStop.reason, 'no-progress-limit');
+  assert.ok(Object.values(before.readingCheckpoint.scopes).some(scope => scope.eof && scope.ranges[0]?.[1] === 1));
+  await f.service.close();
+  const reopened = await createService({ dataDir: path.join(f.root, 'data'), worker: fixtureWorker(units), provider, scriptTools: null, secrets });
+  f.beforeCleanup.push(() => reopened.close());
+  await reopened.startProject({ projectId: project.id, mode: 'translation' }); await waitPaused(reopened);
+  const after = readTask();
+  assert.equal(calls, 4);
+  assert.equal(after.logicalStepId, before.logicalStepId);
+  assert.equal(after.readNoProgress, 3);
+  assert.deepEqual(after.readingCheckpoint, before.readingCheckpoint);
+  assert.deepEqual(after.pendingEvidencePage, before.pendingEvidencePage);
+});
+
+test('same cap restart sends zero and a larger cap delivers the staged page before reading the next range', async t => {
+  const spans = [], units = rows(1).map(unit => ({ ...unit, context: { ...unit.context, evidence: ['first', 'second', 'third', 'fourth'] } }));
+  let calls = 0;
+  const provider = async ({ wire }) => {
+    calls++;
+    const unit = wire.payload.units[0], answer = wire.payload.evidenceResults?.at(-1);
+    if (answer?.rawEvidence) spans.push(answer.readRanges[0]);
+    if (answer?.nextOffset === null) return { records: [{ id: unit.id, translation: '已确认文字' }] };
+    return { evidenceRequests: [{ query: { evidence: { unitId: unit.id, section: 'evidence' }, offset: answer?.nextOffset ?? 0, limit: 2 } }] };
+  };
+  const f = await fixture(t, { units, provider });
+  const options = defaultSettings();
+  options.connection.model = 'neutral-fixture'; options.textRequestBudget.maxActualSends = 1;
+  await f.service.saveSettings(options);
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const waitStatus = (service, status) => until(async () => (await service.getProject({ projectId: project.id })).status === status, `Expected ${status}`);
+  await f.service.startProject({ projectId: project.id, mode: 'translation' }); await waitStatus(f.service, 'paused');
+  assert.equal(calls, 1); assert.deepEqual(spans, []);
+  const inspect = createStore(path.join(f.root, 'data'));
+  f.beforeCleanup.push(() => inspect.close());
+  const before = inspect.tasks(project.id).find(task => task.role === 'translation');
+  assert.deepEqual(before.pendingEvidencePage.answers[0].readRanges, [[0, 2]]);
+  await f.service.close();
+  const reopened = await createService({ dataDir: path.join(f.root, 'data'), worker: fixtureWorker(units), provider, scriptTools: null, secrets });
+  f.beforeCleanup.push(() => reopened.close());
+  await reopened.startProject({ projectId: project.id, mode: 'translation' }); await waitStatus(reopened, 'paused');
+  assert.equal(calls, 1);
+  options.connection.model = 'neutral-second-model'; options.textRequestBudget.maxActualSends = 3;
+  await reopened.saveSettings(options);
+  await reopened.startProject({ projectId: project.id, mode: 'translation' }); await waitStatus(reopened, 'completed');
+  assert.equal(calls, 3);
+  assert.deepEqual(spans, [[0, 2], [2, 4]]);
+  assert.equal(inspect.tasks(project.id).find(task => task.status === 'succeeded').logicalStepId, before.logicalStepId);
+});
+
+test('process termination preserves accepted A and resumes B exactly once without A in the retry prompt', async t => {
+  const units = rows(2, 2);
+  const f = await fixture(t, { units, configure: false });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.close();
+  const dataDir = path.join(f.root, 'data');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { mkdir } from 'node:fs/promises';
+    import { createService, defaultSettings } from ${JSON.stringify(import.meta.resolve('./service.mjs'))};
+    ${fixtureWorker}
+    const units = ${JSON.stringify(units)};
+    const [dataDir, projectId] = process.argv.slice(1);
+    const service = await createService({ dataDir, worker: fixtureWorker(units), scriptTools: null, provider: async ({ wire }) => {
+      process.send(wire.payload.units.map(unit => unit.id));
+      return { records: [{ id: wire.payload.units[0].id, translation: '唯一的已接纳文字' }] };
+    } });
+    const settings = defaultSettings();
+    settings.connection.model = 'neutral-fixture'; settings.textRequestBudget.maxActualSends = 1;
+    await service.saveSettings(settings);
+    await service.startProject({ projectId, mode: 'translation' });
+    const timer = setInterval(async () => {
+      if ((await service.getProject({ projectId })).status === 'paused') { clearInterval(timer); process.send('ready-to-kill'); }
+    }, 20);
+    process.on('message', () => {});
+  `, dataDir, project.id], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true });
+  const stopped = once(child, 'exit');
+  f.beforeCleanup.push(async () => { if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL'); await stopped; });
+  const firstTargets = [];
+  let readyToKill = false;
+  child.on('message', message => {
+    if (Array.isArray(message)) firstTargets.push(...message);
+    else if (message === 'ready-to-kill') readyToKill = true;
+  });
+  await until(() => readyToKill, 'The child did not persist its accepted target before the cut', 15000);
+  child.kill('SIGKILL'); await stopped;
+  assert.equal(firstTargets.length, 2);
+
+  const resumedCalls = [];
+  const reopened = await createService({ dataDir, worker: fixtureWorker(units), scriptTools: null, provider: async ({ wire, prompt }) => {
+    resumedCalls.push({ ids: wire.payload.units.map(unit => unit.id), references: wire.payload.referenceOnly.map(unit => unit.id), prompt });
+    return { records: wire.payload.units.map(unit => ({ id: unit.id, translation: '续交文字' })) };
+  } });
+  f.beforeCleanup.push(() => reopened.close());
+  const before = await reopened.listText({ projectId: project.id });
+  const a = before.units.find(unit => unit.status === 'translated'), b = before.units.find(unit => unit.status === 'pending');
+  assert.equal(a.translation, '唯一的已接纳文字');
+  await reopened.startProject({ projectId: project.id, mode: 'translation' });
+  await until(async () => (await reopened.getProject({ projectId: project.id })).status === 'paused', 'Original budget did not remain capped');
+  assert.deepEqual(resumedCalls, []);
+  const raised = defaultSettings();
+  raised.connection.model = 'neutral-updated-model'; raised.textRequestBudget.maxActualSends = 2;
+  await reopened.saveSettings(raised);
+  await reopened.startProject({ projectId: project.id, mode: 'translation' });
+  await until(async () => (await reopened.getProject({ projectId: project.id })).status === 'completed', 'B did not finish after raising the budget');
+  assert.deepEqual(resumedCalls.map(call => call.ids), [[b.id]]);
+  assert.equal(resumedCalls[0].references.includes(a.id), false);
+  assert.doesNotMatch(resumedCalls[0].prompt, /唯一的已接纳文字/);
+  const done = await reopened.listText({ projectId: project.id });
+  assert.equal(done.units.find(unit => unit.id === a.id).revision, a.revision);
+  assert.equal(done.units.find(unit => unit.id === b.id).translation, '续交文字');
+  assert.equal((await reopened.completionReport({ projectId: project.id })).textUsage.total.httpAttempts, 2);
 });
 
 for (const strict of [false, true]) test(`a stalled reading batch follows local failure policy with strict=${strict} without repeating the stalled request`, async t => {
@@ -697,4 +856,113 @@ test('no product API is needed for external package handoff and neutral native s
   assert.ok(reextracted.units.some(unit => unit.source === '中文 A complete neutral sentence.'));
   assert.deepEqual(await readFile(path.join(f.gameDir, 'data/Map001.json')), original);
   assert.equal(modelCalls, 0); assert.ok((await readdir(output.path)).includes('Game.exe'));
+});
+
+for (const earlierPage of [false, true]) test(`resuming review revalidates a staged external reference with earlierPage=${earlierPage}`, async t => {
+  const units = rows(34, 17), sentEvidence = [], resumedTargets = [];
+  let externalId, targetId, scopeId, edited = false, checkedEarlierPage = false;
+  const provider = async ({ role, wire }) => {
+    const payload = wire.payload;
+    if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `原先译文 ${unit.source}` })) };
+    if (payload.units.some(unit => unit.id === targetId)) scopeId ??= payload.reviewScope.id;
+    if (payload.reviewScope.id === scopeId) {
+      if (earlierPage && !checkedEarlierPage) {
+        checkedEarlierPage = true;
+        return review({ units: payload.units.filter(unit => unit.id === targetId) }, [{ id: targetId, translation: '已接纳的早先校对' }]);
+      }
+      if (edited) resumedTargets.push(...payload.units.map(unit => unit.id));
+      if (!payload.evidenceResults?.some(answer => answer.query?.ids?.includes(externalId))) {
+        return { evidenceRequests: [{ query: { ids: [externalId] } }] };
+      }
+      if (edited) sentEvidence.push(payload.referenceOnly.find(unit => unit.id === externalId)?.currentTranslation);
+    }
+    return review(payload);
+  };
+  const f = await fixture(t, { units, provider, concurrency: 1 });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const waitStatus = status => until(async () => (await f.service.getProject({ projectId: project.id })).status === status, `Expected ${status}`);
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await waitStatus('completed');
+  const translated = (await f.service.listText({ projectId: project.id, limit: 100 })).units;
+  targetId = translated.find(unit => unit.source === 'Neutral line 0.').id;
+  const external = translated.find(unit => unit.source === 'Neutral line 33.');
+  externalId = external.id;
+  const settings = defaultSettings();
+  settings.connection.model = 'neutral-fixture'; settings.concurrency = 1;
+  settings.textRequestBudget.maxActualSends = earlierPage ? 2 : 1;
+  await f.service.saveSettings(settings);
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await waitStatus('paused');
+  const inspect = createStore(path.join(f.root, 'data'));
+  f.beforeCleanup.push(() => inspect.close());
+  const paused = inspect.tasks(project.id).find(task => task.reviewStage === 'scene' && task.unitIds.includes(targetId));
+  assert.equal(paused.reviewReadIds.includes(externalId), false);
+  assert.equal(paused.pendingEvidencePage.units.find(unit => unit.id === externalId).translation, external.translation);
+  if (earlierPage) assert.deepEqual(paused.reviewedUnitIds, [targetId]);
+
+  const newTranslation = '人工改过的外部证据';
+  await f.service.saveText({ projectId: project.id, unitId: externalId, expectedRevision: external.revision, translation: newTranslation });
+  edited = true;
+  settings.textRequestBudget.maxActualSends = earlierPage ? 4 : 3;
+  await f.service.saveSettings(settings);
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await waitStatus('completed');
+  assert.deepEqual(sentEvidence, [newTranslation]);
+  if (earlierPage) {
+    assert.ok(resumedTargets.length);
+    assert.equal(resumedTargets.includes(targetId), false);
+    const final = (await f.service.listText({ projectId: project.id, limit: 100 })).units.find(unit => unit.id === targetId);
+    assert.equal(final.translation, '已接纳的早先校对');
+  }
+});
+
+test('a completed review page cannot commit after external evidence changes during a sibling review', async t => {
+  const units = rows(34, 17), release = Promise.withResolvers(), reads = [];
+  t.after(() => release.resolve());
+  let externalId, targetId, siblingStarted = false, edited = false;
+  const f = await fixture(t, { units, concurrency: 1, provider: async ({ role, wire }) => {
+    const payload = wire.payload;
+    if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `初稿 ${unit.source}` })) };
+    if (payload.units.some(unit => unit.id === targetId)) {
+      const hasReply = payload.evidenceResults?.some(answer => answer.query?.ids?.includes(externalId));
+      const evidence = hasReply && payload.referenceOnly.find(unit => unit.id === externalId)?.currentTranslation;
+      if (!evidence) return { evidenceRequests: [{ query: { ids: [externalId] } }] };
+      reads.push(evidence);
+      return review(payload, [{ id: targetId, translation: edited ? '读取新证据后的校对' : '读取旧证据后的校对' }]);
+    }
+    if (payload.units.some(unit => unit.id === externalId) && !siblingStarted) {
+      siblingStarted = true;
+      await release.promise;
+    }
+    return review(payload);
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const waitCompleted = () => until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    if (current.status === 'paused') throw new Error(current.lastError);
+    return current.status === 'completed';
+  }, 'Expected a completed project');
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await waitCompleted();
+  const translated = (await f.service.listText({ projectId: project.id, limit: 100 })).units;
+  targetId = translated.find(unit => unit.source === 'Neutral line 0.').id;
+  const external = translated.find(unit => unit.source === 'Neutral line 33.');
+  externalId = external.id;
+
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await until(() => siblingStarted, 'The sibling review did not start');
+  const inspect = createStore(path.join(f.root, 'data'));
+  f.beforeCleanup.push(() => inspect.close());
+  const complete = inspect.tasks(project.id).find(task => task.reviewStage === 'scene' && task.unitIds.includes(targetId));
+  assert.equal(complete.status, 'succeeded');
+  assert.equal(complete.reviewReadIds.includes(externalId), false);
+  assert.ok(Object.values(complete.candidateReadBindings).some(binding => binding.evidence.some(receipt => receipt.id === externalId)));
+  const next = '人工改过的新外部证据';
+  await f.service.saveText({ projectId: project.id, unitId: externalId, expectedRevision: external.revision, translation: next });
+  edited = true;
+  release.resolve();
+  await waitCompleted();
+  const final = (await f.service.listText({ projectId: project.id, limit: 100 })).units.find(unit => unit.id === targetId);
+  assert.equal(final.translation, '读取新证据后的校对');
+  assert.deepEqual(reads, [external.translation, next]);
 });

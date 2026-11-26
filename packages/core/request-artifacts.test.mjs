@@ -2,15 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, unlink, symlink } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile, unlink, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, textRequestBindingHash, loadRequestUsageSummary } from './request-artifacts.mjs';
+import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, textRequestBindingHash, loadRequestUsageSummary, loadTextRequestLedger } from './request-artifacts.mjs';
+import { createStore } from './store.mjs';
 import { sdkProvider } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
-import { resetUsage, usageEntries, usageSummary } from './usage.mjs';
+import { mergeTextRequest, resetUsage, textRequestAwaiting, usageEntries, usageSummary } from './usage.mjs';
 
 test('unfinished capture replays only the verified exact prefix bound to this request', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-crash-capture-'));
@@ -38,6 +39,27 @@ test('redacted and terminal captures are never replayable as exact unfinished bo
     if (!redacted) await artifact.finish({ finishReason: 'stop' });
     assert.equal(await readUnfinishedTextArtifact({ directory, expectedRequestHash }), undefined);
   }
+});
+
+test('parsed response seals the exact buffered tail and awaits terminal receipt until recovered', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pinhao-parsed-capture-'));
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
+  const request = { role: 'translation', prompt: 'Neutral' };
+  let ledger;
+  const artifact = await createRequestArtifact({ directory, requestId: 'parsed-without-result', request,
+    onLedger: patch => { ledger = mergeTextRequest(ledger, patch); },
+  });
+  const replay = () => readUnfinishedTextArtifact({ directory: artifact.reference().directory,
+    expectedRequestHash: textRequestBindingHash(request) });
+  await artifact.observe({ type: 'send', index: 1, dispatched: true });
+  await artifact.observe({ type: 'text-delta', text: '[u1]\nExact\n[完成]' });
+  assert.equal((await replay()).text, '[u1]\nExact\n');
+  await artifact.observe({ type: 'parsed', finishReason: 'stop', transportRequests: 1, usage: { inputTokens: 10 } });
+  assert.deepEqual(await replay(), { text: '[u1]\nExact\n[完成]', finishReason: 'stop', exact: true, tailMayBeMissing: false });
+  assert.equal(textRequestAwaiting(ledger), true);
+  await artifact.finish({ transportRequests: 1, usage: { inputTokens: 10 } });
+  assert.equal(textRequestAwaiting(ledger), false);
+  assert.equal(await replay(), undefined);
 });
 
 test('default evidence retains the final answer once, without raw transport, reasoning or repeated request bodies', async t => {
@@ -294,10 +316,8 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
     const expected = { promptTokens: 80, completionTokens: 12, totalTokens: 92, reasoningTokens: 3,
       cacheReadTokens: scenario.expectedRead, cacheWriteTokens: scenario.expectedWrite ?? null, cost: 0.125 };
     const entries = usageEntries({ role: 'translation' });
-    assert.equal(entries.length, 1);
-    assert.equal(entries[0].outcome, failed ? 'failed' : 'succeeded');
-    assert.deepEqual(entries[0].usage, expected);
-    assert.deepEqual(usageSummary().total, { requests: 1, ...expected, costedRequests: 1 });
+    assert.deepEqual(entries, [], 'project requests use the durable ledger exclusively');
+    assert.equal(usageSummary().total.requests, 0);
 
     const requestDir = path.join(workspaceDir, 'requests');
     const [id, ...extra] = (await readdir(requestDir)).filter(name => name !== '.request-content');
@@ -338,6 +358,78 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
   `, dataDir, ...reports.map(({ projectId }) => projectId)], { timeout: 15000, windowsHide: true });
   assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(reports)));
   assert.equal(requests, 1, 'opening the saved reports does not send another request');
+});
+
+test('21 text artifacts rebuild the live ledger and its old database migration after dispatch without a receipt', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pinhao-text-ledger-rebuild-'));
+  const directory = path.join(root, 'requests');
+  let store = createStore(root);
+  t.after(async () => {
+    if (store.db.isOpen) store.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
+  const projectId = 'p', taskId = 'physical-task', logicalStepId = 'logical-task';
+  store.put('projects', { id: projectId, name: 'Fixture' });
+  store.putTask(projectId, { id: taskId, fingerprint: 'current', logicalStepId, requestHistory: Array.from({ length: 20 }, (_, i) => ({ id: `r${i + 1}` })) });
+  for (let i = 0; i < 21; i++) {
+    const requestId = `r${i}`, evidenceContinuation = i === 1, targetUnitIds = [`line-${i}`];
+    const binding = { requestId, projectId, taskId, logicalStepId, role: 'translation', evidenceContinuation, targetUnitIds };
+    const artifact = await createRequestArtifact({ directory, requestId,
+      request: { role: 'translation', evidenceContinuation, targetUnitIds, logicalStepId, requestContext: { projectId, taskId } },
+      onLedger: patch => store.observeTextRequest(projectId, { ...binding, ...patch }),
+    });
+    await artifact.observe({ type: 'queued' });
+    const transportRequests = i === 1 ? 2 : 1;
+    for (let index = 1; index <= transportRequests; index++) {
+      assert.deepEqual(store.reserveTextSend(projectId, { ...binding, index }), { ok: true });
+      await artifact.observe({ type: 'send', index, dispatched: true });
+      if (i < 20) await artifact.observe({ type: 'headers', index });
+    }
+    if (i === 20) continue;
+    if (i === 0) {
+      await artifact.observe({ type: 'evidence-processed', evidenceRounds: 1, evidenceQueries: 2, localPages: 1, pageHits: 1 });
+    }
+    const cache = i % 3 === 0 ? { prompt_cache_hit_tokens: 7 } : i % 3 === 1 ? { prompt_cache_hit_tokens: 0 } : {};
+    const usage = { inputTokens: 10, outputTokens: 2, inputTokenDetails: { cacheReadTokens: 0 }, raw: {} };
+    const rawUsage = { ...cache, total_cost: 0.125 };
+    if (i === 19) {
+      await artifact.observe({ type: 'failure', category: 'response_structure', transportRequests, usage, rawUsage });
+      await artifact.fail(Object.assign(new Error('invalid shape'), { category: 'response_structure' }), { transportRequests });
+    } else await artifact.finish({ transportRequests, usage, rawUsage });
+  }
+  await cp(path.join(directory, 'r0'), path.join(directory, 'duplicate-r0'), { recursive: true });
+  const live = store.textRequestUsage(projectId), read = async () => loadTextRequestLedger(directory, { projectId });
+  assert.deepEqual(Object.fromEntries(Object.entries(live.total).filter(([key]) => [
+    'requests', 'httpAttempts', 'promptTokens', 'completionTokens', 'cacheReadTokens', 'unknownCostAttempts',
+    'unknownUsageAttempts', 'knownCost', 'unresolvedRequests', 'uncertainDispatchAttempts', 'paidEvidenceContinuations',
+    'evidenceRounds', 'evidenceQueries', 'localPages', 'pageHits',
+  ].includes(key))), {
+    requests: 21, httpAttempts: 22, promptTokens: 200, completionTokens: 40, cacheReadTokens: 49, unknownCostAttempts: 2, unknownUsageAttempts: 2,
+    knownCost: 2.5, unresolvedRequests: 1, uncertainDispatchAttempts: 0, paidEvidenceContinuations: 1,
+    evidenceRounds: 1, evidenceQueries: 2, localPages: 1, pageHits: 1,
+  });
+  const history = await read();
+  assert.equal(history.entries.length, 22);
+  assert.equal(history.entries.find(({ requestId }) => requestId === 'r0').usage.cacheReadTokens, 7);
+  assert.equal(history.entries.find(({ requestId }) => requestId === 'r1').usage.cacheReadTokens, 0);
+  assert.equal(history.entries.find(({ requestId }) => requestId === 'r2').usage.cacheReadTokens, null);
+  assert.deepEqual(store.textRequestAwaiting(projectId, logicalStepId).map(({ requestId, targetUnitIds }) => ({ requestId, targetUnitIds })),
+    [{ requestId: 'r20', targetUnitIds: ['line-20'] }]);
+  store.close();
+  store = createStore(root, { expectedProjectId: projectId });
+  store.backfillTextRequests(projectId, history);
+  assert.deepEqual(store.textRequestUsage(projectId), live);
+  const taskBefore = store.one('tasks', taskId);
+
+  store.db.exec('DROP TABLE text_request_ledger');
+  store.close();
+  store = createStore(root, { expectedProjectId: projectId });
+  assert.equal(store.textRequestUsage(projectId).total.requests, 0);
+  store.backfillTextRequests(projectId, await read());
+  store.backfillTextRequests(projectId, await read());
+  assert.deepEqual(store.textRequestUsage(projectId), live);
+  assert.deepEqual(store.one('tasks', taskId), taskBefore);
+  assert.equal(store.textRequestAwaiting(projectId, logicalStepId)[0].requestId, 'r20');
 });
 
 test('failed reasoning-only streams retain counters, usage and timings but not repeated provider payloads', async t => {

@@ -27,6 +27,101 @@ export function modelCompatibilityKey({ baseUrl, url, model } = {}) {
 export function fieldRejected(host, field) { return rejectedFields[field]?.has(host) ?? false; }
 export function markFieldRejected(host, field) { rejectedFields[field]?.add(host); }
 
+export const DEFAULT_TEXT_REQUEST_BUDGET = Object.freeze({ maxActualSends: 32, maxEvidenceContinuations: 24 });
+const countLimit = value => Number.isSafeInteger(value) && value >= 0;
+const currencyCode = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
+const optionalSetting = value => value == null || value === '' ? undefined : value;
+const microUnits = 1_000_000;
+const moneyAmount = value => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER / microUnits;
+
+export function normalizeTextRequestBudget(value = {}) {
+  const maxActualSends = optionalSetting(value?.maxActualSends) ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends;
+  const maxEvidenceContinuations = optionalSetting(value?.maxEvidenceContinuations) ?? DEFAULT_TEXT_REQUEST_BUDGET.maxEvidenceContinuations;
+  const maxTokens = optionalSetting(value?.maxTokens), maxCost = optionalSetting(value?.maxCost);
+  const currency = currencyCode(value?.currency);
+  if (![maxActualSends, maxEvidenceContinuations, maxTokens ?? 0].every(countLimit)) {
+    throw new Error('文字任务的发送、补查续询和 token 上限须为非负整数。');
+  }
+  if (maxCost !== undefined && (!moneyAmount(maxCost) || !/^[A-Z]{3}$/.test(currency))) {
+    throw new Error('硬金额上限需要非负金额和三位币种代码。');
+  }
+  return { maxActualSends, maxEvidenceContinuations, ...(maxTokens !== undefined ? { maxTokens } : {}),
+    ...(maxCost !== undefined ? { maxCost, currency } : {}) };
+}
+
+/** Persist only provider guarantees the user has checked for this exact endpoint and model. */
+export function normalizeVerifiedBilling(connection) {
+  const value = connection?.verifiedBilling;
+  if (!value) return undefined;
+  const endpoint = String(connection.baseUrl ?? '').trim().replace(/\/+$/, '');
+  const model = String(connection.model ?? '').trim();
+  if (!endpoint || !model) return undefined;
+  const binding = createHash('sha256').update(JSON.stringify([endpoint, model])).digest('hex');
+  if (value.binding && value.binding !== binding) return undefined;
+  const maxInputTokens = optionalSetting(value.maxInputTokens), outputLimitField = optionalSetting(value.outputLimitField);
+  if (maxInputTokens !== undefined && (!countLimit(maxInputTokens) || maxInputTokens === 0)) {
+    throw new Error('经核实的输入 token 上限须为正整数。');
+  }
+  if (outputLimitField !== undefined && !['max_tokens', 'max_completion_tokens'].includes(outputLimitField)) {
+    throw new Error('请选择服务商执行的输出上限字段。');
+  }
+  const currency = currencyCode(value.currency);
+  const inputPerMillion = optionalSetting(value.inputPerMillion), outputPerMillion = optionalSetting(value.outputPerMillion);
+  if ((currency && !/^[A-Z]{3}$/.test(currency)) || [inputPerMillion, outputPerMillion].some(rate => rate !== undefined && !moneyAmount(rate))) {
+    throw new Error('经核实的价表需要三位币种代码及非负输入和输出单价。');
+  }
+  return { binding, ...(maxInputTokens !== undefined ? { maxInputTokens } : {}), ...(outputLimitField ? { outputLimitField } : {}),
+    ...(currency ? { currency } : {}), ...(inputPerMillion !== undefined ? { inputPerMillion } : {}),
+    ...(outputPerMillion !== undefined ? { outputPerMillion } : {}) };
+}
+
+export function textBudgetStop(stopReason) {
+  const message = {
+    'text-send-limit': '文字任务已达到实际发送次数上限，已保存进度。',
+    'text-evidence-limit': '文字任务已达到补查续询次数上限，已保存进度。',
+    'text-token-limit': '剩余 token 额度不足以预占本次请求，已保存进度。',
+    'text-cost-limit': '剩余金额不足以预占本次请求，已保存进度。',
+    'unverified-input-bound': '文字任务缺少经核实的输入 token 上限，已停止发送。',
+    'unbounded-output': '文字模型缺少可执行的输出 token 上限，已停止发送。',
+    'unverified-pricing': '文字模型缺少同币种、经核实的费率，已停止发送。',
+  }[stopReason] ?? '文字任务已达到发送预算或存在待核请求，已停止发送。';
+  return Object.assign(new Error(message), { code: 'TEXT_REQUEST_BUDGET_STOP', category: 'text_budget', stopReason });
+}
+
+function ceilingMicros(amount) {
+  const nearest = Math.round(amount * microUnits);
+  return BigInt(nearest) + (nearest / microUnits < amount ? 1n : 0n);
+}
+
+function textSendReservation(body, budget, verified) {
+  if (budget?.maxTokens === undefined && budget?.maxCost === undefined) return {};
+  if (!verified?.maxInputTokens) throw textBudgetStop('unverified-input-bound');
+  const output = body[verified.outputLimitField];
+  if (!Number.isSafeInteger(output) || output < 1) throw textBudgetStop('unbounded-output');
+  const tokens = verified.maxInputTokens + output;
+  if (!Number.isSafeInteger(tokens)) throw textBudgetStop('unverified-input-bound');
+  if (budget.maxCost === undefined) return { tokens };
+  if (verified.currency !== budget.currency || !moneyAmount(verified.inputPerMillion) || !moneyAmount(verified.outputPerMillion)) {
+    throw textBudgetStop('unverified-pricing');
+  }
+  // Round each per-million rate and the resulting currency amount upwards. Use the full input
+  // bound and full output ceiling, including reasoning, without a cache discount.
+  const scale = BigInt(microUnits);
+  const numerator = BigInt(verified.maxInputTokens) * ceilingMicros(verified.inputPerMillion)
+    + BigInt(output) * ceilingMicros(verified.outputPerMillion);
+  const micros = (numerator + scale - 1n) / scale;
+  if (micros > BigInt(Number.MAX_SAFE_INTEGER)) throw textBudgetStop('unverified-pricing');
+  return { tokens, cost: Number(micros) / microUnits, currency: verified.currency };
+}
+
+function reportedCostCurrency(rawUsage, sdkUsage) {
+  // Use the same source priority as mergeUsage and require an explicit currency on that source.
+  const priced = [rawUsage, sdkUsage?.raw, sdkUsage].find(usage =>
+    [usage?.cost, usage?.totalCost, usage?.total_cost].some(Number.isFinite));
+  const currency = currencyCode(priced?.costCurrency ?? priced?.cost_currency ?? priced?.currency);
+  if (/^[A-Z]{3}$/.test(currency)) return currency;
+}
+
 /**
  * One identity per endpoint+model+key, so translation, technical and recollection requests queue
  * behind the same cooldown instead of each keeping a private backoff.
@@ -209,17 +304,26 @@ export function promptGlossaryCharacters(entry) {
  */
 export function compactEvidenceHistory(replies) {
   const scopes = new Map();
-  for (const reply of replies) {
-    const { offset = 0, limit, ...query } = reply.query ?? {};
-    const key = JSON.stringify([query, reply.scopeVersion]);
-    const item = scopes.get(key) ?? { query, ...(reply.scopeVersion ? { scopeVersion: reply.scopeVersion } : {}),
-      total: reply.total, archived: true, readRanges: [], cursor: reply.nextOffset };
-    const end = Number.isInteger(reply.nextOffset) && reply.nextOffset > offset
-      ? reply.nextOffset : offset + (reply.returnedIds?.length ?? 0);
-    if (end > offset) item.readRanges.push([offset, end]);
-    item.cursor = reply.nextOffset;
-    item.total = reply.total;
+  const add = (query, scopeVersion, dependencyVersion, total, cursor, ranges) => {
+    const key = JSON.stringify([query, scopeVersion, dependencyVersion]);
+    const item = scopes.get(key) ?? { query, ...(scopeVersion ? { scopeVersion } : {}),
+      ...(dependencyVersion ? { dependencyVersion } : {}), archived: true, readRanges: [] };
+    item.readRanges.push(...ranges);
+    if (cursor === null || (item.cursor !== null && Number.isSafeInteger(cursor))) item.cursor = cursor === null ? null : Math.max(item.cursor ?? 0, cursor);
+    if (total !== undefined) item.total = total;
     scopes.set(key, item);
+  };
+  for (const reply of replies) {
+    const { offset = 0, limit, reason, ...query } = reply.query ?? {};
+    const end = offset + (reply.rawEvidence?.length ?? reply.returnedIds?.length ?? 0);
+    const ranges = reply.readRanges ?? (reply.cached || reply.archived || end <= offset ? [] : [[offset, end]]);
+    add(query, reply.scopeVersion, reply.dependencyVersion, reply.total, reply.nextOffset === undefined ? reply.cursor : reply.nextOffset, ranges);
+    if (query.story && query.story.mode !== 'relationships' && reply.relationshipTotal) {
+      const links = reply.relationships?.length ?? 0;
+      const relationRanges = reply.relationshipReadRanges ?? (links ? [[0, links]] : []);
+      add({ story: { ...query.story, mode: 'relationships' } }, reply.relationshipScopeVersion ?? reply.scopeVersion, reply.dependencyVersion,
+        reply.relationshipTotal, reply.nextRelationshipOffset, relationRanges);
+    }
   }
   return [...scopes.values()].map(item => {
     const ranges = [];
@@ -369,10 +473,14 @@ export function retryAfterMilliseconds(value, now = Date.now()) {
   return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
 }
 
-export async function sdkProvider({ connection, role = 'unknown', system, prompt, wire, responseProtocol, signal, queueSignal = signal, onProgress, onTransport, maxResponseBytes = 32 * 1024 * 1024, timeout = { firstChunkMs: 120000, chunkMs: 120000, totalMs: 600000 } }) {
+export async function sdkProvider({ connection, role = 'unknown', system, prompt, wire, responseProtocol, signal, queueSignal = signal, onProgress, onTransport,
+  textRequestBudget: budget, reserveSend, onDispatched, maxResponseBytes = 32 * 1024 * 1024, timeout = { firstChunkMs: 120000, chunkMs: 120000, totalMs: 600000 } }) {
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) throw new Error('Invalid response byte bound');
+  if (budget && !reserveSend) throw textBudgetStop('missing-reservation');
   assertTextRequestCapacity({ connection, system, prompt, unitIds: wire?.targetIds });
   const capacity = textRequestLimits(connection);
+  const hardLimit = budget?.maxTokens !== undefined || budget?.maxCost !== undefined;
+  const verified = hardLimit ? normalizeVerifiedBilling(connection) : undefined;
   const [{ streamText }, { createOpenAICompatible }] = await Promise.all([import('ai'), import('@ai-sdk/openai-compatible')]);
   // The slot is held for the whole call so the shared pool counts one live request per batch, and the
   // cooldown wait happens first: a channel that is cooling down must not sit inside a slot.
@@ -402,10 +510,31 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         const body = JSON.parse(requestOptions.body);
         assertTextRequestCapacity({ connection, messages: body.messages, unitIds: wire?.targetIds });
         const index = transportRequests + 1;
-        await emit({ type: 'send', index, url: String(url), body });
+        const reservation = textSendReservation(body, budget, verified);
+        const sendEvent = { index, url: String(url), body };
+        await emit({ type: reserveSend ? 'send-intent' : 'send', ...sendEvent });
         queueSignal?.throwIfAborted();
+        requestOptions.signal?.throwIfAborted();
+        if (reserveSend) {
+          const admitted = reserveSend({ index, reservation });
+          if (!admitted?.ok) throw textBudgetStop(admitted?.reason ?? 'missing-reservation');
+        }
+        requestId = responseHeaders = statusCode = rawUsage = capacityFailure = undefined;
         transportRequests = index;
-        let response = await fetch(url, requestOptions);
+        const pending = fetch(url, reserveSend ? { ...requestOptions, redirect: 'manual' } : requestOptions);
+        if (reserveSend) {
+          // Preserve the durable reservation if execution stops between it and the dispatch evidence.
+          void pending.catch(() => {});
+          try {
+            onDispatched?.({ index });
+            await emit({ type: 'send', ...sendEvent, dispatched: true, reservation });
+          } catch (error) {
+            receiveFailure ??= error;
+            receiveAbort.abort(receiveFailure);
+            throw error;
+          }
+        }
+        let response = await pending;
         requestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? undefined;
         responseHeaders = Object.fromEntries(response.headers); statusCode = response.status;
         await emit({ type: 'headers', index, statusCode, requestId, contentType: response.headers.get('content-type') });
@@ -426,11 +555,21 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
           }));
           response = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
         }
+        if (hardLimit && [400, 422].includes(statusCode)) {
+          const text = await response.clone().text();
+          if (rejectsCeiling(text)) {
+            rememberRejectedUsage(text);
+            throw textBudgetStop('unbounded-output');
+          }
+        }
         if (statusCode === 402) {
           capacityFailure = providerCapacityFailure({ statusCode, responseHeaders, body: await response.clone().text() });
           if (capacityFailure) sharedCooldown.defer(key, capacityFailure);
         }
         return response;
+      };
+      const rememberRejectedUsage = text => {
+        try { rawUsage = JSON.parse(text)?.usage; } catch { /* The rejection may be plain text. */ }
       };
       // Every attempt (including fallbacks) carries the output fuse, so truncation stays bounded.
       const withBudget = requestOptions => {
@@ -438,8 +577,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         try { body = JSON.parse(requestOptions.body); } catch { return { requestOptions, ceiling: false }; }
         if (!body || typeof body !== 'object' || Array.isArray(body)) return { requestOptions, ceiling: false };
         const declared = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
-        const ceiling = !declared && !fieldRejected(compatibilityKey, 'ceiling');
-        if (ceiling) body.max_tokens = capacity.maxOutputTokens;
+        const ceiling = !declared && (hardLimit ? Boolean(verified?.outputLimitField) : !fieldRejected(compatibilityKey, 'ceiling'));
+        if (ceiling) body[verified?.outputLimitField ?? 'max_tokens'] = capacity.maxOutputTokens;
         body = applyModelReasoning(body, connection);
         return { requestOptions: { ...requestOptions, body: JSON.stringify(body) }, ceiling };
       };
@@ -451,13 +590,16 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         const rejected = prepared.ceiling && rejectsCeiling(text) ? 'ceiling' : undefined;
         if (!rejected) break;
         markFieldRejected(compatibilityKey, rejected);
+        rememberRejectedUsage(text);
         prepared = withBudget(options);
         response = await send(prepared.requestOptions);
       }
-      if ([400, 422].includes(response.status) && rejectsStream(await response.clone().text())) {
+      const streamRejection = [400, 422].includes(response.status) ? await response.clone().text() : '';
+      if (rejectsStream(streamRejection)) {
         const body = JSON.parse(prepared.requestOptions.body);
         if (body.stream === true) {
           body.stream = false; delete body.stream_options;
+          rememberRejectedUsage(streamRejection);
           response = await send({ ...prepared.requestOptions, body: JSON.stringify(body) });
         }
       }
@@ -557,15 +699,18 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       const error = new Error('校对需要明确的本批完成标记，或可定位的修改与疑点。');
       error.code = 'INVALID_RESPONSE'; throw error;
     }
-    await emit({ type: 'parsed', finishReason, textCharacters, reasoningCharacters });
+    const costCurrency = reportedCostCurrency(rawUsage, usage);
+    await emit({ type: 'parsed', finishReason, textCharacters, reasoningCharacters,
+      ...(reserveSend ? { usage, rawUsage, transportRequests, costCurrency } : {}) });
     if (wire && !wire.review && !parsed.evidenceRequests?.length && parsed.records?.length) {
       // Admission happens only after the entire delivery has been diagnosed.
       parsed.records.forEach(record => completedIds.add(record.id));
     }
-    // One accounting record per request, in the shared shape the other two channels also use.
-    recordUsage({ role, model: connection.model, usage, rawUsage, outcome: 'succeeded' });
+    // Channels without a project request ledger retain the session's usage instrumentation.
+    if (!reserveSend) recordUsage({ role, model: connection.model, usage, rawUsage, outcome: 'succeeded' });
     return { ...parsed, usage, finishReason, transportRequests, textCharacters, reasoningCharacters,
-      ...(rawUsage ? { rawUsage } : {}), ...(terminal.providerMetadata ? { providerMetadata: terminal.providerMetadata } : {}), ...(requestId ? { requestId } : {}) };
+      ...(rawUsage ? { rawUsage } : {}), ...(costCurrency ? { costCurrency } : {}),
+      ...(terminal.providerMetadata ? { providerMetadata: terminal.providerMetadata } : {}), ...(requestId ? { requestId } : {}) };
   } catch (error) {
     if (wire) {
       if (!parseAttempted && text) {
@@ -591,7 +736,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       for (const id of error.invalidatedIds ?? []) completedIds.delete(id);
     }
     const preflightCauses = []; for (let value = error; value && !preflightCauses.includes(value); value = value.cause) preflightCauses.push(value);
-    const preflight = preflightCauses.find(value => value.code === 'TEXT_REQUEST_CAPACITY_EXCEEDED');
+    const preflight = preflightCauses.find(value => ['TEXT_REQUEST_CAPACITY_EXCEEDED', 'TEXT_REQUEST_BUDGET_STOP'].includes(value.code));
     const failure = signal?.aborted ? signal.reason : firstOutput.signal.aborted ? firstOutput.signal.reason : preflight ?? receiveFailure ?? capacityFailure ?? error;
     if (capacityFailure && failure === capacityFailure) failure.cause = error;
     if (failure && typeof failure === 'object') {
@@ -613,6 +758,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       if (terminal.finishReason !== undefined) failure.finishReason = terminal.finishReason;
       if (terminal.usage !== undefined) failure.usage = terminal.usage;
       if (rawUsage !== undefined) failure.rawUsage = rawUsage;
+      const costCurrency = reportedCostCurrency(rawUsage, failure.usage);
+      if (costCurrency) failure.costCurrency = costCurrency;
       if (terminal.providerMetadata) failure.providerMetadata = terminal.providerMetadata;
       if (responseHeaders) failure.responseHeaders ??= responseHeaders;
       if (statusCode >= 400) failure.statusCode ??= statusCode;
@@ -620,21 +767,23 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       if (retryAfterMs !== undefined) failure.retryAfterMs = retryAfterMs;
       failure.completedIds = [...completedIds];
       failure.textCharacters = textCharacters; failure.reasoningCharacters = reasoningCharacters;
-      failure.category = signal?.aborted ? 'cancelled' : failure.code === 'PROVIDER_CAPACITY' ? 'provider_capacity' : failure.statusCode === 429 ? 'rate_limit'
+      failure.category = signal?.aborted ? 'cancelled' : failure.code === 'TEXT_REQUEST_BUDGET_STOP' ? 'text_budget'
+        : failure.code === 'PROVIDER_CAPACITY' ? 'provider_capacity' : failure.statusCode === 429 ? 'rate_limit'
         : [401, 403].includes(failure.statusCode) ? 'authentication' : terminal.finishReason === 'length' ? 'output_truncated'
         : failure.code === 'INVALID_RESPONSE' ? 'response_structure' : failure.code === 'MODEL_REFUSAL' ? 'model_refusal'
         : failure.code === 'MODEL_REASONING_ONLY' ? 'reasoning_only' : failure.code === 'MODEL_EMPTY_RESPONSE' ? 'empty_response'
         : failure.code === 'ETIMEDOUT' || /timeout|timed out/i.test(failure.message ?? '') ? 'timeout' : 'transport';
       // The failure record keeps only name/code/message/category; billing and reasoning totals ride
       // their own transport event so request evidence still records what the attempt cost.
-      recordUsage({ role, model: connection.model, usage: failure.usage, rawUsage, outcome: 'failed' });
+      if (!reserveSend) recordUsage({ role, model: connection.model, usage: failure.usage, rawUsage, outcome: 'failed' });
       // A failed attempt already paid for its tokens, so the shared backoff covers it too; the next
       // request from any channel on this connection waits instead of hammering the endpoint.
       if (failure.code === 'PROVIDER_CAPACITY' || [429, 500, 502, 503, 504].includes(failure.statusCode)) sharedCooldown.defer(key, failure);
       try {
         await emit({ type: 'failure', code: failure.code, category: failure.category, ...(failure.statusCode !== undefined ? { statusCode: failure.statusCode } : {}),
           transportRequests, textCharacters, reasoningCharacters,
-          ...(failure.usage !== undefined ? { usage: failure.usage } : {}), ...(rawUsage !== undefined ? { rawUsage } : {}) });
+          ...(failure.usage !== undefined ? { usage: failure.usage } : {}), ...(rawUsage !== undefined ? { rawUsage } : {}),
+          ...(costCurrency ? { costCurrency } : {}) });
       } catch { /* Evidence recording never replaces the failure being reported. */ }
     }
     throw failure;

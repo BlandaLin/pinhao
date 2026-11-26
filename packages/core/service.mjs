@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, createProductDirectory, releaseProductDirectory, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling } from './provider.mjs';
 import { createTextWire } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
@@ -39,11 +39,11 @@ import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDepe
 import { findMissingClueFiles } from './missing-clues.mjs';
 import { materializePartialReviewResponse } from './review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
-import { resolveEvidenceRequests } from './semantic-tools.mjs';
+import { prepareEvidencePages, projectEvidenceReplies } from './semantic-tools.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
-import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadRequestUsageSummary } from './request-artifacts.mjs';
+import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
 
@@ -82,12 +82,23 @@ const fastFailCodes = Object.freeze(['MODEL_OUTPUT_TRUNCATED', 'READ_NO_PROGRESS
 const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
   || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
 const windowStopMessage = remaining => `技术适配测试预算已用完，剩余 ${remaining} 项资源未解决。请明确追加测试预算后继续。`;
-export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, targetLanguage, fontPath: '' });
+export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget() });
 const capabilityFallback = [
   ['mv', 'RPG Maker MV', true], ['mz', 'RPG Maker MZ', true], ['vxace', 'RPG Maker VX Ace', true],
   ['vx', 'RPG Maker VX', true], ['xp', 'RPG Maker XP', true], ['rpg2000', 'RPG Maker 2000/2003', false], ['wolf', 'WOLF RPG Editor', false],
 ].map(([id, name, supported]) => ({ id, name, extract: supported, build: supported, assist: false, detail: supported ? '原生文本提取与独立副本构建' : '待接入原生适配器' }));
 const clone = (value) => structuredClone(value);
+const isTextTask = task => ['translation', 'proofreading'].includes(task.role) && !['glossary', 'glossary-repair'].includes(task.kind);
+const acceptedTextIds = (task, candidates) => new Set([...(task.inheritedAcceptedUnitIds ?? []), ...translationTaskCredit(task).unitIds, ...candidates.keys()]);
+const evidenceReceipt = ({ rawEvidence, relationships, blocks, reason, ...answer }) => answer;
+const staleReading = { evidenceReplies: undefined, evidenceReferences: undefined, readingCheckpoint: undefined, pendingEvidencePage: undefined,
+  readUnitIds: undefined, readMaterialHashes: undefined, readingNotes: undefined, storyReadingReceipts: undefined, readNoProgress: 0,
+  localReadingReceipts: undefined, evidenceReadReceipts: undefined };
+const readingState = task => Object.fromEntries(Object.keys(staleReading).map(key => [key, task[key]]));
+const combineReceipts = (...lists) => [...new Map(lists.flat().map(receipt => [sha256(receipt), receipt])).values()];
+const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });
+const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_READING_STOP'].includes(error?.code);
+const requiresBudgetReconfiguration = reason => ['unbounded-output', 'unverified-input-bound', 'unverified-pricing', 'unverified-transport'].includes(reason);
 const textCapacityFailure = error => {
   if (!['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error?.code)) return;
   const values = Object.fromEntries(['estimatedInputTokens', 'estimatedOutputTokens', 'estimatedFullOutputTokens', 'reasoningReserve']
@@ -254,6 +265,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
   let settings = store.one('settings', 'global') ?? { id: 'global', ...defaultSettings(defaultTargetLanguage), fontPath: defaultFontPath };
   if (!settings.targetLanguage?.trim()) settings.targetLanguage = defaultTargetLanguage;
+  settings.textRequestBudget = normalizeTextRequestBudget(settings.textRequestBudget);
   configureRequestSlots(settings.concurrency);
   let closed = false;
   let closing = false;
@@ -662,7 +674,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
   const connectionFor = async (role, fixed) => {
     const selected = fixed ?? configuredConnection(role);
-    const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected) };
+    const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected),
+      verifiedBilling: normalizeVerifiedBilling(selected) };
     if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术 Agent 选择已配置的共享连接' : '请在设置中填写模型名称');
     const url = new URL(connection.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('API 地址需要 HTTP 或 HTTPS');
@@ -705,8 +718,16 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   // Running requests are uncertain after process termination; accepted revisions remain authoritative.
   function pauseInterruptedWork(projectId) {
+    for (const task of store.tasks(projectId)) if (isTextTask(task) && !task.logicalStepId) {
+      store.putTask(task.projectId, { readNoProgress: 0, ...task, logicalStepId: task.id });
+    }
     for (const task of store.tasks(projectId, { statuses: ['running', 'queued'] })) store.putTask(task.projectId, { ...task, status: 'paused', error: task.status === 'running' ? '上次进程已结束；可从已提交批次继续' : undefined });
     for (const project of projectId ? [requiredProject(projectId)] : projects()) if (project.status === 'running' || project.status === 'preparing') store.put('projects', { ...project, status: 'paused', stage: '等待继续', updatedAt: now() });
+  }
+  async function backfillTextEvidence(project) {
+    if (project.unavailable || !project.workspaceDir) return;
+    const history = await loadTextRequestLedger(path.join(project.workspaceDir, 'requests'), { projectId: project.id });
+    store.backfillTextRequests(project.id, history);
   }
   pauseInterruptedWork();
   const catalogController = new AbortController();
@@ -722,7 +743,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   })();
   if (!deferCatalog) await catalogReady;
 
-  function queue(project, index, role, units, kind, allUnits) {
+  function queue(project, index, role, units, kind, allUnits, predecessor) {
     const projectId = project.id;
     const selected = project.runConfig?.connections[role] ?? (settings.roles[role].useShared ? settings.connection : settings.roles[role].connection);
     const targetLanguage = project.runConfig?.targetLanguage ?? settings.targetLanguage;
@@ -730,26 +751,54 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const depsHash = dependencies ? dependencyHash(dependencies) : undefined;
     const fingerprint = sha256({ role, kind, adaptation: kind === 'adaptation' ? project.adaptationRequest?.id : undefined, prompt: PROMPT_VERSION, source: project.sourceFingerprint, targetLanguage, endpoint: selected.baseUrl, model: selected.model, dependencyHash: depsHash, units: units.map((u) => [u.id, u.revision, u.sourceHash, u.translation, u.notes]) });
     const input = units.map(u => ({ id: u.id, revision: u.revision, sourceHash: u.sourceHash }));
-    const existing = index.find({ fingerprint, role, kind, targetLanguage, input, dependencyHash: depsHash, promptVersion: PROMPT_VERSION }) ?? index.byFingerprint(fingerprint);
+    const match = index.find({ fingerprint, role, kind, targetLanguage, input, dependencyHash: depsHash, promptVersion: PROMPT_VERSION }) ?? index.byFingerprint(fingerprint);
+    const splitFingerprint = predecessor && match && match.id !== predecessor.id
+      && (match.logicalStepId ?? match.id) !== (predecessor.logicalStepId ?? predecessor.id)
+      ? sha256([fingerprint, predecessor.logicalStepId ?? predecessor.id]) : undefined;
+    const existing = splitFingerprint ? index.byFingerprint(splitFingerprint) : match;
     if (existing) {
       if (['paused', 'stale', 'queued', 'succeeded'].includes(existing.status) && existing.status !== 'queued') {
-        const hasEvidence = Boolean(existing.evidenceReplies?.length);
-        const preserveEvidence = hasEvidence && taskDependenciesFresh(existing);
-        const changedModel = existing.connection?.baseUrl !== selected.baseUrl || existing.connection?.model !== selected.model
-          || (existing.connection?.reasoning ?? 'auto') !== (selected.reasoning ?? 'auto');
-        const nextDependencies = preserveEvidence ? retainDependencySnapshot(existing.dependencies, units.map(unit => unit.id)) : dependencies;
+        const hasEvidence = Boolean(existing.evidenceReplies?.length || existing.readingCheckpoint || existing.pendingEvidencePage);
+        const preserveEvidence = hasEvidence && existing.targetLanguage === targetLanguage && existing.promptVersion === PROMPT_VERSION;
+        const replaying = existing.requestHistory?.at(-1)?.status === 'receiving';
+        const nextDependencies = replaying ? existing.dependencies
+          : preserveEvidence ? retainDependencySnapshot(existing.dependencies, units.map(unit => unit.id)) : dependencies;
         const next = { ...existing, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,
-          ...(hasEvidence && !preserveEvidence ? { candidateRecords: undefined, semanticCandidates: undefined, reviewCandidate: undefined,
-            evidenceReplies: undefined, evidenceReferences: undefined, evidenceRounds: 0, evidenceExhausted: undefined } : {}),
-          ...(preserveEvidence && changedModel ? { evidenceRounds: 0, evidenceExhausted: undefined } : {}),
-          status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, attempts: existing.attempts, windowAttempts: 0, transportWindowAttempts: 0, readNoProgress: 0, error: undefined };
+          ...(hasEvidence && !preserveEvidence ? { ...staleReading, ...(existing.textStop?.code === 'TEXT_READING_STOP' ? { textStop: undefined } : {}) } : {}),
+          status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, attempts: existing.attempts, windowAttempts: 0, transportWindowAttempts: 0, error: undefined };
         store.putTask(projectId, next); index.set(next);
         return next;
       }
       return existing;
     }
-    const next = { id: randomUUID(), projectId, role, ...(kind ? { kind } : {}), status: 'queued', fingerprint, dependencies, dependencyHash: depsHash, connection: clone(selected), targetLanguage, unitIds: units.map((u) => u.id), input, attempts: 0, promptVersion: PROMPT_VERSION, createdAt: now() };
-    store.putTask(projectId, next); index.set(next);
+    const id = randomUUID(), unitIds = units.map(unit => unit.id);
+    const next = { id, projectId, role, ...(kind ? { kind } : {}), status: 'queued', fingerprint: splitFingerprint ?? fingerprint, dependencies, dependencyHash: depsHash, connection: clone(selected), targetLanguage, unitIds, input, attempts: 0, promptVersion: PROMPT_VERSION, createdAt: now(),
+      ...(role !== 'technical' ? { logicalStepId: predecessor?.logicalStepId ?? predecessor?.id ?? id, readNoProgress: 0 } : {}) };
+    if (predecessor) {
+      const owned = new Set(unitIds), fresh = predecessor.promptVersion === PROMPT_VERSION && predecessor.targetLanguage === targetLanguage;
+      const retained = fresh ? retainDependencySnapshot(predecessor.dependencies, unitIds) : undefined;
+      Object.assign(next, fresh ? readingState(predecessor) : {},
+        { inheritedAcceptedUnitIds: [...acceptedTextIds(predecessor, new Map())], textWireState: predecessor.textWireState,
+          candidateRecords: verifiedCandidates(predecessor).filter(record => owned.has(record.id)),
+          reviewedUnitIds: predecessor.reviewedUnitIds?.filter(id => owned.has(id)),
+          candidateReadBindings: predecessor.candidateReadBindings,
+          semanticCandidates: predecessor.semanticCandidates,
+          nativeRejections: predecessor.nativeRejections,
+          nativeRepair: predecessor.nativeRepair && { ...predecessor.nativeRepair, unitIds: predecessor.nativeRepair.unitIds.filter(id => owned.has(id)) },
+          ...(fresh || predecessor.textStop?.code !== 'TEXT_READING_STOP' ? { textStop: predecessor.textStop } : {}),
+          ...(retained ? { dependencies: retained, dependencyHash: dependencyHash(retained) } : {}) });
+      store.transaction(projectId, () => {
+        const remaining = predecessor.input.filter(item => !owned.has(item.id));
+        const previous = { ...predecessor, input: remaining,
+          unitIds: [...new Set([...remaining.map(item => item.id), ...translationTaskCredit(predecessor).unitIds])],
+          candidateRecords: (predecessor.candidateRecords ?? []).filter(record => !owned.has(record.id)),
+          status: remaining.length ? 'paused' : 'stale' };
+        store.putTask(projectId, previous);
+        index.set(previous);
+        store.putTask(projectId, next);
+      });
+    } else store.putTask(projectId, next);
+    index.set(next);
     return next;
   }
   function textDependencies(project, units, allUnits = textSnapshot(project.id).units, references, kind) {
@@ -776,19 +825,59 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   }
   // Paid output is unusable only when the batch's own targets, a query answer or the shared material
   // moved on; plain reference reads change whenever a parallel batch commits.
-  function taskMaterialFresh(task) {
+  function taskMaterialFresh(task, { committing = false } = {}) {
     if (!task.dependencies) return true;
     const project = requiredProject(task.projectId);
     const { units, context } = textSnapshot(task.projectId);
     const eligible = task.input.filter(input => { const current = context.unitById(input.id); return current?.revision === input.revision && current.sourceHash === input.sourceHash; }).map(input => input.id);
     const retained = retainDependencySnapshot(task.dependencies, eligible);
     const targets = new Set(eligible);
-    const receipts = retained.receipts.filter(receipt => receipt.kind === 'query' || targets.has(receipt.id));
+    const receipts = retained.receipts.filter(receipt => !committing && receipt.kind === 'query' || targets.has(receipt.id));
     const ids = new Set(receipts.filter(receipt => receipt.kind !== 'query').map(receipt => receipt.id));
     const decisions = retained.decisions.filter(stamp => !stamp.unitIds || stamp.unitIds.some(id => ids.has(id)));
     return dependenciesFresh({ ...retained, receipts, decisions }, { units, context, glossary: project.nameGlossary,
       preparation: freshSemanticPreparation(project.semanticPreparation, { units, context }), promptVersion: PROMPT_VERSION,
       targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage, candidateRecords: task.candidateRecords });
+  }
+  function retainFreshCandidates(task, units, candidates, { changedScope = false } = {}) {
+    const context = createSemanticContext(units);
+    for (const [id, record] of candidates) {
+      const binding = task.candidateReadBindings?.[record.requestId];
+      if (!binding) { if (changedScope) candidates.delete(id); continue; }
+      const expected = binding.targets.find(target => target.id === id), unit = context.unitById(id);
+      if (!expected || !unit || (unit.locked || unit.manualLock) || expected.sourceHash !== unit.sourceHash || expected.revision !== unit.revision
+          || !binding.evidence.every(context.receiptFresh)) candidates.delete(id);
+    }
+  }
+
+  function evidencePage(requests, task, pending, allUnits, requestContext, connection, accepted, readingNotes) {
+    const base = taskPrompt(requestContext.role, pending, task.targetLanguage, [], requestContext.glossary,
+      { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: [], evidenceHistory: compactEvidenceHistory(task.evidenceReplies ?? []), readingNotes });
+    const options = { story: requestContext.story ?? projectStory(task.projectId, allUnits),
+      maxCharacters: Math.max(1000, textRequestLimits(connection).maxCharacters - requestPromptCharacters(base) - 500),
+      checkpoint: task.readingCheckpoint, readMaterialHashes: task.readMaterialHashes, excludeUnitIds: accepted };
+    const visited = new Set([sha256(requests.map(({ query }) => query))]);
+    let page = prepareEvidencePages(requests, allUnits, options);
+    while (!page.answers.length && page.nextQueries.length) {
+      const key = sha256(page.nextQueries);
+      if (visited.has(key)) break;
+      visited.add(key);
+      const next = prepareEvidencePages(page.nextQueries.map(query => ({ query })), allUnits,
+        { ...options, checkpoint: page.checkpoint, readMaterialHashes: page.readMaterialHashes });
+      page = { ...next, progress: page.progress || next.progress, receipts: combineReceipts(page.receipts, next.receipts),
+        pageReads: page.pageReads + next.pageReads, pageHits: page.pageHits + next.pageHits,
+        storyReceipts: [...page.storyReceipts, ...next.storyReceipts], localReceipts: [...page.localReceipts, ...next.localReceipts] };
+    }
+    return page;
+  }
+  function currentEvidenceUnits(task, allUnits) {
+    const snapshot = textSnapshot(task.projectId);
+    if (!task.reviewRoundId) return snapshot.units;
+    const frozen = new Map(allUnits.map(unit => [unit.id, unit]));
+    return snapshot.units.map(current => {
+      const unit = frozen.get(current.id);
+      return unit?.revision === current.revision && unit.sourceHash === current.sourceHash ? unit : current;
+    });
   }
   function queueImages(projectId) {
     const project = requiredProject(projectId);
@@ -893,10 +982,25 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (stage === 'consistency' && round.stage === 'scene' && !tasks.some(task => task.reviewStage === stage)) continue;
       const valid = new Set(currentReviewTasks(round, tasks, stage).map(task => task.id));
       const planned = new Set(reviewScopes(round, stage, tasks).map(scope => scope.id));
+      // Indexed evidence can read past a frozen scope. Revalidate a completed page against a fresh
+      // overlay before the round is allowed to commit its candidates.
+      const changedView = refreshed.changedIds.length ? reviewView(round, tasks, stage).units : undefined;
       for (const task of tasks.filter(task => task.reviewStage === stage && task.status !== 'stale')) {
         if (valid.has(task.id)) {
           if (!planned.has(task.reviewScopeId) && ['queued', 'running'].includes(task.status)) {
             active.get(task.id)?.controller.abort(); store.putTask(projectId, { ...task, status: 'paused' }); task.status = 'paused';
+          }
+          if (changedView && task.status === 'succeeded' && task.candidateReadBindings) {
+            const candidates = new Map(verifiedCandidates(task).map(record => [record.id, record]));
+            retainFreshCandidates(task, changedView, candidates);
+            if (candidates.size !== task.candidateRecords?.length) {
+              const reviewedUnitIds = (task.reviewedUnitIds ?? []).filter(id => candidates.has(id));
+              const reviewIssues = (task.reviewIssues ?? []).filter(issue => candidates.has(issue.unitId));
+              Object.assign(task, { status: 'paused', candidateRecords: [...candidates.values()], reviewedUnitIds,
+                reviewIssues, reviewChangedIds: task.reviewChangedIds?.filter(id => candidates.has(id)),
+                finishedAt: undefined, windowAttempts: 0, transportWindowAttempts: 0 });
+              store.putTask(projectId, task);
+            }
           }
           continue;
         }
@@ -922,7 +1026,19 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const version = reviewScopeVersion(round, scope, tasks, round.stage, byId);
       const existing = tasks.findLast(task => task.reviewStage === round.stage && task.reviewScopeId === scope.id && task.reviewScopeVersion === version);
       if (existing && ['queued', 'running', 'succeeded', 'skipped'].includes(existing.status)) continue;
-      const task = { ...existing, id: existing?.id ?? randomUUID(), projectId, role: 'proofreading', kind: `review-${round.stage}`,
+      const id = existing?.id ?? randomUUID();
+      const prior = existing ?? tasks.findLast(task => task.reviewStage === round.stage && task.reviewScopeId === scope.id);
+      let carried;
+      if (prior && !existing) {
+        const targets = new Set(scope.unitIds);
+        const reviewed = new Set(prior.reviewedUnitIds ?? prior.reviewCandidate?.reviewedIds ?? []);
+        const candidates = new Map(verifiedCandidates(prior).filter(record => targets.has(record.id) && reviewed.has(record.id)).map(record => [record.id, record]));
+        retainFreshCandidates(prior, view.units, candidates, { changedScope: true });
+        carried = { candidateReadBindings: prior.candidateReadBindings, candidateRecords: [...candidates.values()], reviewedUnitIds: [...candidates.keys()],
+          reviewIssues: (prior.reviewIssues ?? []).filter(issue => candidates.has(issue.unitId)),
+          reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
+      }
+      const task = { readNoProgress: 0, ...carried, ...existing, id, logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
         reviewRoundId: round.id, reviewStage: round.stage, reviewScopeId: scope.id, reviewScopeVersion: version,
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
@@ -994,7 +1110,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     });
     const queueWindow = settings.concurrency * 2;
     let planningUnits;
-    const enqueue = (role, units, kind) => queue(project, index, role, units, kind, planningUnits);
+    const enqueue = (role, units, kind, predecessor) => queue(project, index, role, units, kind, planningUnits, predecessor);
     const adapting = project.adaptationRequest && !project.adaptationDeferred;
     if (adapting) {
       enqueue('technical', [], 'adaptation');
@@ -1059,21 +1175,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         if (!capacity) break;
         const reusable = retainTaskUnits(task, [], units, { current: { get: textSnapshot(projectId).context.unitById }, available, reserved });
         if (!reusable.length) continue;
-        const resumed = enqueue(role, reusable, kind);
-        if (resumed.id !== task.id && (task.candidateRecords?.length || task.evidenceReplies?.length || task.nativeRepair) && taskDependenciesFresh(task)) {
-          const ids = new Set(reusable.map(unit => unit.id));
-          const dependencies = task.dependencies ? retainDependencySnapshot(task.dependencies, [...ids]) : resumed.dependencies;
-          const changedModel = task.connection?.baseUrl !== resumed.connection?.baseUrl || task.connection?.model !== resumed.connection?.model
-            || (task.connection?.reasoning ?? 'auto') !== (resumed.connection?.reasoning ?? 'auto');
-          store.putTask(projectId, { ...resumed, candidateRecords: task.candidateRecords?.filter(record => ids.has(record.id)),
-            dependencies, dependencyHash: dependencies ? dependencyHash(dependencies) : resumed.dependencyHash,
-            semanticCandidates: task.semanticCandidates, reviewCandidate: task.reviewCandidate, evidenceReplies: task.evidenceReplies,
-            nativeRejections: task.nativeRejections,
-            ...(task.nativeRepair ? { nativeRepair: { ...task.nativeRepair, unitIds: task.nativeRepair.unitIds.filter(id => ids.has(id)) } } : {}),
-            evidenceReferences: task.evidenceReferences, evidenceRounds: changedModel ? 0 : task.evidenceRounds,
-            readingNotes: task.readingNotes, textWireState: task.textWireState, readUnitIds: task.readUnitIds, storyReadingReceipts: task.storyReadingReceipts,
-            evidenceExhausted: changedModel ? undefined : task.evidenceExhausted });
-        }
+        enqueue(role, reusable, kind, task);
         for (const unit of reusable) reserved.add(unit.id);
         capacity--;
         if (!await releasePlanningTurn()) return;
@@ -1138,7 +1240,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const state = recoveryFor(task.projectId);
     const info = asError(error);
     let stage = '文字结果需要检查', lastError = errorMessage(error);
-    if (storageFailure(error)) {
+    if (durableTextStop(error)) {
+      stage = { TEXT_REQUEST_BUDGET_STOP: '文字请求预算已停止', TEXT_REQUEST_AWAITING: '等待核对已发文字请求', TEXT_READING_STOP: '补查没有新材料' }[error.code];
+    } else if (storageFailure(error)) {
       stage = '工作文件或磁盘需要处理'; lastError = storageFailureMessage;
     } else if (hostFailure(error)) {
       stage = '工作记录需要处理';
@@ -1266,6 +1370,58 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   async function requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits = pending, semanticReceipts = [], requestContext }) {
     const queueSignal = AbortSignal.any([signal, recoveryFor(task.projectId).controller.signal]);
     queueSignal.throwIfAborted();
+    if (task.textStop?.code === 'TEXT_READING_STOP') {
+      throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
+    }
+    const budget = normalizeTextRequestBudget(requiredProject(task.projectId).runConfig?.textRequestBudget ?? settings.textRequestBudget);
+    const budgetBinding = sha256([budget, connectionKey(connection), connection.maxOutputTokens, connection.verifiedBilling]);
+    if (requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
+      throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
+    }
+    const accepted = acceptedTextIds(task, candidates);
+    for (const unit of pending) accepted.delete(unit.id);
+    const last = task.requestHistory?.at(-1);
+    let staged = task.pendingEvidencePage;
+    const currentUnits = currentEvidenceUnits(task, allUnits);
+    const previousTranslations = new Set(currentUnits.filter(unit => accepted.has(unit.id) && unit.translation !== unit.source)
+      .map(unit => candidates.get(unit.id)?.translation ?? unit.translation).filter(Boolean));
+    let readingNotes = task.readingNotes && ![...previousTranslations].some(value => task.readingNotes.includes(value))
+      ? task.readingNotes : undefined;
+    const evidenceIsFresh = createSemanticContext(currentUnits).receiptFresh;
+    const outdatedHistory = (task.evidenceReadReceipts ?? []).some(receipt => !evidenceIsFresh(receipt));
+    if (outdatedHistory || staged?.receipts?.some(receipt => !evidenceIsFresh(receipt))) {
+      const requests = staged?.requests;
+      readingNotes = undefined;
+      task = { ...task, ...(outdatedHistory ? staleReading : {}), pendingEvidencePage: undefined, readingNotes };
+      if (requests?.length) {
+        const resolved = evidencePage(requests, task, pending, currentUnits, requestContext, connection, accepted, readingNotes);
+        const { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, localReceipts } = resolved;
+        staged = answers.length ? { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, requests, localReceipts } : undefined;
+        task.pendingEvidencePage = staged;
+        if (task.dependencies) {
+          const dependencies = { ...task.dependencies, receipts: combineReceipts(
+            task.dependencies.receipts.filter(receipt => receipt.purpose !== 'evidence'),
+            receipts.map(receipt => ({ ...receipt, purpose: 'evidence' }))) };
+          task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) };
+        }
+      } else staged = undefined;
+      store.putTask(task.projectId, task); onTask(task);
+      if (!staged) prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
+        { ...requestContext.promptOptions, evidenceResults: [], evidenceHistory: [], readingNotes: undefined });
+    }
+    const previousReplies = task.evidenceReplies ?? [];
+    if (staged) {
+      const alreadyRead = new Set(previousReplies.flatMap(answer => answer.returnedIds ?? []));
+      const references = [...new Map([...staged.units, ...requestContext.references.filter(unit => !alreadyRead.has(unit.id))].filter(unit => !accepted.has(unit.id)
+        && !pending.some(target => target.id === unit.id)).map(unit => [unit.id, unit])).values()];
+      const visible = [...staged.answers, ...(staged.localReceipts ?? []).slice(0, Math.max(0, 2 - staged.answers.length))];
+      const promptOptions = { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: projectEvidenceReplies(visible, accepted),
+        evidenceHistory: compactEvidenceHistory(previousReplies), readingNotes };
+      prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, references, requestContext.glossary, promptOptions);
+    } else if (!outdatedHistory && prompt.wire?.payload.readingNotes && !readingNotes) {
+      prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
+        { ...requestContext.promptOptions, readingNotes });
+    }
     prompt = rebindTextPrompt(prompt, task.textWireState);
     const nativeRepair = task.nativeRepair?.unitIds.some(id => pending.some(unit => unit.id === id)) ? task.nativeRepair.message : undefined;
     const feedback = { ...task.lastFailure, message: nativeRepair ?? task.error };
@@ -1279,33 +1435,67 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       dependencyHash: task.dependencyHash, reviewScopeVersion: task.reviewScopeVersion,
       targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model, reasoning: connection.reasoning },
       system: sha256(prompt.system), prompt: sha256(prompt.prompt) };
+    const logicalStepId = task.logicalStepId ?? task.id;
+    const stage = task.reviewStage ?? task.role;
     const requestMaterial = { system: prompt.system, prompt: prompt.prompt, role: task.role, model: connection.model, baseUrl: connection.baseUrl,
-      recoveryBinding, projectId: task.projectId, taskId: task.id, targetUnitIds: pending.map(unit => unit.id),
+      recoveryBinding, projectId: task.projectId, taskId: task.id, logicalStepId, stage, evidenceContinuation: Boolean(staged), targetUnitIds: pending.map(unit => unit.id),
       requestContext: { projectId: task.projectId, taskId: task.id, purpose: task.role } };
     const bindingHash = textRequestBindingHash(requestMaterial);
-    const last = task.requestHistory?.at(-1);
     const requestsDirectory = path.join(requiredProject(task.projectId).workspaceDir, 'requests');
     let replay;
     if (last?.status === 'receiving' && !last.replayConsumed && last.recoveryBindingHash === bindingHash
         && last.artifact?.directory === path.join(requestsDirectory, last.id) && taskDependenciesFresh(task)) {
       replay = await readUnfinishedTextArtifact({ directory: last.artifact.directory, expectedRequestHash: bindingHash });
     }
+    const awaiting = store.textRequestAwaiting(task.projectId, logicalStepId).filter(record => !record.targetUnitIds?.length
+      || pending.some(unit => record.targetUnitIds.includes(unit.id)));
+    if (awaiting.some(record => !replay || record.requestId !== last.id)) {
+      throw textStopError('TEXT_REQUEST_AWAITING', '上次发送缺少可核对的回执，已保留账目与未完成目标。', 'unconfirmed-send');
+    }
     const started = Date.now();
     let lastProgress = started;
     const request = replay ? { ...last, replayConsumed: true } : { id: randomUUID(), startedAt: now(), requested: pending.length, recoveryBindingHash: bindingHash,
       inputCharacters: requestPromptCharacters(prompt), status: 'receiving',
       ...(prompt.budget ? { previewBudget: { ...prompt.budget, characters: requestPromptCharacters(prompt) } } : {}) };
+    const ledgerBinding = { requestId: request.id, logicalStepId, taskId: task.id, role: task.role, stage,
+      evidenceContinuation: Boolean(staged), targetUnitIds: requestMaterial.targetUnitIds };
+    const observeLedger = patch => store.observeTextRequest(task.projectId, { ...ledgerBinding, ...patch });
     const artifact = replay ? { observe: async () => {}, reference: () => last.artifact, finish: async () => last.artifact, fail: async () => last.artifact }
       : await createRequestArtifact({ directory: requestsDirectory, requestId: request.id, diagnostics,
-      request: requestMaterial, secrets: [...secretValues] });
+      request: requestMaterial, secrets: [...secretValues], onLedger: observeLedger });
     await artifact.observe({ type: 'queued' });
     request.artifact = artifact.reference();
     const previous = (replay ? task.requestHistory.slice(0, -1) : task.requestHistory ?? []).slice(-19);
-    const save = patch => {
+    const save = (patch, quiet = false) => {
       task = { ...task, ...patch, requestHistory: [...previous, { ...request }] };
-      store.putTask(task.projectId, task); onTask(task); emit();
+      store.putTask(task.projectId, task); onTask(task);
+      if (!quiet) emit();
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
+    else save({});
+    let simulatedReservation, managedTransport = false;
+    const reserveSend = ({ index, reservation }) => {
+      managedTransport = true;
+      if (index === 1 && simulatedReservation) return simulatedReservation;
+      return store.reserveTextSend(task.projectId, { ...ledgerBinding, index, budget, reservation });
+    };
+    const onDispatched = ({ index }) => observeLedger({ index, dispatched: true });
+    const deliverStaged = () => staged ? { pendingEvidencePage: undefined, readingCheckpoint: staged.checkpoint, textStop: undefined,
+      readMaterialHashes: staged.readMaterialHashes, evidenceReadReceipts: staged.receipts,
+      readUnitIds: [...new Set([...(task.readUnitIds ?? []), ...staged.units.map(unit => unit.id)])],
+      evidenceReplies: [...previousReplies, ...staged.answers.map(evidenceReceipt)],
+      storyReadingReceipts: [...(task.storyReadingReceipts ?? []), ...staged.storyReceipts] } : {};
+    const observeTransport = event => {
+      if (simulatedReservation && !managedTransport && event.type === 'send') return;
+      return artifact.observe(event);
+    };
+    const finishSimulation = async () => {
+      if (!simulatedReservation?.ok || managedTransport) return;
+      simulatedReservation = undefined;
+      onDispatched({ index: 1 });
+      await artifact.observe({ type: 'send', index: 1, dispatched: true, simulated: true });
+      await artifact.observe({ type: 'locally-resolved' });
+    };
     const rejectedEntries = new Map();
     const checkpoint = createRecordCheckpoint({ pending, candidates, normalize: normalizeFragmentTranslation, validate: (unit, translation) => {
       try { validate(unit, translation); }
@@ -1319,6 +1509,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       ...(Object.hasOwn(record ?? {}, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === record.id), record.notes) } : {}) })) : records;
     let response;
     const beforeIds = new Set(candidates.keys());
+    const candidateBindings = () => pending.some(unit => candidates.get(unit.id)?.requestId === request.id) ? {
+      candidateReadBindings: { ...task.candidateReadBindings, [request.id]: {
+        targets: recoveryBinding.targets, evidence: staged?.receipts ?? task.evidenceReadReceipts ?? [],
+      } },
+    } : {};
     const admitTerminal = records => {
       checkpoint.finish(preserveNotes(records));
       const page = new Map(pending.filter(unit => candidates.has(unit.id)).map(unit => [unit.id, candidates.get(unit.id)]));
@@ -1326,111 +1521,126 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       for (const unit of pending) if (!page.has(unit.id)) candidates.delete(unit.id);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
     };
+    let localStop;
     try {
       if (replay) {
-        response = { ...receiveTextResponse(replay.text, { wire: prompt.wire, finishReason: 'interrupted' }), finishReason: 'interrupted' };
+        response = { ...receiveTextResponse(replay.text, { wire: prompt.wire, finishReason: replay.finishReason ?? 'interrupted' }),
+          finishReason: replay.finishReason ?? 'interrupted' };
       } else {
-      await artifact.observe({ type: 'cooldown' });
-      await cooldown.wait(connectionKey(connection), queueSignal);
-      queueSignal.throwIfAborted();
-      // Nothing is bought for stale material: the last gate before the transport call re-checks it
-      // and hands the batch back for a replan instead of paying for output that cannot be used.
-      // Review scopes carry their own version and read fresh text per page, so they keep their path.
-      if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('共享术语、查询结果或目标文字在发送前已更新，本批已重新规划'), { code: 'PRESEND_STALE' });
-      if (!task.reviewRoundId && task.input.some(input => { const current = store.unit(task.projectId, input.id); return current && (current.revision !== input.revision || current.sourceHash !== input.sourceHash); })) {
-        throw Object.assign(new Error('本批目标文字在发送前已被修改，已按最新版本重新规划'), { code: 'PRESEND_STALE' });
-      }
-      const capacity = assertTextRequestCapacity({ connection, system: prompt.system, prompt: prompt.prompt, unitIds: pending.map(unit => unit.id) });
-      request.capacity = { estimatedInputTokens: capacity.estimatedInputTokens, contextWindow: capacity.contextWindow,
-        maxOutputTokens: capacity.maxOutputTokens, capacitySource: capacity.capacitySource, overLimit: false };
-      save({});
-      response = await provider({ role: task.role, connection, ...prompt, signal, queueSignal,
-        onTransport: event => artifact.observe(event),
-        onProgress: progress => {
-          request.receivedCharacters = progress.receivedCharacters;
-          request.textCharacters = progress.textCharacters ?? 0;
-          request.reasoningCharacters = progress.reasoningCharacters ?? 0;
-          if (Date.now() - lastProgress < 1000) return;
-          lastProgress = Date.now();
-          save({});
-        } });
+        await artifact.observe({ type: 'cooldown' });
+        await cooldown.wait(connectionKey(connection), queueSignal);
+        queueSignal.throwIfAborted();
+        // Nothing is bought for stale material: the last gate before the transport call re-checks it
+        // and hands the batch back for a replan instead of paying for output that cannot be used.
+        // Review scopes carry their own version and read fresh text per page, so they keep their path.
+        if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('共享术语、查询结果或目标文字在发送前已更新，本批已重新规划'), { code: 'PRESEND_STALE' });
+        if (!task.reviewRoundId && task.input.some(input => { const current = store.unit(task.projectId, input.id); return current && (current.revision !== input.revision || current.sourceHash !== input.sourceHash); })) {
+          throw Object.assign(new Error('本批目标文字在发送前已被修改，已按最新版本重新规划'), { code: 'PRESEND_STALE' });
+        }
+        if (staged?.receipts?.length && !staged.receipts.every(createSemanticContext(currentEvidenceUnits(task, allUnits)).receiptFresh)) {
+          throw Object.assign(new Error('补查材料在发送前已更新，正在重新读取相关页'), { code: 'PRESEND_STALE' });
+        }
+        const capacity = assertTextRequestCapacity({ connection, system: prompt.system, prompt: prompt.prompt, unitIds: pending.map(unit => unit.id) });
+        request.capacity = { estimatedInputTokens: capacity.estimatedInputTokens, contextWindow: capacity.contextWindow,
+          maxOutputTokens: capacity.maxOutputTokens, capacitySource: capacity.capacitySource, overLimit: false };
+        save({});
+        if (provider !== sdkProvider && budget.maxTokens == null && budget.maxCost == null) {
+          simulatedReservation = store.reserveTextSend(task.projectId, { ...ledgerBinding, index: 1, budget });
+          if (!simulatedReservation.ok) throw textStopError('TEXT_REQUEST_BUDGET_STOP', '文字请求预算已停止，已保存当前材料与进度。', simulatedReservation.reason);
+        }
+        if (provider !== sdkProvider && !simulatedReservation) {
+          throw textStopError('TEXT_REQUEST_BUDGET_STOP', '当前文字提供方无法核验硬预算。', 'unverified-transport');
+        }
+        try { response = await provider({ role: task.role, connection, ...prompt, signal, queueSignal, textRequestBudget: budget, reserveSend, onDispatched,
+          onTransport: observeTransport,
+          onProgress: progress => {
+            request.receivedCharacters = progress.receivedCharacters;
+            request.textCharacters = progress.textCharacters ?? 0;
+            request.reasoningCharacters = progress.reasoningCharacters ?? 0;
+            if (Date.now() - lastProgress < 1000) return;
+            lastProgress = Date.now();
+            save({});
+          } }); }
+        finally { await finishSimulation(); }
       }
       // A paid response keeps its accounting even when the host rejects its text afterwards.
       Object.assign(request, providerFailure(response));
-      if (!replay) save({});
-      const readIds = new Set([...(task.readUnitIds ?? []), ...(prompt.material?.unitIds ?? []), ...(prompt.material?.referenceIds ?? [])]);
+      task = { ...task, ...deliverStaged() };
       if (response?.evidenceRequests?.length && requestContext) {
         // A request for more evidence is provisional; earlier independent candidates stay saved.
         for (const unit of pending) candidates.delete(unit.id);
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now(), evidenceQuery: true });
-        const reading = response.evidenceRequests.every(item => item.query?.story || item.query?.term || item.query?.evidence || item.reason === 'read-scope');
-        const actualUnits = task.reviewRoundId ? allUnits : textSnapshot(task.projectId).units;
-        const basePrompt = taskPrompt(requestContext.role, pending, task.targetLanguage, [], requestContext.glossary,
-          { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: [], evidenceHistory: compactEvidenceHistory(task.evidenceReplies ?? []),
-            readingNotes: response.readingNotes ?? task.readingNotes });
-        const resolved = resolveEvidenceRequests(response.evidenceRequests, actualUnits, {
-          story: requestContext.story ?? projectStory(task.projectId, actualUnits),
-          maxCharacters: Math.max(1000, textRequestLimits(connection).maxCharacters - requestPromptCharacters(basePrompt) - 500) });
-        const newlyRead = resolved.units.filter(unit => !readIds.has(unit.id));
-        const materialHashes = [...resolved.units, ...resolved.answers.flatMap(answer => [...(answer.rawEvidence ?? []), ...(answer.relationships ?? []), ...(answer.blocks ?? [])])].map(item => sha256(item));
-        const previousMaterial = new Set(task.readMaterialHashes ?? []);
-        const readingProgress = newlyRead.length || materialHashes.some(hash => !previousMaterial.has(hash));
-        if (!readingProgress && (task.readNoProgress ?? 0) >= 2) throw Object.assign(new Error('阅读请求连续返回相同材料，已保存当前阅读位置'), { code: 'READ_NO_PROGRESS', category: 'response_structure' });
-        const compactReading = typeof response.readingNotes === 'string' && response.readingNotes.trim().length;
-        const previousEvidence = new Set((task.evidenceReplies ?? []).flatMap(answer => answer.returnedIds ?? []));
-        const baseReferences = requestContext.references.filter(unit => !previousEvidence.has(unit.id));
-        const references = [...new Map([...resolved.units, ...baseReferences].map(unit => [unit.id, unit])).values()];
-        const evidenceReplies = [...(task.evidenceReplies ?? []), ...resolved.answers];
+        const actualUnits = currentEvidenceUnits(task, allUnits);
+        const resolved = evidencePage(response.evidenceRequests, task, pending, actualUnits, requestContext, connection, accepted,
+          response.readingNotes ?? task.readingNotes);
+        const counts = { evidenceRounds: 1, evidenceQueries: response.evidenceRequests.length, localPages: resolved.pageReads, pageHits: resolved.pageHits };
+        const readNoProgress = resolved.progress ? 0 : (task.readNoProgress ?? 0) + 1;
         const added = createDependencySnapshot({ units: [], referenceUnits: resolved.units, receipts: resolved.receipts,
           preparation: requestContext.promptOptions.preparation, promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
         const base = task.dependencies ?? textDependencies(requiredProject(task.projectId), pending);
         const dependencies = { ...base, receipts: [...new Map([...base.receipts, ...added.receipts].map(receipt => [sha256(receipt), receipt])).values()],
           decisions: [...new Map([...base.decisions, ...added.decisions].map(decision => [decision.id, decision])).values()] };
-        save({ dependencies, dependencyHash: dependencyHash(dependencies), evidenceReplies,
-          ...(readingProgress ? { windowAttempts: 0 } : {}),
-          evidenceReferences: references.filter(unit => !pending.some(target => target.id === unit.id)), evidenceRounds: (task.evidenceRounds ?? 0) + (reading ? 0 : 1),
-          readUnitIds: [...new Set([...readIds, ...resolved.units.map(unit => unit.id)])],
-          ...(compactReading ? { readingNotes: response.readingNotes } : {}),
-          storyReadingReceipts: [...(task.storyReadingReceipts ?? []), ...resolved.storyReceipts],
-          readMaterialHashes: [...new Set([...previousMaterial, ...materialHashes])],
-          readNoProgress: !readingProgress ? (task.readNoProgress ?? 0) + 1 : 0,
-          candidateRecords: [...candidates.values()] });
+        if (readNoProgress >= 3 || !resolved.answers.length) {
+          localStop = textStopError('TEXT_READING_STOP', '补查没有可继续读取的新材料，已保存阅读位置。', readNoProgress >= 3 ? 'no-progress-limit' : 'no-unread-page');
+        }
+        const { answers, units, storyReceipts, checkpoint: readingCheckpoint, readMaterialHashes, localReceipts } = resolved;
+        store.transaction(task.projectId, () => {
+          observeLedger({ ...counts, locallyResolved: true });
+          save({ dependencies, dependencyHash: dependencyHash(dependencies),
+            ...(resolved.progress ? { windowAttempts: 0 } : {}),
+            evidenceRounds: (task.evidenceRounds ?? 0) + 1, readNoProgress,
+            ...(typeof response.readingNotes === 'string' && response.readingNotes.trim() ? { readingNotes: response.readingNotes } : {}),
+            ...(answers.length ? { pendingEvidencePage: { answers, units, storyReceipts, checkpoint: readingCheckpoint, readMaterialHashes, localReceipts,
+              requests: clone(response.evidenceRequests), receipts: combineReceipts(task.evidenceReadReceipts ?? [], resolved.receipts) } }
+              : { readingCheckpoint }),
+            ...(localReceipts.length ? { localReadingReceipts: [...(task.localReadingReceipts ?? []), ...localReceipts] } : {}),
+            ...(localStop ? { textStop: { code: localStop.code, message: localStop.message, reason: localStop.stopReason } } : {}),
+            candidateRecords: [...candidates.values()] }, true);
+        });
+        emit();
+        await artifact.observe({ type: 'locally-resolved' });
+        await artifact.observe({ type: 'evidence-processed', ...counts });
         request.artifact = await artifact.finish(response);
         save({});
         // An evidence round is only usable while every read stays valid: a query answer can change when
         // new project material appears, so this check stays project-wide.
-        if (!taskDependenciesFresh(task)) throw Object.assign(new Error('补查期间文字资料已有更新，正在按最新资料重新安排'), { code: 'REVISION_CONFLICT' });
-        const nextContext = { ...requestContext, references, promptOptions: { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: evidenceReplies, readingNotes: task.readingNotes } };
-        const nextPrompt = taskPrompt(nextContext.role, pending, task.targetLanguage, references, nextContext.glossary, nextContext.promptOptions);
-        return requestRecords({ task, pending, candidates, validate, connection, prompt: nextPrompt, signal, onTask, allUnits: actualUnits,
-          semanticReceipts: [...semanticReceipts, ...resolved.receipts], requestContext: nextContext });
+        if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('补查期间文字资料已有更新，正在按最新资料重新安排'), { code: 'REVISION_CONFLICT' });
+        allUnits = actualUnits;
+        semanticReceipts = [...semanticReceipts, ...resolved.receipts];
+      } else {
+        let review;
+        if (response?.review) {
+          for (const unit of pending) candidates.delete(unit.id);
+          // Revision ownership belongs to the captured request, not a number copied by the model.
+          const captured = new Map(pending.map(unit => [unit.id, unit.revision]));
+          const bound = Array.isArray(response.review.edits) ? { ...response.review,
+            edits: response.review.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit?.id),
+              ...(Object.hasOwn(edit ?? {}, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === edit?.id), edit.notes) } : {}) })) } : response.review;
+          review = materializePartialReviewResponse(bound, { units: pending, allUnits, validate });
+          for (const entry of review.errors ?? []) for (const id of entry.unitIds ?? []) if (pending.some(unit => unit.id === id))
+            rejectedEntries.set(id, { unitId: id, message: entry.message });
+          response.records = review.records.map(({ id, translation, notes }) => ({ id, translation, notes }));
+        }
+        admitTerminal(response?.records);
+        Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now() });
+        const semanticCandidate = response.semanticDecisions?.length ? { requestId: request.id,
+          decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
+          inputRevisions: pending.map(unit => ({ id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash })) } : undefined;
+        store.transaction(task.projectId, () => {
+          observeLedger({ locallyResolved: true });
+          save({ candidateRecords: [...candidates.values()], ...candidateBindings(), textStop: undefined,
+            responseSummary: { requested: pending.length, returned: request.returned, accepted: candidates.size, finishReason: response.finishReason },
+            ...(request.newValidIds?.length ? { windowAttempts: 0, readNoProgress: 0 } : {}),
+            ...(review ? { reviewCandidate: review, reviewedUnitIds: [...new Set([...(task.reviewedUnitIds ?? []),
+              ...review.reviewedIds.filter(id => candidates.has(id))])] } : {}),
+            ...(semanticCandidate ? { semanticCandidates: [...(task.semanticCandidates ?? []), semanticCandidate] } : {}) }, true);
+        });
+        emit();
+        await artifact.observe({ type: 'locally-resolved' });
+        request.artifact = await artifact.finish(response);
+        save({});
+        return [...checkpoint.errors, ...(review?.errors ?? []).map(error => error.message)];
       }
-      let review;
-      if (response?.review) {
-        for (const unit of pending) candidates.delete(unit.id);
-        // Revision ownership belongs to the captured request, not a number copied by the model.
-        const captured = new Map(pending.map(unit => [unit.id, unit.revision]));
-        const bound = Array.isArray(response.review.edits) ? { ...response.review,
-          edits: response.review.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit?.id),
-            ...(Object.hasOwn(edit ?? {}, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === edit?.id), edit.notes) } : {}) })) } : response.review;
-        review = materializePartialReviewResponse(bound, { units: pending, allUnits, validate });
-        for (const entry of review.errors ?? []) for (const id of entry.unitIds ?? []) if (pending.some(unit => unit.id === id))
-          rejectedEntries.set(id, { unitId: id, message: entry.message });
-        response.records = review.records.map(({ id, translation, notes }) => ({ id, translation, notes }));
-      }
-      admitTerminal(response?.records);
-      Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now() });
-      const semanticCandidate = response.semanticDecisions?.length ? { requestId: request.id,
-        decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
-        inputRevisions: pending.map(unit => ({ id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash })) } : undefined;
-      save({ candidateRecords: [...candidates.values()], responseSummary: { requested: pending.length, returned: request.returned,
-        accepted: candidates.size, finishReason: response.finishReason },
-        ...(request.newValidIds?.length ? { windowAttempts: 0 } : {}),
-        ...(review ? { reviewCandidate: review } : {}),
-        ...(semanticCandidate ? { semanticCandidates: [...(task.semanticCandidates ?? []), semanticCandidate] } : {}) });
-      request.artifact = await artifact.finish(response);
-      save({});
-      return [...checkpoint.errors, ...(review?.errors ?? []).map(error => error.message)];
     } catch (error) {
       if (error.completedRecords?.length) admitTerminal(error.completedRecords);
       const info = asError(error);
@@ -1460,13 +1670,23 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         ...providerFailure(error), ...(capacityFailure ? { capacityFailure } : {}) });
       if (isTransientRequestFailure(error)) cooldown.defer(connectionKey(connection), error, task.transportWindowAttempts ?? 0);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
-      save({ candidateRecords: [...candidates.values()], error: errorMessage(error), lastFailure: failureDetails(error, request) });
+      save({ ...(textStructureFailure(error) && !durableTextStop(error) ? deliverStaged() : {}),
+        candidateRecords: [...candidates.values()], ...candidateBindings(), error: errorMessage(error), lastFailure: failureDetails(error, request),
+        ...(durableTextStop(error) ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason,
+          ...(requiresBudgetReconfiguration(error.stopReason) ? { budgetBinding } : {}) } } : {}) });
+      if (signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.category === 'cancelled')) {
+        // An explicit local pause ends this receive window. The send and its unknown fee stay charged
+        // to the task, and only the still-unaccepted targets can be resumed by the user.
+        await artifact.observe({ type: 'locally-resolved' });
+      }
       request.artifact = await artifact.fail(error, response);
       save({});
       if (error.code === 'READ_NO_PROGRESS') addIssue(task.projectId, 'semantic-evidence', errorMessage(error));
       if (textStructureFailure(error) && request.newValidIds?.length) save({ windowAttempts: 0 });
       throw error;
     }
+    if (localStop) throw localStop;
+    return requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits, semanticReceipts, requestContext });
   }
   async function executeReviewTask(initial, signal) {
     const projectId = initial.projectId;
@@ -1482,6 +1702,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const references = scope.readIds.filter(id => !targets.has(id)).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
     const reviewedUnitIds = new Set(task.reviewedUnitIds ?? task.reviewCandidate?.reviewedIds ?? []);
     const candidates = new Map(verifiedCandidates(task).filter(record => reviewedUnitIds.has(record.id)).map(record => [record.id, record]));
+    retainFreshCandidates(task, view.units, candidates);
+    for (const id of reviewedUnitIds) if (!candidates.has(id)) reviewedUnitIds.delete(id);
     const connection = await connectionFor('proofreading', task.connection);
     const validate = (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
     while ((task.windowAttempts ?? 0) < textWindowLimit) {
@@ -1495,13 +1717,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // Estimate and send with the identical options. Estimating with a thin option set let the
         // real request carry reviewer scope, story material and notes on top — 90,948 characters
         // against a 14,000 budget, which timed out the first wave and stalled the whole round.
-        const material = [...new Map([...references, ...(task.evidenceReferences ?? [])].map(unit => [unit.id, unit])).values()];
+        const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
         const referencesForUnits = batch => {
           const ids = new Set(batch.map(unit => unit.id));
-          return [...new Map([...collectRequestReferences(view.units, [batch]), ...material].map(unit => [unit.id, unit])).values()]
-            .filter(unit => !ids.has(unit.id)).map(unit => candidates.has(unit.id) ? { ...unit,
-              translation: candidates.get(unit.id).translation, notes: candidates.get(unit.id).notes ?? unit.notes } : unit);
+          return [...new Map([...collectRequestReferences(view.units, [batch]), ...references].map(unit => [unit.id, unit])).values()]
+            .filter(unit => !ids.has(unit.id) && !accepted.has(unit.id));
         };
         const priorQuestions = batch => [...new Set(batch.flatMap(unit => [
           ...(unit.review?.status === 'needs_evidence' ? (unit.review.issues ?? []).map(issue => issue.message) : []),
@@ -1509,10 +1730,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         ]).filter(Boolean))];
         const optionsForUnits = batch => ({ reviewProtocol: true, maxCharacters: limits.maxCharacters,
           reviewScope: { id: scope.id, stage: task.reviewStage, version: task.reviewScopeVersion, title: scope.title,
-            readCount: scope.readIds.length, ...((scope.reason || priorQuestions(batch).length) ? { reason: [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；') } : {}), alternatives: scope.alternatives ?? view.alternatives },
+            readCount: scope.readIds.length, ...((scope.reason || priorQuestions(batch).length) ? { reason: [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；') } : {}),
+            alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))) },
           story: storyMaterialEntrypoints(round.story, batch.map(unit => unit.id)),
           terminologyHints: terminologyHints(reviewTerms, batch),
-          evidenceResults: task.evidenceReplies, readingNotes: task.readingNotes });
+          evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes });
         const units = packRequestBatches(groups, { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
           connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
@@ -1523,6 +1745,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const invalid = await requestRecords({ task, pending: units, candidates, validate, connection, prompt, signal, allUnits: view.units,
           requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story: round.story }, onTask: next => { task = next; } });
         if (signal.aborted || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
+        retainFreshCandidates(task, currentEvidenceUnits(task, view.units), candidates);
         const pageCandidates = new Map(units.filter(unit => candidates.has(unit.id)).map(unit => [unit.id, candidates.get(unit.id)]));
         const reconciled = reconcileCandidates({ units, allUnits: view.units, candidates: pageCandidates, validate, normalize: normalizeFragmentTranslation });
         for (const unit of units) if (!pageCandidates.has(unit.id)) candidates.delete(unit.id);
@@ -1550,6 +1773,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             reviewedIds: [...reviewedUnitIds], issues: (task.reviewCandidate.issues ?? []).filter(issue => reviewedUnitIds.has(issue.unitId)) } } : {}) };
         if (signal.aborted || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused' }); return; }
         const info = asError(error);
+        if (durableTextStop(error)) {
+          task = { ...task, status: 'paused', textStop: task.textStop?.code === error.code ? task.textStop
+            : { code: error.code, message: errorMessage(error), reason: error.stopReason } };
+          store.putTask(projectId, task);
+          pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
+        }
         if (hostFailure(error)) {
           store.putTask(projectId, { ...task, status: 'paused' });
           pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
@@ -1608,7 +1837,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     let units = retainTaskUnits(task, eligible, allUnits, { current: { get: initialSnapshot.context.unitById } });
     if (!units.length) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
     const connection = await connectionFor(task.role, task.connection);
-    const referenceUnits = collectRequestReferences(allUnits, groupUnits(units), textSnapshot(projectId).references);
     const candidates = new Map(verifiedCandidates(task).map((record) => [record.id, record]));
     const refreshUnits = () => {
       const current = task.input.map(input => store.unit(projectId, input.id)).filter(Boolean);
@@ -1619,13 +1847,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         targetLanguage: task.targetLanguage ?? settings.targetLanguage });
     };
     const refreshCandidates = (requireComplete = false) => reconcileCandidates({ units, allUnits: textSnapshot(projectId).units, candidates, validate: validateRecord, normalize: normalizeFragmentTranslation, requireComplete });
-    if (!taskDependenciesFresh(task)) {
-      task = { ...task, candidateRecords: undefined, reviewCandidate: undefined, semanticDecisions: undefined, semanticCandidates: undefined,
-        evidenceReplies: undefined, evidenceReferences: undefined, evidenceRounds: 0, evidenceExhausted: undefined,
-        dependencies: textDependencies(requiredProject(projectId), units, allUnits, referenceUnits, task.kind) };
-      task.dependencyHash = dependencyHash(task.dependencies);
-      candidates.clear(); store.putTask(projectId, task);
-    }
+    retainFreshCandidates(task, allUnits, candidates, { changedScope: !taskDependenciesFresh(task) });
     refreshCandidates();
     const pauseSample = (error) => {
       const message = errorMessage(error);
@@ -1639,10 +1861,11 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         refreshUnits();
         // Paid tokens stay usable as long as the shared material is unchanged; per-unit CAS and the
         // glossary validator still decide what may be committed.
-        if (!taskMaterialFresh(task)) {
+        if (!taskMaterialFresh(task, { committing: true })) {
           candidates.clear();
           throw Object.assign(new Error('共享资料已更新，正在按最新资料重新安排本批文字'), { code: 'REVISION_CONFLICT' });
         }
+        retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
         return refreshCandidates(true);
       };
       let { accepted, remaining } = currentCandidates();
@@ -1763,26 +1986,20 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       try {
         refreshUnits();
         if (!units.length) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
-        if (!taskDependenciesFresh(task)) {
-          candidates.clear();
-          const dependencies = textDependencies(requiredProject(projectId), units, undefined, undefined, task.kind);
-          task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies), candidateRecords: undefined, reviewCandidate: undefined, semanticDecisions: undefined, semanticCandidates: undefined,
-            evidenceReplies: undefined, evidenceReferences: undefined, evidenceRounds: 0, evidenceExhausted: undefined };
-          store.putTask(projectId, task);
-        }
+        retainFreshCandidates(task, textSnapshot(projectId).units, candidates, { changedScope: !taskDependenciesFresh(task) });
         refreshCandidates();
         const remainingUnits = units.filter((unit) => !candidates.has(unit.id));
+        const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
         const remainingGroups = groupUnits(remainingUnits).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
-        const referencesForPending = createPendingReferenceSelector(textSnapshot(projectId).units, {
-          story: projectStory(projectId), candidates,
-          evidenceReferences: task.evidenceReferences ?? [], evidenceReplies: task.evidenceReplies ?? [] });
+        const selectReferences = createPendingReferenceSelector(textSnapshot(projectId).units, { story: projectStory(projectId) });
+        const referencesForPending = groups => selectReferences(groups).filter(unit => !accepted.has(unit.id));
         const sharedGlossary = relevantGlossary(requiredProject(projectId).nameGlossary, units);
         const optionsForUnits = batch => ({ reviewProtocol: task.role === 'proofreading', maxCharacters: limits.maxCharacters,
           story: storyMaterialEntrypoints(projectStory(projectId), batch.map(unit => unit.id)),
           preparation: freshSemanticPreparation(requiredProject(projectId).semanticPreparation, textSnapshot(projectId)),
           terminologyCandidates: incrementalTerminologyCandidates(textSnapshot(projectId).units, batch, requiredProject(projectId).nameGlossary, task.targetLanguage),
-          evidenceResults: task.evidenceReplies, readingNotes: task.readingNotes });
+          evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes });
         const pending = remainingUnits.length ? packRequestBatches(remainingGroups, { connection, role: task.role,
           targetLanguage: task.targetLanguage ?? settings.targetLanguage, allUnits: textSnapshot(projectId).units,
           maxUnits: task.retryMaxUnits ?? limits.maxUnits, maxBatches: 1,
@@ -1799,7 +2016,9 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const promptOptions = prepared?.promptOptions ?? optionsForUnits(pending);
         const promptRole = task.role;
         const prompt = prepared?.prompt ?? taskPrompt(promptRole, pending, task.targetLanguage ?? settings.targetLanguage, context, sharedGlossary, promptOptions);
-        const dependencies = createDependencySnapshot({ units, referenceUnits: context, candidateRecords: [...candidates.values()], glossary: requiredProject(projectId).nameGlossary,
+        const dependencies = task.requestHistory?.at(-1)?.status === 'receiving' && taskDependenciesFresh(task) ? task.dependencies
+          : createDependencySnapshot({ units, referenceUnits: context, candidateRecords: [...candidates.values()], glossary: requiredProject(projectId).nameGlossary,
+          receipts: task.pendingEvidencePage?.receipts ?? task.evidenceReadReceipts ?? [],
           preparation: promptOptions.preparation, modelMaterial: prompt.material, promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
         task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) }; store.putTask(projectId, task);
         requestedUnits = pending;
@@ -1822,8 +2041,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         if (signal.aborted || closed || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused', error: '任务已暂停' }); return; }
         if (error.code === 'PRESEND_STALE' && attempt + 1 < textWindowLimit) {
           // Nothing was sent: replan this batch against the state that changed and try again.
-          candidates.clear();
-          task = { ...task, dependencies: undefined, candidateRecords: undefined, error: undefined };
+          retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
+          task = { ...task, dependencies: undefined, candidateRecords: [...candidates.values()], error: undefined };
           store.putTask(projectId, task); continue;
         }
         if (error.code === 'REVISION_CONFLICT' || error.code === 'PRESEND_STALE') {
@@ -1840,6 +2059,16 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const info = asError(error);
         const message = errorMessage(error);
         task = { ...task, error: message }; store.putTask(projectId, task);
+        if (durableTextStop(error)) {
+          task = { ...task, textStop: task.textStop?.code === error.code ? task.textStop : { code: error.code, message, reason: error.stopReason } };
+          if (candidates.size) {
+            try { await commitCandidates(message, true); }
+            catch (failure) { if (failure.stage === 'native-sample') { pauseSample(failure); return; } throw failure; }
+            if (task.status === 'succeeded') return;
+          }
+          store.putTask(projectId, { ...task, status: 'paused' });
+          pauseAfterTextResponses(task, error); return;
+        }
         if (hostFailure(error)) {
           store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [...candidates.values()] });
           pauseAfterTextResponses(task, error); return;
@@ -3084,6 +3313,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (preparing.has(id) || building.has(id) || cleaning.has(id) || [...active.values(), ...operations.values()].some(job => job.projectId === id)) throw new Error('该工程正在处理中，请暂停后重新打开');
       projectSnapshots.delete(id); textSnapshots.delete(id);
       pauseInterruptedWork(id);
+      await backfillTextEvidence(requiredProject(id));
       await readProjectLcfMode(requiredProject(id));
       await reopenWolfResources(requiredProject(id));
       emit();
@@ -3094,12 +3324,16 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     },
     async saveSettings(input) {
       if (!input || !Number.isInteger(input.concurrency) || input.concurrency < 1 || input.concurrency > 32) throw new Error('并发数范围为 1 到 32');
-      const next = { id: 'global', ...defaultSettings(defaultTargetLanguage), concurrency: input.concurrency };
+      const next = { id: 'global', ...defaultSettings(defaultTargetLanguage), concurrency: input.concurrency,
+        textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget) };
       const persistConnection = async (incoming, previous) => {
         const result = { baseUrl: String(incoming?.baseUrl ?? '').trim(), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
         const url = new URL(result.baseUrl);
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('API 地址格式无效');
         applyModelReasoning({}, result);
+        const verifiedBilling = normalizeVerifiedBilling({ ...result,
+          verifiedBilling: incoming?.apiKey && incoming.verifiedBilling?.binding ? undefined : incoming?.verifiedBilling });
+        if (verifiedBilling) result.verifiedBilling = verifiedBilling;
         if (incoming?.apiKey) {
           if (!secrets?.encrypt) throw new Error('请通过桌面主机保存密钥');
           secretValues.add(incoming.apiKey);
@@ -3369,7 +3603,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
-          nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages, connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
+          nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
+            textRequestBudget: clone(settings.textRequestBudget), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
       await plan(projectId); wake(); return detail(projectId);
@@ -3951,7 +4186,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         ?? (units.length ? scanTerminology(units, undefined, project.targetLanguage ?? settings.targetLanguage).entries : []);
       const latest = store.latestBuild(projectId);
       const report = buildCompletionReport(units, { glossary, issues: store.all('issues', projectId), builds: latest ? [latest] : [] });
-      const textUsage = await loadRequestUsageSummary(path.join(project.workspaceDir, 'requests'), { roles: ['translation', 'proofreading'] });
+      const textUsage = store.textRequestUsage(projectId);
       const acceptedSourceCharacters = units.filter(unit => ['translated', 'proofread'].includes(unit.status))
         .reduce((count, unit) => count + [...unit.source].length, 0);
       textUsage.delivery = { acceptedSourceCharacters,
@@ -3959,8 +4194,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           ? textUsage.total.knownCost * 1000 / acceptedSourceCharacters : null };
       const value = number => number == null ? '未知' : String(number);
       const totals = textUsage.total;
-      const usageText = `\n文字请求用量（持久请求工件，非最近任务投影）：\n`
+      const usageText = `\n文字请求用量（工程持久账本）：\n`
         + `  请求 ${totals.requests}；实际 HTTP 尝试 ${totals.httpAttempts}；费用未知请求 ${totals.unknownCostRequests}\n`
+        + `  用量未知发送 ${totals.unknownUsageAttempts}；费用未知发送 ${totals.unknownCostAttempts}；仅有发送意图 ${totals.uncertainDispatchAttempts}；待核请求 ${totals.unresolvedRequests}\n`
+        + `  补查回合 ${totals.evidenceRounds}；查询 ${totals.evidenceQueries}；本地页 ${totals.localPages}；页命中 ${totals.pageHits}；付费补查续询 ${totals.paidEvidenceContinuations}；历史归属不明 ${totals.historicalUnassignedRequests}\n`
         + `  提供方报告已知费用（原计价口径）${value(totals.knownCost)}；每千已接纳源字符的已知部分 ${value(textUsage.delivery.knownCostPerThousandSourceCharacters)}\n`
         + `  输入 ${value(totals.promptTokens)}；输出 ${value(totals.completionTokens)}；推理 ${value(totals.reasoningTokens)}；缓存读取 ${value(totals.cacheReadTokens)}；缓存写入 ${value(totals.cacheWriteTokens)}\n`
         + `  已接纳源字符 ${acceptedSourceCharacters}（Unicode 码点）；候选/未提交校对不计入。未知费用不按免费处理。`
@@ -4058,6 +4295,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     };
   }
   for (const project of projects()) {
+    await backfillTextEvidence(project);
     if (!project.unavailable && (await readProjectLcfMode(project)).lcfWorkbenchError) continue;
     if (!project.unavailable) await reopenWolfResources(project);
     if (!project.unavailable) await logStorage.reconcile(project.id);

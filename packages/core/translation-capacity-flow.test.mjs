@@ -202,6 +202,6 @@ test('service preserves a billed evidence response but never dispatches its over
   assert.equal(paid.summary.usage.cost, 0.0004); assert.equal(paid.summary.transportRequests, 1);
   assert.equal(failed.summary.fetchStarted, false); assert.equal(failed.summary.transportRequests, 0);
   assert.ok(captured.prompt.includes(units[1].source), 'The complete required evidence remains in the failed request artifact');
-  assert.ok(task.evidenceReferences.some(unit => unit.id === evidenceId && unit.source === units[1].source));
+  assert.ok(task.pendingEvidencePage.units.some(unit => unit.id === evidenceId && unit.source === units[1].source));
   assert.equal((await f.texts())[0].status, 'pending');
 });

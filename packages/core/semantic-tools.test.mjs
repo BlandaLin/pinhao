@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { resolveEvidenceRequests } from './semantic-tools.mjs';
+import { prepareEvidencePages, projectEvidenceReplies, resolveEvidenceRequests } from './semantic-tools.mjs';
 import { createDependencySnapshot, dependenciesFresh } from './semantic-state.mjs';
 import { buildStoryContext, compactStoryUnits } from '../exchange/story.mjs';
 
@@ -130,3 +130,154 @@ for (const query of [{ path: 'secret' }, {}, { ids: 'u1' }, { text: 3 }, { term:
     assert.throws(() => resolveEvidenceRequests([{ query }], [row(1)]), { code: 'INVALID_EVIDENCE_REQUEST' });
   });
 }
+
+test('the persisted scene and relationship cursors finish 137 rows and 73 links independently', () => {
+  const links = Array.from({ length: 73 }, (_, command) => ({ kind: 'conditional-branch', command,
+    condition: [0, command, 0], state: 'confirmed', target: { event: 1 }, branch: 'then' }));
+  const units = compactStoryUnits(Array.from({ length: 137 }, (_, id) => row(id, {
+    context: { file: 'scene.json', event: 1, ...(id === 0 ? { storyLinks: links } : {}) },
+  })));
+  const story = buildStoryContext(units), scene = { kind: 'scene', id: story.scenes[0].id };
+  let state, offset = 0, relationships;
+  const bodyIds = [], linkIds = [], offsets = [];
+  while (offset !== null || relationships) {
+    const queries = [];
+    if (offset !== null) { offsets.push(offset); queries.push({ query: { story: scene, offset, limit: 16 } }); }
+    if (relationships) queries.push({ query: relationships });
+    state = prepareEvidencePages(queries, units, { story, maxCharacters: 20000,
+      checkpoint: state && JSON.parse(JSON.stringify(state.checkpoint)), readMaterialHashes: state?.readMaterialHashes });
+    assert.equal(state.progress, true);
+    const body = state.answers.find(answer => answer.query.story.mode !== 'relationships');
+    if (body) { bodyIds.push(...body.returnedIds); offset = body.nextOffset; }
+    for (const answer of state.answers) {
+      linkIds.push(...(answer.relationships ?? []).map(link => link.id));
+      relationships = answer.relationshipQuery;
+    }
+  }
+  assert.deepEqual(offsets, [0, 16, 32, 48, 64, 80, 96, 112, 128]);
+  assert.deepEqual(bodyIds, units.map(unit => unit.id));
+  assert.equal(linkIds.length, 73);
+  assert.equal(new Set(linkIds).size, 73);
+  const scopes = Object.values(state.checkpoint.scopes);
+  assert.deepEqual(scopes.map(({ section, ranges, nextOffset, eof }) => ({ section, ranges, nextOffset, eof })), [
+    { section: 'body', ranges: [[0, 137]], nextOffset: null, eof: true },
+    { section: 'relations', ranges: [[0, 73]], nextOffset: null, eof: true },
+  ]);
+
+  const relation = { story: { ...scene, mode: 'relationships' }, offset: 32, limit: 32 };
+  const deferred = prepareEvidencePages([{ query: { ids: ['u0'] } }, { query: relation }], units,
+    { story, maxCharacters: 1 });
+  assert.deepEqual(deferred.checkpoint.deferredQueries, [relation]);
+  assert.equal(deferred.answers[1].nextOffset, 32);
+  const resumed = prepareEvidencePages([{ query: relation }], units, { story, checkpoint: deferred.checkpoint,
+    readMaterialHashes: deferred.readMaterialHashes, maxCharacters: 20000 });
+  assert.deepEqual(resumed.answers[0].readRanges, [[32, 64]]);
+  assert.deepEqual(resumed.answers[0].returnedIds, linkIds.slice(32, 64));
+});
+
+test('a 170-occurrence term keeps exact offsets while a deferred query resumes at its saved position', () => {
+  const units = Array.from({ length: 170 }, (_, id) => row(id, { source: `Mina arrives ${id}.` }));
+  const seen = [], offsets = [];
+  let state, offset = 0;
+  while (offset !== null) {
+    offsets.push(offset);
+    const queries = [{ query: { term: 'Mina', offset, limit: 32 } }];
+    if (offset === 0) queries.push({ query: { ids: ['u169'], offset: 0 } });
+    state = prepareEvidencePages(queries, units, { checkpoint: state?.checkpoint, readMaterialHashes: state?.readMaterialHashes });
+    if (offset === 0) {
+      assert.equal(state.answers[1].deferred, '下一页材料将从此位置继续读取');
+      assert.equal(state.answers[1].nextOffset, 0);
+      assert.deepEqual(state.checkpoint.deferredQueries, [{ ids: ['u169'], offset: 0, limit: 16 }]);
+    }
+    const term = state.answers.find(answer => answer.query.term);
+    seen.push(...term.returnedIds);
+    offset = term.nextOffset;
+    if (offset === 32) {
+      const saved = JSON.parse(JSON.stringify(state.checkpoint));
+      state = prepareEvidencePages([{ query: saved.deferredQueries[0] }], units,
+        { checkpoint: saved, readMaterialHashes: state.readMaterialHashes });
+      assert.deepEqual(state.answers[0].returnedIds, ['u169']);
+      assert.deepEqual(state.answers[0].readRanges, [[0, 1]]);
+      assert.deepEqual(state.checkpoint.deferredQueries, []);
+    }
+  }
+  assert.deepEqual(offsets, [0, 32, 64, 96, 128, 160]);
+  assert.deepEqual(seen, units.map(unit => unit.id));
+});
+
+test('a reordered ID set hits the same page and overlap delivers only unseen intervals', () => {
+  const units = Array.from({ length: 6 }, (_, id) => row(id));
+  const ids = units.map(unit => unit.id);
+  const first = prepareEvidencePages([{ query: { ids, offset: 2, limit: 2 }, reason: 'first phrasing' }], units);
+  assert.deepEqual(first.answers[0].returnedIds, ['u2', 'u3']);
+  const overlap = prepareEvidencePages([{ query: { ids: [...ids].reverse(), limit: 6 }, reason: 'different phrasing' }], units,
+    { checkpoint: first.checkpoint, readMaterialHashes: first.readMaterialHashes });
+  assert.deepEqual(overlap.answers[0].readRanges, [[0, 2], [4, 6]]);
+  assert.deepEqual(overlap.answers[0].returnedIds, ['u0', 'u1', 'u4', 'u5']);
+  const repeat = prepareEvidencePages([{ query: { ids: [...ids, 'u0'], limit: 32 }, reason: 'repeat' }], units,
+    { checkpoint: overlap.checkpoint, readMaterialHashes: overlap.readMaterialHashes });
+  assert.equal(repeat.pageReads, 0);
+  assert.equal(repeat.pageHits, 1);
+  assert.equal(repeat.progress, false);
+  assert.deepEqual(repeat.answers, []);
+  assert.deepEqual(repeat.units, []);
+  assert.deepEqual(repeat.nextQueries, []);
+  assert.deepEqual(repeat.localReceipts[0].readRanges, [[0, 6]]);
+  assert.equal(repeat.localReceipts[0].nextOffset, null);
+});
+
+test('raw evidence tail counts records and accepted material becomes a receipt after staging', () => {
+  const items = Array.from({ length: 18 }, (_, index) => ({ field: `record ${index}` }));
+  const units = [row(1, { context: { evidence: items } })];
+  const query = { evidence: { unitId: 'u1', section: 'evidence' }, limit: 16 };
+  const first = prepareEvidencePages([{ query }], units);
+  assert.equal(first.answers[0].nextOffset, 16);
+  const tail = prepareEvidencePages([{ query: { ...query, offset: 16 } }], units,
+    { checkpoint: first.checkpoint, readMaterialHashes: first.readMaterialHashes });
+  assert.deepEqual(tail.answers[0].rawEvidence, items.slice(16));
+  assert.deepEqual(tail.answers[0].readRanges, [[16, 18]]);
+  assert.equal(tail.answers[0].nextOffset, null);
+  assert.equal(tail.storyReceipts[0].nextOffset, 18);
+  const projected = projectEvidenceReplies(JSON.parse(JSON.stringify(tail.answers)), new Set(['u1']))[0];
+  assert.equal(projected.rawEvidence, undefined);
+  assert.deepEqual(projected.returnedIds, []);
+  assert.deepEqual(projected.acceptedIds, ['u1']);
+  assert.deepEqual(projected.readRanges, [[16, 18]]);
+});
+
+test('negative receipts and changed wording alone make no progress', () => {
+  const units = [row(1)];
+  const first = prepareEvidencePages([{ query: { text: 'missing' }, reason: 'read-scope' }], units);
+  assert.equal(first.answers.length, 1);
+  assert.equal(first.progress, false);
+  const replay = prepareEvidencePages([{ query: { text: 'missing' }, reason: 'a new explanation' }], units,
+    { checkpoint: first.checkpoint, readMaterialHashes: first.readMaterialHashes });
+  assert.equal(replay.progress, false);
+  assert.equal(replay.answers.length, 0);
+  assert.equal(replay.pageHits, 1);
+  assert.equal(replay.localReceipts[0].total, 0);
+  assert.deepEqual(replay.nextQueries, []);
+
+  const material = prepareEvidencePages([{ query: { text: 'Room' } }], units);
+  const rephrased = prepareEvidencePages([{ query: { kinds: ['message'] } }], [{ ...units[0], notes: 'Another note' }],
+    { checkpoint: material.checkpoint, readMaterialHashes: material.readMaterialHashes });
+  assert.equal(rephrased.progress, false);
+  assert.deepEqual(rephrased.answers, []);
+  assert.deepEqual(rephrased.units, []);
+});
+
+test('another raw position with identical content yields a cursor receipt without progress', () => {
+  const units = [row(1, { context: { references: ['same text', 'same text'] } })];
+  const query = { evidence: { unitId: 'u1', section: 'references' }, limit: 1 };
+  const first = prepareEvidencePages([{ query }], units);
+  assert.equal(first.progress, true);
+  const secondQuery = { query: { ...query, offset: 1 } };
+  const second = prepareEvidencePages([secondQuery], units, { checkpoint: first.checkpoint, readMaterialHashes: first.readMaterialHashes });
+  assert.equal(second.progress, false);
+  assert.deepEqual(second.answers[0].readRanges, [[1, 2]]);
+  assert.equal(second.answers[0].rawEvidence, undefined);
+  assert.equal(second.answers[0].nextOffset, null);
+  const repeat = prepareEvidencePages([secondQuery], units, { checkpoint: second.checkpoint, readMaterialHashes: second.readMaterialHashes });
+  assert.equal(repeat.pageHits, 1);
+  assert.deepEqual(repeat.answers, []);
+});

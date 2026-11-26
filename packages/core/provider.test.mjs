@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
+import { compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling } from './provider.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
 import { usageEntries } from './usage.mjs';
@@ -55,6 +56,22 @@ test('ordinary and legacy untyped display text is not interpreted as a format te
   assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text {0}', context: { siteKind: 'concat-fragment' } }, '说明 {3}'));
   assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text {0}', context: { fragment: true } }, '说明'));
   assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text }' }, '说明 {'));
+});
+
+test('archived evidence keeps exact raw intervals and independent body and relationship cursors', () => {
+  const evidence = { unitId: 'u1', section: 'reading' }, story = { kind: 'scene', id: 'scene' };
+  const receipts = compactEvidenceHistory([
+    { query: { evidence, offset: 4 }, rawEvidence: ['a', 'b', 'c'], returnedIds: ['u1'], total: 7, nextOffset: null },
+    { query: { story, offset: 0 }, scopeVersion: 's', dependencyVersion: 'v', returnedIds: ['a', 'b'],
+      readRanges: [[0, 1], [4, 5]], nextOffset: 5, relationships: ['r1', 'r2'], relationshipReadRanges: [[0, 2]],
+      relationshipTotal: 5, nextRelationshipOffset: 2 },
+    { query: { story: { ...story, mode: 'relationships' }, offset: 2 }, scopeVersion: 's', dependencyVersion: 'v',
+      readRanges: [[2, 5]], total: 5, nextOffset: null },
+    { query: { story, offset: 0 }, scopeVersion: 's', dependencyVersion: 'v', cached: true, returnedIds: ['a', 'b'], nextOffset: 1 },
+  ]);
+  assert.deepEqual(receipts.map(({ readRanges, cursor }) => [readRanges, cursor]), [
+    [[[4, 7]], null], [[[0, 1], [4, 5]], 5], [[[0, 5]], null],
+  ]);
 });
 
 test('reopening a seen reference after completion, auxiliary or fence revokes the whole delivery', () => {
@@ -382,6 +399,111 @@ for (const [status, message] of [[400, 'stream is not supported; use stream=fals
     assert.equal(result.transportRequests, 2); assert.equal(result.requestId, 'neutral-nonstream-fallback');
   });
 }
+
+for (const [name, message] of [['output ceiling', 'Unsupported parameter: max_tokens'], ['stream', 'stream is not supported']]) {
+  test(`one remaining text send prevents ${name} compatibility redispatch`, async t => {
+    const { connection, requests } = await localEndpoint(t, response => {
+      response.writeHead(400, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { message }, usage: { prompt_tokens: 0, completion_tokens: 0 } }));
+    });
+    const intents = [], dispatched = [], events = [];
+    await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget({ maxActualSends: 1 }),
+      reserveSend: ({ index, reservation }) => {
+        intents.push([index, reservation]); return index === 1 ? { ok: true } : { ok: false, reason: 'actual-sends' };
+      },
+      onDispatched: ({ index }) => dispatched.push(index), onTransport: event => events.push(event),
+    }), error => {
+      assert.equal(error.code, 'TEXT_REQUEST_BUDGET_STOP');
+      assert.equal(error.stopReason, 'actual-sends');
+      assert.equal(error.transportRequests, 1);
+      assert.deepEqual(error.rawUsage, { prompt_tokens: 0, completion_tokens: 0 });
+      return true;
+    });
+    assert.equal(requests.length, 1);
+    assert.deepEqual(intents, [[1, {}], [2, {}]]);
+    assert.deepEqual(dispatched, [1]);
+    assert.deepEqual(events.filter(event => event.type === 'send').map(event => [event.index, event.dispatched]), [[1, true]]);
+  });
+}
+
+test('hard text cost reserves full verified input and capped output in the same currency', async t => {
+  const { connection, requests } = await localEndpoint(t, response => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: plainResponse() }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 9, completion_tokens: 3, total_tokens: 12, cost: 0.0001, cost_currency: 'USD' } }));
+  });
+  Object.assign(connection, { maxOutputTokens: 600, verifiedBilling: { maxInputTokens: 1200,
+    outputLimitField: 'max_completion_tokens', currency: 'usd', inputPerMillion: 3, outputPerMillion: 10 } });
+  const budget = normalizeTextRequestBudget({ maxCost: 0.01, currency: 'USD' });
+  assert.deepEqual(budget, { maxActualSends: 32, maxEvidenceContinuations: 24, maxCost: 0.01, currency: 'USD' });
+  const transport = [], before = usageEntries({ role: 'translation' }).length;
+  const result = await sdkProvider({ connection, ...request, role: 'translation', textRequestBudget: budget, onTransport: event => transport.push(event),
+    reserveSend: intent => {
+      assert.deepEqual(intent, { index: 1, reservation: { tokens: 1800, cost: 0.0096, currency: 'USD' } });
+      return { ok: true };
+    } });
+  assert.equal(result.transportRequests, 1);
+  assert.equal(result.costCurrency, 'USD');
+  assert.equal(usageEntries({ role: 'translation' }).length, before);
+  assert.equal(requests[0].max_completion_tokens, 600);
+  assert.equal(requests[0].max_tokens, undefined);
+  assert.equal(transport.find(event => event.type === 'parsed').rawUsage.total_tokens, 12);
+  assert.equal(transport.find(event => event.type === 'parsed').costCurrency, 'USD');
+  assert.equal(transport.find(event => event.type === 'parsed').transportRequests, 1);
+});
+
+test('hard cost stops before sending with missing or mismatched provider guarantees', async t => {
+  const { connection, requests } = await localEndpoint(t, response => response.end());
+  const verifiedBilling = normalizeVerifiedBilling({ ...connection, verifiedBilling: { maxInputTokens: 1200,
+    outputLimitField: 'max_tokens', currency: 'USD', inputPerMillion: 0, outputPerMillion: 1 } });
+  const cases = [
+    [connection, 'unverified-input-bound'],
+    [{ ...connection, model: 'another-model', verifiedBilling }, 'unverified-input-bound'],
+    [{ ...connection, verifiedBilling: { ...verifiedBilling, outputLimitField: undefined } }, 'unbounded-output'],
+    [{ ...connection, verifiedBilling: { ...verifiedBilling, outputPerMillion: undefined } }, 'unverified-pricing'],
+    [{ ...connection, verifiedBilling: { ...verifiedBilling, currency: 'CNY' } }, 'unverified-pricing'],
+  ];
+  for (const [configured, reason] of cases) await assert.rejects(sdkProvider({ connection: configured, ...request,
+    textRequestBudget: normalizeTextRequestBudget({ maxCost: 1, currency: 'USD' }), reserveSend: () => assert.fail('invalid guarantees cannot reserve'),
+  }), error => error.code === 'TEXT_REQUEST_BUDGET_STOP' && error.stopReason === reason && error.transportRequests === 0);
+  assert.equal(requests.length, 0);
+});
+
+test('hard budget preserves the output limit across a streaming fallback and stops on its rejection', async t => {
+  const { connection, requests } = await localEndpoint(t, (response, input) => {
+    response.writeHead(400, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: input.stream ? 'stream is not supported' : 'Unsupported parameter: max_tokens' } }));
+  });
+  connection.verifiedBilling = { maxInputTokens: 10000, outputLimitField: 'max_tokens' };
+  const intents = [];
+  await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget({ maxTokens: 30000 }),
+    reserveSend: intent => { intents.push(intent); return { ok: true }; },
+  }), error => error.code === 'TEXT_REQUEST_BUDGET_STOP' && error.stopReason === 'unbounded-output' && error.transportRequests === 2);
+  assert.deepEqual(requests.map(body => [body.stream, body.max_tokens]), [[true, 4096], [false, 4096]]);
+  assert.deepEqual(intents, [1, 2].map(index => ({ index, reservation: { tokens: 14096 } })));
+});
+
+test('a ledgered request prepares its journal before reserving and never dispatches after the preparation fails', async t => {
+  const { connection, requests } = await localEndpoint(t, response => response.end());
+  const disk = Object.assign(new Error('Disk is full'), { code: 'ENOSPC' });
+  await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget(),
+    reserveSend: () => assert.fail('the write failure precedes admission'),
+    onTransport: event => { if (event.type === 'send-intent') throw disk; },
+  }), error => error.code === 'ENOSPC' && error.transportRequests === 0);
+  assert.equal(requests.length, 0);
+});
+
+test('ledgered fetch does not follow a redirect to a second unreserved endpoint', async t => {
+  const { connection, requests } = await localEndpoint(t, response => {
+    response.writeHead(307, { location: '/other/completions' }); response.end();
+  });
+  const admitted = [];
+  await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget(),
+    reserveSend: ({ index }) => { admitted.push(index); return { ok: true }; },
+  }), error => error.statusCode === 307 && error.transportRequests === 1);
+  assert.deepEqual(admitted, [1]);
+  assert.equal(requests.length, 1);
+});
 
 test('an unrelated HTTP 400 error mentioning stream is not retried as non-streaming', async t => {
   const { connection, requests } = await localEndpoint(t, async response => {

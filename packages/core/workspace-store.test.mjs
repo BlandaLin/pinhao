@@ -93,6 +93,57 @@ test('project transactions roll back text, revisions, tasks and project changes 
   } finally { store.close(); }
 });
 
+test('one remaining logical send is reserved once across sibling tasks and two project connections', async t => {
+  const { root, dataDir } = await fixture(t), first = createStore(dataDir), second = createStore(dataDir);
+  try {
+    first.put('projects', project(root, 'shared'));
+    const attempt = taskId => ({ requestId: `request-${taskId}`, taskId, logicalStepId: 'phase', role: 'proofreading',
+      index: 1, targetUnitIds: [taskId], budget: { maxActualSends: 1 } });
+    const results = await Promise.all([[first, 'a'], [second, 'b']].map(async ([owner, taskId]) => {
+      await new Promise(resolve => setImmediate(resolve));
+      return owner.reserveTextSend('shared', attempt(taskId));
+    }));
+    assert.equal(results.filter(result => result.ok).length, 1);
+    assert.equal(results.find(result => !result.ok).reason, 'text-send-limit');
+    const [pending] = second.textRequestAwaiting('shared', 'phase');
+    assert.equal(first.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 1);
+    second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, dispatched: true });
+    assert.equal(first.textRequestUsage('shared', 'phase').total.httpAttempts, 1);
+    assert.equal(first.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 0);
+    assert.deepEqual(second.reserveTextSend('shared', { ...attempt(pending.taskId), index: 2 }), { ok: false, reason: 'text-send-limit' });
+    const overlap = { ...attempt('independent-piece'), logicalStepId: 'different-logical-id', stage: 'proofreading',
+      targetUnitIds: pending.targetUnitIds, budget: { maxActualSends: 2 } };
+    assert.deepEqual(second.reserveTextSend('shared', overlap), { ok: false, reason: 'text-target-awaiting' });
+    assert.deepEqual(second.reserveTextSend('shared', { ...overlap, stage: 'consistency' }), { ok: true });
+    second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, headers: true, sendStatusCode: 400 });
+    first.backfillTextRequests('shared', { entries: [{ projectId: 'shared', requestId: pending.requestId,
+      sends: { 1: { headers: true, statusCode: 400 }, 2: { intent: true, journalOnly: true } } }] });
+    assert.equal(second.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 0);
+    assert.deepEqual(second.textRequestAwaiting('shared', 'phase'), []);
+    assert.deepEqual(second.reserveTextSend('shared', { ...attempt(pending.taskId), index: 2, budget: { maxActualSends: 2 } }), { ok: true });
+    assert.equal(first.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE name='text_request_ledger'").get().n, 0);
+  } finally { first.close(); second.close(); }
+});
+
+test('historical request IDs map to the current logical task only when the project owns the original task', async t => {
+  const { root, dataDir } = await fixture(t), store = createStore(dataDir);
+  try {
+    for (const id of ['first', 'second']) store.put('projects', project(root, id));
+    store.putTask('first', { id: 'known', fingerprint: 'known', role: 'translation', logicalStepId: 'retained' });
+    store.putTask('second', { id: 'other-project', fingerprint: 'other-project', role: 'translation' });
+    const entries = ['known', 'other-project', undefined].map((taskId, index) => ({ projectId: 'first', requestId: `historical-${index}`,
+      taskId, role: 'translation', status: 'received', sends: { 1: { dispatched: true } } }));
+    store.backfillTextRequests('first', { entries, unassignedRequests: 1, warnings: [{ code: 'UNASSIGNED_REQUEST_ROLE' }], evidenceComplete: false });
+    const usage = store.textRequestUsage('first');
+    assert.equal(usage.total.requests, 3);
+    assert.equal(usage.total.historicalUnassignedRequests, 2);
+    assert.equal(usage.evidenceComplete, false);
+    assert.equal(usage.unassignedRequests, 1);
+    assert.equal(store.textRequestUsage('first', 'retained').total.httpAttempts, 1);
+    assert.equal(store.textRequestUsage('first', 'other-project').total.httpAttempts, 0);
+  } finally { store.close(); }
+});
+
 test('external commits invalidate project, unit and catalog caches without replacing retained data', async t => {
   const { root, dataDir } = await fixture(t), first = createStore(dataDir), second = createStore(dataDir);
   try {
