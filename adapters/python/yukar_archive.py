@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+from copy import copy
 from pathlib import PurePosixPath
 import struct
 import zipfile
@@ -37,52 +38,101 @@ def valid_name(name):
     return path.as_posix()
 
 
-def zip_read(raw, encrypted=False):
+def zip_read(raw, encrypted=False, layout=None):
     entries, seen = [], set()
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        directories, order = {}, []
         for entry in archive.infolist():
             name = valid_name(entry.filename.rstrip('/'))
             if name.casefold() in seen:
                 raise ValueError('Duplicate resource: ' + name)
             seen.add(name.casefold())
-            if entry.is_dir():
-                continue
             if entry.file_size > MAX_MEMBER or entry.flag_bits & 1:
                 raise ValueError('Unsupported resource size/encryption: ' + name)
             value = archive.read(entry)
+            if entry.is_dir():
+                directories[entry.filename] = (entry.filename, value, entry)
+                order.append(entry.filename)
+                continue
+            order.append(name)
             if encrypted:
                 key = KEY1 if name.lower().endswith(RAW_SUFFIXES) else KEY2
                 value = crypt(value, key)
             entries.append((name, value, entry))
+        if layout is not None:
+            if directories:
+                layout.update(zipDirectories=directories, zipOrder=order)
+            if archive.comment:
+                layout['zipComment'] = archive.comment
+            if not ordinary_zip_records(raw, archive):
+                layout['opaqueZipRecords'] = True
     return entries
 
 
-def zip_write(entries, encrypted=False):
+def ordinary_zip_records(raw, archive):
+    # zipfile can extract through padding, local-only extra fields and appended
+    # records, but its writer drops them. Keep such archives readable and refuse
+    # to rebuild them without a recipe for that layout.
+    pos = 0
+    for entry in sorted(archive.infolist(), key=lambda item: item.header_offset):
+        if pos != entry.header_offset or raw[pos:pos + 4] != b'PK\x03\x04':
+            return False
+        name_size, extra_size = struct.unpack_from('<HH', raw, pos + 26)
+        extra_start = pos + 30 + name_size
+        if raw[extra_start:extra_start + extra_size] != entry.extra or entry.flag_bits & 8:
+            return False
+        pos = extra_start + extra_size + entry.compress_size
+    end = len(raw) - 22 - len(archive.comment)
+    if pos != archive.start_dir or end < 0 or raw[end:end + 4] != b'PK\x05\x06':
+        return False
+    central_size, central_start = struct.unpack_from('<II', raw, end + 12)
+    return central_start == pos and pos + central_size == end
+
+
+def zip_write(entries, encrypted=False, layout=None):
+    layout = layout or {}
+    if layout.get('opaqueZipRecords'):
+        raise ValueError('Repacking unknown or noncanonical ZIP records requires a format recipe')
+    if 'zipDirectories' in layout:
+        members = {entry[0]: entry for entry in entries}
+        members.update(layout['zipDirectories'])
+        entries = []
+        for name in layout['zipOrder']:
+            if name in members:
+                entries.append(members.pop(name))
+        entries.extend(members.values())
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', compression=zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+        archive.comment = layout.get('zipComment', b'')
         for name, data, info in entries:
             valid_name(name)
-            if encrypted:
+            if encrypted and not name.endswith('/'):
                 key = KEY1 if name.lower().endswith(RAW_SUFFIXES) else KEY2
                 data = crypt(data, key, encode=True)
             # Reuse metadata and compression for the engine's original resource members.
             if info is None:
                 info = zipfile.ZipInfo(name, (2000, 1, 1, 0, 0, 0))
                 info.compress_type = zipfile.ZIP_DEFLATED
+            else:
+                # writestr mutates CRC, offsets and flags on its ZipInfo.
+                info = copy(info)
+                info.filename = info.orig_filename
             archive.writestr(info, data)
     return output.getvalue()
 
 
 def sgb_read(raw):
     if raw.startswith(b'YUKARPKG'):
-        return {'kind': 'YUKARPKG', 'header': raw[:8]}, zip_read(ZIP_HEADER + raw[8:])
-    if raw.startswith(b'SGBDAT') and len(raw) >= 8 and raw[6:8] != b'\0\0':
-        return {'kind': 'SGBDAT', 'header': raw[:8]}, zip_read(ZIP_HEADER + crypt(raw[8:], KEY1, 8), True)
-    raise ValueError('Unsupported SGB container header')
+        layout = {'kind': 'YUKARPKG', 'header': raw[:8]}
+        return layout, zip_read(ZIP_HEADER + raw[8:], layout=layout)
+    if not raw.startswith(b'SGBDAT') or len(raw) < 8 or raw[6:8] == b'\0\0':
+        raise ValueError('Unsupported SGB container header')
+    layout = {'kind': 'SGBDAT', 'header': raw[:8]}
+    return layout, zip_read(ZIP_HEADER + crypt(raw[8:], KEY1, 8), True, layout)
 
 
 def sgb_write(layout, entries):
-    encoded = zip_write(entries, layout['kind'] == 'SGBDAT')
+    encoded = zip_write(entries, layout['kind'] == 'SGBDAT', layout)
     if layout['kind'] == 'SGBDAT':
         encoded = encoded[:8] + crypt(encoded[8:], KEY1, 8, True)
     return layout['header'] + encoded[8:]
@@ -109,6 +159,16 @@ class Cursor:
         return (crypt(value, KEY2, offset) if encrypted else value).decode('utf-8')
 
 
+def bakin_header(modern, title):
+    title = title.encode('utf-8')
+    if len(title) > 255:
+        raise ValueError('Bakin loading title exceeds native length')
+    header = bytes((bool(title),)) if modern else b''
+    if title or not modern:
+        header += bytes((len(title),)) + title
+    return header + struct.pack('<I', 0) + b'\x10' + hashlib.md5(struct.pack('<I', 2525)).digest()
+
+
 def bakin_read(raw):
     cursor = Cursor(raw)
     if cursor.take(6) != b'BKNPAK':
@@ -123,19 +183,28 @@ def bakin_read(raw):
     digest = cursor.take(cursor.number('<B'))
     if not any(hashlib.md5(struct.pack('<I', (verify + salt) % (1 << 32))).digest() == digest for salt in (2525, 5252)):
         raise ValueError('Bakin container verification mismatch')
+    layout = {'kind': 'BKNPAK', 'modern': modern, 'title': title}
+    if raw[16:cursor.pos] != bakin_header(modern, title):
+        layout['header'] = raw[16:cursor.pos]
     zip_length = cursor.number('<Q')
     zip_offset = cursor.pos
     payload = ZIP_HEADER + crypt(cursor.take(zip_length - 8), KEY1, zip_offset)
-    zipped = zip_read(payload, True)
+    zipped = zip_read(payload, True, layout)
+    layout['zipped'] = [name for name, _, _ in zipped]
     if table < cursor.pos or table > len(raw) - 4:
         raise ValueError('Invalid Bakin resource table offset')
+    if table > cursor.pos:
+        layout['gap'] = raw[cursor.pos:table]
     cursor.pos = table
     count = cursor.number('<I')
     if count > 1000000:
         raise ValueError('Invalid Bakin resource count')
     headers, seen = [], {name.casefold() for name, _, _ in zipped}
     for _ in range(count):
-        name = valid_name(cursor.string(True))
+        original_name = cursor.string(True)
+        name = valid_name(original_name)
+        if original_name != name:
+            layout.setdefault('tableNames', {})[name] = original_name
         packed, original = cursor.number('<Q'), cursor.number('<Q')
         if name.casefold() in seen or original > MAX_MEMBER or packed > MAX_MEMBER:
             raise ValueError('Duplicate or oversized Bakin resource: ' + name)
@@ -154,7 +223,7 @@ def bakin_read(raw):
         resources.append((name, crypt(data, KEY2), None))
     if cursor.pos != len(raw):
         raise ValueError('Trailing Bakin container data requires a format recipe')
-    return {'kind': 'BKNPAK', 'modern': modern, 'title': title, 'zipped': [name for name, _, _ in zipped]}, zipped + resources
+    return layout, zipped + resources
 
 
 def bakin_write(layout, entries):
@@ -162,22 +231,16 @@ def bakin_write(layout, entries):
     zipped = [entry for entry in entries if entry[0] in zipped_names]
     resources = [entry for entry in entries if entry[0] not in zipped_names]
     output = bytearray(b'BKNPAK\0\1' + b'\0' * 8)
-    title = layout['title'].encode('utf-8')
-    if len(title) > 255:
-        raise ValueError('Bakin loading title exceeds native length')
-    if layout['modern']:
-        output += bytes((bool(title),))
-    if title or not layout['modern']:
-        output += bytes((len(title),)) + title
-    output += struct.pack('<I', 0) + b'\x10' + hashlib.md5(struct.pack('<I', 2525)).digest()
-    zip_data = zip_write(zipped, True)
+    output += layout.get('header') or bakin_header(layout['modern'], layout['title'])
+    zip_data = zip_write(zipped, True, layout)
     output += struct.pack('<Q', len(zip_data))
     output += crypt(zip_data[8:], KEY1, len(output), True)
+    output += layout.get('gap', b'')
     struct.pack_into('<Q', output, 8, len(output) - 16)
     output += struct.pack('<I', len(resources))
     payloads = []
     for name, data, _ in resources:
-        encoded_name = name.encode('utf-8')
+        encoded_name = layout.get('tableNames', {}).get(name, name).encode('utf-8')
         if len(encoded_name) > 255:
             raise ValueError('Bakin resource name exceeds native length')
         output += bytes((len(encoded_name),))
@@ -188,3 +251,37 @@ def bakin_write(layout, entries):
         output += struct.pack('<QQ', len(payload), len(raw_data))
         payloads.append(payload)
     return bytes(output) + b''.join(payloads)
+
+
+def zip_metadata(info):
+    if info is None:
+        return None
+    return (info.orig_filename, info.date_time, info.compress_type, info.flag_bits, info.extra, info.comment,
+            info.create_system, info.create_version, info.extract_version, info.internal_attr, info.external_attr)
+
+
+def verify_repack(layout, expected, actual_layout, actual):
+    # Compare the readback to the original partitions and the ordered, approved
+    # payloads. Excluded private members are the only omissions in expected.
+    kept = {name for name, _, _ in expected}
+    for key in ('kind', 'header', 'modern', 'title', 'gap', 'zipComment', 'opaqueZipRecords'):
+        if layout.get(key) != actual_layout.get(key):
+            raise ValueError('Repacked archive layout mismatch: ' + key)
+    for key in ('zipOrder', 'zipped'):
+        order = [name for name in layout.get(key, []) if name in kept or name.endswith('/')]
+        if order != actual_layout.get(key, []):
+            raise ValueError('Repacked archive member order or partition mismatch: ' + key)
+    table_names = {name: value for name, value in layout.get('tableNames', {}).items() if name in kept}
+    if table_names != actual_layout.get('tableNames', {}):
+        raise ValueError('Repacked Bakin resource table name mismatch')
+    directories = layout.get('zipDirectories', {})
+    actual_dirs = actual_layout.get('zipDirectories', {})
+    if directories.keys() != actual_dirs.keys() or len(expected) != len(actual):
+        raise ValueError('Repacked archive member count mismatch')
+    for before, after in zip(expected, actual):
+        if before[:2] != after[:2] or zip_metadata(before[2]) != zip_metadata(after[2]):
+            raise ValueError('Repacked archive member mismatch: ' + before[0])
+    for name, before in directories.items():
+        after = actual_dirs[name]
+        if before[:2] != after[:2] or zip_metadata(before[2]) != zip_metadata(after[2]):
+            raise ValueError('Repacked archive directory mismatch: ' + name)

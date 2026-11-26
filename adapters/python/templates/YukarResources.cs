@@ -140,6 +140,33 @@ internal static class YukarResources
 
     private static string ItemId(object item) { return item.GetType().Name == "LayoutProperties" ? "@layout" : Value(item, "guId"); }
 
+    private static List<Slot> FontFields(object catalog, HashSet<string> records)
+    {
+        var fields = new List<Slot>();
+        foreach (var item in AllItems(catalog))
+        {
+            var type = item.GetType();
+            if (type.FullName != "Yukar.Common.Rom.GameSettings" && type.FullName != "Yukar.Common.Rom.LayoutProperties") continue;
+            var id = ItemId(item);
+            if (!records.Contains(id)) continue;
+            foreach (var field in Fields(type).Where(f => f.DeclaringType == type && f.FieldType == typeof(string) && !f.IsInitOnly))
+            {
+                var name = FieldName(field);
+                string kind;
+                switch (name.ToLowerInvariant())
+                {
+                    case "fontfile": case "fontpath": kind = "path"; break;
+                    case "fontfamily": case "fontname": kind = "family"; break;
+                    default: continue;
+                }
+                var value = field.GetValue(item) as string;
+                if (!string.IsNullOrWhiteSpace(value))
+                    fields.Add(new Slot { Owner = item, Field = field, Item = id, Path = name, Kind = kind, Source = value });
+            }
+        }
+        return fields;
+    }
+
     private static List<Slot> Collect(object catalog, HashSet<string> records)
     {
         var slots = new List<Slot>();
@@ -185,6 +212,11 @@ internal static class YukarResources
 
     private static object Load(Type type, string path)
     {
+        using (var stream = File.OpenRead(path)) return Load(type, stream);
+    }
+
+    private static object Load(Type type, Stream stream)
+    {
         object catalog;
         var ctor = type.GetConstructor(Type.EmptyTypes);
         catalog = ctor != null ? ctor.Invoke(null) : type.GetConstructor(new[] { typeof(bool) }).Invoke(new object[] { false });
@@ -200,7 +232,8 @@ internal static class YukarResources
         });
         if (load == null) throw new MissingMethodException("Native Catalog.load(Stream) API is unavailable");
         var args = load.GetParameters().Select(parameter => parameter.ParameterType.IsEnum ? Enum.ToObject(parameter.ParameterType, 0) : parameter.ParameterType == typeof(bool) ? (object)false : null).ToArray();
-        using (var stream = File.OpenRead(path)) { args[0] = stream; load.Invoke(catalog, args); }
+        args[0] = stream;
+        load.Invoke(catalog, args);
         return catalog;
     }
 
@@ -298,6 +331,36 @@ internal static class YukarResources
         }
     }
 
+    private static bool SerializedFontField(Type type, object catalog, byte[] original, Slot field)
+    {
+        // A default value from the codec is not a resource reference. Change one
+        // field in memory and require its own native reader to recover the probe
+        // from the same record. No probe bytes enter the delivered resource.
+        var instance = type.GetField("sInstance", Flags);
+        var previous = instance == null ? null : instance.GetValue(null);
+        var probe = "probe_" + field.Source;
+        try
+        {
+            field.Set(probe);
+            var changed = Rewrite(catalog, original, new HashSet<string> { field.Item }, true);
+            field.Set(field.Source);
+            if (changed.SequenceEqual(original)) return false;
+            using (var stream = new MemoryStream(changed))
+            {
+                var loaded = Load(type, stream);
+                var item = AllItems(loaded).SingleOrDefault(obj => obj.GetType() == field.Owner.GetType() && ItemId(obj) == field.Item);
+                return item != null && (string)field.Field.GetValue(item) == probe;
+            }
+        }
+        catch (TargetInvocationException) { return false; }
+        catch (InvalidDataException) { return false; }
+        finally
+        {
+            field.Set(field.Source);
+            if (instance != null) instance.SetValue(null, previous);
+        }
+    }
+
     private static void Run(string input, string output)
     {
         var job = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(input, Encoding.UTF8));
@@ -344,7 +407,8 @@ internal static class YukarResources
                 continue;
             }
             var slots = Collect(catalog, ids);
-            var writable = new HashSet<string>(slots.Select(slot => slot.Item));
+            var fontFields = FontFields(catalog, ids);
+            var writable = new HashSet<string>(slots.Concat(fontFields).Select(slot => slot.Item));
             var rejected = new Dictionary<string, string>();
             var roundtrip = Rewrite(catalog, original, writable, false, rejected);
             if (!original.SequenceEqual(roundtrip)) throw new InvalidDataException("Native no-change resource serialization differs: " + Path.GetFileName(path));
@@ -353,6 +417,8 @@ internal static class YukarResources
                 candidateCount = slots.Count(slot => slot.Item == entry.Key),
                 paths = slots.Where(slot => slot.Item == entry.Key).Select(slot => slot.Path).ToArray() }).ToArray();
             slots = slots.Where(slot => !rejected.ContainsKey(slot.Item)).ToList();
+            var fontBindings = fontFields.Where(field => !rejected.ContainsKey(field.Item) &&
+                SerializedFontField(type, catalog, original, field)).ToList();
             if (resource.ContainsKey("updates"))
             {
                 var updates = (Dictionary<string, object>)resource["updates"];
@@ -369,15 +435,23 @@ internal static class YukarResources
                 File.WriteAllBytes(target, Rewrite(catalog, original, changed, true));
                 if (updates.Count > 0)
                 {
-                    var actual = Collect(Load(type, target), RecordIds(File.ReadAllBytes(target))).ToDictionary(slot => slot.Path, slot => slot.Source);
+                    var actualIds = RecordIds(File.ReadAllBytes(target));
+                    if (!ids.SetEquals(actualIds)) throw new InvalidDataException("Native resource identifier readback mismatch");
+                    var loaded = Load(type, target);
+                    var actual = Collect(loaded, actualIds).ToDictionary(slot => slot.Path, slot => slot.Source);
                     foreach (var slot in slots)
                     {
                         var expected = updates.ContainsKey(slot.Path) ? (string)updates[slot.Path] : slot.Source;
                         if (!actual.ContainsKey(slot.Path) || actual[slot.Path] != expected) throw new InvalidDataException("Native display readback mismatch: " + slot.Path);
                     }
+                    var actualFonts = FontFields(loaded, actualIds);
+                    foreach (var field in fontBindings)
+                        if (!actualFonts.Any(other => other.Item == field.Item && other.Path == field.Path && other.Source == field.Source))
+                            throw new InvalidDataException("Native font reference readback mismatch: " + field.Item + "/" + field.Path);
                 }
             }
             results.Add(new { file = resource["name"], byteIdentical = true, unsupportedRecords = pending,
+                fontBindings = fontBindings.Select(field => new { item = field.Item, field = field.Path, kind = field.Kind, value = field.Source }).ToArray(),
                 entries = slots.Select(slot => new { path = slot.Path, source = slot.Source, kind = slot.Kind, item = slot.Item, command = slot.Command }).ToArray() });
         }
         File.WriteAllText(output, Json.Serialize(new { resources = results }), new UTF8Encoding(false));
