@@ -8,6 +8,7 @@ import { distillLessons, mergeLessons, lessonsForSource } from './lessons.mjs';
 import { resourcePrefilterReason, resourceRouteSummary } from './resource-routing.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { readAcceptedBatch } from '../core/accepted-batches.mjs';
+import { adaptationBudgetError, budgetStopResult, ADAPTATION_BUDGET_EXHAUSTED, JOB_HTTP_CAP_REACHED } from './adaptation/budget-stop.mjs';
 
 const normalize = value => typeof value === 'string' ? value.replace(/^res:\/\//, '').replaceAll('\\', '/').replace(/^\.\//, '') : '';
 const fileOf = item => normalize(item.file ?? item.carrier ?? item.locator?.file ?? item.context?.file);
@@ -17,7 +18,6 @@ const idFor = files => `resource-${createHash('sha256').update(JSON.stringify(fi
 const adapterRequiredFiles = coverage => new Set((coverage?.classifiedCandidates ?? [])
   .filter(item => item?.classification === 'adapter_required').map(fileOf).filter(validFile));
 
-const JOB_HTTP_CAP_REACHED = 'JOB_HTTP_CAP_REACHED';
 const JOB_HTTP_BUDGET_QUEUED = 'JOB_HTTP_BUDGET_QUEUED';
 const MIN_VIABLE_JOB_HTTP = 6;
 function fundedJobCount(snapshot, jobs) {
@@ -26,12 +26,6 @@ function fundedJobCount(snapshot, jobs) {
   if (!Number.isSafeInteger(remaining) || remaining < 0) return jobs;
   return Math.min(jobs, Math.max(1, Math.floor(remaining / MIN_VIABLE_JOB_HTTP)));
 }
-const httpCapReached = error => {
-  for (let current = error, depth = 0; current && depth < 8; current = current.cause, depth++) {
-    if (current.code === JOB_HTTP_CAP_REACHED) return true;
-  }
-  return false;
-};
 
 /** A per-job view of the shared budget owner. Methods stay delegated; only reservations are capped. */
 const jobHttpCap = (owner, max) => {
@@ -302,24 +296,13 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
         });
       } catch (error) {
         if (args.signal?.aborted || error.name === 'AbortError') throw error;
-        if (httpCapReached(error)) {
-          // A single job's fair share is exhausted; other sibling jobs must keep running.
-          result = { status: 'needs-review', reason: error.message, retryable: true, continuationNeeded: true,
-            stopReason: JOB_HTTP_CAP_REACHED, stopReasonCode: JOB_HTTP_CAP_REACHED,
-            continuation: { action: 'continue', reasonCode: JOB_HTTP_CAP_REACHED },
-            error: { code: JOB_HTTP_CAP_REACHED, message: error.message } };
-        } else {
-          if (hostFailure(error)) throw error;
-          result = { status: 'needs-review', reason: error.message, error: { code: error.code, message: error.message } };
-        }
+        const budgetError = adaptationBudgetError(error);
+        if (!budgetError && hostFailure(error)) throw error;
+        result = { status: 'needs-review', reason: error.message, error: budgetError ?? { code: error.code, message: error.message } };
       }
-      // The host runtime returns the capped failure instead of throwing; normalize it at the pool boundary.
-      if (result?.error && httpCapReached(result.error) && result.status !== 'verified') Object.assign(result, {
-        status: 'needs-review', retryable: true, continuationNeeded: true,
-        stopReason: JOB_HTTP_CAP_REACHED, stopReasonCode: JOB_HTTP_CAP_REACHED,
-        continuation: { action: 'continue', reasonCode: JOB_HTTP_CAP_REACHED },
-      });
-      if (result.status === 'failed' && result.error && !httpCapReached(result.error) && hostFailure(result.error)) {
+      const budgetError = adaptationBudgetError(result?.error);
+      if (budgetError && result.status !== 'verified') Object.assign(result, budgetStopResult(budgetError));
+      if (result.status === 'failed' && result.error && hostFailure(result.error)) {
         failHost(result.error instanceof Error ? result.error : Object.assign(new Error(result.error.message), result.error));
       }
       const saved = await onResult(job, result);
@@ -390,13 +373,17 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   const complete = Boolean(native) || (ordered.every(item => ['verified', 'resolved'].includes(item?.status)) && !completionCoverage?.needsAdaptation);
   const first = ordered[0];
   const pending = ordered.filter(item => !['verified', 'resolved'].includes(item?.status));
-  const reason = complete ? undefined : pending.find(item => item?.reason)?.reason ?? pending.find(item => item?.error?.message)?.error.message ?? '继续处理剩余资源';
-  const stopReason = complete ? 'verified' : pending.find(item => item?.retryable === false)?.stopReason ?? pending.find(item => item?.stopReason)?.stopReason ?? 'pending-resources';
+  const exhausted = pending.find(item => item?.error?.code === ADAPTATION_BUDGET_EXHAUSTED);
+  const stopped = exhausted ?? pending.find(item => item?.retryable === false && item.stopReason)
+    ?? pending.find(item => item?.stopReason) ?? pending.find(item => item?.error || item?.stopReasonCode || item?.reason);
+  const reason = complete ? undefined : stopped?.reason ?? stopped?.error?.message ?? '继续处理剩余资源';
+  const stopReason = complete ? 'verified' : stopped?.stopReason ?? 'pending-resources';
   const blockedNeeds = jobs.flatMap((job, index) => (ordered[index]?.blockedNeeds ?? []).map(need => ({ ...need, jobId: job.id,
     candidateId: need.candidateId ?? ordered[index].candidateId, validationId: need.validationId ?? ordered[index].validationId })));
-  const stopReasonCode = complete ? 'verified' : pending.find(item => item?.stopReasonCode)?.stopReasonCode ?? stopReason;
+  const stopReasonCode = complete ? 'verified' : stopped?.stopReasonCode ?? stopped?.error?.code ?? stopReason;
   const outcome = { ...first, yielded, ...(native ? { nativeExtraction: native.nativeExtraction, nativeProbe: native.nativeProbe, kind: 'native' } : {}), ...snapshot(complete ? 'verified' : 'needs-review'), extractions, partialExtractions, units, coverage, lessons: sharedLessons,
     continuation: complete ? { action: 'complete', reasonCode: 'ALL_RESOURCES_RESOLVED' }
+      : exhausted ? exhausted.continuation
       : yielded ? { action: 'continue', reasonCode: 'OWNER_FAIR_YIELD' }
       : deferred.length ? { action: 'continue', reasonCode: JOB_HTTP_BUDGET_QUEUED }
       : pending.find(item => ['continue', 'replan', 'wait'].includes(item?.continuation?.action))?.continuation
@@ -405,8 +392,8 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
     coverageDecisions,
     extraction: extractions.length === 1 ? extractions[0] : undefined,
     reused: ordered.every(item => item?.reused),
-    reason, stopReason, stopReasonCode, blockedNeeds, retryable: !complete && (!pending.length || pending.some(item => item?.retryable !== false)),
-    continuationNeeded: !complete && (!pending.length || pending.some(item => item?.continuationNeeded)),
+    reason, error: complete ? undefined : stopped?.error, stopReason, stopReasonCode, blockedNeeds, retryable: !complete && (!pending.length || pending.some(item => item?.retryable !== false)),
+    continuationNeeded: !complete && !exhausted && (!pending.length || pending.some(item => item?.continuationNeeded)),
     progressMade: ordered.some(item => item?.progressMade),
     progressFingerprint: createHash('sha256').update(JSON.stringify(jobs.map((job, index) => [job.id, ordered[index]?.progressFingerprint ?? null]))).digest('hex'),
   };

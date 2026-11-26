@@ -854,6 +854,77 @@ lines = {
                          [('1', '你好'), ('2', '中'), ('3', '短')])
         self.assertEqual(path.read_bytes(), raw)
 
+    def test_dialogue_tag_collections_preserve_existing_ids_and_variant_syntax(self):
+        text = r'''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+[resource]
+lines = {
+  "2": { &"type": "response", &"text": "Leave", &"tags": [
+      'hover_caption=Hold the bell', "flag", "speaker_id=hero_01", "state=active",
+      "asset=res://Audio Files/bell.ogg", "expr=left - right", "name=Alba",
+      "switch=isReady", "volume=0.75", "bool=false", "code=signal.emit()", "expr=a and b",
+      {"nested": "other=Never select this."}, &"other=Keep this reference."] },
+  "1": { &"character": "Herald", &"type": "dialogue", &"text": "Stay",
+      &"tags": PackedStringArray("flag", "alt_prompt  =  Wait, {{traveler}}!  ",
+                                 "urgent_label=Hurry…", "other=gate.opened") },
+  "3": { &"type": "dialogue", &"text": "Return", &"tags": {
+      &"long_form": "Say \"hello\" again.\nRight now!", "sequence": "check_count",
+      "config": Vector2(4, 8), "reference": &"Keep this identifier!" } },
+  "4": { &"type": "response", &"text": "Again", &"tags": Array[String](["alt_prompt=Try again?"]) },
+  "5": { &"type": "condition", &"text": "Internal", &"tags": ["alt_prompt=Condition only."] }
+}
+'''.replace('\n', '\r\n')
+        _, path, raw, collector, file = self.dialogue_source(text)
+        regular, tags = collector.rows[:4], collector.rows[4:]
+        self.assertEqual([(r['id'], r['kind'], r['source_preview']) for r in regular], [
+            (file + ':00001', 'dialogue', 'Stay'), (file + ':00002', 'choice', 'Leave'),
+            (file + ':00003', 'dialogue', 'Return'), (file + ':00004', 'choice', 'Again')])
+        self.assertEqual(regular[0]['context']['character'], 'Herald')
+        self.assertEqual([(r['context']['line_id'], r['context']['tag'], r['source_preview']) for r in tags], [
+            ('1', 'alt_prompt', 'Wait, {{traveler}}!'), ('1', 'urgent_label', 'Hurry…'),
+            ('2', 'hover_caption', 'Hold the bell'), ('3', 'long_form', 'Say "hello" again.\nRight now!'),
+            ('4', 'alt_prompt', 'Try again?')])
+        work, output = self.root / 'work', self.root / 'output'
+        collector.finish(work)
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        values = ['{{CTRL0001}}，请在这儿稍等片刻！', '快！', "请轻轻拉响'钟'。", '请说"你好"。{{CTRL0001}}就在现在！',
+                  '愿意重新试一次吗？']
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                      'translations': [{'id': row['id'], 'translation': value} for row, value in zip(tags, values)]})
+        # Independently compare the complete file, including CRLF, commas, keys, escaping and untouched rows.
+        expected = text.replace('Wait, {{traveler}}!', '{{traveler}}，请在这儿稍等片刻！').replace('Hurry…', '快！')
+        expected = expected.replace('Hold the bell', r"请轻轻拉响\'钟\'。").replace('Try again?', values[-1])
+        expected = expected.replace(r'Say \"hello\" again.\nRight now!', r'请说\"你好\"。\n就在现在！')
+        self.assertEqual((output / file).read_bytes(), expected.encode('utf-8'))
+        self.assertEqual(path.read_bytes(), raw)
+        reread = godot.formats.Collector(output, 'Godot', 'spans', 120)
+        _, document = reread.document(output / file)
+        godot.dialogue_resource_entries(document, reread, file)
+        self.assertEqual([r['id'] for r in reread.rows], [r['id'] for r in collector.rows])
+        self.assertEqual([r['source'] for r in reread.rows], [r['source'] for r in regular] + values)
+
+    def test_dialogue_tag_escaped_controls_keep_their_original_resource_spelling(self):
+        before = r"The clock won\\\'t turn \u007b\u007bwheel}}.\nTry twice!"
+        text = ('[gd_resource script_class="DialogueResource"]\n[resource]\nlines = {\n'
+                ' "8": { &"type": "dialogue", &"text": "Hold.", &"tags": ['
+                '"width=1920 x 1080", "mode=RGBA 8 bit", "size=12 pt serif", "type=item as Node", '
+                '"logic=left; right", "x=Wait; the handle is stuck!", "y=' + before + '"] }\n}\n')
+        _, path, raw, collector, file = self.dialogue_source(text)
+        self.assertEqual([r['source'] for r in collector.rows], [
+            'Hold.', 'Wait; the handle is stuck!', 'The clock won{{CTRL0001}}t turn {{CTRL0002}}.{{CTRL0003}}Try twice!'])
+        work, output = self.root / 'work', self.root / 'output'
+        collector.finish(work)
+        translated = '再试{{CTRL0001}}一下{{CTRL0002}}{{CTRL0003}}就好了！'
+        worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                      'translations': [{'id': collector.rows[-1]['id'], 'translation': translated}]})
+        after = r"再试\\\'一下\u007b\u007bwheel}}\n就好了！"
+        self.assertEqual((output / file).read_bytes(), raw.replace(before.encode(), after.encode()))
+        self.assertEqual(path.read_bytes(), raw)
+        reread = godot.formats.Collector(output, 'Godot', 'spans', 120)
+        _, document = reread.document(output / file)
+        godot.dialogue_resource_entries(document, reread, file)
+        self.assertEqual(reread.rows[-1]['id'], collector.rows[-1]['id'])
+        self.assertEqual(reread.rows[-1]['source'], translated)
+
     def test_chapter_pack_mounts_imported_dialogue_resource(self):
         game, source = self.root / 'game', self.root / 'native'
         game.mkdir()

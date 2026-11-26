@@ -3,6 +3,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { renderLessons } from './lessons.mjs';
+import { adaptationBudgetError } from './adaptation/budget-stop.mjs';
 
 const fault = (code, message) => Object.assign(new Error(message), { code });
 const terminal = status => !['running', 'starting', 'queued'].includes(status);
@@ -23,7 +24,7 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
   };
   const execute = async envelope => {
     const result = await bridge.execute(envelope);
-    if (result.hostFailure || ['ADAPTATION_BUDGET_EXHAUSTED', 'WORKSPACE_EXECUTION_AUTH_REQUIRED',
+    if (result.hostFailure || adaptationBudgetError(result.error) || ['WORKSPACE_EXECUTION_AUTH_REQUIRED',
       'TECHNICAL_CONNECTION_REQUIRED', 'TECHNICAL_CONFIGURATION_ERROR'].includes(result.error?.code)) {
       onFatal(Object.assign(fault(result.error?.code ?? 'DSH_HOST_FAILURE', result.error?.message ?? 'The host cannot continue this operation'),
         { hostFailure: Boolean(result.hostFailure) }));
@@ -97,7 +98,7 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
       if (!output.headersSent) output.writeHead(200, { 'content-type': 'application/json' });
       if (!output.destroyed) output.end(JSON.stringify(streamingExecute ? { ok: true, result: value } : value));
     } catch (error) {
-      if (error.hostFailure || ['ADAPTATION_BUDGET_EXHAUSTED', 'WORKSPACE_EXECUTION_AUTH_REQUIRED'].includes(error.code)) onFatal(error);
+      if (error.hostFailure || adaptationBudgetError(error) || error.code === 'WORKSPACE_EXECUTION_AUTH_REQUIRED') onFatal(error);
       if (!output.destroyed) {
         if (!output.headersSent) output.writeHead(error.code === 'DSH_BRIDGE_UNAUTHORIZED' ? 401 : 400, { 'content-type': 'application/json' });
         const failure = { code: error.code ?? 'DSH_BRIDGE_ERROR', message: String(error.message), ...(error.details ? { details: error.details } : {}) };

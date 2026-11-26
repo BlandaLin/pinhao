@@ -525,6 +525,28 @@ test('one runaway resource stops at its fair HTTP share while sibling resources 
   assert.deepEqual(result.continuation, { action: 'continue', reasonCode: 'JOB_HTTP_CAP_REACHED' });
 });
 
+test('a verified first job preserves a later budget stop and global exhaustion pauses even with a capped sibling', async () => {
+  for (const global of [false, true]) {
+    const expected = global ? 'ADAPTATION_BUDGET_EXHAUSTED' : 'JOB_HTTP_CAP_REACHED';
+    const result = await runAdaptationPool({ jobs: planAdaptationJobs(coverage, { partition: true }), coverage,
+      workspaceDir: '/neutral/budget', run: async ({ assignment }) => {
+        const file = assignment.files[0];
+        if (file === files[1]) return { status: 'failed', error: { code: 'JOB_HTTP_CAP_REACHED', message: 'Fair share reached.' } };
+        if (file === files[2] && global) throw new Error('Nested reservation failed', { cause:
+          Object.assign(new Error('Global allowance reached.'), { code: 'ADAPTATION_BUDGET_EXHAUSTED' }) });
+        return { status: 'verified', extraction: extraction(file) };
+      } });
+    assert.equal(result.jobs[0].status, 'verified');
+    assert.equal(result.stopReasonCode, expected);
+    assert.equal(result.error.code, expected);
+    assert.equal(result.reason, global ? 'Global allowance reached.' : 'Fair share reached.');
+    assert.equal(result.error.message, result.reason);
+    assert.equal(result.retryable, true);
+    assert.equal(result.continuationNeeded, !global);
+    assert.deepEqual(result.continuation, { action: global ? 'pause' : 'continue', reasonCode: expected });
+  }
+});
+
 test('a limited window funds high-signal jobs and continues the waiting queue with the remaining HTTP', async () => {
   const direct = Array.from({ length: 6 }, (_, i) => `story/text-${i}.json`);
   const unknown = Array.from({ length: 12 }, (_, i) => `data/unknown-${i}.txt`);

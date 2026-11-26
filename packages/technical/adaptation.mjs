@@ -18,6 +18,7 @@ import { persistAcceptedBatch } from '../core/accepted-batches.mjs';
 import { unitFileMatches } from './adaptation/unit-location.mjs';
 import { nativeFailureArtifacts, readNativeArtifact, inspectNativeArtifact } from './adaptation/native-failure.mjs';
 import { createSessionControl } from './adaptation/session-control.mjs';
+import { adaptationBudgetError, budgetStopResult } from './adaptation/budget-stop.mjs';
 import { hasOpenFindings, normalizeScopeRequest, workItemPath } from './adaptation/work-items.mjs';
 import { normalizeConsumerHints } from './adaptation/display-facts.mjs';
 import { inheritAdaptationStates } from './adaptation/transfer-state.mjs';
@@ -788,7 +789,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       await barrier;
       signal?.throwIfAborted();
       if (closed) return { paused: true, reason: '任务进度已保存' };
-      if (result) return { completed: true, recipeId: result.recipe?.recipeId };
+      if (result) return result.error ? { paused: true, error: result.error } : { completed: true, recipeId: result.recipe?.recipeId };
       if (legacyControl && state.windowStop) return { paused: true, reason: state.windowStop.message };
       const started = Date.now(), inputHash = hash([name, input]);
       const operation = await control.begin(name, clean(input), options);
@@ -819,6 +820,8 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         }
         if (output?.storageFailure) throw Object.assign(new Error(output.error ?? '技术日志无法保存，制作已暂停'), { code: output.errorCode ?? 'LOG_WRITE_FAILED', hostFailure: true, evidence: output });
         signal?.throwIfAborted();
+        const returnedBudgetError = adaptationBudgetError(output?.error);
+        if (returnedBudgetError) throw returnedBudgetError;
         if (!readOnly) cache.clear();
         const modelOutput = modelCoverageView(output);
         // The evidence view is created after redaction; raw source bytes remain in sourcePage.
@@ -878,6 +881,14 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
           const value = { error: { code: 'CANCELLED', message: '工具已取消，未知副作用须恢复核对' } };
           await control.finish(operation, clean(input), value, (await evidence.save(value)).evidenceId, 'cancelled');
           throw error;
+        }
+        const budgetError = adaptationBudgetError(error);
+        if (budgetError) {
+          result = { status: 'needs-review', error: clean({ code: budgetError.code, message: budgetError.message, retryable: true }), coverage };
+          const value = { paused: true, retryable: true, error: result.error };
+          const receipt = await evidence.save(value, { tool: name, input: clean(input) });
+          const occurrence = await control.finish(operation, clean(input), value, receipt.evidenceId, 'failed');
+          return { ...value, ...receipt, receiptId: occurrence.receiptId };
         }
         if (error.code === 'ENOENT' && input.root !== 'work' && ['read_resource', 'list_files'].includes(name)) {
           let sources = [];
@@ -1632,6 +1643,12 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
 /** Business completion is independent of which runtime manages the model conversation. */
 export async function finishAdaptationBusinessResult({ state, session, result, coverage, windowMaterial = 0, continuation,
   persist = async () => {}, onProgress = () => {} }) {
+  const budgetError = adaptationBudgetError(result.error);
+  if (budgetError && !['verified', 'cancelled'].includes(result.status)) {
+    result = { ...result, ...budgetStopResult(budgetError) };
+    state.error = result.error;
+    continuation = result.continuation;
+  }
   state.status = result.status;
   if (result.status === 'verified') delete state.scopeRequest;
   state.stopReason = result.status === 'verified' ? 'verified' : result.stopReason ?? state.stopReason;
@@ -1713,7 +1730,7 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
     state.stopReason = result.status === 'verified' ? 'verified' : result.stopReason ?? state.stopReason;
     const continuation = session?.control.decision({ complete: result.status === 'verified', cancelled: result.status === 'cancelled' })
       ?? { action: result.status === 'verified' ? 'complete' : 'pause', reasonCode: result.error?.code ?? 'NO_HOST_CONTINUATION_DECISION' };
-    if (result.error && ['TECHNICAL_CONNECTION_REQUIRED', 'TECHNICAL_CONFIGURATION_ERROR', 'ADAPTATION_BUDGET_EXHAUSTED'].includes(result.error.code)) continuation.action = 'pause';
+    if (result.error && ['TECHNICAL_CONNECTION_REQUIRED', 'TECHNICAL_CONFIGURATION_ERROR'].includes(result.error.code)) continuation.action = 'pause';
     if (result.stopReason === 'model-finished' && continuation.action !== 'pause' && (state.control?.activity ?? 0) === windowActivity && !state.coordinationPending) {
       continuation.action = 'pause'; continuation.reasonCode = result.error?.code ?? 'MODEL_NO_ACTION';
     }
@@ -1819,7 +1836,7 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
       state.modelStep = { ...state.modelStep, phase: 'complete', finishReason: step.finishReason };
       state.finishReason = step.finishReason;
       await session.control.step();
-      const decision = session.control.decision({ complete: Boolean(session.result()) });
+      const decision = session.control.decision({ complete: session.result()?.status === 'verified' });
       state.noProgressSteps = state.control.watch.stepsSinceMaterial;
       if (decision.action === 'replan') {
         state.strategyDirective = decision.reasonCode === 'REPEATED_EXPLORATION'
@@ -1910,27 +1927,17 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
     } while (true);
     await session.flush();
     state.finishReason = generated?.finishReason ?? state.finishReason;
-    state.stopReason = session.result() ? 'verified' : state.coordinationPending ? 'scope-change' : state.windowStop?.reason ?? (completedSteps >= maxSteps ? 'step-limit' : 'model-finished');
+    if (session.result()) return finish(session.result());
+    state.stopReason = state.coordinationPending ? 'scope-change' : state.windowStop?.reason ?? (completedSteps >= maxSteps ? 'step-limit' : 'model-finished');
     const reason = state.windowStop?.message ?? (state.stopReason === 'step-limit' ? '本轮技术步骤已完成，已保存工具证据，可接续剩余适配' : '技术模型已结束本轮，工具证据已保存，可接续适配与验证');
-    return finish(session.result() ?? { status: 'needs-review', reason, stopReason: state.stopReason, finishReason: state.finishReason, coverage: session.coverage() });
+    return finish({ status: 'needs-review', reason, stopReason: state.stopReason, finishReason: state.finishReason, coverage: session.coverage() });
   } catch (error) {
     if (error.code === 'CONTEXT_CAPACITY_BLOCKED') await session?.recordContextBlock(error);
     await session?.close();
     if (error.hostFailure) throw error;
     if (signal?.aborted) { state.stopReason = 'cancelled'; return finish({ status: 'cancelled', reason: '技术任务已取消，已保存进度', coverage: session?.coverage() ?? coverage }); }
-    // Detect the fair-share cap before a stale transport failure can mask its recoverable code.
-    const capReached = (() => {
-      for (let current = error, depth = 0; current && depth < 8; current = current.cause, depth++) {
-        if (current.code === 'JOB_HTTP_CAP_REACHED') return true;
-      }
-      return false;
-    })();
-    if (capReached) {
-      state.stopReason = 'JOB_HTTP_CAP_REACHED';
-      state.error = clean({ code: 'JOB_HTTP_CAP_REACHED', message: '本任务已达到单任务 HTTP 公平配额，同池其他资源继续处理' });
-      return finish({ status: 'needs-review', retryable: true, reason: state.error.message, stopReason: state.stopReason,
-        stopReasonCode: state.stopReason, error: state.error, coverage: session?.coverage() ?? coverage });
-    }
+    const budgetError = adaptationBudgetError(error) ?? adaptationBudgetError(transport?.failure());
+    if (budgetError) return finish({ status: 'needs-review', error: clean({ code: budgetError.code, message: budgetError.message }), coverage: session?.coverage() ?? coverage });
     if (transport?.failure()) error = transport.failure();
     const status = error.statusCode ?? error.status;
     let cause = error;

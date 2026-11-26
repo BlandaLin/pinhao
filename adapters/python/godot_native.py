@@ -743,6 +743,106 @@ def dialogue_resource_candidate(text):
         return False
 
 
+def _dialogue_tag_strings(tokens, start, end):
+    """Yield direct string members of a serialized tag collection, never nested references."""
+    if tokens[start][:2] == ('punct', '{'):
+        for key, begin, finish in _resource_dict_entries(tokens, start, end):
+            if finish == begin + 1 and tokens[begin][0] == 'string':
+                yield key, tokens[begin]
+        return
+    if [t[1] for t in tokens[start:min(start + 6, end)]] == ['Array', '[', 'String', ']', '(', '[']:
+        start, end = start + 5, end - 1
+    if tokens[start][:2] == ('punct', '['):
+        index, limit = start + 1, end - 1
+    elif (tokens[start][0] == 'word' and tokens[start][1] in ('PackedStringArray', 'PoolStringArray')
+          and start + 1 < end and tokens[start + 1][:2] == ('punct', '(')):
+        index, limit = start + 2, end - 1
+    else:
+        return
+    while index < limit:
+        finish = _resource_value_end(tokens, index, limit)
+        if finish == index + 1 and tokens[index][0] == 'string':
+            yield None, tokens[index]
+        if finish < limit and tokens[finish][:2] != ('punct', ','):
+            return
+        index = finish + 1
+
+
+def _display_tag_value(value):
+    # Escaped dialogue punctuation can survive an outer layer of resource quoting.
+    prose = value.replace(r"\'", "'").replace(r'\"', '"')
+    if '\\' in prose or not display_value(prose):
+        return False
+    prose = formats.control_pattern('godot_dialogue').sub(' ', prose).strip()
+    if not prose or re.search(r'[/_=$<>+*|&@#`{}\[\]]|\w\.\w|\w\(|[a-z][A-Z]', prose):
+        return False
+    words = re.findall(r'[^\W\d_]+', prose)
+    if not words:
+        return False
+    if re.search(r'[.!?…。！？][\'"”’」』]*$', prose):
+        return True
+    if re.search(r'[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]{2,}', prose):
+        return True
+    if (len(words) < 2 or not re.search(r'\s', prose) or prose.isupper()
+            or re.match(r'^(?:[A-Z][A-Z0-9-]*\s+)*[+-]?\d', prose)
+            or re.fullmatch(r'\w+\s+as\s+\w+', prose)):
+        return False
+    # Assignments, calls and paths are excluded above. A remaining multiword
+    # value that parses as an expression (e.g. "a and b", "x - y") is ambiguous.
+    try:
+        ast.parse(prose)
+    except (SyntaxError, ValueError):
+        return True
+    return False
+
+
+def _tag_control_literals(raw, value):
+    """Map decoded control spans back to their exact spelling inside the resource string."""
+    matches = list(formats.control_pattern('godot_dialogue').finditer(value))
+    if not matches:
+        return []
+    if raw == value:
+        return [(m[0], m[0]) for m in matches]
+    offsets, decoded = {0: 0}, 0
+    for part in re.finditer(r'\\(?:\r\n|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|x[0-9a-fA-F]{2}|'
+                            r'[0-7]{1,3}|N\{[^}]+\}|[\s\S])|[^\\]', raw):
+        literal = part[0]
+        fragment = ast.literal_eval('"' + literal + '"') if literal.startswith('\\') else literal
+        if not value.startswith(fragment, decoded):
+            return None
+        decoded += len(fragment)
+        offsets[decoded] = part.end()
+    if decoded != len(value) or any(m.start() not in offsets or m.end() not in offsets for m in matches):
+        return None
+    return [(m[0], raw[offsets[m.start()]:offsets[m.end()]]) for m in matches]
+
+
+def _dialogue_tag_target(text, token, key):
+    _, value, start, end = token
+    quote = text[start]
+    width = 3 if text.startswith(quote * 3, start) else 1
+    body = text[start + width:end - width]
+    if key is None:
+        prefix = re.match(r'[ \t]*([^\W\d][\w.-]*)[ \t]*=[ \t]*', body)
+        if not prefix:
+            return None
+        key, offset = prefix[1], prefix.end()
+    else:
+        offset = len(body) - len(body.lstrip(' \t'))
+    # Only literal padding is removed. Escaped whitespace remains a protected control.
+    padding = len(body) - len(body.rstrip(' \t'))
+    source = value[offset:len(value) - padding]
+    if not _display_tag_value(source):
+        return None
+    target = formats.span(start + width + offset, end - width - padding, 'godot_string_content', quote=quote)
+    literals = _tag_control_literals(text[target['start']:target['end']], source)
+    if literals is None:
+        return None
+    if literals:
+        target['control_literals'] = literals
+    return key, source, target
+
+
 def dialogue_resource_entries(text, collector, file):
     """Extract only visible Dialogue Manager lines while leaving every other byte untouched."""
     if not dialogue_resource_candidate(text):
@@ -755,8 +855,11 @@ def dialogue_resource_entries(text, collector, file):
     for key, value_start, value_end in _resource_dict_entries(tokens, open_index, len(tokens)):
         if tokens[value_start][0:2] != ('punct', '{'):
             continue
-        fields = {}
+        fields, tag_range = {}, None
         for field, field_start, field_end in _resource_dict_entries(tokens, value_start, value_end):
+            if field == 'tags':
+                tag_range = (field_start, field_end)
+                continue
             if field not in ('type', 'text', 'character', 'id'):
                 continue
             token = _resource_scalar(tokens, field_start, field_end,
@@ -766,12 +869,11 @@ def dialogue_resource_entries(text, collector, file):
         type_token, text_token = fields.get('type'), fields.get('text')
         if not type_token or not text_token or type_token[1] not in DIALOGUE_LINE_TYPES:
             continue
-        if not text_token[1].strip():
-            continue
         entries.append((str(key), len(entries), type_token[1], text_token[1], text_token,
-                        fields.get('character')))
+                        fields.get('character'), tag_range))
     entries.sort(key=lambda item: (0, int(item[0])) if item[0].isdigit() else (1, item[1]))
-    for key, _, line_type, source, token, character in entries:
+    tag_entries = []
+    for key, _, line_type, source, token, character, tag_range in entries:
         context = {'file': file, 'line': text.count('\n', 0, token[2]) + 1,
                    'line_id': key, 'type': line_type}
         if character is not None and character[1]:
@@ -779,6 +881,20 @@ def dialogue_resource_entries(text, collector, file):
         collector.add(file, formats.span(token[2], token[3], 'quoted'), source,
                       'choice' if line_type == 'response' else 'dialogue', context,
                       'godot_dialogue')
+        if tag_range:
+            tag_entries.append((tag_range, context))
+    # Collector IDs are ordinal within each file. Keep every existing line/choice ID first.
+    for tag_range, context in tag_entries:
+        try:
+            strings = list(_dialogue_tag_strings(tokens, *tag_range))
+        except ValueError:
+            continue  # An unsupported Variant in optional metadata leaves the dialogue intact.
+        for tag_key, tag_token in strings:
+            tag = _dialogue_tag_target(text, tag_token, tag_key)
+            if tag:
+                name, value, target = tag
+                tag_context = {**context, 'tag': name, 'line': text.count('\n', 0, tag_token[2]) + 1}
+                collector.add(file, target, value, 'display_attribute', tag_context, 'godot_dialogue')
     return entries
 
 

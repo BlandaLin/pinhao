@@ -33,6 +33,7 @@ import unity_textasset_review
 from unity_textasset_policy import valid_text, visible_text
 import unity_textasset_consumers
 import unity_textasset_delimited
+import unity_textasset_markup
 import unity_uitoolkit
 import unity_loose_chapters
 from native_attempt import NativeAttempt, filesystem_path
@@ -398,15 +399,24 @@ def text_asset_entries(name, text, source_language=None, *, indexed=False):
 
 
 def decoded_text_entries(name, text, source_language=None, *, indexed=False):
-    if not valid_text(text) or not text.strip() or CODE_NAME.search(name):
+    if not valid_text(text) or not text.strip():
         return None, [], 'script_or_binary_textasset'
     localized = bool(LOCALIZATION_NAME.search(name))
     suffix = Path(name).suffix.lower()
+
+    def markup_or(issue):
+        entries = [] if suffix in ('.csv', '.tsv') else unity_textasset_markup.parse(text)
+        return ({'format': 'markup-spans'}, entries, None) if entries else (None, [], issue)
+
+    if CODE_NAME.search(name):
+        if suffix == '.xml':
+            return markup_or('script_or_binary_textasset')
+        return None, [], 'script_or_binary_textasset'
     if suffix == '.json' or text.lstrip().startswith(('{', '[')):
         try:
             value = core.parse_json(text.encode('utf-8'))
         except (ValueError, UnicodeError):
-            return None, [], 'unparsed_json_textasset'
+            return markup_or('unparsed_json_textasset')
         entries, issue = unity_textasset_policy.json_entries(value, DISPLAY_KEYS, RESOURCE_KEYS, readable, source_language)
         return {'format': 'json'}, entries, issue or (None if entries else 'json_display_schema_required')
     first_line = re.match(r'[^\r\n]*', text)[0]
@@ -414,13 +424,24 @@ def decoded_text_entries(name, text, source_language=None, *, indexed=False):
     table_without_extension = not suffix and localized and any(delimiter in first_line for delimiter in (',', '\t'))
     if suffix in ('.csv', '.tsv') or table_without_extension or detected:
         delimiter = detected or ('\t' if suffix == '.tsv' or table_without_extension and '\t' in first_line else ',')
-        return unity_textasset_policy.csv_entries(text, delimiter, DISPLAY_KEYS, readable, source_language)
+        try:
+            table = unity_textasset_policy.csv_entries(text, delimiter, DISPLAY_KEYS, readable, source_language)
+        except (csv.Error, ValueError):
+            table = None
+        if not table:
+            table = None, [], 'csv_display_headers_required'
+        if table_without_extension and not detected and not table[1]:
+            markup = markup_or(table[2])
+            if markup[1]:
+                return markup
+        return table
     if not (suffix in ('.txt', '.text') or not suffix and localized) or CODE_LINE.search(text) or re.search(r'[{};]|(?:==|=>|:=)', re.sub(r'\{[^{}]*\}|<[^>]*>', '', text)):
-        return None, [], 'textasset_format_requires_adapter'
+        return markup_or('textasset_format_requires_adapter')
     entries = []
     for match in re.finditer(r'[^\r\n]+(?:\r?\n(?!\r?\n)[^\r\n]+)*', text):
         if readable(match[0]):
             entries.append({'path': [match.start(), match.end()], 'source': match[0], 'kind': 'paragraph'})
+    unity_textasset_markup.protect_paragraphs(text, entries)
     return {'format': 'txt'}, entries, None if entries else 'empty_textasset'
 
 
@@ -448,6 +469,8 @@ def render_text_asset(original, binding, updates):
 
 def render_decoded_text(original, binding, updates):
     kind = binding['format']
+    if kind == 'markup-spans':
+        return unity_textasset_markup.render(original, updates)
     if kind == 'csv-spans':
         chunks, cursor = [], 0
         for entry, text in sorted(updates, key=lambda pair: pair[0]['span'][0]):
@@ -478,6 +501,9 @@ def render_decoded_text(original, binding, updates):
     for entry, text in sorted(updates, key=lambda pair: pair[0]['path'][0], reverse=True):
         start, end = entry['path']
         result = result[:start] + text + result[end:]
+    if any('lockedSpans' in entry for entry, _ in updates):
+        if unity_textasset_markup.paragraph_structure(original) != unity_textasset_markup.paragraph_structure(result):
+            raise ValueError('Unity markup paragraph changed protected structure')
     return result
 
 
@@ -888,7 +914,8 @@ def review_entries(group, fields):
 
 def collect_display_entry(collector, file, index, entry, context, syntax, issues, *, sync_sites=None):
     try:
-        ident = collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'], context, syntax)
+        ident = collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'], context, syntax,
+                              locked_spans=entry.get('lockedSpans', ()))
     except formats.SourceControlError as error:
         issues.append({'file': context['carrier'], **({'object': context['object']} if 'object' in context else {}),
                        'field': entry['path'],

@@ -30,6 +30,8 @@ EXTRA = {
     # as controls so a translation can never silently change either binding.
     'godot_dialogue': r'\{\{[^{}\r\n]*\}\}|\[[^\[\]\r\n]*\]|\{[^{}\r\n]*\}|[{}]|\[|\]',
     'unity_display': UNITY_DISPLAY,
+    'unity_markup': (r'\$\{[^{}\r\n]+\}|\{\{[^{}\r\n]+\}\}|&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z]+);|'
+                     + UNITY_DISPLAY + r'|[\[\]<>]'),
     'unity_smart': UNITY_DISPLAY + r'|[{}|\\]',
     'wolf': r'\\font\[3\][\s\S]*?\\font\[0\]|@\d+',
     'yukar': r'\{\{|\}\}|\{\d+(?:\s*,\s*-?\d+)?(?::[^{}\r\n]+)?\}',
@@ -55,13 +57,22 @@ class SourceControlError(ValueError):
     """Source controls could not be represented reversibly in a translation unit."""
 
 
-def protected(text, syntax):
+def protected(text, syntax, locked_spans=()):
     controls, tokens = {}, []
-    def replace(match):
+    def lock(value):
         token = '{{CTRL%04d}}' % (len(controls) + 1)
-        controls[token] = match[0]; tokens.append(token)
+        controls[token] = value
+        tokens.append(token)
         return token
-    result = control_pattern(syntax).sub(replace, text)
+    pattern = control_pattern(syntax)
+    parts, cursor = [], 0
+    for start, end in locked_spans:
+        if not cursor <= start < end <= len(text):
+            raise SourceControlError('Invalid protected source span')
+        parts.extend((pattern.sub(lambda m: lock(m[0]), text[cursor:start]), lock(text[start:end])))
+        cursor = end
+    parts.append(pattern.sub(lambda m: lock(m[0]), text[cursor:]))
+    result = ''.join(parts)
     if core.TOKEN.findall(result) != tokens or '{{' in core.TOKEN.sub('', result) or '}}' in core.TOKEN.sub('', result):
         raise SourceControlError('Reserved placeholder syntax in source')
     return result, controls, tokens
@@ -89,16 +100,16 @@ class Collector:
             return rel, text
         return rel, core.parse_json(raw)
 
-    def add(self, file, target, source, kind, context, syntax='plain', initial=None):
+    def add(self, file, target, source, kind, context, syntax='plain', initial=None, *, locked_spans=()):
         if not isinstance(source, str) or not source.strip(): return
-        value, controls, tokens = protected(source, syntax)
+        value, controls, tokens = protected(source, syntax, locked_spans)
         if not core.TOKEN.sub('', value).strip(): return
         key = (file, tuple(target) if isinstance(target, list) else (target['start'], target['end']))
         if key in self.targets: raise ValueError('Repeated source target')
         ident = file + ':%05d' % (self.counts[file] + 1)
         current = value
         if initial is not None and initial.strip():
-            current, current_controls, current_tokens = protected(initial, syntax)
+            current, current_controls, current_tokens = protected(initial, syntax, locked_spans)
             if current_controls != controls or current_tokens != tokens:
                 raise ValueError('Existing translation has different controls; inspect before extracting: ' + ident)
         unit = {'id': ident, 'file': file, 'targets': [target], 'source': value, 'initial_value': current,
@@ -560,6 +571,18 @@ def decode_kag_literal(body):
 def render(text, target):
     mode = target['render']
     if mode == 'quoted': return __import__('json').dumps(text, ensure_ascii=False)
+    if mode == 'godot_string_content':
+        def encode(part):
+            body = __import__('json').dumps(part, ensure_ascii=False)[1:-1]
+            return body.replace(r'\"', '"').replace("'", r"\'") if target['quote'] == "'" else body
+        # restore() has already required every control once and in order. Reuse each
+        # original literal, including escapes that have several equivalent spellings.
+        chunks, cursor = [], 0
+        for control, literal in target.get('control_literals', []):
+            start = text.index(control, cursor)
+            chunks.extend((encode(text[cursor:start]), literal))
+            cursor = start + len(control)
+        return ''.join(chunks) + encode(text[cursor:])
     if mode in ('renpy_paragraph', 'renpy_raw_say'):
         # Keep even an embedded newline in this one interaction. A literal blank
         # line in the script would create another Say in monologue mode.

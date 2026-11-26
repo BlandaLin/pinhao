@@ -6,6 +6,7 @@ import { mkdir, readFile, readdir, lstat, copyFile, open, rename, unlink, rm } f
 import { isDeepStrictEqual } from 'node:util';
 import path from 'node:path';
 import { runSandbox, DEFAULT_LIMITS } from './sandbox.mjs';
+import { adaptationBudgetError } from './budget-stop.mjs';
 import { checkedPath, ensureRoot, independentRoot, inspectReadSources, listFiles, readJson, readSourceSlice, relativeFile } from './paths.mjs';
 import { validateTranslation } from '../../exchange/index.mjs';
 import { structureFailure, verifyTextStructure } from './literal-structure.mjs';
@@ -61,6 +62,9 @@ async function verifyDisplay(verifier, input, identity = {}) {
   catch (error) {
     if (error.hostFailure) throw error;
     const cancelled = input.signal?.aborted || error.name === 'AbortError' || error.code === 'CANCELLED';
+    const budgetError = adaptationBudgetError(error);
+    if (!cancelled && budgetError) throw Object.assign(new Error(budgetError.message, { cause: error }),
+      { code: budgetError.code, retryable: true, kind: 'budget-exhausted', evidence: { ...identity, code: budgetError.code, retryable: true } });
     const statusCode = error.statusCode ?? error.status ?? (Number.isInteger(error.code) && error.code >= 100 && error.code <= 599 ? error.code : undefined);
     const cause = { name: error.name, message: error.message,
       ...(['string', 'number'].includes(typeof error.code) ? { code: error.code } : {}),
@@ -1157,9 +1161,9 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (error.code === 'ADAPTER_STRUCTURE_PENDING' || typeof error.code === 'string' && error.code.startsWith('FORMAT_') && /UNSUPPORTED|MISSING|REQUIRED|REVOKED|STALE/.test(error.code)) record.checks.structure = 'pending';
         if (error.code === 'EMBEDDED_REPRESENTATION_PENDING') { record.checks.representation = 'pending'; record.checks.sample ??= 'not-run'; }
         if (/^FORMAT_.*(?:UNSUPPORTED|MISSING|REQUIRED|REVOKED|STALE)$|^EMBEDDED_REPRESENTATION_PENDING$/.test(error.code ?? '')) record.blockedNeeds = [{ requirementRef: `requirement-${hash([record.resourceHashes,record.extraction?.units.map(unit => [unit.locator,unit.rawSource]),error.code,error.evidence?.unitId ?? null]).slice(0,40)}`, kind: error.code, missingEvidence: error.evidence ?? {}, nextActions: error.evidence?.nextActions ?? ['补充对应来源或宿主验证能力后，对原candidateId重新validate_adapter'], satisfiedBy: null }];
-        if (error.kind === 'reviewer-unavailable' || error.kind === 'cancelled') {
-          record.checks.display = error.kind === 'cancelled' ? 'cancelled' : 'unavailable';
-          record.reviewFailure = { ...error.evidence, candidateId, validationId };
+        if (['reviewer-unavailable', 'cancelled', 'budget-exhausted'].includes(error.kind)) {
+          record.checks.display = error.kind === 'budget-exhausted' ? 'pending' : error.kind === 'cancelled' ? 'cancelled' : 'unavailable';
+          record.reviewFailure = { kind: error.kind, ...error.evidence, candidateId, validationId };
         } else if (error.code === 'ADAPTER_DISPLAY_REVIEW_FAILED') record.reviewFailure = { kind: 'candidate-rejected', candidateId, validationId, retryable: false };
         record.error = { name: error.name, message: error.message, code: error.code ?? (signal?.aborted ? 'ADAPTER_CANCELLED' : 'ADAPTER_VALIDATION_FAILED'),
           ...Object.fromEntries(['kind', 'statusCode', 'category', 'retryAfterMs', 'retryable'].filter(key => error[key] !== undefined).map(key => [key, error[key]])),
@@ -1255,6 +1259,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
           for (const file of recipe.manifest.container ? [recipe.manifest.container.file] : recipe.manifest.scope.files) await checkedPath(gameDir, file);
           const candidate = await readCandidate(recipe.candidateId);
           const validation = await lab.validateAdapter({ candidateId: candidate.candidateId, gameDir, workspaceDir, signal });
+          if (adaptationBudgetError(validation.error)) throw Object.assign(new Error(validation.error.message), validation.error);
           if (!validation.passed) continue;
           const preview = { ...validation.extraction, engine: candidate.manifest.engine, sourceFingerprint: hash(validation.resourceHashes), recipeId: recipe.recipeId,
             binding: { recipeId: recipe.recipeId, candidateId: candidate.candidateId, validationId: validation.validationId },
@@ -1269,7 +1274,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
           if (!best || rank.some((value, index) => value < best.rank[index] && rank.slice(0, index).every((earlier, n) => earlier === best.rank[n]))) best = { recipe, candidate, validation, coverage, rank };
           if (coverage && !coverage.needsAdaptation) break;
         }
-        catch (error) { if (signal?.aborted || evaluatingCoverage || error.code === 'WORKSPACE_EXECUTION_AUTH_REQUIRED') throw error; }
+        catch (error) { if (signal?.aborted || evaluatingCoverage || adaptationBudgetError(error) || error.code === 'WORKSPACE_EXECUTION_AUTH_REQUIRED') throw error; }
       }
       if (!best) return null;
       const selectedWorkspace = evaluateCoverage || preferredRecipeIds.length ? path.join(workspaceDir, best.recipe.recipeId) : workspaceDir;
