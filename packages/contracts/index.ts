@@ -1,6 +1,10 @@
 export type Role = 'technical' | 'translation' | 'proofreading';
 export type ProjectStatus = 'preparing' | 'ready' | 'running' | 'paused' | 'completed' | 'failed';
 export type RunMode = 'all' | 'translation' | 'proofreading' | 'repair' | 'review-issues';
+export type LcfEngine = '2k' | '2k3';
+export interface ProjectImport {
+  gameDir: string; name?: string; outputDir?: string; workspaceParent?: string; lcfEngine?: LcfEngine;
+}
 export interface ModelConnection { baseUrl: string; model: string; apiKey?: string; hasKey?: boolean; reasoning?: 'auto' | 'enabled' | 'disabled'; contextWindow?: number; maxOutputTokens?: number; }
 export interface TechnicalBlockedNeed {
   requirementRef: string; kind: string; missingEvidence?: Record<string, unknown>;
@@ -31,6 +35,9 @@ export interface EngineCapability {
 }
 export interface ProjectSummary {
   id: string; name: string; gameDir: string; workspaceDir: string; engine: string;
+  lcfEngine?: LcfEngine;
+  lcfEngineSource?: 'database' | 'explicit' | 'unconfirmed' | 'legacy-unconfirmed';
+  lcfEngineEvidence?: string;
   status: ProjectStatus; stage: string; total: number; done: number; skipped: number;
   runMode?: RunMode; translated: number; proofread: number; pending: number; needsEvidence?: number;
   createdAt: string; updatedAt: string; textVersion?: number; lastError?: string;
@@ -68,6 +75,8 @@ export interface TaskRecord {
   progress?: { receivedCharacters: number; textCharacters?: number; reasoningCharacters?: number; checkpointed: number; requested: number };
 }
 export interface ProjectDetail extends ProjectSummary {
+  lcfSelectionRequired?: boolean;
+  lcfNeedsNewProject?: boolean;
   issues: Issue[]; builds: Build[]; tasks: TaskRecord[]; taskTotal?: number;
   publication?: { generation: number; status?: string; accepted?: number; integrated?: number; pendingIntegration?: number; stale?: number;
     materialReady?: boolean; lastError?: string };
@@ -192,8 +201,8 @@ export interface AssistSaveBackups {
 }
 export interface DesktopApi {
   snapshot(): Promise<Snapshot>;
-  createProject(input: { gameDir: string; name?: string; outputDir?: string; workspaceParent?: string }): Promise<ProjectDetail>;
-  beginProject(input: { gameDir: string; name?: string; outputDir?: string; workspaceParent?: string }): Promise<ProjectDetail>;
+  createProject(input: ProjectImport): Promise<ProjectDetail>;
+  beginProject(input: ProjectImport): Promise<ProjectDetail>;
   reconnectProject(input: { workspaceDir: string }): Promise<ProjectDetail>;
   getProject(input: { projectId: string; summaryOnly?: boolean }): Promise<ProjectDetail>;
   listText(input: { projectId: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
@@ -201,7 +210,7 @@ export interface DesktopApi {
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;
   startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
   continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
-  retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean }): Promise<ProjectDetail>;
+  retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean; lcfEngine?: LcfEngine }): Promise<ProjectDetail>;
   setWorkspaceExecution(input: { projectId: string; granted: boolean }): Promise<ProjectDetail>;
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;
   cancelProject(input: { projectId: string }): Promise<ProjectDetail>;

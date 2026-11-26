@@ -10,41 +10,57 @@ import worker
 import lcf_native as lcf
 
 
+def make_game(root, exe, engine, identified=True):
+    game = root / 'game'
+    game.mkdir()
+    fields = ('<version>1</version>' if engine == '2k' else
+              '<system><System><ldb_id>2003</ldb_id></System></system>'
+              '<classes><Class id="1"><name>Neutral Class</name></Class></classes>')
+    for index, (fixture, name) in enumerate((('lcf-neutral.edb', 'RPG_RT.ldb'), ('lcf-neutral.emu', 'Map0001.lmu'))):
+        source = worker.ROOT / 'adapters' / 'fixtures' / fixture
+        raw = source.read_text(encoding='utf-8').replace('Neutral first line.', 'こんにちは。')
+        if identified and source.suffix == '.edb':
+            raw = raw.replace('</Database>', fields + '</Database>')
+        staged = root / ('fixture' + source.suffix)
+        staged.write_text(raw, encoding='utf-8')
+        built = lcf.convert(exe, staged, root / ('fixture%d' % index), '932', engine)
+        shutil.copyfile(built, game / name)
+    (game / 'RPG_RT.exe').write_bytes(b'neutral launcher, not executable')
+    (game / 'Save01.lsd').write_bytes(b'private neutral save')
+    return game
+
+
 class LcfNativeTests(unittest.TestCase):
     def setUp(self):
         self.exe = lcf.executable(worker.ROOT)
         if not self.exe:
             self.skipTest('liblcf native codec is not installed')
-        parent = worker.ROOT / 'local' / 'native-tests'
-        parent.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=parent)
+        self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
 
     def tearDown(self):
         if hasattr(self, 'temp'):
             self.temp.cleanup()
 
-    def fixture(self, engine):
-        game = self.root / 'game'
-        game.mkdir()
-        for index, (fixture, name) in enumerate((('lcf-neutral.edb', 'RPG_RT.ldb'), ('lcf-neutral.emu', 'Map0001.lmu'))):
-            source = worker.ROOT / 'adapters' / 'fixtures' / fixture
-            raw = source.read_text(encoding='utf-8').replace('Neutral first line.', '\u3053\u3093\u306b\u3061\u306f\u3002')
-            staged = self.root / ('fixture' + source.suffix)
-            staged.write_text(raw, encoding='utf-8')
-            built = lcf.convert(self.exe, staged, self.root / ('fixture%d' % index), '932', engine)
-            shutil.copyfile(built, game / name)
-        (game / 'RPG_RT.exe').write_bytes(b'neutral launcher, not executable')
-        (game / 'Save01.lsd').write_bytes(b'private neutral save')
-        return game
+    def fixture(self, engine, identified=True):
+        return make_game(self.root, self.exe, engine, identified)
 
     def pipeline(self, engine):
         game = self.fixture(engine)
         source_hash = {rel: worker.digest_file(path) for rel, path in worker.files_in(game)}
         work, built = self.root / 'work', self.root / 'built'
-        extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'lcfEngine': engine,
-                                    'sourceEncoding': '932', 'targetEncoding': '936'})
+        detected = worker.probe({'gameDir': str(game)})
+        self.assertEqual((detected['lcfEngine'], detected['lcfEngineSource']), (engine, 'database'))
+        self.assertIn('= 1' if engine == '2k' else '= 2003', detected['lcfEngineEvidence'])
+        with mock.patch.object(lcf.subprocess, 'run', wraps=lcf.subprocess.run) as codec:
+            extracted = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        for call in codec.call_args_list:
+            self.assertEqual(call.args[0][1:4], ['--' + engine, '--encoding', '932'])
+        self.assertEqual(codec.call_count, 2)
         metadata = worker.native.read(work / 'technical' / 'product-source.json')
+        for key in ('lcfEngine', 'lcfEngineSource', 'lcfEngineEvidence'):
+            self.assertEqual(metadata[key], detected[key])
+            self.assertEqual(extracted[key], detected[key])
         self.assertEqual(metadata['additionalSourceRoots'], [str((work / 'baseline').resolve())])
         self.assertTrue((work / 'baseline' / 'RPG_RT.ldb.json').is_file())
         message = next(row for row in extracted['units'] if row['kind'] == 'dialogue')
@@ -52,14 +68,25 @@ class LcfNativeTests(unittest.TestCase):
         report = worker.roundtrip({'workspaceDir': str(work)})
         self.assertTrue(report['nativeSemanticRoundtrip'])
         changes = [{'legacyId': message['id'], 'translation': '\u4f60\u597d{{LINE0001}}\u6b22\u8fce'}]
-        built_report = worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': changes})
+        with mock.patch.object(lcf.subprocess, 'run', wraps=lcf.subprocess.run) as codec:
+            built_report = worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': changes})
+        for call in codec.call_args_list:
+            self.assertEqual(call.args[0][1:4], ['--' + engine, '--encoding', '936'])
+        self.assertEqual(codec.call_count, 4)
         self.assertEqual(built_report['encoding'], '936')
         mapped = lcf.convert(self.exe, built / 'Map0001.lmu', self.root / 'verify936', '936', engine)
         doc = ET.parse(mapped).getroot()
         strings = [entry.text or '' for entry in doc.iter('string')]
         self.assertEqual(strings[:2], ['\u4f60\u597d', '\u6b22\u8fce'])
         actor = lcf.convert(self.exe, built / 'RPG_RT.ldb', self.root / 'verify-db', '936', engine)
-        self.assertEqual(ET.parse(actor).find('.//Actor/initial_level').text, '3')
+        database = ET.parse(actor)
+        self.assertEqual(database.findtext('.//Actor/initial_level'), '3')
+        if engine == '2k':
+            self.assertEqual(database.findtext('./Database/version'), '1')
+            self.assertIsNone(database.find('.//Class'))
+        else:
+            self.assertEqual(database.findtext('.//System/ldb_id'), '2003')
+            self.assertEqual(database.findtext('.//Class/name'), 'Neutral Class')
         output = self.root / 'output'
         result = worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(output)})
         self.assertFalse((output / 'Save01.lsd').exists())
@@ -73,6 +100,109 @@ class LcfNativeTests(unittest.TestCase):
 
     def test_rpg2003_full_native_data_pipeline(self):
         self.pipeline('2k3')
+
+    def test_unconfirmed_database_requires_selection_and_keeps_codepage_independent(self):
+        game = self.fixture('2k', identified=False)
+        (game / 'RPG_RT.ini').write_text('[EasyRPG]\nEncoding=1252\n', encoding='utf-8')
+        self.assertEqual(lcf.source_encoding(game, {}), '1252')
+        probe = worker.probe({'gameDir': str(game)})
+        self.assertEqual(probe['lcfEngineSource'], 'unconfirmed')
+        self.assertNotIn('lcfEngine', probe)
+        work = self.root / 'work'
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'sourceEncoding': '932'}
+        for selection, code in (({}, 'LCF_ENGINE_UNCONFIRMED'), ({'lcfEngine': 'other'}, 'LCF_ENGINE_INVALID')):
+            with self.assertRaises(worker.WorkerError) as error:
+                worker.extract({**args, **selection})
+            self.assertEqual(error.exception.code, code)
+            self.assertFalse(work.exists())
+        result = worker.extract({**args, 'lcfEngine': '2k'})
+        self.assertEqual((result['lcfEngine'], result['lcfEngineSource'], result['sourceEncoding']),
+                         ('2k', 'explicit', '932'))
+
+    def test_explicit_selection_conflicting_with_native_database_stops_before_projection(self):
+        game = self.fixture('2k3')
+        work = self.root / 'work'
+        with self.assertRaisesRegex(worker.WorkerError, '2k.*2k3.*System.ldb_id') as error:
+            worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'lcfEngine': '2k'})
+        self.assertEqual(error.exception.code, 'LCF_ENGINE_CONFLICT')
+        self.assertFalse(work.exists())
+
+    def test_conflicting_native_database_features_remain_unconfirmed(self):
+        from assist_legacy import ber, lcf_header
+        game = self.fixture('2k3')
+        database = game / 'RPG_RT.ldb'
+        header, tables = lcf_header(database.read_bytes(), b'LcfDataBase')
+        tables.set(0x1A, ber(1))
+        database.write_bytes(header + tables.dump())
+        result = worker.probe({'gameDir': str(game)})
+        self.assertNotIn('lcfEngine', result)
+        self.assertEqual(result['lcfEngineSource'], 'unconfirmed')
+        self.assertIn('System.ldb_id', result['lcfEngineEvidence'])
+        with self.assertRaisesRegex(worker.WorkerError, '特征冲突'):
+            worker.extract({'gameDir': str(game), 'workspaceDir': str(self.root / 'work'), 'lcfEngine': '2k3'})
+        self.assertFalse((self.root / 'work').exists())
+
+    def test_2003_tables_are_native_evidence_without_the_system_marker(self):
+        from assist_legacy import Chunks, lcf_header
+        game = self.fixture('2k3')
+        database = game / 'RPG_RT.ldb'
+        header, tables = lcf_header(database.read_bytes(), b'LcfDataBase')
+        for tag, name in ((0x1D, 'battlecommands'), (0x1E, 'classes'), (0x20, 'battleranimations')):
+            with self.subTest(table=name):
+                only_table = Chunks(b'')
+                only_table.set(tag, tables.get(tag))
+                database.write_bytes(header + only_table.dump())
+                result = worker.probe({'gameDir': str(game)})
+                self.assertEqual(result['lcfEngine'], '2k3')
+                self.assertIn('Database.' + name, result['lcfEngineEvidence'])
+
+    def test_legacy_reprojection_preserves_accepted_rows_and_never_rewrites_work(self):
+        game = self.fixture('2k3')
+        work = self.root / 'work'
+        worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        path = work / 'technical' / 'product-source.json'
+        metadata = worker.native.read(path)
+        for key in ('lcfEngine', 'lcfEngineSource', 'lcfEngineEvidence'):
+            del metadata[key]
+        worker.json_write(path, metadata)
+        _, sheets = worker.native.load_work(work)
+        name = next(name for name, sheet in sheets.items() if any(row['source'] == 'Neutral Actor' for row in sheet['units']))
+        sheet_path = work / 'editable' / name
+        sheet = worker.native.read(sheet_path)
+        accepted = next(row for row in sheet['units'] if row['source'] == 'Neutral Actor')
+        accepted['translation'] = '已定稿'
+        worker.json_write(sheet_path, sheet)
+        before = {rel: worker.digest_file(file) for rel, file in worker.files_in(work)}
+        self.assertEqual(worker.validate({'workspaceDir': str(work)})['lcfEngineSource'], 'legacy-unconfirmed')
+        roundtrip = worker.roundtrip({'workspaceDir': str(work)})
+        self.assertEqual((roundtrip['lcfEngine'], roundtrip['lcfEngineSource']), ('2k3', 'legacy-unconfirmed'))
+        result = worker.build({'workspaceDir': str(work), 'outputDir': str(self.root / 'built')})
+        self.assertEqual((result['lcfEngineSource'], result['changed']), ('legacy-unconfirmed', 1))
+        delivered = lcf.convert(self.exe, self.root / 'built' / 'RPG_RT.ldb', self.root / 'read-legacy', '936', '2k3')
+        self.assertEqual(ET.parse(delivered).findtext('.//Actor/name'), '已定稿')
+        self.assertEqual(before, {rel: worker.digest_file(file) for rel, file in worker.files_in(work)})
+        for mode, code in (('other', 'LCF_ENGINE_INVALID'), (None, 'LCF_ENGINE_INVALID'), ('2k', 'LCF_ENGINE_CONFLICT')):
+            worker.json_write(path, {**metadata, 'lcfEngine': mode})
+            with self.assertRaisesRegex(worker.WorkerError, '保留原工作台及人工定稿') as error:
+                worker.build({'workspaceDir': str(work), 'outputDir': str(self.root / 'rejected')})
+            self.assertEqual(error.exception.code, code)
+            self.assertFalse((self.root / 'rejected').exists())
+            self.assertEqual(worker.digest_file(sheet_path), before[sheet_path.relative_to(work).as_posix()])
+
+    def test_legacy_mode_must_reproduce_the_frozen_projection(self):
+        game = self.fixture('2k', identified=False)
+        work = self.root / 'work'
+        worker.extract({'gameDir': str(game), 'workspaceDir': str(work), 'lcfEngine': '2k'})
+        path = work / 'technical' / 'product-source.json'
+        metadata = worker.native.read(path)
+        del metadata['lcfEngine']
+        del metadata['lcfEngineSource']
+        worker.json_write(path, metadata)
+        before = {rel: worker.digest_file(file) for rel, file in worker.files_in(work)}
+        for verify in (worker.validate, worker.roundtrip):
+            with self.assertRaisesRegex(worker.WorkerError, '2k3 重投影与冻结投影不一致'):
+                verify({'workspaceDir': str(work)})
+        self.assertEqual(before, {rel: worker.digest_file(file) for rel, file in worker.files_in(work)})
 
     def teleport_pipeline(self, engine):
         game = self.fixture(engine)

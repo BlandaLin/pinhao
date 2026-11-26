@@ -175,7 +175,8 @@ def probe(args):
     if info['engine'] == 'unknown':
         if (game / 'RPG_RT.ldb').is_file():
             info.update(engine='RPG Maker 2000/2003', support='external_native_tool_required',
-                        dependency='liblcf / lcf2xml', dependencyUrl='https://github.com/EasyRPG/liblcf')
+                        dependency='liblcf / lcf2xml', dependencyUrl='https://github.com/EasyRPG/liblcf',
+                        **lcf_native.detect_engine(game))
             if lcf_native.executable(ROOT):
                 info['support'] = 'native_via_liblcf'
         elif wolf_native.archives(game) or (game / 'Data' / 'BasicData' / 'Game.dat').is_file():
@@ -296,7 +297,7 @@ def extract(args):
         return wolf_native.extract(game, work, wolf_native.executable(ROOT), sys.modules[__name__],
                                    batch_size=int(args.get('batchSize', 120)))
     if info['engine'] == 'RPG Maker 2000/2003':
-        return lcf_native.extract(game, work, lcf_native.executable(ROOT), sys.modules[__name__], args)
+        return lcf_native.extract(game, work, lcf_native.executable(ROOT), sys.modules[__name__], args, info)
     source, startup = game, None
     if info.get('packed'):
         source = fresh(work.parent / (work.name + '-native-source'), (game, work))
@@ -390,6 +391,9 @@ def validate(args):
     native.reset_work_cache()
     work = clean_path(path_arg(args, 'workspaceDir', 'workDir'))
     with prepared_editable(work, args.get('translations', args.get('units')), materialize=False) as (_, validated, _):
+        if validated[0]['engine'] == 'RPG Maker 2000/2003':
+            metadata = lcf_native.check_baseline(work, lcf_native.executable(ROOT), sys.modules[__name__])
+            return {**validated[2], 'lcfEngine': metadata['lcfEngine'], 'lcfEngineSource': metadata['lcfEngineSource']}
         return validated[2]
 
 

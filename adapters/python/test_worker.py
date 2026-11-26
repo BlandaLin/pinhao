@@ -80,9 +80,7 @@ def snapshot(root):
 
 class NativeWorkerTests(unittest.TestCase):
     def setUp(self):
-        parent = worker.ROOT / 'local' / 'native-tests'
-        parent.mkdir(parents=True, exist_ok=True)
-        self.temp = tempfile.TemporaryDirectory(dir=parent)
+        self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
 
     def tearDown(self):
@@ -413,7 +411,10 @@ class NativeWorkerTests(unittest.TestCase):
         lcf.mkdir()
         (lcf / 'RPG_RT.ldb').write_bytes(b'fixture')
         with mock.patch.object(worker.lcf_native, 'executable', return_value=None):
-            self.assertFalse(worker.probe({'gameDir': str(lcf)})['capabilities']['nativeBuild'])
+            result = worker.probe({'gameDir': str(lcf)})
+            self.assertFalse(result['capabilities']['nativeBuild'])
+            self.assertEqual(result['lcfEngineSource'], 'unconfirmed')
+            self.assertNotIn('lcfEngine', result)
         wolf = self.root / 'wolf'
         (wolf / 'Data' / 'BasicData').mkdir(parents=True)
         (wolf / 'Data' / 'BasicData' / 'Game.dat').write_bytes(b'fixture')

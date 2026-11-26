@@ -4,6 +4,7 @@ import { access, mkdtemp, mkdir, writeFile, readFile, readdir, rm } from 'node:f
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { DatabaseSync } from 'node:sqlite';
 import { createService, defaultSettings, groupUnits } from './service.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
@@ -26,15 +27,19 @@ async function hashes(directory, relative = '') {
   }
   return entries;
 }
-async function fixture(t, files) {
+async function fixture(t, files, dependencyDir = path.resolve('local/dependencies')) {
   const root = await mkdtemp(path.join(testRoot, 'native-'));
   const gameDir = path.join(root, 'original');
   for (const [name, content] of Object.entries({ 'Game.exe': 'neutral executable fixture', 'save/file1.save': 'private fixture', ...files })) {
     const file = path.join(gameDir, name); await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, content);
   }
-  const requests = [], nativeCalls = [];
-  const native = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
-  const worker = async (command, args, options) => { nativeCalls.push(command); return native(command, args, options); };
+  const requests = [], nativeCalls = [], extractions = [];
+  const native = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'), toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir, timeoutMs: 60000 });
+  const worker = async (command, args, options) => {
+    nativeCalls.push(command);
+    if (command === 'extract') extractions.push(args);
+    return native(command, args, options);
+  };
   const open = () => createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native recipe fixture' }), provider: async ({ role, wire }) => {
     const payload = wire.payload; requests.push({ role, payload });
     const records = payload.units.map((unit) => {
@@ -49,8 +54,8 @@ async function fixture(t, files) {
   let service = await open();
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 3 }); });
   await service.saveSettings({ ...defaultSettings(), connection: { baseUrl: 'http://localhost:1/v1', model: 'injected-neutral-provider' } });
-  return { root, gameDir, requests, nativeCalls, get service() { return service; },
-    async reopen() { await service.close(); service = await open(); return service; } };
+  return { root, gameDir, requests, nativeCalls, extractions, get service() { return service; },
+    async reopen(whileClosed) { await service.close(); await whileClosed?.(); service = await open(); return service; } };
 }
 async function pipeline(f) {
   const before = await hashes(f.gameDir);
@@ -186,8 +191,8 @@ test('core + productWorker recovers RPYC-only scripts before translation and sta
   await assert.rejects(access(path.join(result.output, 'game/script.rpyc')), { code: 'ENOENT' });
 });
 
-async function prepareFromDesktop(f) {
-  let project = await f.service.beginProject({ gameDir: f.gameDir });
+async function prepareFromDesktop(f, options = {}) {
+  let project = await f.service.beginProject({ gameDir: f.gameDir, ...options });
   const projectId = project.id, deadline = Date.now() + 60000;
   while (project.status === 'preparing' && Date.now() < deadline) {
     await wait(20);
@@ -195,6 +200,148 @@ async function prepareFromDesktop(f) {
   }
   return project;
 }
+
+async function lcfFixture(t, engine, identified = true) {
+  const codec = process.env.PINHAO_LCF2XML ?? path.resolve('local/dependencies/lcf/lcf2xml.exe');
+  if (!await access(codec).then(() => true, () => false)) {
+    t.skip('Prepare the pinned liblcf codec first');
+    return;
+  }
+  const f = await fixture(t, {}, path.dirname(path.dirname(codec)));
+  await pythonFixture(
+    'from pathlib import Path;from test_lcf import make_game;make_game(Path(sys.argv[1]),Path(sys.argv[2]),sys.argv[3],identified=sys.argv[4]=="yes")',
+    [f.root, codec, engine, identified ? 'yes' : 'no']);
+  f.gameDir = path.join(f.root, 'game');
+  await writeFile(path.join(f.gameDir, 'RPG_RT.ini'), '[EasyRPG]\r\nEncoding=932\r\n');
+  return { f, codec };
+}
+
+async function confirmLcfDialogue(service, projectId) {
+  const { units } = await service.listText({ projectId });
+  const unit = units.find(unit => unit.kind === 'dialogue');
+  assert.equal(unit.source, 'こんにちは。{{LINE0001}}Neutral second line.');
+  return service.saveText({ projectId, unitId: unit.id, expectedRevision: unit.revision,
+    translation: '渡船到了。{{LINE0001}}请上船。', notes: '人工核对', action: 'confirm' });
+}
+
+async function checkLcfExport(f, codec, projectId, engine) {
+  const build = await f.service.buildProject({ projectId, outputDir: path.join(f.root, 'localized') });
+  await pythonFixture(
+    'from pathlib import Path;import lcf_native as l;import xml.etree.ElementTree as E;p=Path(sys.argv[1]);xml=l.convert(Path(sys.argv[2]),p/"Map0001.lmu",Path(sys.argv[3]),"936",sys.argv[4]);assert [entry.text for entry in E.parse(xml).iter("string")][:2]==["渡船到了。","请上船。"]',
+    [build.path, codec, path.join(f.root, 'readback'), engine]);
+  assert.deepEqual(build.launchArgs, ['--encoding', '936']);
+  assert.match(await readFile(path.join(build.path, 'RPG_RT.ini'), 'utf8'), /^Encoding=936$/m);
+  assert.deepEqual(await readFile(path.join(build.path, 'RPG_RT.exe')), await readFile(path.join(f.gameDir, 'RPG_RT.exe')));
+  await assert.rejects(access(path.join(build.path, 'Save01.lsd')), { code: 'ENOENT' });
+}
+
+function removeLcfProjectFields(project) {
+  const db = new DatabaseSync(path.join(project.workspaceDir, 'pinhao.sqlite'));
+  try {
+    db.prepare("UPDATE projects SET body=json_remove(body,'$.lcfEngine','$.lcfEngineSource','$.lcfEngineEvidence') WHERE id=?").run(project.id);
+  } finally { db.close(); }
+}
+
+for (const engine of ['2k', '2k3']) test('LCF ' + engine + ' exports a reopened human edit with the frozen generation and code pages', async t => {
+  const setup = await lcfFixture(t, engine);
+  if (!setup) return;
+  const { f, codec } = setup, original = await hashes(f.gameDir);
+  const project = await prepareFromDesktop(f), projectId = project.id;
+  assert.equal(project.status, 'ready', project.lastError);
+  assert.equal(project.engine, 'RPG Maker 2000/2003');
+  assert.equal(project.lcfEngine, engine);
+  assert.equal(project.lcfEngineSource, 'database');
+  assert.ok(project.lcfEngineEvidence);
+  const metadataFile = path.join(f.extractions[0].workspaceDir, 'technical/product-source.json');
+  const metadata = JSON.parse(await readFile(metadataFile, 'utf8'));
+  assert.equal(metadata.lcfEngine, engine);
+  assert.equal(metadata.lcfEngineSource, project.lcfEngineSource);
+  assert.equal(metadata.sourceEncoding, '932');
+  assert.equal(metadata.targetEncoding, '936');
+  const final = await confirmLcfDialogue(f.service, projectId);
+  const legacy = engine === '2k3';
+  await f.reopen(async () => {
+    removeLcfProjectFields(project);
+    if (legacy) {
+      delete metadata.lcfEngine;
+      delete metadata.lcfEngineSource;
+      delete metadata.lcfEngineEvidence;
+      await writeFile(metadataFile, JSON.stringify(metadata));
+    }
+  });
+  const reopened = await f.service.reconnectProject({ workspaceDir: project.workspaceDir });
+  assert.equal(reopened.lcfEngine, engine);
+  assert.equal(reopened.lcfEngineSource, legacy ? 'legacy-unconfirmed' : 'database');
+  const restored = (await f.service.listText({ projectId })).units.find(unit => unit.id === final.id);
+  assert.deepEqual(restored, final);
+  await checkLcfExport(f, codec, projectId, engine);
+  assert.deepEqual(await hashes(f.gameDir), original);
+  if (legacy) {
+    await f.service.saveText({ projectId, unitId: final.id, expectedRevision: final.revision,
+      translation: final.translation + '😀', action: 'confirm' });
+    const outputDir = path.join(f.root, 'unencodable');
+    await assert.rejects(f.service.buildProject({ projectId, outputDir }), /encod/i);
+    await assert.rejects(access(outputDir), { code: 'ENOENT' });
+    assert.deepEqual(await hashes(f.gameDir), original);
+  }
+});
+
+test('LCF explicit generation retry extracts a new workbench and preserves the accepted dialogue', async t => {
+  const setup = await lcfFixture(t, '2k3', false);
+  if (!setup) return;
+  const { f } = setup;
+  const pending = await prepareFromDesktop(f), projectId = pending.id;
+  assert.equal(pending.lcfEngineSource, 'unconfirmed');
+  assert.equal(pending.total, 0);
+  const first = await f.service.retryAdaptation({ projectId, lcfEngine: '2k3' });
+  assert.equal(first.status, 'ready', first.lastError);
+  assert.equal(first.lcfEngineSource, 'explicit');
+  const firstWorkbench = f.extractions.at(-1).workspaceDir;
+  const final = await confirmLcfDialogue(f.service, projectId);
+  const second = await f.service.retryAdaptation({ projectId, lcfEngine: '2k' });
+  assert.equal(second.status, 'ready', second.lastError);
+  assert.equal(second.lcfEngine, '2k');
+  assert.equal(f.extractions.at(-1).lcfEngine, '2k');
+  assert.notEqual(f.extractions.at(-1).workspaceDir, firstWorkbench);
+  const frozenMode = async workbench => JSON.parse(await readFile(path.join(workbench, 'technical/product-source.json'), 'utf8')).lcfEngine;
+  assert.equal(await frozenMode(firstWorkbench), '2k3');
+  assert.equal(await frozenMode(f.extractions.at(-1).workspaceDir), '2k');
+  assert.deepEqual((await f.service.listText({ projectId })).units.find(unit => unit.id === final.id), final);
+});
+
+test('LCF detection conflicts and an invalid historical record leave the original workbench and human revision intact', async t => {
+  const setup = await lcfFixture(t, '2k');
+  if (!setup) return;
+  const { f } = setup;
+  const conflict = await prepareFromDesktop(f, { lcfEngine: '2k3' }), projectId = conflict.id;
+  assert.equal(conflict.status, 'paused');
+  assert.equal(conflict.lcfEngine, '2k');
+  assert.equal(conflict.lcfSelectionRequired, true);
+  assert.match(conflict.lastError, /冲突/);
+  assert.equal(conflict.total, 0);
+  const accepted = await f.service.retryAdaptation({ projectId, lcfEngine: '2k' });
+  assert.equal(accepted.status, 'ready', accepted.lastError);
+  assert.equal(accepted.lcfEngineSource, 'explicit');
+  const final = await confirmLcfDialogue(f.service, projectId);
+  const workbench = f.extractions.at(-1).workspaceDir, frozenFile = path.join(workbench, 'technical/product-source.json');
+  const frozen = await readFile(frozenFile, 'utf8');
+  const rejected = await f.service.retryAdaptation({ projectId, lcfEngine: '2k3' });
+  assert.match(rejected.lastError, /冲突/);
+  assert.equal(rejected.lcfEngine, '2k');
+  assert.equal(rejected.total, accepted.total);
+  assert.equal(await readFile(frozenFile, 'utf8'), frozen);
+  const damaged = JSON.stringify({ ...JSON.parse(frozen), lcfEngine: 'unknown' });
+  await f.reopen(async () => {
+    removeLcfProjectFields(conflict);
+    await writeFile(frozenFile, damaged);
+  });
+  const reopened = await f.service.getProject({ projectId });
+  assert.equal(reopened.lcfNeedsNewProject, true);
+  assert.match(reopened.lastError, /另建工程/);
+  await assert.rejects(f.service.buildProject({ projectId }), /另建工程/);
+  assert.equal(await readFile(frozenFile, 'utf8'), damaged);
+  assert.deepEqual((await f.service.listText({ projectId })).units.find(unit => unit.id === final.id), final);
+});
 
 test('mixed RenPy patch keeps the corrupt winner and exports the reopened human edit', async t => {
   const f = await fixture(t, {});

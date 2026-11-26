@@ -30,7 +30,9 @@ import type {
   Build,
   EngineCapability,
   Issue,
+  LcfEngine,
   ProjectDetail,
+  ProjectImport,
   Snapshot,
 } from "../../../packages/contracts/index";
 import { api, errorMessage, nativeDesktop } from "./api";
@@ -293,6 +295,17 @@ export default function App() {
     if (setPage("overview")) {
       currentId.current = id;
       setProjectId(id);
+    }
+  }
+  async function importProject(input: ProjectImport) {
+    const created = await action("create", () => api.beginProject(input));
+    if (created) {
+      currentId.current = created.id;
+      setProjectId(created.id);
+      setProject(created);
+      setPage("overview");
+      setCreating(false);
+      setImportDir("");
     }
   }
   async function reconnectProject() {
@@ -629,7 +642,9 @@ export default function App() {
                   <h2>{active && <LoaderCircle size={23} className="spin" aria-hidden="true" />}{uiMessage(stageLabels[project.stage] || project.stage)}</h2>
                   {reviewing && <ProgressPanel progress={progress} compact />}
                   <p>
-                    {project.status === "ready" && project.stage === "已找到多语言文字表"
+                    {project.lcfSelectionRequired
+                      ? project.lcfNeedsNewProject ? tr("请选择游戏版本，另建工程核对提取结果。") : tr("请选择与游戏一致的版本，再提取文字。")
+                      : project.status === "ready" && project.stage === "已找到多语言文字表"
                       ? tr("点击“继续提取文字”，让技术 Agent 检查游戏使用哪种语言，再提取对应文字。")
                       : active
                       ? tr("正在制作，进度自动保存。")
@@ -670,6 +685,11 @@ export default function App() {
                       </span>
                     </div>
                   )}
+                  {project.engine === "RPG Maker 2000/2003" && (
+                    <LcfVersion key={project.id} project={project} disabled={Boolean(active || busy)}
+                      onRetry={(lcfEngine) => void action("lcf-retry", () => api.retryAdaptation({ projectId: project.id, lcfEngine }))}
+                      onImport={(lcfEngine) => void importProject({ gameDir: project.gameDir, lcfEngine })} />
+                  )}
                   <TechnicalBlockers project={project} />
                   {!active && adaptation && <AdaptationOutcome adaptation={adaptation} coverage={project.coverage} />}
                   <div className="button-row">
@@ -691,7 +711,7 @@ export default function App() {
                         <Pause size={17} />
                         {project.status === "preparing" ? tr("取消导入") : tr("暂停制作")}
                       </Button>
-                    ) : (
+                    ) : !project.lcfSelectionRequired && (
                       <Button
                         variant={continueAvailable || project.status === "completed" && project.builds.length > 0 ? "secondary" : "primary"}
                         busy={busy === "start"}
@@ -985,19 +1005,7 @@ export default function App() {
           error={error}
           onClose={() => { setCreating(false); setImportDir(""); setDraggingGame(false); dragDepth.current = 0; }}
           onError={(failure) => setError(errorMessage(failure))}
-          onCreate={async (input) => {
-            const created = await action("create", () =>
-              api.beginProject(input),
-            );
-            if (created) {
-              currentId.current = created.id;
-              setProjectId(created.id);
-              setProject(created);
-              setPage("overview");
-              setCreating(false);
-              setImportDir("");
-            }
-          }}
+          onCreate={importProject}
         />
       )}
       {deleting && (
@@ -1086,6 +1094,45 @@ export function AdaptationOutcome({ adaptation, coverage }: { adaptation: NonNul
     {Boolean(adaptation.remainingCandidates) && <small>{tr("候选通过文字与回写检查后加入工作台。")}</small>}</div> : null;
 }
 
+const lcfVersionNames: Record<LcfEngine, string> = { "2k": "RPG Maker 2000", "2k3": "RPG Maker 2003" };
+
+function LcfVersionField({ value, onChange, allowAuto = false }: {
+  value: LcfEngine | ""; onChange: (value: LcfEngine | "") => void; allowAuto?: boolean;
+}) {
+  return <label className="field">
+    <span>{tr("RPG Maker 2000/2003 版本")}</span>
+    <select value={value} onChange={event => onChange(event.target.value as LcfEngine | "")}>
+      <option value="">{allowAuto ? tr("自动识别版本") : tr("请选择版本")}</option>
+      <option value="2k">{lcfVersionNames["2k"]}</option>
+      <option value="2k3">{lcfVersionNames["2k3"]}</option>
+    </select>
+  </label>;
+}
+
+export function LcfVersion({ project, disabled, onRetry, onImport }: {
+  project: ProjectDetail; disabled: boolean;
+  onRetry: (value: LcfEngine) => void; onImport: (value: LcfEngine) => void;
+}) {
+  const [choice, setChoice] = useState<LcfEngine | "">("");
+  const version = project.lcfEngine && lcfVersionNames[project.lcfEngine];
+  const source = project.lcfEngineSource;
+  let label = tr("版本未确认");
+  if (source === "legacy-unconfirmed") label = version ? tr`历史模式未确认（工作台使用 ${version}）` : tr("历史模式未确认");
+  else if (version && source === "database") label = tr`${version}（原生数据库判定）`;
+  else if (version && source === "explicit") label = tr`${version}（手动选择）`;
+  return <details className="technical-jobs" open={project.lcfSelectionRequired || source === "unconfirmed" || source === "legacy-unconfirmed"}>
+    <summary>{label}</summary>
+    {project.lcfEngineEvidence && <p>{uiMessage(project.lcfEngineEvidence)}</p>}
+    <LcfVersionField value={choice} onChange={setChoice} />
+    <div className="button-row">
+      {!project.lcfNeedsNewProject && <Button disabled={disabled || !choice} onClick={() => choice && onRetry(choice)}>{tr("按所选版本重新提取")}</Button>}
+      {(project.total > 0 || project.lcfNeedsNewProject) && <Button disabled={disabled || !choice} onClick={() => choice && onImport(choice)}>
+        {tr("按所选版本另建工程")}
+      </Button>}
+    </div>
+  </details>;
+}
+
 function CreateProject({
   initialGameDir,
   dropRevision,
@@ -1102,17 +1149,18 @@ function CreateProject({
   busy: boolean;
   error: string;
   onClose: () => void;
-  onCreate: (input: {
-    gameDir: string;
-    name?: string;
-    outputDir?: string;
-  }) => Promise<void>;
+  onCreate: (input: ProjectImport) => Promise<void>;
   onError: (failure: unknown) => void;
 }) {
   const [gameDir, setGameDir] = useState(initialGameDir);
+  const [lcfEngine, setLcfEngine] = useState<LcfEngine | "">("");
   const [name, setName] = useState("");
   const [outputDir, setOutputDir] = useState("");
-  useEffect(() => { if (initialGameDir) setGameDir(initialGameDir); }, [initialGameDir, dropRevision]);
+  function changeGameDir(value: string) {
+    setGameDir(value);
+    setLcfEngine("");
+  }
+  useEffect(() => { if (initialGameDir) changeGameDir(initialGameDir); }, [initialGameDir, dropRevision]);
   function submit(event: FormEvent) {
     event.preventDefault();
     if (gameDir.trim())
@@ -1120,6 +1168,7 @@ function CreateProject({
         gameDir: gameDir.trim(),
         name: name.trim() || undefined,
         outputDir: outputDir.trim() || undefined,
+        ...(lcfEngine ? { lcfEngine } : {}),
       });
   }
   return (
@@ -1138,7 +1187,7 @@ function CreateProject({
         <PathField
           label={tr("游戏目录")}
           value={gameDir}
-          onChange={setGameDir}
+          onChange={changeGameDir}
           placeholder={tr("例如 D:\\Games\\游戏名称")}
           onError={onError}
         />
@@ -1159,6 +1208,10 @@ function CreateProject({
           placeholder={tr("默认保存在游戏旁的“游戏名-汉化版”")}
           onError={onError}
         />
+        <details className="technical-jobs">
+          <summary>{tr("RPG Maker 2000/2003 版本设置")}</summary>
+          <LcfVersionField value={lcfEngine} onChange={setLcfEngine} allowAuto />
+        </details>
         <div className="dialog-actions">
           <Button onClick={onClose} disabled={busy}>
             {tr("取消")}

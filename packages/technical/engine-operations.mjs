@@ -60,7 +60,7 @@ export function engineOperations(engine = '', tools) {
   "text": "native_probe 查看当前识别与能力；native_extract 建立或复用原生工作台，native_inspect 分页查看文字及定位。native_roundtrip 验证无改动回写。协调任务通过 native_accept 接入已验证工作台，独立资源任务将本资源的字段决定或配方交回协调器。已有可靠提取定位继续复用。"
 });
   if (manual) sections.push(...manual.render(has));
-  else if (ambiguousLcf) sections.push({ id: 'lcf-unconfirmed', title: 'LCF版本尚未区分', text: `当前只识别为RPG Maker 2000/2003，不能声称已确定某一代。先复用LCF原生工作台与已登记编解码器，核对RPG_RT.ldb、.lmt、.lmu和运行器版本证据；lcfEngine只是当前codec配置，不单独证明游戏版本。2000与2003的事件与数据库解释不可凭名称互换，不为选择手册改写原资源，不把已接受文字清空重来。
+  else if (ambiguousLcf) sections.push({ id: 'lcf-unconfirmed', title: '核对 LCF 版本与工作台模式', text: `RPG Maker 2000/2003 共用家族入口。通过 native_probe 核对数据库判定和 lcfEngineEvidence，再核对工作台冻结的 lcfEngine 和 lcfEngineSource。database 表示有原生数据库证据，explicit 表示用户选代。缺少证据时提示用户选代；历史工作台标为 legacy-unconfirmed 时保留原投影和人工定稿，另建工程核对差异。lcfEngine只是当前codec配置，单凭它无法证明游戏版本。
 两代共用的调查仍可继续：已有native_inspect与inspect_units核对数据库、地图/公共/战斗事件、系统用语的完整消息和选择定位。原生投影JSON位于工作台登记的额外来源，read_resource使用返回的sourceIndex；ENOENT先核对读取根，不反复导出或把投影JSON当原游戏文件。没有标准RGSS脚本槽，不生成Ruby脚本冒充运行时补丁。剩余图片式菜单、运行时组句和外部插件按真实消费者调查，可使用通用工具与自编适配器。
 当前源代码页由明确配置或EasyRPG设置取得，缺省932；目标路径缺省936是转换策略，不证明原RPG_RT能显示中文。XML是UTF-8也不能据此把LCF原件整体改成UTF-8。严格编码失败、控制符或原生模式差异须保留日志，纠正具体来源与codec，不放宽校验反复烧请求。
 先核对原样交付字节与原生语义重导出，再做少量真实目标字符改文并重新导出原LCF，检查控制符、分支及非目标字段；只改JSON投影不是原生回写成功。配方经验证接回，字体、实际运行器与保存读档另行实机记录，不能拿另一运行器可打开代替原版兼容。` });

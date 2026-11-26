@@ -63,10 +63,14 @@ async function preloadApi(invoke) {
   return exposed.get('pinhao');
 }
 
-test('project permission changes and completion reports reach their desktop service commands', async () => {
+test('LCF version choices, project permissions and reports reach their desktop service commands', async () => {
   const calls = [];
   const api = await preloadApi(async (...args) => { calls.push(args); return { ok: true, result: 'received' }; });
   for (const [method, input] of [
+    ['beginProject', { gameDir: 'game' }],
+    ['beginProject', { gameDir: 'game', lcfEngine: '2k' }],
+    ['createProject', { gameDir: 'game', lcfEngine: '2k3' }],
+    ['retryAdaptation', { projectId: 'interface-project', lcfEngine: '2k3' }],
     ['setWorkspaceExecution', { projectId: 'interface-project', granted: true }],
     ['setWorkspaceExecution', { projectId: 'interface-project', granted: false }],
     ['completionReport', { projectId: 'interface-project' }],
@@ -75,7 +79,7 @@ test('project permission changes and completion reports reach their desktop serv
     assert.equal(await api[method](input), 'received');
     assert.deepEqual(calls.at(-1), ['pinhao:command', method, input]);
   }
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 7);
 });
 
 test('the actual preload API reconstructs structured command failures', async () => {
@@ -98,7 +102,7 @@ test('the browser API fallback preserves the same structured command failure', a
   } finally { globalThis.window = previousWindow; globalThis.fetch = previousFetch; }
 });
 
-test('actual overview components show candidate and non-first-job blocker identities honestly', async () => {
+async function overviewComponents() {
   const previous = globalThis.window; globalThis.window = { pinhao: {} };
   let view;
   try {
@@ -108,6 +112,31 @@ test('actual overview components show candidate and non-first-job blocker identi
     new Function('require', 'module', 'exports', output.outputFiles[0].text)(createRequire(import.meta.url), loaded, loaded.exports);
     view = loaded.exports;
   } finally { globalThis.window = previous; }
+  return view;
+}
+
+test('LCF overview shows generation evidence and distinguishes legacy mode from a confirmed generation', async () => {
+  const { LcfVersion } = await overviewComponents();
+  const render = metadata => renderToStaticMarkup(createElement(LcfVersion, { project: { total: 1, ...metadata } }));
+  const detected = render({ lcfEngine: '2k', lcfEngineSource: 'database', lcfEngineEvidence: 'Database.version = 1' });
+  assert.match(detected, /RPG Maker 2000（原生数据库判定）/);
+  assert.match(detected, /Database\.version = 1/);
+  const conflict = render({ lcfEngine: '2k3', lcfEngineSource: 'database', lcfSelectionRequired: true });
+  assert.match(conflict, /<details[^>]* open=""/);
+  assert.match(render({ lcfEngine: '2k3', lcfEngineSource: 'explicit' }), /RPG Maker 2003（手动选择）/);
+  const unknown = render({ lcfEngineSource: 'unconfirmed' });
+  assert.match(unknown, /<summary>版本未确认<\/summary>/);
+  assert.match(unknown, /value="2k"/); assert.match(unknown, /value="2k3"/);
+  const legacy = render({ lcfEngine: '2k3', lcfEngineSource: 'legacy-unconfirmed' });
+  assert.match(legacy, /历史模式未确认（工作台使用 RPG Maker 2003）/);
+  assert.match(legacy, /按所选版本另建工程/);
+  const damaged = render({ total: 0, lcfSelectionRequired: true, lcfNeedsNewProject: true });
+  assert.match(damaged, /按所选版本另建工程/);
+  assert.doesNotMatch(damaged, /按所选版本重新提取/);
+});
+
+test('actual overview components show candidate and non-first-job blocker identities honestly', async () => {
+  const view = await overviewComponents();
   const p = project({ jobs: [{ id: 'first', status: 'verified' }, { id: 'second', status: 'needs-review', resource: 'archive.pck', candidateId: 'candidate-two', validationId: 'validation-two', blockedNeeds: [{ requirementRef: 'requirement-two', kind: 'FORMAT_UNSUPPORTED' }] }] });
   const html = renderToStaticMarkup(createElement(view.TechnicalBlockers, { project: p }));
   assert.match(html, /archive\.pck/); assert.match(html, /candidate-two/); assert.match(html, /validation-two/); assert.match(html, /requirement-two/);

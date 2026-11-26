@@ -1390,13 +1390,14 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       return { outputDir: payload.outputDir, files: files.files.length, ...(launchPath ? { launchPath } : { sourceOnly: true }),
         structuralStatus: deferContainer ? 'pending-container' : 'passed', runtime: binding.runtime, adapterResult: assembled };
     },
-    async runTool({ tool, args = [], gameDir, workDir, signal }) {
+    async runTool({ tool, args = [], gameDir, workDir, signal, projectId }) {
       const descriptor = toolCatalog[tool];
       if (!descriptor || (typeof descriptor.command !== 'string' && typeof descriptor.execute !== 'function') || typeof descriptor.validateArgs !== 'function' || !Array.isArray(args) || !args.every(arg => typeof arg === 'string') || !descriptor.validateArgs(args)) throw new Error('请使用已注册的可信工具及参数');
       workDir = await independentRoot(gameDir, workDir);
       if (typeof descriptor.execute === 'function') {
         signal?.throwIfAborted();
-        return executeTrustedCallback(descriptor, { args: [...args], gameDir, workDir, signal });
+        return executeTrustedCallback(descriptor, { args: [...args], gameDir, workDir, signal,
+          ...(descriptor.projectScoped && projectId ? { projectId } : {}) });
       }
       if (!path.isAbsolute(descriptor.command)) throw new Error('可信工具需要固定的绝对路径');
       if (!descriptor.toolRoot || !path.isAbsolute(descriptor.toolRoot)) throw new Error('可信工具需要固定的工具目录');

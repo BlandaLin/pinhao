@@ -23,6 +23,7 @@ import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from
 import { createDisplaySourceResolver } from '../technical/adaptation/source-origins.mjs';
 import { selectSupplementalUnits, adaptationUnitLocationKey } from './adaptation-results.mjs';
 import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } from './native-tools.mjs';
+import { lcfFamily, checkLcfEngine, lcfFields, explicitLcfEngine, matchesLcfMode, frozenLcfMode, hasLcfSupplements } from './lcf-version.mjs';
 import { nativeWorkerError, isNativeDependencyFailure, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
 import { createTaskIndex } from './task-index.mjs';
 import { packRequestBatches, iterateRequestBatches, preparedRequestBatch, collectRequestReferences, createRequestReferenceSelector, requestPromptCharacters, REQUEST_BATCH_LIMITS } from './request-batches.mjs';
@@ -286,7 +287,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (!capability) return;
     engines = engines.map((item) => item.name === engine || item.name.endsWith(` ${engine}`) || (engine === 'WOLF' && item.id === 'wolf') ? { ...item, extract: Boolean(capability.extract), build: Boolean(capability.nativeBuild ?? capability.build), detail: detail ?? (capability.extract ? '原生提取、回写与独立成品输出' : '需要安装对应原生适配工具') } : item);
   };
-  const nativeTools = createNativeTools({ worker });
+  const nativeTools = createNativeTools({ worker, lcfProjectFor: id => id && requiredProject(id) });
   const reviewProject = ({ projectId, candidate }) => availableProject(projectId ?? candidate.executionContext?.projectId);
   const technicalReadRoots = project => [...new Set([project.imageReadRoot, path.resolve(project.gameDir, project.resourceRoot ?? '.'), ...(project.technicalSourceRoots ?? [])].filter(Boolean))];
   const sourceOriginsFor = async ({ input, roots, project = reviewProject(input) }) => {
@@ -520,7 +521,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     // are mutually exclusive statuses (store.counts sums each separately), so adding them never
     // double counts. The old formula counted only proofread whenever the proofreading switch was on,
     // which reported 0 handled for a fully translated project whose review never committed.
-    return { id: project.id, name: project.name, gameDir: project.gameDir, workspaceDir: project.workspaceDir, engine: project.engine, status: project.status, stage: project.stage, runMode: project.runConfig?.mode ?? 'all', textVersion: store.unitVersion(project.id), total: counts.total, done: counts.translated + counts.proofread, translated: counts.translated, proofread: counts.proofread, needsEvidence: counts.needsEvidence ?? 0, pending: counts.total - counts.translated - counts.proofread - counts.skipped, skipped: counts.skipped, createdAt: project.createdAt, updatedAt: project.updatedAt, ...(project.lastError ? { lastError: project.lastError } : {}) };
+    return { id: project.id, name: project.name, gameDir: project.gameDir, workspaceDir: project.workspaceDir, engine: project.engine,
+      ...(project.engine === lcfFamily ? lcfFields(project) : {}),
+      status: project.status, stage: project.stage, runMode: project.runConfig?.mode ?? 'all', textVersion: store.unitVersion(project.id), total: counts.total, done: counts.translated + counts.proofread, translated: counts.translated, proofread: counts.proofread, needsEvidence: counts.needsEvidence ?? 0, pending: counts.total - counts.translated - counts.proofread - counts.skipped, skipped: counts.skipped, createdAt: project.createdAt, updatedAt: project.updatedAt, ...(project.lastError ? { lastError: project.lastError } : {}) };
   };
   const projectContext = id => {
     const project = requiredProject(id);
@@ -596,6 +599,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const adaptation = project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext !== adaptationRetryContext(project)
       ? { ...project.adaptationProgress, blocked: false, retryable: true, retryContextChanged: true } : project.adaptationProgress;
     return { ...summary(project), assistEnabled: project.assistEnabled !== false, runtime: runtimeFor(project, taskView?.tasks ?? taskRecords, { summaryOnly }),
+      ...(project.engine === lcfFamily ? { lcfSelectionRequired: Boolean(project.lcfSelectionRequired || project.lcfWorkbenchError),
+        lcfNeedsNewProject: Boolean(project.lcfWorkbenchError) || hasLcfSupplements(project) } : {}),
       publication: { generation: project.publication?.generation ?? 0, ...(project.acceptance ?? {}),
         status: project.acceptance?.pendingIntegration ? 'pending-integration' : 'published',
         materialReady: Boolean(project.prepared && project.workbenchDir && !project.roundtripError && !project.acceptance?.pendingIntegration) },
@@ -2766,6 +2771,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       capabilities: probe.capabilities, scriptUnits: extractedScripts.units?.length ?? 0 };
     const layout = { technicalSourceRoots, workbenchDir: extractedWorkbench, resourceRoot, imageReadRoot, scriptBinding: extractedScripts.binding,
       inventory, sourceFingerprint: sha256({ native: extraction.sourceFingerprint ?? sha256(units.map(unit => [unit.legacyId, unit.sourceHash])),
+        ...(extraction.lcfEngine ? { lcfEngine: extraction.lcfEngine } : {}),
         scripts: (extractedScripts.units ?? []).map(unit => [unit.id, sha256(unit.source)]) }) };
     onProgress?.({ ...layout, stage: '无改动回写验证' });
     const current = requiredProject(id);
@@ -2784,36 +2790,78 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       scenes: story.scenes.length, characters: story.characters.length, path: file };
   }
 
-  async function prepareProject({ gameDir, name, outputDir, workspaceParent }, retryId, onStarted, supplied) {
+  async function readProjectLcfMode(project) {
+    if (project.engine !== lcfFamily || !project.workbenchDir) return project;
+    try {
+      const frozen = await frozenLcfMode(project.workbenchDir);
+      if (project.lcfEngine !== undefined && project.lcfEngine !== frozen.lcfEngine) throw new Error('工程记录与工作台冻结的 LCF 版本冲突');
+      if (frozen.lcfEngineSource === 'legacy-unconfirmed') {
+        await workerCall('roundtrip', { projectId: project.id, workspaceDir: project.workbenchDir });
+      }
+      if (!project.lcfWorkbenchError && Object.entries(frozen).every(([key, value]) => project[key] === value)) return project;
+      return updateProject(project.id, { ...frozen, lcfWorkbenchError: undefined,
+        ...(project.lcfWorkbenchError ? { lastError: undefined, stage: project.prepared ? '文字工作台就绪' : project.stage } : {}) });
+    } catch (error) {
+      const message = `${errorMessage(error)}。请另建工程提取核对，现有工作台与人工定稿已保留。`;
+      return updateProject(project.id, { lcfWorkbenchError: message, status: 'paused', stage: 'LCF 版本需要核对', lastError: message });
+    }
+  }
+
+  async function prepareProject({ gameDir, name, outputDir, workspaceParent, lcfEngine }, retryId, onStarted, supplied) {
+      if (lcfEngine !== undefined) checkLcfEngine(lcfEngine);
       if (!(await stat(gameDir)).isDirectory()) throw new Error('请选择游戏文件夹');
       if (closing || closed) throw new Error('工作台正在关闭');
       const id = retryId ?? randomUUID();
       if (retryId && preparing.has(id)) return detail(id);
       const previous = retryId ? availableProject(retryId) : undefined;
+      const selected = lcfEngine ?? explicitLcfEngine(previous);
+      const keepWorkbench = previous?.engine === lcfFamily && previous.workbenchDir && (previous.prepared || store.hasUnits(id));
+      if (previous?.lcfWorkbenchError) throw new Error(previous.lcfWorkbenchError);
+      if (keepWorkbench && hasLcfSupplements(previous)) throw new Error('本工作台已有补充资源，请另建工程按所选 LCF 版本核对；现有定稿已保留');
       const workspaceDir = previous?.workspaceDir ?? await createProjectWorkspace({ id, gameDir, workspaceParent });
       const attemptDir = previous ? path.join(workspaceDir, 'preparation', randomUUID()) : workspaceDir;
       await mkdir(attemptDir, { recursive: true });
       if (closing || closed) throw new Error('工作台正在关闭');
-      const project = { ...previous, id, name: name?.trim() || previous?.name || path.basename(gameDir), gameDir: path.resolve(gameDir), workspaceDir, storageLayout: PROJECT_LAYOUT,
-        outputDir: outputDir ?? previous?.outputDir ?? path.dirname(workspaceDir), engine: previous?.engine ?? '识别中', prepared: false, nativeAttemptRevision: nativeRevision, status: 'preparing', stage: '识别引擎', createdAt: previous?.createdAt ?? now(), updatedAt: now(), targetLanguage: settings.targetLanguage };
+      if (preparing.has(id)) throw new Error('工程正在提取，请稍后核对版本');
+      if (keepWorkbench && building.has(id)) throw new Error('请等待成品生成后核对 LCF 版本');
+      const project = { ...previous, ...(selected && !keepWorkbench ? { requestedLcfEngine: selected } : {}),
+        id, name: name?.trim() || previous?.name || path.basename(gameDir), gameDir: path.resolve(gameDir), workspaceDir, storageLayout: PROJECT_LAYOUT,
+        outputDir: outputDir ?? previous?.outputDir ?? path.dirname(workspaceDir), engine: previous?.engine ?? '识别中', prepared: keepWorkbench ? previous.prepared : false, nativeAttemptRevision: nativeRevision, status: 'preparing', stage: '识别引擎', createdAt: previous?.createdAt ?? now(), updatedAt: now(), targetLanguage: settings.targetLanguage };
       const controller = new AbortController();
       const { signal } = controller;
       let settled;
       preparing.set(id, { controller, done: new Promise((resolve) => { settled = resolve; }) });
       try {
-      store.put('projects', project); emit();
+      if (keepWorkbench) updateProject(id, { status: project.status, stage: project.stage });
+      else { store.put('projects', project); emit(); }
       onStarted?.(detail(id));
       let nativePartial;
       try {
-        const probe = supplied?.probe ?? await workerCall('probe', { gameDir: project.gameDir, projectId: id }, signal);
+        const probe = supplied?.probe && supplied.probe.engine !== lcfFamily ? supplied.probe
+          : await workerCall('probe', { gameDir: project.gameDir, projectId: id }, signal);
         const engine = typeof probe.engine === 'string' ? probe.engine : probe.engine?.id ?? probe.id ?? 'unknown';
         if (Array.isArray(probe.engines)) engines = probe.engines;
         updateCapability(engine, probe.capabilities);
-        updateProject(id, { engine, stage: '提取文字' });
-        const extraction = supplied?.extraction ?? await workerCall('extract', { gameDir: project.gameDir, projectId: id,
+        const isLcf = engine === lcfFamily;
+        if (keepWorkbench && !isLcf) throw new Error('当前目录的引擎与原 LCF 工作台不同，请另建工程核对');
+        updateProject(id, { engine, stage: '提取文字',
+          ...(isLcf && !keepWorkbench ? { ...lcfFields(probe), requestedLcfEngine: selected, lcfSelectionRequired: false } : {}) });
+        const requestedMode = { engine, lcfEngine: probe.lcfEngine, requestedLcfEngine: selected };
+        const reuse = supplied?.extraction && matchesLcfMode(requestedMode, supplied.extraction)
+          && (!isLcf || probe.lcfEngine && (!selected || selected === probe.lcfEngine));
+        const extraction = reuse ? supplied.extraction : await workerCall('extract', { gameDir: project.gameDir, projectId: id,
+          ...(isLcf && selected ? { lcfEngine: selected } : {}),
           workspaceDir: path.join(attemptDir, 'workbench'), nativeRecoveryCacheDir: path.join(workspaceDir, 'technical', 'native-recovery-cache'), allowEmpty: true }, signal);
         if (!Array.isArray(extraction.units)) throw new Error('适配器未提供可回写的文字单元');
         const stagedWorkbench = extraction.workspaceDir ?? extraction.workDir;
+        let nativeStage, frozen;
+        if (isLcf) {
+          frozen = await frozenLcfMode(stagedWorkbench);
+          if (!matchesLcfMode(requestedMode, frozen)
+              || frozen.lcfEngine !== extraction.lcfEngine || frozen.lcfEngineSource !== extraction.lcfEngineSource) {
+            throw Object.assign(new Error('LCF 提取结果与所选版本或工作台冻结记录冲突，请另建工程核对'), { code: 'LCF_ENGINE_CONFLICT' });
+          }
+        }
         nativePartial = extraction.nativeAttempt ? await registerNativeFailure({
           error: { code: 'NATIVE_PARTIAL_EVIDENCE', message: '原生提取保留了部分诊断材料，仍须正式回写验证', ...extraction.nativeAttempt },
           workspaceDir: stagedWorkbench ?? path.join(attemptDir, 'workbench'), projectDir: workspaceDir }) : undefined;
@@ -2821,11 +2869,31 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           const stagedFile = path.join(stagedWorkbench, 'technical', 'pinhao-native-extraction.json');
           await mkdir(path.dirname(stagedFile), { recursive: true });
           await writeFile(stagedFile, JSON.stringify({ probe, extraction }));
-          updateProject(id, { nativeStage: { path: stagedFile, unitCount: extraction.units.length, revision: nativeRevision, status: 'extracted', ...(nativePartial ? { nativePartial } : {}) } });
+          nativeStage = { path: stagedFile, unitCount: extraction.units.length, revision: nativeRevision, status: 'extracted',
+            ...(frozen ? { lcfEngine: frozen.lcfEngine } : {}), ...(nativePartial ? { nativePartial } : {}) };
+          if (!keepWorkbench) updateProject(id, { nativeStage, ...frozen });
         }
-        const { units, coverage, extractedScripts } = await stageWorkbench({ project, probe, extraction,
+        const { layout, units, coverage, extractedScripts } = await stageWorkbench({ project, probe, extraction,
           extractedWorkbench: stagedWorkbench ?? path.join(attemptDir, 'workbench'), scripts: supplied?.scripts,
-          allowAdditional: supplied?.allowAdditional, signal, onProgress: patch => updateProject(id, patch) });
+          allowAdditional: supplied?.allowAdditional, signal, onProgress: keepWorkbench ? undefined : patch => updateProject(id, patch) });
+        if (keepWorkbench) {
+          // Only switch the writer after the independent workbench has verified every existing location and control.
+          const existing = store.units(id), incoming = new Map(units.map(unit => [unit.id, unit]));
+          if (existing.length !== units.length || existing.some(old => {
+            const next = incoming.get(old.id);
+            return !next || next.kind !== old.kind || sha256([old.context, old.tokens]) !== sha256([next.context, next.tokens]);
+          })) throw new Error('两次提取的文字定位或控制符不同，请另建工程核对');
+          const failure = extractionCoverageFailure(coverage, nativePartial?.repairBundle);
+          const storyMaterial = await saveStoryMaterial(path.join(attemptDir, 'context'), buildStoryContext(existing, { sourceRevision: layout.sourceFingerprint }));
+          signal.throwIfAborted();
+          updateProject(id, { ...layout, ...frozen, storyMaterial, requestedLcfEngine: selected, nativeStage: { ...nativeStage, status: 'verified' },
+            prepared: true, nativePrepared: true, coverage, stage: '文字工作台就绪', status: 'ready', lastError: undefined,
+            adaptationRequest: failure ? { id: randomUUID(), nativeRevision, failure } : undefined,
+            adaptationProgress: undefined, adaptationDeferred: false, buildRepair: undefined, nativeDependencyFailure: undefined,
+            ...(previous.publication ? { publication: { generation: previous.publication.generation + 1, workbenchDir: layout.workbenchDir } } : {}),
+            lcfSelectionRequired: false, roundtripError: undefined });
+          return detail(id);
+        }
         // Adapter-required candidates never set needsAdaptation, so they request their own bounded window
         // instead of leaving the derived adapter job plan unreachable.
         const failure = extractionCoverageFailure(coverage, nativePartial?.repairBundle);
@@ -2860,9 +2928,18 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         for (const issue of extractedScripts.issues ?? []) addIssue(id, 'script-review', `${issue.file}${issue.line ? `:${issue.line}` : ''}：${issue.message}`);
         reportExtractionIssues(id, extraction);
         resolveIssues(id, ['adapter']);
-        updateProject(id, { prepared: true, nativePrepared: true, nativeStage: { ...requiredProject(id).nativeStage, status: 'verified' },
+        updateProject(id, { prepared: true, nativePrepared: true, ...(isLcf ? { lcfSelectionRequired: false } : {}), nativeStage: { ...requiredProject(id).nativeStage, status: 'verified' },
           adaptationDeferred: false, nativeDependencyFailure: undefined, roundtripError: undefined, status: 'ready', stage: '文字工作台就绪', lastError: undefined });
       } catch (error) {
+        if (keepWorkbench) {
+          updateProject(id, { status: previous.status, stage: previous.stage, lastError: `${errorMessage(error)}。现有工作台与人工定稿已保留。` });
+          return detail(id);
+        }
+        if (['LCF_ENGINE_UNCONFIRMED', 'LCF_ENGINE_CONFLICT', 'LCF_ENGINE_INVALID'].includes(error.code)) {
+          updateProject(id, { status: 'paused', stage: '请核对 LCF 版本', lcfSelectionRequired: true, nativeStage: undefined,
+            adaptationRequest: undefined, lastError: errorMessage(error) });
+          return detail(id);
+        }
         let nativeFailure;
         try { nativeFailure = await registerNativeFailure({ error, workspaceDir: path.join(attemptDir, 'workbench'), projectDir: workspaceDir }); }
         catch (invalidArtifact) { error = invalidArtifact; nativeFailure = { code: error.code, message: errorMessage(error) }; }
@@ -2972,6 +3049,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (preparing.has(id) || building.has(id) || cleaning.has(id) || [...active.values(), ...operations.values()].some(job => job.projectId === id)) throw new Error('该工程正在处理中，请暂停后重新打开');
       projectSnapshots.delete(id); textSnapshots.delete(id);
       pauseInterruptedWork(id);
+      await readProjectLcfMode(requiredProject(id));
       emit();
       return detail(id);
     },
@@ -3040,16 +3118,27 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     },
     async continueAvailableText({ projectId, mode }) {
       const project = availableProject(projectId);
+      if (project.lcfSelectionRequired || project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError ?? project.lastError ?? '请先确认 LCF 版本');
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再切换处理阶段');
       while ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId)) await new Promise(resolve => setTimeout(resolve, 10));
       await deferRemainingAdaptation(projectId);
       return api.startProject({ projectId, mode });
     },
-    async retryAdaptation({ projectId, missingClues, recheck = false }) {
+    async retryAdaptation({ projectId, missingClues, recheck = false, lcfEngine }) {
       const clues = normalizeMissingClues(missingClues);
       if (typeof recheck !== 'boolean') throw new Error('重查选项 recheck 须为布尔值');
       let project = availableProject(projectId);
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再补充剩余资源');
+      if (project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError);
+      if (lcfEngine !== undefined) {
+        checkLcfEngine(lcfEngine);
+        if (project.engine !== lcfFamily) throw new Error('仅 RPG Maker 2000/2003 工程可以选择 LCF 版本');
+        if (building.has(projectId) || [...active.values()].some(job => job.projectId === projectId)) throw new Error('请等待当前操作结束后核对 LCF 版本');
+        project = await readProjectLcfMode(project);
+        if (project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError);
+        return prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir, lcfEngine }, projectId);
+      }
+      if (project.lcfSelectionRequired) throw new Error(project.lastError ?? '请先确认 LCF 版本');
       project = await refreshVerificationCapabilities(project);
       // continueAvailableText leaves the old technical request attached while the user
       // finishes and exports with the text already available. A real-machine missing
@@ -3132,6 +3221,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       let project = availableProject(projectId);
       if (preparing.has(projectId)) return detail(projectId);
+      if (project.lcfSelectionRequired || project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError ?? project.lastError ?? '请先确认 LCF 版本');
       if (project.nativeDependencyFailure || catalogAvailable && (project.prepared === false || retryAdaptation)) {
         applyNativeCatalog(await workerCall('catalog', {}));
       }
@@ -3140,9 +3230,11 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(projectId, { nativeRetryRevision: nativeRevision });
         return prepareProject({ gameDir: project.gameDir, name: project.name, outputDir: project.outputDir }, projectId);
       }
-      const nativeRetryConsumed = project.nativeRetryRevision === nativeRevision || project.nativeStage?.revision === nativeRevision
+      const reusableStage = project.nativeStage?.revision === nativeRevision && (project.engine !== lcfFamily
+        || project.nativeStage.lcfEngine && project.nativeStage.lcfEngine === (explicitLcfEngine(project) ?? project.lcfEngine));
+      const nativeRetryConsumed = project.nativeRetryRevision === nativeRevision || reusableStage
         || (project.nativeRetried === true && project.nativeAttemptRevision === nativeRevision);
-      if (project.prepared === false && !project.nativePrepared && project.nativeStage?.revision === nativeRevision && project.nativeRetryRevision !== nativeRevision) {
+      if (project.prepared === false && !project.nativePrepared && reusableStage && project.nativeRetryRevision !== nativeRevision) {
         const relative = path.relative(project.workspaceDir, project.nativeStage.path);
         if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw new Error('原生暂存结果需要位于当前项目内');
         const staged = JSON.parse(await readFile(project.nativeStage.path, 'utf8'));
@@ -3432,6 +3524,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后生成成品');
       availableProject(projectId);
       const currentProduction = requiredProject(projectId);
+      if (currentProduction.engine === lcfFamily && preparing.has(projectId)) throw new Error('LCF 工作台正在提取，请在核对完成后生成成品');
       if (currentProduction.status === 'running' && currentProduction.adaptationRequest && !currentProduction.adaptationDeferred) {
         throw Object.assign(new Error('技术资源仍在接入。已就绪文字可继续翻译；暂停技术制作后可生成当前部分成品。'), { code: 'ADAPTATION_BUILD_BUSY' });
       }
@@ -3444,7 +3537,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       buildControllers.set(projectId, controller);
       signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       const run = (async () => {
-        const project = requiredProject(projectId);
+        const project = await readProjectLcfMode(requiredProject(projectId));
+        if (project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError);
         if (!project.workbenchDir || project.prepared === false) throw new Error('请继续准备项目，完成文本提取与原样回写检查后生成成品');
         if (project.roundtripError) throw new Error(`原样回写检查待通过：${project.roundtripError}`);
         const units = store.units(projectId);
@@ -3489,6 +3583,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           catch (error) { if (error.code !== 'ENOENT') throw error; }
         }
         const inputHash = sha256({ recipe: ['MV', 'MZ'].includes(project.engine) ? 7 : 6, nativeRevision, adapterBindings, generation,
+          ...(project.engine === lcfFamily ? lcfFields(project) : {}),
           compositeManifestRef: project.publication?.compositeManifestRef, workbenchDir: project.workbenchDir,
           source: project.sourceFingerprint, units: units.map((u) => [u.legacyId, u.translation]), fontHash, assistEnabled: project.assistEnabled !== false, processImages: project.runConfig?.processImages ?? settings.processImages });
         const latest = store.all('builds', projectId).at(-1);
@@ -3784,6 +3879,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     };
   }
   for (const project of projects()) {
+    if (!project.unavailable && (await readProjectLcfMode(project)).lcfWorkbenchError) continue;
     if (!project.unavailable) await logStorage.reconcile(project.id);
     if (!project.adaptationRequest || project.unavailable) continue;
     const directory = path.join(project.workspaceDir, 'technical', project.adaptationRequest.id, 'accepted-receipts');

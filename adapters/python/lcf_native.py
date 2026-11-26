@@ -179,12 +179,59 @@ def source_encoding(game, args):
     return '932'
 
 
-def extract(game, work, exe, helpers, args):
+def detect_engine(game):
+    # Read the original chunks, before either codec mode can add its own defaults.
+    # Tags follow liblcf's generated lcf/ldb/chunks.h (ChunkDatabase, ChunkSystem).
+    from assist_legacy import Chunks, lcf_header
+    unknown = {'lcfEngineSource': 'unconfirmed'}
+    database = destination(game, 'RPG_RT.ldb')
+    try:
+        _, db = lcf_header(memoryview(database.read_bytes()), b'LcfDataBase')
+        system_id = Chunks(db.get(0x16)).integer(0x0A)
+        version = db.integer(0x1A)
+    except ValueError:
+        return unknown
+    rm2000 = 'Database.version = 1 (RPG Maker 2000 v1.61)' if version == 1 else None
+    rm2003 = 'System.ldb_id = 2003' if system_id == 2003 else None
+    if not rm2003:
+        for tag, name in ((0x1D, 'battlecommands'), (0x1E, 'classes'), (0x20, 'battleranimations')):
+            if db.get(tag):
+                rm2003 = 'Database.' + name + ' (RPG Maker 2003)'
+                break
+    if rm2000 and rm2003:
+        return {**unknown, 'lcfEngineEvidence': f'原生数据库的版本特征冲突（{rm2000}，{rm2003}）'}
+    if rm2000 or rm2003:
+        return {'lcfEngine': '2k' if rm2000 else '2k3', 'lcfEngineSource': 'database', 'lcfEngineEvidence': rm2000 or rm2003}
+    return unknown
+
+
+def engine_conflict(engine, detection):
+    detected = detection.get('lcfEngine')
+    if not detected:
+        # With no positive match, evidence is present only for contradictory native signatures.
+        return detection.get('lcfEngineEvidence')
+    if engine and engine != detected:
+        return f"版本 {engine} 与原生数据库检测的 {detected} 冲突（{detection['lcfEngineEvidence']}）"
+    return None
+
+
+def extract(game, work, exe, helpers, args, detection=None):
     files = [path for path in sorted(game.iterdir()) if path.is_file() and path.suffix.lower() in XML_EXT]
     encoding = source_encoding(game, args)
-    engine = args.get('lcfEngine', '2k3')
-    if engine not in ('2k', '2k3'):
-        raise ValueError('lcfEngine must be 2k or 2k3')
+    if detection is None:
+        detection = detect_engine(game)
+    selection = {key: detection[key] for key in ('lcfEngine', 'lcfEngineSource', 'lcfEngineEvidence') if key in detection}
+    if 'lcfEngine' in args:
+        requested = args['lcfEngine']
+        if requested not in ('2k', '2k3'):
+            raise helpers.WorkerError('LCF_ENGINE_INVALID', 'lcfEngine 必须为 2k 或 2k3。')
+        selection.update(lcfEngine=requested, lcfEngineSource='explicit')
+    conflict = engine_conflict(selection.get('lcfEngine'), detection)
+    if conflict:
+        raise helpers.WorkerError('LCF_ENGINE_CONFLICT', conflict + '。请核对游戏目录和版本后重试。')
+    if 'lcfEngine' not in selection:
+        raise helpers.WorkerError('LCF_ENGINE_UNCONFIRMED', '版本未确认。请选择 RPG Maker 2000（2k）或 2003（2k3）再提取。')
+    engine = selection['lcfEngine']
     with tempfile.TemporaryDirectory(prefix='pinhao-lcf-extract-', dir=work.parent) as temp:
         root = Path(temp)
         projection = root / 'projection'
@@ -217,7 +264,7 @@ def extract(game, work, exe, helpers, args):
     fingerprint = native.sha(native.serialized(originals))
     metadata = {'schema': 'pinhao-native-source-v1', 'engine': 'RPG Maker 2000/2003',
                 'root': '.', 'packed': False, 'archives': [], 'sourceFiles': originals,
-                'sourceFingerprint': fingerprint, 'sourceEncoding': encoding, 'lcfEngine': engine,
+                'sourceFingerprint': fingerprint, 'sourceEncoding': encoding, **selection,
                 'additionalSourceRoots': [str((work / 'baseline').resolve())],
                 'targetEncoding': str(args.get('targetEncoding', '936')), 'codec': 'liblcf',
                 'codecSha256': helpers.digest_file(exe)}
@@ -232,21 +279,43 @@ def extract(game, work, exe, helpers, args):
     return {**report, 'workDir': str(work), 'workspaceDir': str(work), 'units': rows,
             'manifestPath': str(work / 'manifest.json'), 'sourceFingerprint': fingerprint,
             'images': images, 'dynamicCandidates': [], 'reviewItems': collector.review,
-            'sourceEncoding': encoding, 'targetEncoding': metadata['targetEncoding'],
+            'sourceEncoding': encoding, 'targetEncoding': metadata['targetEncoding'], **selection,
             'capabilities': {'extract': True, 'nativeBuild': True, 'assemble': True, 'font': False,
                              'oldDefaultNames': False, 'dynamicCandidates': False, 'runtimeVerified': False}}
 
 
-def check_baseline(work, helpers):
+def check_baseline(work, exe, helpers):
     metadata = native.read(work / 'technical' / 'product-source.json')
+    baseline = work / 'native-baseline'
+    recovery = '请保留原工作台及人工定稿，另建工程提取核对。'
+    manifest, _ = native.load_work(work)
+    if {rel + '.json' for rel in metadata['sourceFiles']} != set(manifest['files']):
+        raise helpers.WorkerError('LCF_ENGINE_CONFLICT', '原生基线文件清单与冻结投影不一致。' + recovery)
     for rel, digest in metadata['sourceFiles'].items():
-        if helpers.digest_file(work / 'native-baseline' / rel) != digest:
+        if helpers.digest_file(destination(baseline, rel)) != digest:
             raise ValueError('LCF native baseline changed: ' + rel)
+    engine = metadata.get('lcfEngine', '2k3')
+    if engine not in ('2k', '2k3'):
+        raise helpers.WorkerError('LCF_ENGINE_INVALID', '工作台冻结的 lcfEngine 无效。' + recovery)
+    conflict = engine_conflict(engine, detect_engine(baseline))
+    if conflict:
+        raise helpers.WorkerError('LCF_ENGINE_CONFLICT', conflict + '。' + recovery)
+    if 'lcfEngine' not in metadata:
+        if not exe:
+            raise helpers.WorkerError('CODEC_MISSING', '历史模式未确认。请准备 liblcf 以核对冻结投影。')
+        with tempfile.TemporaryDirectory(prefix='pinhao-lcf-history-', dir=work.parent) as temp:
+            for index, rel in enumerate(metadata['sourceFiles']):
+                xml = convert(exe, baseline / rel, Path(temp) / str(index), metadata['sourceEncoding'], engine)
+                if node(ET.parse(xml).getroot()) != native.read(work / 'baseline' / (rel + '.json')):
+                    raise helpers.WorkerError('LCF_ENGINE_CONFLICT',
+                        '历史模式未确认。2k3 重投影与冻结投影不一致：' + rel + '。' + recovery)
+        metadata.update(lcfEngine=engine, lcfEngineSource='legacy-unconfirmed')
+    if metadata.setdefault('lcfEngineSource', 'legacy-unconfirmed') not in ('database', 'explicit', 'legacy-unconfirmed'):
+        raise helpers.WorkerError('LCF_ENGINE_INVALID', '工作台冻结的 LCF 判定来源无效。' + recovery)
     return metadata
 
 
-def projection_build(work, editable, folder, exe, helpers, encoding):
-    metadata = check_baseline(work, helpers)
+def projection_build(work, editable, folder, exe, metadata, encoding):
     projected = folder / 'projected'
     native.build(work, editable, projected)
     manifest, _, validation = native.validate(work, editable)
@@ -278,7 +347,7 @@ def string_values(doc):
 
 
 def roundtrip(work, exe, helpers):
-    metadata = check_baseline(work, helpers)
+    metadata = native.read(work / 'technical' / 'product-source.json')
     with tempfile.TemporaryDirectory(prefix='pinhao-lcf-roundtrip-', dir=work.parent) as temp:
         output = Path(temp) / 'delivery'
         report = build(work, work / 'technical' / 'row-baseline', output, exe, helpers)
@@ -289,15 +358,16 @@ def roundtrip(work, exe, helpers):
     return {'engine': 'RPG Maker 2000/2003', 'files': len(metadata['sourceFiles']), 'units': report['units'],
             'byteIdentical': identical, 'nativeSemanticRoundtrip': True,
             'codecByteIdentical': report['codecByteIdentical'], 'passed': identical,
+            'lcfEngine': report['lcfEngine'], 'lcfEngineSource': report['lcfEngineSource'],
             'status': 'nochange_byte_identical' if identical else 'nochange_delivery_changed', 'runtimeVerified': False}
 
 
 def build(work, editable, output, exe, helpers):
-    metadata = check_baseline(work, helpers)
+    metadata = check_baseline(work, exe, helpers)
     validation = native.validate(work, editable)[2]
     encoding = metadata['targetEncoding'] if validation['changed'] else metadata['sourceEncoding']
     with tempfile.TemporaryDirectory(prefix='pinhao-lcf-build-', dir=work.parent) as temp:
-        outputs, _ = projection_build(work, editable, Path(temp), exe, helpers, encoding)
+        outputs, _ = projection_build(work, editable, Path(temp), exe, metadata, encoding)
         codec_identical = all(path.read_bytes() == (work / 'native-baseline' / rel).read_bytes()
                               for rel, path in outputs.items()) if not validation['changed'] else None
         output.mkdir(parents=True)
@@ -310,6 +380,7 @@ def build(work, editable, output, exe, helpers):
               'status': 'native_built_and_reexport_verified', 'runtimeVerified': False,
               'nativeSemanticRoundtrip': True, 'codecByteIdentical': codec_identical, 'encoding': encoding,
               'sourceEncoding': metadata['sourceEncoding'], 'targetCodepage': encoding,
+              'lcfEngine': metadata['lcfEngine'], 'lcfEngineSource': metadata['lcfEngineSource'],
               'warnings': ['RPG_RT Chinese codepage and fixed bitmap font require a matching runtime; runtime acceptance pending']}
     helpers.json_write(output / 'build-report.json', report)
     return {**report, 'buildDir': str(output), 'outputDir': str(output)}

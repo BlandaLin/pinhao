@@ -497,5 +497,22 @@
   "文字提取状态见“制作总览”。": "See Overview for extraction status.",
   "为《": "Allow scripts for “",
   "技术脚本默认在游戏工作副本中运行，拥有当前 Windows 用户的文件与网络权限。主程序不向脚本传入 API 密钥。": "Technical scripts run in the working copy by default, with your Windows user's file and network access. The host does not pass API keys to scripts.",
-  "导出 ZIP 工作包，包含原文、译文和上下文，供外部翻译或校对。": "Export a ZIP with source text, translations, and context for external translation or review."
+  "导出 ZIP 工作包，包含原文、译文和上下文，供外部翻译或校对。": "Export a ZIP with source text, translations, and context for external translation or review.",
+  "RPG Maker 2000/2003 版本设置": "RPG Maker 2000/2003 version settings",
+  "RPG Maker 2000/2003 版本": "RPG Maker 2000/2003 version",
+  "自动识别版本": "Detect automatically",
+  "请选择版本": "Select a version",
+  "版本未确认": "Version unconfirmed",
+  "历史模式未确认": "Legacy mode unconfirmed",
+  "历史模式未确认（工作台使用 {0}）": "Legacy mode unconfirmed (workbench uses {0})",
+  "{0}（原生数据库判定）": "{0} (detected from database)",
+  "{0}（手动选择）": "{0} (selected manually)",
+  "按所选版本重新提取": "Extract again with this version",
+  "按所选版本另建工程": "Create a separate project with this version",
+  "请选择与游戏一致的版本，再提取文字。": "Select the version used by this game, then extract its text.",
+  "请选择游戏版本，另建工程核对提取结果。": "Select the game version and create a separate project to check the extraction.",
+  "LCF 版本需要核对": "LCF version needs checking",
+  "请核对 LCF 版本": "Check the LCF version",
+  "LCF 版本未确认，请选择 RPG Maker 2000 或 2003 后重新提取": "Version unconfirmed. Select RPG Maker 2000 or 2003 and extract again.",
+  "所选 LCF 版本 {0} 与检测版本 {1} 冲突（{2}），请核对后重新选择": "Selected LCF version {0} conflicts with the detected version {1} ({2}). Check the version and select again."
 }

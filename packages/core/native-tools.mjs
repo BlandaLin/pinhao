@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, copyFile } from 'node:fs/promises';
 import path from 'node:path';
+import { explicitLcfEngine, frozenLcfMode, lcfFamily, lcfFields, matchesLcfMode } from './lcf-version.mjs';
 import { checkedPath, independentRoot } from '../technical/adaptation/paths.mjs';
 import { detectZipFile, isMetadataTable } from '../technical/archive-discovery.mjs';
 import { isPrivateGamePath } from './private-paths.mjs';
@@ -149,7 +150,7 @@ function sampleTranslation(unit) {
 }
 
 /** Native codecs retain their full result on the host; the model receives a small handle. */
-export function createNativeTools({ worker }) {
+export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
   const cache = new Map();
   const sourceMetadata = new Map(), sourceBaselines = new Map(), materializedSources = new Map();
   const reviews = new Map();
@@ -229,7 +230,7 @@ export function createNativeTools({ worker }) {
     return { archived: true, materialized: count, sourceRoot: metadata.nativeSource };
   };
   const fileFor = workDir => path.join(workDir, 'host-native-result.json');
-  const load = async ({ gameDir, workDir }) => {
+  const load = async ({ gameDir, workDir, projectId }) => {
     const key = path.resolve(workDir);
     let record = cache.get(key);
     if (!record) record = [...cache.entries()].filter(([root, candidate]) => seeded.has(candidate) && within(root, key))
@@ -241,6 +242,7 @@ export function createNativeTools({ worker }) {
       cache.set(key, record);
     }
     if (record.gameDir !== await realpath(gameDir)) throw new Error('原生提取记录与当前资源不一致');
+    if (!matchesLcfMode(lcfProjectFor(projectId), record.extraction)) throw Object.assign(new Error('LCF 暂存结果与当前版本选择不同，请重新提取'), { code: 'LCF_CACHE_MODE_CHANGED' });
     const workspace = await realpath(record.extraction.workspaceDir ?? record.extraction.workDir);
     if (!seeded.has(record) && !within(await realpath(workDir), workspace)) throw new Error('原生提取结果需要当前任务的独立工作台');
     const manifest = await readFile(path.join(workspace, 'manifest.json'));
@@ -251,6 +253,7 @@ export function createNativeTools({ worker }) {
     return record;
   };
   const summary = record => ({ nativeResultId: record.id, engine: record.probe.engine,
+    ...(record.probe.engine === lcfFamily ? lcfFields(record.extraction) : {}),
     unitCount: record.extraction.units.length, files: record.extraction.files,
     workspace: path.basename(record.extraction.workspaceDir ?? record.extraction.workDir),
     ...(record.nativeFailure ? { nativeFailure: record.nativeFailure } : {}),
@@ -677,7 +680,13 @@ export function createNativeTools({ worker }) {
       return released;
     },
     async seed({ gameDir, workDir, extraction, probe, reviewDir }) {
-      const manifestHash = hash(await readFile(path.join(extraction.workspaceDir ?? extraction.workDir, 'manifest.json')));
+      const workspace = extraction.workspaceDir ?? extraction.workDir;
+      if (probe?.engine === lcfFamily) {
+        const frozen = await frozenLcfMode(workspace);
+        if (extraction.lcfEngine !== undefined && extraction.lcfEngine !== frozen.lcfEngine) throw new Error('LCF 暂存结果与工作台冻结记录冲突，请另建工程提取核对');
+        extraction = { ...extraction, ...frozen };
+      }
+      const manifestHash = hash(await readFile(path.join(workspace, 'manifest.json')));
       const record = { format: 'pinhao-native-result-1', id: `native-${randomUUID()}`,
         gameDir: await realpath(gameDir), extraction, probe, manifestHash,
         ...(reviewDir ? { reviewDir: path.resolve(reviewDir) } : {}) };
@@ -713,38 +722,43 @@ export function createNativeTools({ worker }) {
           const result = await repackArchive({ gameDir, inputDir, outputFile, container: { format: args[2], file: args[3] }, signal });
           return { ...result, outputFile: args[1] };
         } },
-      native_probe: { description: '查看已核对原生阶段的引擎与能力；没有原生阶段时才识别当前输入，probeSource说明来源', argsHint: '[]', validateArgs: args => args.length === 0,
-        execute: async ({ gameDir, workDir, signal }) => {
+      native_probe: { projectScoped: true, description: '查看已核对原生阶段的引擎与能力；没有原生阶段时才识别当前输入，probeSource说明来源', argsHint: '[]', validateArgs: args => args.length === 0,
+        execute: async ({ gameDir, workDir, signal, projectId }) => {
           signal?.throwIfAborted();
           if (workDir) {
             try {
-              const record = await load({ gameDir, workDir });
+              const record = await load({ gameDir, workDir, projectId });
               signal?.throwIfAborted();
               if (record.probe) return { ...record.probe, probeSource: 'native-stage', nativeResultId: record.id };
             } catch (error) {
               const key = path.resolve(workDir);
               const known = [...cache].some(([root, record]) => root === key || seeded.has(record) && within(root, key));
-              if (error.code !== 'ENOENT' || known) throw error;
+              if (error.code !== 'LCF_CACHE_MODE_CHANGED' && (error.code !== 'ENOENT' || known)) throw error;
             }
           }
           return { ...await call('probe', { gameDir }, signal), probeSource: 'current-input' };
         } },
-      native_extract: { description: '完整原生提取并保存主机结果，返回结果编号与数量', argsHint: '[]；按文件查看使用 native_inspect', validateArgs: args => args.length === 0,
+      native_extract: { projectScoped: true, description: '完整原生提取并保存主机结果，返回结果编号与数量', argsHint: '[]；按文件查看使用 native_inspect', validateArgs: args => args.length === 0,
         timeoutMs: 900000,
-        execute: async ({ gameDir, workDir, signal }) => {
-          try { return { ...summary(await load({ gameDir, workDir })), reused: true }; }
-          catch (error) { if (error.code !== 'ENOENT') throw error; }
+        execute: async ({ gameDir, workDir, signal, projectId }) => {
+          try { return { ...summary(await load({ gameDir, workDir, projectId })), reused: true }; }
+          catch (error) { if (!['ENOENT', 'LCF_CACHE_MODE_CHANGED'].includes(error.code)) throw error; }
           const probe = await call('probe', { gameDir }, signal);
+          const project = lcfProjectFor(projectId);
+          if (project?.engine === lcfFamily && probe.engine !== lcfFamily) throw new Error('当前技术资源与 LCF 工程不匹配，请核对原生数据库');
+          const selected = probe.engine === lcfFamily ? explicitLcfEngine(project) : undefined;
           const workspaceDir = path.join(workDir, 'native-workbench', randomUUID());
           await mkdir(path.dirname(workspaceDir), { recursive: true });
           let extraction;
           try { extraction = await call('extract', { gameDir, workspaceDir, allowEmpty: true,
+            ...(selected ? { lcfEngine: selected } : {}),
             nativeRecoveryCacheDir: path.join(workDir, 'native-recovery-cache') }, signal); }
           catch (error) {
             error.nativeFailure = await registerNativeFailure({ error, workspaceDir, projectDir: workDir });
             throw error;
           }
           if (!Array.isArray(extraction.units)) throw new Error('原生工具需要返回文字单元');
+          if (!matchesLcfMode(project, extraction)) throw new Error('重新提取的 LCF 版本与工程记录冲突，请另建工程提取核对');
           const manifestHash = hash(await readFile(path.join(extraction.workspaceDir ?? extraction.workDir, 'manifest.json')));
           let sourceFiles = {};
           try { sourceFiles = JSON.parse(await readFile(path.join(extraction.workspaceDir ?? extraction.workDir, 'technical', 'product-source.json'), 'utf8')).sourceFiles ?? {}; }
@@ -760,7 +774,7 @@ export function createNativeTools({ worker }) {
           cache.set(path.resolve(workDir), record);
           return summary(record);
         } },
-      native_inspect: { description: '分页查看已提取的原生文字及定位', argsHint: '["--file","data/Map001.json","--offset","0","--limit","20"]；参数均可省略',
+      native_inspect: { projectScoped: true, description: '分页查看已提取的原生文字及定位', argsHint: '["--file","data/Map001.json","--offset","0","--limit","20"]；参数均可省略',
         validateArgs: args => { try { pageOptions(args); return true; } catch { return false; } },
         execute: async input => {
           const options = pageOptions(input.args), record = await load(input);
@@ -772,14 +786,14 @@ export function createNativeTools({ worker }) {
               ...(unit.context?.carrier ? { carrier: unit.context.carrier } : {}) })),
             ...(options.file ? { filter: { file: options.file, meaning: 'matching-records-only' } } : {}) };
         } },
-      native_review: { description: '按原生资源和组件类型分页检查待确认对象、字段结构与字符串样例，返回资源证据摘要', argsHint: '["--file","Game_Data/level0","--offset","0","--limit","6"]；--group 可查看指定类型组',
+      native_review: { projectScoped: true, description: '按原生资源和组件类型分页检查待确认对象、字段结构与字符串样例，返回资源证据摘要', argsHint: '["--file","Game_Data/level0","--offset","0","--limit","6"]；--group 可查看指定类型组',
         timeoutMs: 900000,
         validateArgs: args => { try { reviewOptions(args); return true; } catch { return false; } },
         execute: async input => {
           const record = await load(input);
           return call('native_review', { workspaceDir: record.extraction.workspaceDir ?? record.extraction.workDir, ...reviewOptions(input.args) }, input.signal);
         } },
-      native_review_decide: { description: '确认原生类型组的显示字段或非显示用途；主机重新核对源资源并完成原样往返与改文小样',
+      native_review_decide: { projectScoped: true, description: '确认原生类型组的显示字段或非显示用途；主机重新核对源资源并完成原样往返与改文小样',
         argsHint: '["{\"groupId\":\"当前组编号\",\"evidenceHash\":\"当前证据摘要\",\"disposition\":\"display\",\"fields\":[{\"path\":[\"rows\",\"*\",\"text\"],\"kind\":\"message\"}],\"reason\":\"字段用于场景对白的依据\"}"]',
         timeoutMs: 900000,
         validateArgs: args => { try { reviewDecisions(args); return true; } catch { return false; } },
@@ -863,15 +877,15 @@ export function createNativeTools({ worker }) {
             throw error;
           }
         } },
-      native_roundtrip: { description: '验证最近原生结果的全部原样回写', argsHint: '[]', validateArgs: args => args.length === 0,
+      native_roundtrip: { projectScoped: true, description: '验证最近原生结果的全部原样回写', argsHint: '[]', validateArgs: args => args.length === 0,
         timeoutMs: 900000,
         execute: async input => { const record = await accept(input); return { ...summary(record), validation: record.validation }; } },
-      native_accept: { description: '验证原生结果并交接至制作流程', argsHint: '[]', validateArgs: args => args.length === 0,
+      native_accept: { projectScoped: true, description: '验证原生结果并交接至制作流程', argsHint: '[]', validateArgs: args => args.length === 0,
         timeoutMs: 900000,
         execute: async input => { const record = await accept(input); return { acceptedNativeResultId: record.id, unitCount: record.extraction.units.length, validation: record.validation }; } },
     },
-    async resolveNativeResult({ resultId, gameDir, workDir, signal }) {
-      const record = await load({ gameDir, workDir });
+    async resolveNativeResult({ resultId, gameDir, workDir, signal, projectId }) {
+      const record = await load({ gameDir, workDir, projectId });
       if (record.id !== resultId || !record.validation) throw new Error('请选择本任务已通过原样回写的原生结果');
       signal?.throwIfAborted();
       return { extraction: record.extraction, probe: record.probe };

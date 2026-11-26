@@ -46,7 +46,7 @@ test('an unusable selected folder fails clearly without configuring a fallback',
 });
 
 test('import retries once only after a user selects a workspace parent', async () => {
-  const calls = [], input = { gameDir: 'original-game', name: 'Game', outputDir: 'explicit-output' };
+  const calls = [], input = { gameDir: 'original-game', name: 'Game', outputDir: 'explicit-output', lcfEngine: '2k' };
   const result = await importWithWorkspaceSelection(async value => {
     calls.push(value);
     if (calls.length === 1) throw Object.assign(new Error('read-only parent'), { code: 'WORKSPACE_LOCATION_REQUIRED' });
