@@ -14,7 +14,7 @@ const reviewRequest = { ...request, prompt: reviewWire.prompt, wire: reviewWire,
 const plainResponse = (rows = [], auxiliary) => [...rows.map(([ref, text]) => `[${ref}]\n${text}`), '[完成]',
   ...(auxiliary ? [`[附加信息]\n${JSON.stringify(auxiliary)}`] : [])].join('\n');
 
-test('managed fragment boundaries are restored and .NET format slots cannot be dropped', () => {
+test('managed fragment boundaries are restored', () => {
   assert.equal(normalizeFragmentTranslation({ id: 'tail', source: 'Ingredients  ', context: { fragment: true } }, '食材'), '食材  ');
   assert.equal(normalizeFragmentTranslation({ id: 'head', source: ' accepted', context: { fragment: true } }, '已接受'), ' 已接受');
   assert.equal(normalizeFragmentTranslation({ id: 'exact', source: 'Ingredients  ', context: { fragment: true } }, '食材  '), '食材  ');
@@ -23,9 +23,37 @@ test('managed fragment boundaries are restored and .NET format slots cannot be d
   assert.equal(normalizeFragmentTranslation({ id: 'raw', source: 'Ingredients', rawSource: 'Ingredients  ', context: { fragment: true } }, '食材'), '食材  ');
   assert.equal(normalizeFragmentTranslation({ id: 'token-edge', source: 'Ingredients{{CTRL0001}}', rawSource: 'Ingredients\n', context: { fragment: true }, tokens: ['{{CTRL0001}}'] }, '食材{{CTRL0001}}'), '食材{{CTRL0001}}');
   assert.equal(normalizeFragmentTranslation({ id: 'ordinary', source: 'Plain line  ' }, '普通文本'), '普通文本');
-  assert.doesNotThrow(() => assertFormatSlotsPreserved({ id: 'level', source: 'Level {0}' }, '等级 {0}'));
-  assert.throws(() => assertFormatSlotsPreserved({ id: 'level', source: 'Level {0}' }, '等级'), /格式占位符缺失/);
-  assert.throws(() => assertFormatSlotsPreserved({ id: 'ratio', source: 'Rate {1:0.0}' }, '比率'), /格式占位符缺失/);
+});
+
+const formatUnit = (source, controlBindings) => ({ id: 'format', source, context: { siteKind: 'format-template', controlBindings } });
+
+test('proven format templates reject missing occurrences, unbound indices and changed format constraints', () => {
+  const level = formatUnit('Level {0}');
+  assert.throws(() => assertFormatSlotsPreserved(level, '等级'), /格式占位符缺失/);
+  assert.throws(() => assertFormatSlotsPreserved(level, '等级 {{0}}'), /格式占位符缺失/);
+  assert.throws(() => assertFormatSlotsPreserved(level, '等级 {0} {3}'), /格式占位符新增.*\{3\}/);
+  assert.throws(() => assertFormatSlotsPreserved(formatUnit('Pair {0} / {0}'), '一对 {0}'), /格式占位符缺失/);
+  const aligned = formatUnit('Rate {1,-4:0.0}');
+  for (const translation of ['比率 {1,4:0.0}', '比率 {1,-4:F2}', '比率 {1}', '比率 {{{1,-4:0.0}}}']) {
+    assert.throws(() => assertFormatSlotsPreserved(aligned, translation), /格式占位符新增或格式改变/);
+  }
+  for (const translation of ['等级 {0} }', '等级 {0} {label}', '等级 { 0}', '等级 {0,+4}', '等级 {0:bad{format}']) {
+    assert.throws(() => assertFormatSlotsPreserved(level, translation), /格式模板语法无效/);
+  }
+  assert.throws(() => assertFormatSlotsPreserved(formatUnit('Fixed {{0}}'), '固定 {0}'), /格式占位符新增/);
+});
+
+test('proven templates allow reordering, same-format reuse, escaped braces and restored controls', () => {
+  const unit = formatUnit('Rate {{CTRL0001}} of {{CTRL0002}}', { '{{CTRL0001}}': '{0, -4:0.0}', '{{CTRL0002}}': '{1}' });
+  assert.doesNotThrow(() => assertFormatSlotsPreserved(unit, '比率 {{{{CTRL0002}}}} / {00,-04:0.0} {{CTRL0001}} / {{3}} / {{ }}'));
+  assert.doesNotThrow(() => assertFormatSlotsPreserved(formatUnit('Fixed {{0}}'), '固定 {{3}}'));
+  assert.doesNotThrow(() => assertFormatSlotsPreserved(formatUnit('Rate {{{0:D2}}}'), '比率 {{{0:D2}}}'));
+});
+
+test('ordinary and legacy untyped display text is not interpreted as a format template', () => {
+  assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text {0}', context: { siteKind: 'concat-fragment' } }, '说明 {3}'));
+  assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text {0}', context: { fragment: true } }, '说明'));
+  assert.doesNotThrow(() => assertFormatSlotsPreserved({ source: 'Text }' }, '说明 {'));
 });
 
 test('reopening a seen reference after completion, auxiliary or fence revokes the whole delivery', () => {

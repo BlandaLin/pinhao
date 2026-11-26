@@ -904,7 +904,8 @@ def review_entries(group, fields):
                                            **({'codeOrigin': {'method': item['method'], 'methodToken': item['methodToken'],
                                                               'allocationOffset': item['allocationOffset'], 'elementIndex': path[-1],
                                                               'sourceOffsets': item['sourceOffsets'].get(path[-1], []),
-                                                              'fragment': item.get('fragment') is True}}
+                                                              'fragment': item.get('fragment') is True,
+                                                              **({'siteKind': item['siteKind']} if item.get('siteKind') else {})}}
                                               if 'allocationOffset' in item else {}),
                                            **({'displayBinding': field['displayBinding']} if field.get('displayBinding') else {})}})
         if not matches:

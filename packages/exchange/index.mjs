@@ -21,6 +21,14 @@ const readUtf8 = async (file, label) => {
 const permitted = new Set(['id', 'translation', 'notes', 'intent']);
 const intents = new Set(['submit', 'keep', 'pending', 'clear']);
 const tokenPattern = /\{\{[^{}]+\}\}/g;
+export const templateTokenPattern = /\{\{(?:CTRL|LINE)[0-9]{4}\}\}/g;
+
+export function fixedTranslationTokens(unit, tokens = unit.tokens ?? []) {
+  if (unit.context?.siteKind !== 'format-template') return tokens;
+  const controls = unit.context.controlBindings ?? {};
+  const movable = new Set((unit.tokens ?? []).filter(token => /^(?:\{\{|\}\}|\{[0-9][^{}]*\})$/.test(controls[token] ?? '')));
+  return tokens.filter(token => !movable.has(token));
+}
 
 export function validateTranslation(unit, translation, { submitted = false, targetLanguage, allowUnchanged = false, truncated = false } = {}) {
   if (typeof translation !== 'string') throw new Error(`译文必须是文字：${unit.id}`);
@@ -29,11 +37,13 @@ export function validateTranslation(unit, translation, { submitted = false, targ
   // 回读单元自身译文（种子化、完整性扫描）不算一次提交，只判空。
   const fault = contentFault(unit, translation, { submitted, targetLanguage, allowUnchanged, truncated });
   if (fault) throw new Error(`${fault.detail}：${unit.id}`);
-  const tokens = translation.match(tokenPattern) ?? [];
-  if (JSON.stringify(tokens) !== JSON.stringify(unit.tokens ?? [])) throw new Error(`保护标记数量或顺序改变：${unit.id}`);
-  if (/\{\{|\}\}/.test(translation.replace(tokenPattern, ''))) throw new Error(`保护标记格式错误：${unit.id}`);
+  const composite = unit.context?.siteKind === 'format-template';
+  const pattern = composite ? templateTokenPattern : tokenPattern;
+  const tokens = fixedTranslationTokens(unit, translation.match(pattern) ?? []);
+  if (JSON.stringify(tokens) !== JSON.stringify(fixedTranslationTokens(unit))) throw new Error(`保护标记数量或顺序改变：${unit.id}`);
+  if (!composite && /\{\{|\}\}/.test(translation.replace(pattern, ''))) throw new Error(`保护标记格式错误：${unit.id}`);
   if (unit.context?.protectedControlSyntax === 'rpgmaker-v1') {
-    const plain = translation.replace(tokenPattern, '');
+    const plain = translation.replace(pattern, '');
     if (/\\(?:[A-Za-z]+(?:\[(?:[^\[\]\r\n]|\[[^\]\r\n]*\])*\]|<[^>\r\n]*>)?|[^\r\n])|%[-+0-9.]*[dsf]|%[1-9]\d*|[\x00-\x1f]/.test(plain)) throw new Error(`请使用已有保护标记表示换行或引擎控制符：${unit.id}`);
   }
 }

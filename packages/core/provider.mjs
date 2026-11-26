@@ -7,6 +7,7 @@ import { createTextWire, decodeTextResponse, TEXT_WIRE_VERSION } from './text-wi
 import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { languageContext, legacyPromptContext } from './text-context.mjs';
+import { fixedTranslationTokens, templateTokenPattern } from '../exchange/index.mjs';
 
 // This versions translation meaning/dependencies, not the replaceable reply framing.
 export const PROMPT_VERSION = 'pinhao-text-1';
@@ -85,7 +86,29 @@ export async function acquireModelRequestSlot({ key, signal, onWait } = {}) {
 
 const fragmentSource = unit => typeof unit?.source === 'string' && unit.source
   ? unit.source : typeof unit?.rawSource === 'string' ? unit.rawSource : '';
-const formatSlotPattern = () => /\{\d+(?:[,:][^{}]*)?\}/g;
+
+const normalizeFormatNumber = digits => digits.replace(/^(-?)0+(?=[0-9])/, '$1').replace(/^-0$/, '0');
+
+function formatSlots(text, unitId) {
+  const syntax = /[^{}]+|\{\{|\}\}|\{([0-9]+) *(?:, *(-?[0-9]+) *)?(?::([^{}]*))?\}/gy;
+  const slots = new Map();
+  while (syntax.lastIndex < text.length) {
+    const match = syntax.exec(text);
+    if (!match) throw new Error(`格式模板语法无效：${unitId}`);
+    const [slot, index, width, specifier] = match;
+    if (index === undefined) continue;
+    const normalizedIndex = normalizeFormatNumber(index), alignment = width === undefined ? null : normalizeFormatNumber(width);
+    if (normalizedIndex.length > 7 || (alignment?.replace(/^-/, '').length ?? 0) > 7) throw new Error(`格式模板语法无效：${unitId}`);
+    // Framework consumes adjacent escaped closing braces into the format specifier.
+    let end = syntax.lastIndex;
+    if (specifier !== undefined) while (text[end] === '}') end++;
+    const key = JSON.stringify([normalizedIndex, alignment, specifier ?? null, end - syntax.lastIndex]);
+    const entry = slots.get(key) ?? { slot, count: 0 };
+    entry.count++;
+    slots.set(key, entry);
+  }
+  return slots;
+}
 
 /**
  * Managed display fragments are concatenated or formatted by the game, so the invisible
@@ -108,15 +131,17 @@ export function normalizeFragmentTranslation(unit, translation) {
   return `${leading}${translation.trim()}${trailing}`;
 }
 
-/** .NET format slots are runtime values too: a translation missing one must be retried. */
+/** The proven call site binds the source indices and their formatting. */
 export function assertFormatSlotsPreserved(unit, translation) {
-  if (typeof translation !== 'string' || typeof unit?.source !== 'string') return;
-  const expected = unit.source.match(formatSlotPattern()) ?? [];
-  if (!expected.length) return;
-  const counts = new Map();
-  for (const slot of expected) counts.set(slot, (counts.get(slot) ?? 0) + 1);
-  for (const slot of translation.match(formatSlotPattern()) ?? []) counts.set(slot, (counts.get(slot) ?? 0) - 1);
-  const missing = [...counts].filter(([, count]) => count > 0).map(([slot]) => slot);
+  if (unit?.context?.siteKind !== 'format-template' || typeof unit.source !== 'string' || typeof translation !== 'string') return;
+  if (translation === unit.source) return;
+  const controls = unit.context.controlBindings ?? {};
+  const restore = text => text.replace(templateTokenPattern, token => controls[token] ?? token);
+  const expected = formatSlots(restore(unit.source), unit.id);
+  const actual = formatSlots(restore(translation), unit.id);
+  const extra = [...actual].filter(([key]) => !expected.has(key)).map(([, { slot }]) => slot);
+  if (extra.length) throw new Error(`格式占位符新增或格式改变：${extra.join('、')}：${unit.id}`);
+  const missing = [...expected].filter(([key, { count }]) => (actual.get(key)?.count ?? 0) < count).map(([, { slot }]) => slot);
   if (missing.length) throw new Error(`格式占位符缺失：${missing.join('、')}：${unit.id}`);
 }
 
@@ -241,10 +266,13 @@ const promptRow = (role, u) => {
   let roles = promptRows.get(u);
   if (!roles) promptRows.set(u, roles = new Map());
   if (roles.has(role)) return roles.get(role);
+  const template = u.context?.siteKind === 'format-template';
+  const context = promptContext(u.context, { unitId: u.id });
   const row = { id: u.id, kind: u.kind, source: u.source,
   ...(!(role === 'translation' && u.translation === u.source) ? { currentTranslation: u.translation } : {}),
-  ...(u.revision !== undefined ? { revision: u.revision } : {}), ...(u.notes ? { notes: u.notes } : {}), tokens: u.tokens,
-  ...((u.controls ?? u.context?.controlBindings) ? { controls: u.controls ?? u.context.controlBindings } : {}), context: promptContext(u.context, { unitId: u.id }) };
+  ...(u.revision !== undefined ? { revision: u.revision } : {}), ...(u.notes ? { notes: u.notes } : {}), tokens: template ? fixedTranslationTokens(u) : u.tokens,
+  ...((u.controls ?? u.context?.controlBindings) ? { controls: u.controls ?? u.context.controlBindings } : {}),
+  context: template ? { ...context, format: '.NET 复合格式。格式项保留原参数编号、对齐和格式说明，可调序或复用。对应标记可直接写成其原义。其他保护标记仍须按原顺序保留。' } : context };
   roles.set(role, row); return row;
 };
 export function taskPrompt(role, units, targetLanguage, referenceUnits = [], glossary = [], options = {}) {

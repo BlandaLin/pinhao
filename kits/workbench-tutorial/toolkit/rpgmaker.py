@@ -136,12 +136,22 @@ def protect(parts):
 
 def restore(text, unit):
     if not isinstance(text, str) or not text.strip(): raise ValueError('Empty/non-string translation: ' + unit['id'])
-    if TOKEN.findall(text) != unit['tokens']: raise ValueError('Changed placeholder count/order: ' + unit['id'])
+    actual, expected = TOKEN.findall(text), unit['tokens']
+    composite = unit.get('syntax') == 'unity_display' and any(
+        context.get('siteKind') == 'format-template' for context in unit.get('contexts', []))
+    if composite:
+        # The verified Unity format validator compares the restored slots before patching the IL.
+        movable = {token for token in expected if unit['controls'][token] in ('{{', '}}')
+                   or re.fullmatch(r'\{[0-9][^{}]*\}', unit['controls'][token])}
+        actual = [token for token in actual if token not in movable]
+        expected = [token for token in expected if token not in movable]
+    if actual != expected: raise ValueError('Changed placeholder count/order: ' + unit['id'])
     plain = TOKEN.sub('', text)
-    if '{{' in plain or '}}' in plain or CONTROL.search(plain) or any(ord(c) < 32 for c in plain):
+    if (not composite and ('{{' in plain or '}}' in plain)) or CONTROL.search(plain) or any(ord(c) < 32 for c in plain):
         raise ValueError('Raw control/newline or malformed placeholder: ' + unit['id'])
     if unit.get('syntax'):
         from text_formats import check_plain
+        if composite: plain = plain.replace('{', ' ').replace('}', ' ')
         check_plain(plain, unit['syntax'])
     parts = re.split(r'\{\{LINE\d{4}\}\}', text)
     return [TOKEN.sub(lambda m: unit['controls'][m[0]], part) for part in parts]

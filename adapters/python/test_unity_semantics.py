@@ -17,6 +17,43 @@ COMPILER = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Microsoft.NET/Framewo
 SOURCE = Path(__file__).resolve().parents[2] / 'packages/runtime/managed/DisplayFixture.cs'
 
 
+class CompositeFormatTests(unittest.TestCase):
+    def test_reordering_reuse_and_escaped_braces_keep_the_same_bindings(self):
+        semantic.check_fragment_boundaries('Rate {0,-8:D2} / {1} ({{0}})',
+                                           '（{{0}}）{1} / {00, -08 :D2} / {1}',
+                                           'site', site_kind='format-template')
+        semantic.check_fragment_boundaries('Label {{', '标签 {{5}}', 'site', site_kind='format-template')
+        semantic.check_fragment_boundaries('Badge {0}', '徽章 {3}', 'site', site_kind='concat-fragment')
+        semantic.check_fragment_boundaries('Badge {0}', '徽章 {3}', 'legacy-site')
+
+    def test_missing_added_changed_or_malformed_format_items_are_rejected(self):
+        for candidate in ('等级', '等级 {{0}}', '等级 {0} {3}', '等级 {0:D2}', '等级 {0,4}', '等级 {0} {',
+                          '等级 {0} }', '等级 {0} { 0}', '等级 {0} {0,+3}'):
+            with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, 'format template'):
+                semantic.check_fragment_boundaries('Level {0}', candidate, 'site', site_kind='format-template')
+        for source, candidate in (('Values {0} {0}', '数值 {0}'), ('Rate {0:D2}', '比率 {{{0:D2}}}')):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, 'format template'):
+                semantic.check_fragment_boundaries(source, candidate, 'site', site_kind='format-template')
+
+    def test_manifest_transport_moves_only_template_controls(self):
+        from worker import native
+        from text_formats import protected
+        source, controls, tokens = protected('<b>{0}</b> / {1}', 'unity_display')
+        unit = {'id': 'text', 'syntax': 'unity_display', 'controls': controls, 'tokens': tokens,
+                'contexts': [{'siteKind': 'format-template'}]}
+        self.assertEqual(native.restore(source, unit), ['<b>{0}</b> / {1}'])
+        self.assertEqual(native.restore('{{CTRL0001}}{{CTRL0004}}{{CTRL0003}} {0} {{0}}', unit), ['<b>{1}</b> {0} {{0}}'])
+        for candidate in ('{0} {1}', '{{CTRL0003}}{1}{{CTRL0001}} {0}', source + ' {{CTRL9999}}'):
+            with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, 'placeholder count/order'):
+                native.restore(candidate, unit)
+        with self.assertRaisesRegex(ValueError, 'engine syntax'):
+            native.restore(source + ' <i>', unit)
+        unit['contexts'] = [{}]
+        self.assertEqual(native.restore(source, unit), ['<b>{0}</b> / {1}'])
+        with self.assertRaisesRegex(ValueError, 'placeholder count/order'):
+            native.restore('{{CTRL0001}}{{CTRL0004}}{{CTRL0003}} {0} {{0}}', unit)
+
+
 @unittest.skipUnless(COMPILER.is_file(), 'Windows .NET Framework compiler is required for executable Mono fixtures')
 class UnitySemanticTests(unittest.TestCase):
     def setUp(self):
@@ -287,17 +324,21 @@ class UnitySemanticTests(unittest.TestCase):
         self.assertFalse(fragments['Readback ']['displayOnly'])
         self.assertTrue(fragments['Readback ']['unresolvedOrBusinessUse'])
         translations = {'Ingredients  ': '食材  ', 'Defeated  ': '击败  ', 'Score: ': '得分: ',
-                        'Level {0}': '等级 {0}', 'Items: ': '物品: '}
-        plan = self.root / 'fragment-plan.json'
-        plan.write_text(json.dumps({'assemblySha256': report['assemblySha256'], 'bindings': [
-            {'siteId': fragments[source]['siteId'], 'source': source, 'translation': translation}
-            for source, translation in translations.items()]}, ensure_ascii=False), encoding='utf-8')
-        output = self.root / 'FragmentLocalized.exe'
-        result = semantic.run(['patch', self.assembly, plan, output])
+                        'Level {0}': '等级 {{0}} {0}/{0}', 'Items: ': '物品: '}
+        updates = [({
+            'source': source, 'codeOrigin': {'fragment': True, 'siteKind': fragments[source]['siteKind']},
+            'displayBinding': {'format': 'unity-display-site', 'version': semantic.VERSION,
+                               'assemblyFile': self.assembly.name, 'assemblySha256': report['assemblySha256'],
+                               'sites': [fragments[source]['siteId']]}}, translation)
+            for source, translation in translations.items()]
+        output_dir = self.root / 'Localized'
+        from worker import digest_file, json_write
+        result, = semantic.build(self.root, output_dir, updates, SimpleNamespace(digest_file=digest_file, json_write=json_write))
+        output = output_dir / self.assembly.name
         self.assertTrue(result['originalBusinessIlUnchanged'])
         self.assertEqual(result['bindings'], len(translations))
         actual = subprocess.run([str(output), 'dynamic'], check=True, capture_output=True).stdout.decode('utf-8').splitlines()
-        self.assertEqual(actual, ['食材  42', '击败  7', '得分: 9', '等级 3', '物品: 5'])
+        self.assertEqual(actual, ['食材  42', '击败  7', '得分: 9', '等级 {0} 3/3', '物品: 5'])
         before = subprocess.run([str(self.assembly), 'dynamic-negatives'], check=True, capture_output=True).stdout
         after = subprocess.run([str(output), 'dynamic-negatives'], check=True, capture_output=True).stdout
         self.assertEqual(after, before)
@@ -314,8 +355,52 @@ class UnitySemanticTests(unittest.TestCase):
         self.assertFalse((self.root / 'Mismatch.exe').exists())
         with self.assertRaisesRegex(ValueError, 'trailing whitespace'):
             semantic.check_fragment_boundaries('Ingredients  ', '食材', fragment['siteId'])
-        with self.assertRaisesRegex(ValueError, 'placeholders'):
-            semantic.check_fragment_boundaries('Level {0}', '等级', fragment['siteId'])
+
+    def test_build_rejects_bad_templates_before_patching_with_or_without_site_kind(self):
+        report = semantic.run(['inspect-code', self.assembly])
+        fragment = next(item for item in report['fragments'] if item['source'] == 'Level {0}')
+        from worker import digest_file, json_write
+        helpers = SimpleNamespace(digest_file=digest_file, json_write=json_write)
+        output = self.root / 'Rejected'
+        entry = {'source': fragment['source'], 'displayBinding': {
+            'format': 'unity-display-site', 'version': semantic.VERSION, 'assemblyFile': self.assembly.name,
+            'assemblySha256': report['assemblySha256'], 'sites': [fragment['siteId']]}}
+        for origin in ({'fragment': True, 'siteKind': 'format-template'}, {'fragment': True}):
+            entry['codeOrigin'] = origin
+            for candidate in ('等级 {0} {3}', '等级 {{0}}'):
+                with self.subTest(origin=origin, candidate=candidate), mock.patch.object(semantic, 'run', wraps=semantic.run) as tool:
+                    with self.assertRaisesRegex(ValueError, 'preserve its placeholders'):
+                        semantic.build(self.root, output, [(entry, candidate)], helpers)
+                    self.assertFalse(any(call.args[0][0] == 'patch' for call in tool.call_args_list))
+                    self.assertFalse(output.exists())
+        result, = semantic.build(self.root, output, [(entry, '级别 {0}')], helpers)
+        self.assertTrue(result['originalBusinessIlUnchanged'])
+
+    def test_imported_template_keeps_its_proof_through_native_build(self):
+        import worker
+        import unity_native
+        from test_unity_native import unity_game
+        if not unity_native.available():
+            self.skipTest('UnityPy and native Unity tools are required')
+        game = unity_game(self.root)
+        relative = Path('Fixture_Data/Managed/Assembly-CSharp.dll')
+        assembly = game / relative
+        assembly.parent.mkdir()
+        original = self.assembly.read_bytes()
+        assembly.write_bytes(original)
+        work, output = self.root / 'work', self.root / 'built'
+        result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        row = next(row for row in result['units'] if row.get('source_preview') == 'Level {0}')
+        self.assertEqual(row['context']['siteKind'], 'format-template')
+        self.assertEqual(row['source'], 'Level {{CTRL0001}}')
+        report = worker.build({'workspaceDir': str(work), 'outputDir': str(output),
+                               'translations': [{'id': row['id'], 'translation': '等级 {{0}} {0}/{{CTRL0001}}'}]})
+        self.assertTrue(report['displayValidation'][0]['originalBusinessIlUnchanged'])
+        executable = self.root / 'Built.exe'
+        executable.write_bytes((output / relative).read_bytes())
+        actual = subprocess.run([str(executable), 'dynamic'], check=True, capture_output=True).stdout.decode('utf-8').splitlines()
+        self.assertEqual(actual[3], '等级 {0} 3/3')
+        self.assertEqual(assembly.read_bytes(), original)
 
     def test_direct_array_display_maps_only_the_safe_consumer_and_keeps_identity_uses(self):
         report = semantic.run(['inspect-code', self.assembly])

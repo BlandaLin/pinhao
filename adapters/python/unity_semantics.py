@@ -1,6 +1,7 @@
 """Bound native fields to evidence-backed display consumers without changing identity values."""
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
@@ -51,7 +52,7 @@ def fragment_group(relative, expected, fragment, decisions):
     objects = {object_key: {'tree': {'m_Name': method, 'sentences': [source]}, 'nodes': None,
                             'rawHash': core.sha(core.serialized(fragment)), 'method': method,
                             'methodToken': token, 'allocationOffset': offset,
-                            'sourceOffsets': {0: [offset]}, 'fragment': True}}
+                            'sourceOffsets': {0: [offset]}, 'fragment': True, 'siteKind': site['siteKind']}}
     evidence = {'protocol': CODE_VERSION, 'file': relative, 'assemblySha256': expected,
                 'identity': identity, 'objects': {name: item['rawHash'] for name, item in objects.items()}}
     declaring = method.rsplit('::', 1)[0].rsplit(' ', 1)[-1]
@@ -77,6 +78,16 @@ def fragment_group(relative, expected, fragment, decisions):
     return group
 
 
+def code_report(assembly, expected):
+    key = (expected, CODE_VERSION)
+    if key not in _CODE_REPORTS:
+        report = run(['inspect-code', assembly])
+        if report.get('schema') != CODE_VERSION or report.get('assemblySha256') != expected:
+            raise ValueError('Managed dialogue evidence differs from its source assembly')
+        _CODE_REPORTS[key] = report
+    return _CODE_REPORTS[key]
+
+
 def code_groups(source, metadata, helpers, file=None):
     """Discover complete runtime-produced strings, never isolated ldstr fragments."""
     import rpgmaker as core
@@ -97,14 +108,9 @@ def code_groups(source, metadata, helpers, file=None):
         assembly = Path(source).joinpath(*PurePosixPath(relative).parts)
         if helpers.digest_file(assembly) != expected:
             raise helpers.WorkerError('SOURCE_CHANGED', 'Managed dialogue source assembly changed: ' + relative)
-        key = (expected, CODE_VERSION)
-        if key not in _CODE_REPORTS:
-            report = run(['inspect-code', assembly])
-            if report.get('schema') != CODE_VERSION or report.get('assemblySha256') != expected:
-                raise ValueError('Managed dialogue evidence differs from its source assembly')
-            _CODE_REPORTS[key] = report
+        report = code_report(assembly, expected)
         buckets = {}
-        for method in _CODE_REPORTS[key].get('groups', []):
+        for method in report.get('groups', []):
             sites = [dict(site) for site in method.get('displaySites', [])]
             identity = (method['arrayField'], tuple(sorted(site['siteId'] for site in sites)))
             bucket = buckets.setdefault(identity, {'methods': [], 'sites': sites})
@@ -157,7 +163,7 @@ def code_groups(source, metadata, helpers, file=None):
             if decision and decision['evidenceHash'] == group['evidenceHash']:
                 group.update(status='accepted', decision=decision)
             groups.append(group)
-        for fragment in _CODE_REPORTS[key].get('fragments', []):
+        for fragment in report.get('fragments', []):
             group = fragment_group(relative, expected, fragment, metadata.get('nativeReviewDecisions', {}))
             if group is not None:
                 groups.append(group)
@@ -284,21 +290,54 @@ def bind_field(group, field, helpers):
             'assemblySha256': report['assemblySha256'], 'sites': sites, 'version': VERSION}}
 
 
-def check_fragment_boundaries(source, translation, site):
-    """Keep the literal boundary and format slots that make concatenation safe."""
+_FORMAT_PART = re.compile(r'[^{}]+|\{\{|\}\}|\{([0-9]+) *(?:, *(-?[0-9]+) *)?(?::([^{}]*))?\}')
+_CLOSING_BRACES = re.compile(r'}*')
+
+
+def _format_number(value):
+    digits = value.lstrip('-').lstrip('0') or '0'
+    return '-' + digits if value.startswith('-') and digits != '0' else digits
+
+
+def _format_slots(text, site):
+    slots = Counter()
+    offset = 0
+    while offset < len(text):
+        part = _FORMAT_PART.match(text, offset)
+        if part is None:
+            raise ValueError('Invalid display format template syntax: ' + site)
+        index, alignment, specifier = part.groups()
+        if index is not None:
+            index = _format_number(index)
+            alignment = _format_number(alignment) if alignment is not None else None
+            if len(index) > 7 or alignment is not None and len(alignment.lstrip('-')) > 7:
+                raise ValueError('Invalid display format template syntax: ' + site)
+            # Framework can consume adjacent closing pairs as part of the specifier.
+            ending = part.end()
+            closing_braces = _CLOSING_BRACES.match(text, ending).end() - ending if specifier is not None else 0
+            slots[(index, alignment, specifier, closing_braces)] += 1
+        offset = part.end()
+    return slots
+
+
+def check_fragment_boundaries(source, translation, site, *, site_kind=None):
+    """Keep the literal boundaries and the call site's format parameters."""
     leading = re.match(r'^\s+', source)
     trailing = re.search(r'\s+$', source)
     if leading and not translation.startswith(leading.group(0)):
         raise ValueError('Display fragment translation must preserve leading whitespace: ' + site)
     if trailing and not translation.endswith(trailing.group(0)):
         raise ValueError('Display fragment translation must preserve trailing whitespace: ' + site)
-    for field in re.findall(r'\{\d+(?:[,:][^{}]*)?\}', source):
-        if field not in translation:
-            raise ValueError('Display format template translation must preserve its placeholders: ' + site)
+    if site_kind == 'format-template':
+        expected = _format_slots(source, site)
+        actual = _format_slots(translation, site)
+        if actual.keys() != expected.keys() or expected - actual:
+            raise ValueError('Display format template translation must preserve its placeholders and formatting: ' + site)
 
 
 def build(source, output, updates, helpers):
     by_assembly = {}
+    legacy_sites = {}
     for entry, translation in updates:
         binding = entry.get('displayBinding')
         if not binding or binding.get('format') != 'unity-display-site' or binding.get('version') != VERSION:
@@ -307,10 +346,19 @@ def build(source, output, updates, helpers):
         bucket = by_assembly.setdefault(relative, {'assemblySha256': binding['assemblySha256'], 'bindings': {}})
         if bucket['assemblySha256'] != binding['assemblySha256']:
             raise ValueError('Display bindings disagree on their source assembly')
-        fragment = (entry.get('codeOrigin') or {}).get('fragment') is True
+        origin = entry.get('codeOrigin') or {}
+        fragment = origin.get('fragment') is True
+        site_kind = origin.get('siteKind')
+        if fragment and site_kind is None and relative not in legacy_sites:
+            # Older baselines retain the exact site ID even though they lack the type.
+            assembly = Path(source).joinpath(*PurePosixPath(relative).parts)
+            legacy_sites[relative] = {(row['siteId'], row['source']): row['siteKind']
+                                      for row in code_report(assembly, binding['assemblySha256']).get('fragments', [])
+                                      if row.get('displayOnly') is True}
         for site in binding['sites']:
             if fragment:
-                check_fragment_boundaries(entry['source'], translation, site)
+                kind = site_kind if site_kind is not None else legacy_sites[relative].get((site, entry['source']))
+                check_fragment_boundaries(entry['source'], translation, site, site_kind=kind)
             key = (site, entry['source'])
             item = {'siteId': site, 'source': entry['source'], 'translation': translation}
             if key in bucket['bindings'] and bucket['bindings'][key] != item:
