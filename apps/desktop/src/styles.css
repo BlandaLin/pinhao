@@ -1386,6 +1386,34 @@ main > * {
   margin-top: 7px;
   overflow-wrap: anywhere;
 }
+.wolf-encoding-issues ol {
+  margin: 12px 0;
+  padding-inline-start: 2em;
+}
+.wolf-encoding-issues li {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.wolf-encoding-issues li p,
+.wolf-export-decision p {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0;
+}
+.wolf-encoding-issues li .button {
+  margin-top: 4px;
+}
+.wolf-export-decision {
+  margin: 10px 0;
+  padding: 10px;
+  border-inline-start: 2px solid var(--gold);
+}
+.wolf-export-decision label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
 .history-row {
   display: flex;
   justify-content: space-between;

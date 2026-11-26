@@ -462,7 +462,9 @@ def build(args):
             if not exe:
                 raise WorkerError('CODEC_MISSING', 'WolfTL native codec is required')
             font = path_arg(args, 'fontPath') if args.get('fontPath') else None
-            return wolf_native.build(work, editable, output, exe, sys.modules[__name__], font)
+            game = path_arg(args, 'gameDir') if args.get('gameDir') else None
+            return wolf_native.build(work, editable, output, exe, sys.modules[__name__], font, game,
+                                     args.get('translations', args.get('units')))
         if manifest['engine'] == 'RPG Maker 2000/2003':
             exe = lcf_native.executable(ROOT)
             if not exe:
@@ -985,11 +987,12 @@ def assemble(args):
     elif manifest['engine'] in ('MV', 'MZ'):
         install_js_runtime(game_root, work, built, font, inventory, args)
     elif manifest['engine'] == 'WOLF':
+        exe = wolf_native.executable(ROOT)
+        if not exe:
+            raise WorkerError('CODEC_MISSING', 'WolfTL native codec is required')
         if font:
-            exe = wolf_native.executable(ROOT)
-            if not exe:
-                raise WorkerError('CODEC_MISSING', 'WolfTL native codec is required')
             wolf_native.install_font(game_root, built, exe, font, sys.modules[__name__], inventory)
+        wolf_native.verify_delivery(work, built, game_root, exe, sys.modules[__name__], game, font)
     elif manifest['engine'] == 'RPG Maker 2000/2003':
         inventory['encoding'] = build_report['encoding']
         inventory['warnings'].extend(build_report.get('warnings', []))
@@ -1193,7 +1196,23 @@ def unzip_command(args):
     return {'outputDir': str(output), 'files': sum(not item.is_dir() for _, item in planned)}
 
 
+def wolf_evidence(args):
+    work = clean_path(path_arg(args, 'workspaceDir', 'workDir'))
+    game = clean_path(path_arg(args, 'gameDir')) if args.get('gameDir') else None
+    metadata = wolf_native.check_native_baseline(work, wolf_native.executable(ROOT), sys.modules[__name__], game)
+    return {key: metadata[key] for key in ('wolfResources', 'sourceFingerprint', 'codecSha256')}
+
+
+def wolf_verify_delivery(args):
+    work = clean_path(path_arg(args, 'workspaceDir', 'workDir'))
+    game = clean_path(path_arg(args, 'gameDir')) if args.get('gameDir') else None
+    font = clean_path(path_arg(args, 'fontPath')) if args.get('fontPath') else None
+    return wolf_native.verify_delivery(work, clean_path(path_arg(args, 'buildDir')), clean_path(path_arg(args, 'outputDir')),
+                                       wolf_native.executable(ROOT), sys.modules[__name__], game, font)
+
+
 COMMANDS = {'catalog': catalog, 'probe': probe, 'extract': extract, 'validate': validate, 'roundtrip': roundtrip, 'assistInstall': assist_install,
+            'wolfEncodingEvidence': wolf_evidence, 'wolfVerifyDelivery': wolf_verify_delivery,
             'finalizeRgssArchive': lambda args: rgss_product.finalize(args, sys.modules[__name__]),
             'verifyRgssSource': verify_rgss_source,
             'materialize_source': materialize_source,
@@ -1230,7 +1249,8 @@ def main():
         print(json.dumps({'ok': False, 'error': {'code': code,
                                               'message': str(error), **native_environment.error_details(error),
                                               **({'rejectedTranslations': error.rejectedTranslations}
-                                                 if code == 'NATIVE_TEXT_REJECTED' and isinstance(error, WorkerError) else {})}}, ensure_ascii=False))
+                                                 if code in ('NATIVE_TEXT_REJECTED', 'WOLF_TEXT_ENCODING')
+                                                 and hasattr(error, 'rejectedTranslations') else {})}}, ensure_ascii=False))
         return 2
 
 

@@ -2,7 +2,8 @@
 import unittest
 from unittest.mock import Mock, patch
 
-import test_support as support
+import native_cleanup as support
+from test_support import cleanup_temporary
 
 
 def windows_error(code):
@@ -17,7 +18,7 @@ class CleanupTests(unittest.TestCase):
             with self.subTest(code=code), patch.object(support, '_WINDOWS', True), patch.object(support.time, 'sleep') as sleep:
                 temporary = Mock()
                 temporary.cleanup.side_effect = [windows_error(code), None]
-                support.cleanup_temporary(temporary)
+                cleanup_temporary(temporary)
                 self.assertEqual(temporary.cleanup.call_count, 2)
                 sleep.assert_called_once_with(0.05)
 
@@ -27,7 +28,7 @@ class CleanupTests(unittest.TestCase):
             error = windows_error(145)
             temporary.cleanup.side_effect = error
             with self.assertRaises(OSError) as raised:
-                support.cleanup_temporary(temporary)
+                cleanup_temporary(temporary)
             self.assertIs(raised.exception, error)
             self.assertEqual(temporary.cleanup.call_count, 6)
             self.assertEqual(sleep.call_count, 5)
@@ -39,14 +40,23 @@ class CleanupTests(unittest.TestCase):
                 temporary = Mock()
                 temporary.cleanup.side_effect = windows_error(code)
                 with self.assertRaises(OSError):
-                    support.cleanup_temporary(temporary)
+                    cleanup_temporary(temporary)
                 temporary.cleanup.assert_called_once_with()
                 sleep.assert_not_called()
 
     def test_success_needs_one_cleanup(self):
         temporary = Mock()
-        support.cleanup_temporary(temporary)
+        cleanup_temporary(temporary)
         temporary.cleanup.assert_called_once_with()
+
+    def test_persistent_cleanup_error_is_chained_to_the_primary_error(self):
+        primary = OSError('interrupted publication')
+        error = windows_error(145)
+        with patch.object(support, '_WINDOWS', True), patch.object(support.time, 'sleep'):
+            with self.assertRaises(OSError) as raised:
+                support.retry_cleanup(Mock(side_effect=error), primary)
+        self.assertIs(raised.exception, primary)
+        self.assertIs(raised.exception.__cause__, error)
 
 
 if __name__ == '__main__':

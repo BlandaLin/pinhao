@@ -70,3 +70,9 @@ test('native text rejection explains retained evidence and a content correction 
   }
   assert.equal(errorMessage(new Error('Native codec unavailable')), 'Native codec unavailable');
 });
+
+test('WOLF encoding failures direct users to individual text decisions', () => {
+  const message = errorMessage({ code: 'WOLF_TEXT_ENCODING', message: 'build stopped' });
+  assert.match(message, /文字工作台.*定位.*换词.*本次沿用原句.*重新生成/);
+  assert.doesNotMatch(message, /技术 Agent|修复工具|更换模型/);
+});

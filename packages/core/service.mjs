@@ -11,6 +11,7 @@ import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTex
 import { createTextWire } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
+import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
 import { scanTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates } from './glossary.mjs';
 import { removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
@@ -600,6 +601,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const adaptation = project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext !== adaptationRetryContext(project)
       ? { ...project.adaptationProgress, blocked: false, retryable: true, retryContextChanged: true } : project.adaptationProgress;
     return { ...summary(project), assistEnabled: project.assistEnabled !== false, runtime: runtimeFor(project, taskView?.tasks ?? taskRecords, { summaryOnly }),
+      ...(project.wolfNative ? { sourceFingerprint: project.sourceFingerprint } : {}),
       ...(project.engine === lcfFamily ? { lcfSelectionRequired: Boolean(project.lcfSelectionRequired || project.lcfWorkbenchError),
         lcfNeedsNewProject: Boolean(project.lcfWorkbenchError) || hasLcfSupplements(project) } : {}),
       publication: { generation: project.publication?.generation ?? 0, ...(project.acceptance ?? {}),
@@ -1251,7 +1253,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           const controller = new AbortController();
           active.set(taskId, { controller, projectId: project.id });
           void api.buildProject({ projectId: project.id, signal: controller.signal }).catch((error) => {
-            if (!closed) { addIssue(project.id, 'build', errorMessage(error), undefined, 'error'); updateProject(project.id, { status: error.repairQueued ? 'running' : 'paused', stage: error.repairQueued ? '技术 Agent 正在修复构建' : '构建待处理', lastError: errorMessage(error) }); }
+            if (!closed && !/^WOLF_/.test(error.code)) { addIssue(project.id, 'build', errorMessage(error), undefined, 'error'); updateProject(project.id, { status: error.repairQueued ? 'running' : 'paused', stage: error.repairQueued ? '技术 Agent 正在修复构建' : '构建待处理', lastError: errorMessage(error) }); }
           }).finally(() => { active.delete(taskId); wake(); });
         }
       }
@@ -1649,13 +1651,16 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         let sample;
         const sampleInput = task.productionInput ?? { workbenchDir: project.workbenchDir, ...project.publication };
         try { sample = await workerCall('build', { projectId, workspaceDir: sampleInput.workbenchDir, compositeManifestRef: sampleInput.compositeManifestRef,
+          ...(project.wolfNative ? { gameDir: project.gameDir } : {}),
           outputDir: sampleDir, translations, fontPath: settings.fontPath || undefined }, signal); }
         catch (error) {
           const failure = error instanceof Error ? error : new Error(String(error));
           failure.stage = 'native-sample';
           const rejected = failure.rejectedTranslations;
           const submitted = new Map(accepted.filter(unit => !unit.legacyId.startsWith('script:') && !unit.legacyId.startsWith('image:')).map(unit => [unit.legacyId, unit]));
-          if (failure.code === 'NATIVE_TEXT_REJECTED' && Array.isArray(rejected) && rejected.length && rejected.length <= 256
+          const wolfRows = failure.code === 'WOLF_TEXT_ENCODING' && project.wolfNative
+            ? await bindWolfRejections(failure, sampleInput.workbenchDir, accepted) : undefined;
+          if ((wolfRows?.length || failure.code === 'NATIVE_TEXT_REJECTED' && Array.isArray(rejected) && rejected.length && rejected.length <= 256)
               && rejected.every(row => submitted.has(row.legacyId) && typeof row.reason === 'string' && row.reason.length)) {
             const rejectedIds = new Set(rejected.map(row => submitted.get(row.legacyId).id));
             const groups = new Set(accepted.filter(unit => rejectedIds.has(unit.id)).map(unit => unit.context?.syncGroup).filter(Boolean));
@@ -2771,6 +2776,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       processedResources: extraction.processedResources ?? [], unitCount: units.length, kinds: [...new Set(units.map(unit => unit.kind))],
       capabilities: probe.capabilities, scriptUnits: extractedScripts.units?.length ?? 0 };
     const layout = { technicalSourceRoots, workbenchDir: extractedWorkbench, resourceRoot, imageReadRoot, scriptBinding: extractedScripts.binding,
+      ...(extraction.engine === 'WOLF' ? { wolfNative: true } : {}),
       ...(extraction.rgssArchiveVersion === 3 ? { rgssArchiveVersion: 3 } : {}),
       inventory, sourceFingerprint: sha256({ native: extraction.sourceFingerprint ?? sha256(units.map(unit => [unit.legacyId, unit.sourceHash])),
         ...(extraction.lcfEngine ? { lcfEngine: extraction.lcfEngine } : {}),
@@ -2806,6 +2812,25 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     } catch (error) {
       const message = `${errorMessage(error)}。请另建工程提取核对，现有工作台与人工定稿已保留。`;
       return updateProject(project.id, { lcfWorkbenchError: message, status: 'paused', stage: 'LCF 版本需要核对', lastError: message });
+    }
+  }
+
+  async function reopenWolfResources(project) {
+    if (project.engine !== 'WOLF' || !project.workbenchDir || !project.prepared) return;
+    try {
+      if (!project.wolfNative) {
+        const manifest = await readFile(path.join(project.workbenchDir, 'manifest.json'), 'utf8').catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (!manifest || JSON.parse(manifest).engine !== 'WOLF') return;
+      }
+      await workerCall('wolfEncodingEvidence', { projectId: project.id, workspaceDir: project.workbenchDir, gameDir: project.gameDir });
+      if (!project.wolfNative) updateProject(project.id, { wolfNative: true });
+      resolveIssues(project.id, ['wolf-resource']);
+    } catch (error) {
+      const message = errorMessage(error);
+      updateProject(project.id, { wolfNative: true, status: 'paused', stage: 'WOLF 原生资源需要核对', lastError: message });
+      addIssue(project.id, 'wolf-resource', message, undefined, 'error', { code: error.code });
     }
   }
 
@@ -3021,8 +3046,12 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (!projectId) return projects().map(head);
       return { ...head(requiredProject(projectId)), ...store.diagnosticStats(projectId) };
     },
-    async listText({ projectId, offset = 0, limit = 100, search = '', filter = '', reviewRoundId }) {
+    async listText({ projectId, offset = 0, limit = 100, search = '', filter = '', reviewRoundId, unitId }) {
       const project = availableProject(projectId);
+      if (unitId !== undefined) {
+        const unit = store.unit(projectId, unitId);
+        return { total: unit ? 1 : 0, units: unit ? [unit] : [] };
+      }
       offset = Math.max(0, Math.floor(offset)); limit = Math.max(1, Math.min(1000, Math.floor(limit)));
       if (filter === 'reviewed') {
         const pointer = project.textRound;
@@ -3052,6 +3081,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       projectSnapshots.delete(id); textSnapshots.delete(id);
       pauseInterruptedWork(id);
       await readProjectLcfMode(requiredProject(id));
+      await reopenWolfResources(requiredProject(id));
       emit();
       return detail(id);
     },
@@ -3391,7 +3421,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         return { deleted: true, retainedPaths: [...retained] };
       } finally { cleaning.delete(projectId); }
     },
-    async saveText({ projectId, unitId, translation, notes, expectedRevision, action = 'save' }) {
+    async saveText({ projectId, unitId, translation, notes, expectedRevision, action = 'save', checkWolfEncoding = false }) {
       const project = availableProject(projectId);
       const unit = store.unit(projectId, unitId);
       if (!unit) throw new Error('请刷新文字工作台后重新选择条目');
@@ -3402,6 +3432,26 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       translation = validateTextTranslation(unit, translation, validation);
       const linked = unit.context?.syncGroup ? store.units(projectId).filter((other) => other.context?.syncGroup === unit.context.syncGroup) : [unit];
       for (const other of linked) validateTextTranslation(other, translation, validation);
+      if (checkWolfEncoding) {
+        if (!project.wolfNative || unit.revision !== expectedRevision) throw wolfFailure('REVISION_CONFLICT', '请重新载入当前 WOLF 文字后核对替词。');
+        const directory = path.join(project.workspaceDir, 'builds', randomUUID());
+        try {
+          await workerCall('build', { projectId, workspaceDir: project.workbenchDir, gameDir: project.gameDir, outputDir: path.join(directory, 'data'),
+            translations: linked.map(other => ({ id: other.legacyId, translation })), fontPath: settings.fontPath || undefined });
+        } catch (error) {
+          if (error.code === 'WOLF_TEXT_ENCODING') {
+            const bound = await bindWolfRejections(error, project.workbenchDir, linked);
+            const detail = bound[0].row.characters.slice(0, 8).map(c => `第 ${c.offset + 1} 字「${c.character}」${c.codePoint}`).join('、');
+            error.code = 'WOLF_REPLACEMENT_REJECTED';
+            error.message = `替词仍无法按原资源编码保存：${detail}。原定稿已保留。`;
+          }
+          throw error;
+        } finally { await discardArtifact(projectId, directory, path.dirname(directory)); }
+        const current = requiredProject(projectId);
+        if (current.workbenchDir !== project.workbenchDir || current.sourceFingerprint !== project.sourceFingerprint) {
+          throw wolfFailure('WOLF_EXPORT_STALE', '核对替词期间原生工作台已更新，请重新载入。');
+        }
+      }
       const next = store.transaction(projectId, () => {
         let selected;
         for (const other of linked) {
@@ -3421,7 +3471,30 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         if (project.nameGlossary) updateProject(projectId, { nameGlossary: scanTerminology(store.units(projectId), project.nameGlossary, project.runConfig?.targetLanguage ?? project.targetLanguage) });
       }
       if (action === 'confirm') resolveIssues(projectId, ['review-evidence', 'text-question'], [unit.id]);
+      if (checkWolfEncoding) resolveIssues(projectId, ['wolf-encoding'], linked.map(other => other.id));
       emit(); wake(); return next;
+    },
+    async setWolfExportDecision({ projectId, unitId, expectedRevision, useSource }) {
+      const project = availableProject(projectId), unit = store.unit(projectId, unitId);
+      if (!project.wolfNative || !unit || typeof useSource !== 'boolean') throw new Error('请选择 WOLF 工作台中的文字条目');
+      if (expectedRevision !== unit.revision) throw wolfFailure('REVISION_CONFLICT', '文字已更新，请重新载入后确认。');
+      if (useSource === Boolean(activeWolfDecision(unit, project))) return unit;
+      const issues = store.all('issues', projectId).filter(issue => issue.category === 'wolf-encoding' && issue.unitId === unitId
+        && issue.revision === unit.revision && issue.sourceHash === unit.sourceHash && issue.sourceFingerprint === project.sourceFingerprint);
+      if (useSource && (!issues.length || issues.every(issue => issue.resolvedAt))) throw new Error('当前修订没有已定位的编码问题，请先重新生成成品。');
+      const next = { ...unit };
+      if (useSource) {
+        const { file, targets, resourceSha256, pairSha256, codecSha256 } = issues[0].wolfEncoding;
+        next.wolfExportDecision = { action: 'use-source', revision: unit.revision, sourceHash: unit.sourceHash,
+          sourceFingerprint: project.sourceFingerprint, decidedAt: now(), file, targets, resourceSha256, ...(pairSha256 ? { pairSha256 } : {}), codecSha256 };
+      } else delete next.wolfExportDecision;
+      store.transaction(projectId, () => {
+        store.putUnit(projectId, next);
+        for (const issue of issues) store.put('issues', { ...issue, resolvedAt: useSource ? next.wolfExportDecision.decidedAt : undefined,
+          wolfDecisionHistory: [...(issue.wolfDecisionHistory ?? []), { action: useSource ? 'use-source' : 'revoke',
+            revision: unit.revision, sourceHash: unit.sourceHash, decidedAt: now() }] }, projectId);
+      });
+      emit(); return next;
     },
     async exportPackage({ projectId, filePath, profile = 'json', taskStage }) {
       const project = availableProject(projectId);
@@ -3542,7 +3615,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const pending = await building.get(projectId);
         const sameRequest = !delivery || pending.rgssArchiveMode === delivery && (!outputDir || path.resolve(outputDir) === pending.path)
           && (!outputParent || path.resolve(outputParent) === path.dirname(pending.path));
-        if (sameRequest && (await verifyOutput(pending.path, pending.outputManifest)).valid) {
+        if (!currentProduction.wolfNative && sameRequest && (await verifyOutput(pending.path, pending.outputManifest)).valid) {
           if (delivery) await workerCall('verifyRgssSource', { projectId, gameDir: currentProduction.gameDir, workspaceDir: currentProduction.workbenchDir }, signal);
           return pending;
         }
@@ -3558,7 +3631,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         if (project.roundtripError) throw new Error(`原样回写检查待通过：${project.roundtripError}`);
         const units = store.units(projectId);
         const generation = project.publication?.generation ?? 0;
-        const unitsDigest = sha256(units.map(unit => [unit.id, unit.revision, unit.sourceHash, unit.translation]));
+        const digestInputs = rows => sha256(rows.map(unit => [unit.id, unit.revision, unit.sourceHash, unit.translation,
+          ...(project.wolfNative ? [unit.wolfExportDecision ?? null] : [])]));
+        const unitsDigest = digestInputs(units);
+        const wolfDecisions = new Map();
+        if (project.wolfNative) for (const unit of units) {
+          const decision = activeWolfDecision(unit, project);
+          if (decision) wolfDecisions.set(unit.id, { ...decision, legacyId: unit.legacyId, unitId: unit.id });
+        }
         const publishBuild = async (proofs, action) => {
           const adapter = await getLab();
           try {
@@ -3577,7 +3657,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const currentInputs = () => {
           const current = requiredProject(projectId);
           return (current.publication?.generation ?? 0) === generation && current.workbenchDir === project.workbenchDir
-            && sha256(store.units(projectId).map(unit => [unit.id, unit.revision, unit.sourceHash, unit.translation])) === unitsDigest;
+            && digestInputs(store.units(projectId)) === unitsDigest && current.sourceFingerprint === project.sourceFingerprint;
         };
         units.forEach((u) => validateTextTranslation(u, u.translation));
         const glossary = project.nameGlossary ?? scanTerminology(units, undefined, project.targetLanguage ?? settings.targetLanguage);
@@ -3598,6 +3678,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           catch (error) { if (error.code !== 'ENOENT') throw error; }
         }
         const inputHash = sha256({ recipe: ['MV', 'MZ'].includes(project.engine) ? 7 : 6, nativeRevision, adapterBindings, generation,
+          ...(project.wolfNative ? { wolfExportDecisions: [...wolfDecisions.values()] } : {}),
           ...(delivery ? { rgssArchiveMode: delivery, rgssAssemblyVersion: 1 } : {}),
           ...(project.engine === lcfFamily ? lcfFields(project) : {}),
           compositeManifestRef: project.publication?.compositeManifestRef, workbenchDir: project.workbenchDir,
@@ -3606,7 +3687,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const requestedParent = outputParent ? await realpath(outputParent) : undefined;
         const runnable = latest?.launchPath && await stat(latest.launchPath).then((info) => info.isFile(), () => false);
         const sameLocation = !requestedParent || latest && path.dirname(path.resolve(latest.path)) === requestedParent;
-        const outputProof = !outputDir && sameLocation && latest?.inputHash === inputHash && runnable ? await verifyOutput(latest.path, latest.outputManifest) : undefined;
+        const outputProof = !project.wolfNative && !outputDir && sameLocation && latest?.inputHash === inputHash && runnable ? await verifyOutput(latest.path, latest.outputManifest) : undefined;
         if (outputProof && !outputProof.valid) {
           store.put('builds', { ...latest, outputModified: true, runtimeVerified: false,
             checks: [...latest.checks.filter(check => check.name !== '成品内容核验'), { name: '成品内容核验', status: 'pending', detail: outputProof.reason }] }, projectId);
@@ -3633,8 +3714,11 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         updateProject(projectId, { stage: '校验与构建' });
         let completed = false, outputCollision = false, phase = 'build', buildResult, staging, publishedDirectory = false;
         try {
-        const translations = units.filter((u) => !u.legacyId.startsWith('script:') && !u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, legacyId: u.legacyId, translation: u.translation, notes: u.notes }));
-        const data = await workerCall('build', { projectId, workspaceDir: project.workbenchDir, outputDir: buildDir, translations, fontPath: settings.fontPath || undefined }, signal);
+        const translations = units.filter((u) => !u.legacyId.startsWith('script:') && !u.legacyId.startsWith('image:')).map((u) => ({
+          id: u.legacyId, legacyId: u.legacyId, translation: wolfDecisions.has(u.id) ? u.source : u.translation, notes: u.notes,
+          ...(wolfDecisions.has(u.id) ? { wolfExportDecision: wolfDecisions.get(u.id) } : {}) }));
+        const data = await workerCall('build', { projectId, workspaceDir: project.workbenchDir, outputDir: buildDir, translations,
+          ...(project.wolfNative ? { gameDir: project.gameDir } : {}), fontPath: settings.fontPath || undefined }, signal);
         buildResult = data;
         const packImages = ['KiriKiri/KAG', 'Godot', 'SMILE GAME BUILDER', 'RPG Developer Bakin', 'Pixel Game Maker MV'].includes(project.engine);
         let imageOverlay = {};
@@ -3654,13 +3738,15 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         if (delivery === 'original') {
           staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-rgss-${id}`));
         }
+        if (project.wolfNative) staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-wolf-${id}`));
         const assemblyDir = staging ? path.join(staging, 'game') : output;
         const assembly = await workerCall('assemble', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, adapterBuilds: data.adapterBuilds, deferSupplementalText: true,
           ...(project.engine === 'VX Ace' ? { rgssArchiveMode: delivery ?? 'loose', deferRgssFinalize: true } : {}),
           outputDir: assemblyDir, fontPath: settings.fontPath || undefined, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
         if (signal?.aborted) throw new Error('构建已暂停');
         let resultPath = assembly.outputDir ?? assemblyDir;
-        if (staging && (!assembly.rgssFinalizePending || path.resolve(resultPath) !== assemblyDir)) throw new Error('缺少 RGSS3A 暂存包的组装记录');
+        if (project.wolfNative && path.resolve(resultPath) !== assemblyDir) throw wolfFailure('WOLF_DELIVERY_INVALID', '原生组装返回了其他成品路径');
+        if (delivery === 'original' && (!assembly.rgssFinalizePending || path.resolve(resultPath) !== assemblyDir)) throw new Error('缺少 RGSS3A 暂存包的组装记录');
         phase = 'supplemental-text';
         const scriptAdapter = await loadScripts();
         if (scriptAdapter && project.scriptBinding) await scriptAdapter.applyDisplayText({ outputDir: resultPath, binding: project.scriptBinding, translations: units.filter((u) => u.legacyId.startsWith('script:')).map((u) => ({ id: u.legacyId, translation: u.translation })) });
@@ -3730,7 +3816,11 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           if (runtime?.blocking && runtime.status === 'failed') throw new Error(runtime.detail ?? '成品运行检查待修复');
         }
         if (staging) {
-          await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
+          if (project.wolfNative) {
+            await workerCall('wolfVerifyDelivery', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir,
+              buildDir: data.buildDir ?? buildDir, outputDir: resultPath, fontPath: settings.fontPath || undefined }, signal);
+            if (!currentInputs()) throw wolfFailure('WOLF_EXPORT_STALE', '生成期间文字或导出决定已更新，请重新生成。');
+          } else await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
           if (runtimeVerifier && !(await verifyOutput(resultPath, finalManifest)).valid) throw Object.assign(
             new Error('运行检查期间暂存成品发生变化，请重新生成。'), { code: 'RGSS_ARCHIVE_STAGING' });
           try {
@@ -3746,9 +3836,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const build = { id, path: resultPath, launchPath, ...(assembly.launchArgs ? { launchArgs: assembly.launchArgs } : {}),
           snapshotId: sha256([generation, project.workbenchDir, project.publication?.compositeManifestRef, unitsDigest, fontHash, ...(delivery ? [delivery] : [])]),
           integrationGeneration: generation, unitsDigest, snapshotComplete: true,
+          ...(project.wolfNative ? { wolfExportDecisions: [...wolfDecisions.values()] } : {}),
           ...(delivery ? { rgssArchiveMode: delivery } : {}), ...(archiveReceipt ? { rgssArchive: archiveReceipt } : {}),
           ...(assembly.assist ? { assistance: assistanceProjection(project, { supported: assistModes.length > 0, modes: assistModes, detail: assembly.assist.detail, ...(assembly.assist.status ? { status: assembly.assist.status } : {}) }) } : {}),
-          createdAt: now(), changed: units.filter((u) => u.translation !== u.source).length, checks, inputHash,
+          createdAt: now(), changed: units.filter((u) => !wolfDecisions.has(u.id) && u.translation !== u.source).length, checks, inputHash,
           ...(outputOwner && path.resolve(resultPath) === output ? { managedOwner: outputOwner } : {}),
           outputManifest: finalManifest, runtimeVerified: runtime?.kind === 'gameplay' && runtime.status === 'passed', ...(runtime ? { runtime } : {}), ...(nameIdentity ? { nameIdentity } : {}) };
         const buildProofs = [
@@ -3761,6 +3852,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
             outputDir: path.resolve(resultPath, item.resourceRoot ?? '.'), finalGameDir: item.sourceView ? path.resolve(resultPath, item.resourceRoot ?? '.') : resultPath })),
         ];
         await publishBuild(buildProofs, proofs => {
+          if (project.wolfNative && !currentInputs()) throw wolfFailure('WOLF_EXPORT_STALE', '导出决定或文字在生成期间已更新，请重新生成。');
           build.validationProofs = proofs;
           store.put('builds', build, projectId);
           if (currentInputs()) updateProject(projectId, { status: 'completed', stage: completedStage, lastError: undefined });
@@ -3768,10 +3860,31 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         await pruneOldBuilds(projectId);
         for (const directory of project.buildRepair?.artifactDirs ?? (project.buildRepair?.artifactDir ? [project.buildRepair.artifactDir] : [])) await discardArtifact(projectId, directory, path.join(project.workspaceDir, 'technical', 'build-repairs', 'artifacts'));
         resolveIssues(projectId, delivery ? ['build', 'rgss-archive'] : ['build']);
+        if (project.wolfNative) resolveIssues(projectId, ['wolf-encoding', 'wolf-resource']);
         completed = true;
         return { ...build, completion: completionFor(projectId, { units, glossary, builds: [build] }) };
         } catch (error) {
-          if (error.code?.startsWith('RGSS_ARCHIVE_')) {
+          if (project.wolfNative && /^WOLF_/.test(error.code)) {
+            if (error.code === 'WOLF_TEXT_ENCODING') {
+              try {
+                const bound = await bindWolfRejections(error, project.workbenchDir, units);
+                if (!currentInputs()) throw wolfFailure('WOLF_EXPORT_STALE', '编码检查期间文字已更新，请重新生成。');
+                store.transaction(projectId, () => {
+                  resolveIssues(projectId, ['wolf-encoding']);
+                  for (const { row, unit } of bound) {
+                    const key = 'wolf-' + sha256([projectId, project.sourceFingerprint, unit.id, unit.revision, row.file, row.pointer]);
+                    store.put('issues', { ...store.one('issues', key), id: key, category: 'wolf-encoding', severity: 'error',
+                      createdAt: now(), resolvedAt: undefined, unitId: unit.id, revision: unit.revision, sourceHash: unit.sourceHash,
+                      sourceFingerprint: project.sourceFingerprint, code: error.code, message: row.reason, wolfEncoding: row }, projectId);
+                  }
+                });
+              } catch (bindingError) { error = wolfFailure(bindingError.code === 'WOLF_EXPORT_STALE' ? bindingError.code : 'WOLF_ENCODING_EVIDENCE_INVALID', errorMessage(bindingError)); }
+            }
+            if (error.code !== 'WOLF_TEXT_ENCODING') addIssue(projectId, 'wolf-resource', errorMessage(error), undefined, 'error', { code: error.code });
+            updateProject(projectId, { status: 'paused', stage: error.code === 'WOLF_TEXT_ENCODING' ? '请在文字工作台处理编码问题' : 'WOLF 原生资源需要核对', lastError: errorMessage(error) });
+            throw error;
+          }
+          if (/^RGSS_ARCHIVE_/.test(error.code)) {
             addIssue(projectId, 'rgss-archive', errorMessage(error), undefined, 'warning', { code: error.code });
             throw error;
           }
@@ -3817,7 +3930,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         } finally {
           await discardArtifact(projectId, path.dirname(buildDir), path.join(project.workspaceDir, 'builds'));
           if (staging) await discardArtifact(projectId, staging, path.dirname(staging));
-          if (!completed && !outputCollision && (publishedDirectory || outputOwner && !staging)) await discardArtifact(projectId, output, outputOwner ?? path.dirname(output));
+          if (!completed && !outputCollision && (publishedDirectory || outputOwner && !staging && !project.wolfNative)) await discardArtifact(projectId, output, outputOwner ?? path.dirname(output));
           if (outputOwner) await releaseProductDirectory(output, projectId);
         }
       })();
@@ -3919,7 +4032,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       store.close();
     },
   };
-  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection']) {
+  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection', 'saveText']) {
     const execute = api[method];
     api[method] = async (input) => {
       if (cleaning.has(input.projectId)) throw new Error('项目正在清理，请稍后操作');
@@ -3941,6 +4054,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
   }
   for (const project of projects()) {
     if (!project.unavailable && (await readProjectLcfMode(project)).lcfWorkbenchError) continue;
+    if (!project.unavailable) await reopenWolfResources(project);
     if (!project.unavailable) await logStorage.reconcile(project.id);
     if (!project.adaptationRequest || project.unavailable) continue;
     const directory = path.join(project.workspaceDir, 'technical', project.adaptationRequest.id, 'accepted-receipts');

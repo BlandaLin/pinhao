@@ -12,6 +12,7 @@ import zlib
 
 import worker
 import godot_native as godot
+from test_support import cleanup_temporary
 from test_worker import snapshot
 
 
@@ -1042,7 +1043,7 @@ class GodotRuntimeFixture:
         (self.game / 'save/slot.save').write_bytes(b'private fixture')
 
     def tearDown(self):
-        self.temp.cleanup()
+        cleanup_temporary(self.temp)
 
     def engine(self, *args):
         switches = {'--headless': '-nowindow', '--main-pack': '-main_pack', '--path': '-path', '--script': '-s'} if self.major == 2 else {'--headless': '--no-window'} if self.major == 3 else {}

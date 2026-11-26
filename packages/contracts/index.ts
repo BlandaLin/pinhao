@@ -47,13 +47,24 @@ export interface TextUnit {
   id: string; legacyId: string; kind: string; source: string; translation: string;
   notes: string; tokens: string[]; context: Record<string, unknown>;
   revision: number; sourceHash: string;
+  wolfExportDecision?: WolfExportDecision;
   status: 'pending' | 'translated' | 'proofread' | 'skipped';
   review?: { reviewId: string; reviewedAt: string; status: 'proofread' | 'needs_evidence'; issues: { unitId: string; kind: string; message: string; resolved: boolean }[] };
+}
+export interface WolfExportDecision {
+  action: 'use-source'; revision: number; sourceHash: string; sourceFingerprint: string; decidedAt: string;
+}
+export interface WolfEncodingDiagnostic {
+  legacyId: string; file: string; targets: (string | number)[][];
+  physicalFile: string; pointer: string; location: string; context: Record<string, unknown>;
+  encoding: string; reason: string; resourceSha256: string; codecSha256: string;
+  characters: { offset: number; editorOffset?: number; character: string; codePoint: string; roundtrip?: string }[];
 }
 export interface Issue {
   id: string; unitId?: string; category: string; message: string;
   severity: 'info' | 'warning' | 'error'; createdAt: string;
   resolvedAt?: string;
+  revision?: number; sourceHash?: string; sourceFingerprint?: string; wolfEncoding?: WolfEncodingDiagnostic;
 }
 export interface Build {
   id: string; path: string; createdAt: string; changed: number;
@@ -62,6 +73,7 @@ export interface Build {
   assistance?: AssistanceCapability;
   runtimeVerified?: boolean; outputModified?: boolean;
   completion?: CompletionReport;
+  wolfExportDecisions?: (WolfExportDecision & { unitId: string; legacyId: string })[];
 }
 export interface CompletionReport {
   summary: { total: number; translated: number; untranslated: number; skipped: number; completeness: number;
@@ -76,6 +88,7 @@ export interface TaskRecord {
   progress?: { receivedCharacters: number; textCharacters?: number; reasoningCharacters?: number; checkpointed: number; requested: number };
 }
 export interface ProjectDetail extends ProjectSummary {
+  sourceFingerprint?: string;
   lcfSelectionRequired?: boolean;
   lcfNeedsNewProject?: boolean;
   issues: Issue[]; builds: Build[]; tasks: TaskRecord[]; taskTotal?: number;
@@ -206,7 +219,7 @@ export interface DesktopApi {
   beginProject(input: ProjectImport): Promise<ProjectDetail>;
   reconnectProject(input: { workspaceDir: string }): Promise<ProjectDetail>;
   getProject(input: { projectId: string; summaryOnly?: boolean }): Promise<ProjectDetail>;
-  listText(input: { projectId: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
+  listText(input: { projectId: string; unitId?: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
   saveSettings(input: Settings): Promise<Settings>;
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;
   startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
@@ -216,7 +229,8 @@ export interface DesktopApi {
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;
   cancelProject(input: { projectId: string }): Promise<ProjectDetail>;
   deleteProject(input: { projectId: string; removeWorkspace?: boolean }): Promise<{ deleted: true; retainedPaths: string[] }>;
-  saveText(input: { projectId: string; unitId: string; translation: string; notes?: string; expectedRevision: number; action?: 'save' | 'confirm' }): Promise<TextUnit>;
+  saveText(input: { projectId: string; unitId: string; translation: string; notes?: string; expectedRevision: number; action?: 'save' | 'confirm'; checkWolfEncoding?: boolean }): Promise<TextUnit>;
+  setWolfExportDecision(input: { projectId: string; unitId: string; expectedRevision: number; useSource: boolean }): Promise<TextUnit>;
   exportPackage(input: { projectId: string; filePath: string; profile?: 'json' | 'text'; taskStage?: 'translation' | 'proofreading' }): Promise<{ path: string }>;
   importPackage(input: { projectId: string; filePath: string }): Promise<ImportResult>;
   buildProject(input: { projectId: string; outputDir?: string; outputParent?: string; rgssArchiveMode?: 'original' | 'loose' }): Promise<Build>;

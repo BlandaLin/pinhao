@@ -1,5 +1,6 @@
 import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
+import type { WolfLocation } from "../../../src/WolfEncodingIssues";
 import type {
   DesktopApi,
   ProjectDetail,
@@ -38,11 +39,16 @@ let reviewRoundId = "review-round";
 let onRefresh = async () => {};
 let notice = "";
 let saveInputs: Parameters<DesktopApi["saveText"]>[0][] = [];
+let decisionInputs: Parameters<DesktopApi["setWolfExportDecision"]>[0][] = [];
 let exportInputs: Parameters<DesktopApi["exportPackage"]>[0][] = [];
 window.pinhao = {
   listText: (input) => {
     listCalls++;
     listInputs.push(input);
+    if (input.unitId) {
+      const units = currentRows.filter(row => row.id === input.unitId);
+      return Promise.resolve({ units, total: units.length });
+    }
     if (input.filter === "reviewed") {
       const changed = Boolean(input.reviewRoundId && input.reviewRoundId !== reviewRoundId);
       const search = input.search?.toLowerCase() || "";
@@ -86,6 +92,16 @@ window.pinhao = {
         });
     });
   },
+  setWolfExportDecision: async input => {
+    decisionInputs.push(input);
+    const unit = currentRows.find(row => row.id === input.unitId)!;
+    const saved = { ...unit, wolfExportDecision: input.useSource ? {
+      action: "use-source" as const, revision: input.expectedRevision, sourceHash: unit.sourceHash,
+      sourceFingerprint: "baseline", decidedAt: "2026-01-01T00:00:00Z",
+    } : undefined };
+    currentRows = currentRows.map(row => row.id === saved.id ? saved : row);
+    return saved;
+  },
   importPackage: async () => ({
     accepted: 0,
     unchanged: 1,
@@ -103,11 +119,12 @@ const project = {
 const container = document.createElement("div");
 document.body.append(container);
 let root: Root | undefined;
-function render(next: ProjectDetail) {
+function render(next: ProjectDetail, initialLocation?: WolfLocation) {
   flushSync(() =>
     root!.render(
       <Workbench
         project={next}
+        initialLocation={initialLocation}
         onError={(error) => {
           throw error;
         }}
@@ -134,6 +151,7 @@ async function mount() {
   onRefresh = async () => {};
   notice = "";
   saveInputs = [];
+  decisionInputs = [];
   exportInputs = [];
   root = createRoot(container);
   render(project);
@@ -228,6 +246,64 @@ async function mountReview(open = true) {
 
 export async function runEditorChecks() {
   const cases = [
+    [
+      "WOLF issues page individual losses and locate a supplementary character after a protected token",
+      async () => {
+        await mount();
+        const target = { ...rows[1], revision: 8, sourceHash: "original", translation: "{{t0}}汉汉汉汉汉汉𠀀?", tokens: ["{{t0}}"] };
+        currentRows = [rows[0], target];
+        const characters = Array.from("汉汉汉汉汉汉𠀀", (character, i) => ({
+          offset: i + 2, editorOffset: i + 6, character, codePoint: i < 6 ? "U+6C49" : "U+20000",
+        }));
+        const item = {
+          id: "wolf-target", unitId: target.id, revision: target.revision, category: "wolf-encoding",
+          sourceHash: target.sourceHash, sourceFingerprint: "baseline",
+          message: "编码失败", severity: "error" as const, createdAt: "2026-01-01", wolfEncoding: {
+            legacyId: "mps/second:1", file: "mps/second.json", targets: [["events", 2, "text"]],
+            physicalFile: "Data/MapData/chapter2/scene.mps", pointer: "/events/2/text", location: "事件 2 · 页 1 · 命令 4",
+            context: {}, encoding: "CP932", reason: "unencodable", resourceSha256: "resource", codecSha256: "codec", characters,
+          },
+        };
+        const state = { ...project, engine: "WOLF", textVersion: 2, sourceFingerprint: "baseline", issues: [item] };
+        render(state);
+        await until(() => document.querySelectorAll(".wolf-encoding-issues li").length === 6);
+        click("下一页");
+        await until(() => document.querySelectorAll(".wolf-encoding-issues li").length === 1);
+        const text = document.querySelector(".wolf-encoding-issues li")!.textContent!;
+        for (const value of ["第 9 字", "𠀀 U+20000", item.wolfEncoding.physicalFile, item.wolfEncoding.pointer, item.wolfEncoding.location])
+          if (!text.includes(value)) throw new Error("Missing WOLF location: " + value);
+        click("定位译文");
+        await until(() => editor()?.value === target.translation && document.activeElement === editor());
+        if (listInputs.at(-1)?.unitId !== target.id || editor().value.slice(editor().selectionStart, editor().selectionEnd) !== "𠀀")
+          throw new Error("The jump must select the reported code point in the correct unit");
+        const box = () => document.querySelector<HTMLInputElement>(".wolf-export-decision input")!;
+        if (box().checked || decisionInputs.length) throw new Error("Falling back to the original must be opt-in");
+        box().click();
+        await until(() => box().checked && notice.includes("已保存沿用原句"));
+        const [input] = decisionInputs;
+        if (!input.useSource || input.expectedRevision !== 8 || input.unitId !== target.id || saveInputs.length || editor().value !== target.translation)
+          throw new Error("The decision must preserve the accepted translation and address the current revision");
+        flushSync(() => root!.unmount());
+        root = createRoot(container);
+        render(state, { unitId: target.id });
+        await until(() => box()?.checked);
+        if (listInputs.at(-1)?.unitId !== target.id || editor()?.value !== target.translation)
+          throw new Error("A release receipt must open its exact saved unit");
+        render({ ...state, sourceFingerprint: "different-baseline" });
+        await until(() => !box().checked && box().disabled && document.querySelector(".wolf-export-decision")?.textContent?.includes("已失效"));
+        currentRows = [rows[0], { ...currentRows[1], revision: 9 }];
+        render({ ...state, textVersion: 3 });
+        await until(() => !box().checked && box().disabled && document.querySelector(".wolf-export-decision")?.textContent?.includes("已失效"));
+        await type("{{t0}}漢?");
+        click("校验并保存替词");
+        await until(() => pending);
+        if (saveInputs[0].translation !== "{{t0}}漢?" || saveInputs[0].expectedRevision !== 9 ||
+            !saveInputs[0].checkWolfEncoding || saveInputs[0].action !== "confirm" || decisionInputs.length !== 1)
+          throw new Error("A replacement must use the normal revision-checked save");
+        pending!();
+        await until(() => notice.includes("替词已通过编码检查并保存"));
+      },
+    ],
     [
       "notes saving and explicit human confirmation carry distinct actions",
       async () => {

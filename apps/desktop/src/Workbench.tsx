@@ -20,6 +20,7 @@ import type {
 import { api, errorMessage } from "./api";
 import { Button, Empty, Heading, LoadingState, Modal, PathField } from "./components";
 import { ProgressPanel, readProgress } from "./status";
+import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
 
 const pageSize = 40;
 const kindNames: Record<string, string> = {
@@ -67,12 +68,14 @@ function unitListDetail(unit: TextUnit) {
 
 export default function Workbench({
   project,
+  initialLocation,
   onError,
   onNotice,
   onRefresh,
   onDirtyChange,
 }: {
   project: ProjectDetail;
+  initialLocation?: WolfLocation;
   onError: (error: unknown) => void;
   onNotice: (notice: string) => void;
   onRefresh: () => Promise<void>;
@@ -80,6 +83,9 @@ export default function Workbench({
 }) {
   const [result, setResult] = useState<TextPage>({ units: [], total: 0 });
   const [search, setSearch] = useState("");
+  const [exactUnitId, setExactUnitId] = useState<string>();
+  const editor = useRef<HTMLTextAreaElement>(null);
+  const pendingLocation = useRef<WolfLocation | undefined>(undefined);
   const [filter, setFilter] = useState("all");
   const [reviewRoundId, setReviewRoundId] = useState<string>();
   const [offset, setOffset] = useState(0);
@@ -107,6 +113,13 @@ export default function Workbench({
     (translation !== selected.translation || notes !== selected.notes);
   dirtyRef.current = dirty;
   const textVersion = project.textVersion ?? project.updatedAt;
+  const decision = selected?.wolfExportDecision;
+  const decisionCurrent = Boolean(decision && selected && decision.revision === selected.revision
+    && decision.sourceHash === selected.sourceHash && decision.sourceFingerprint === project.sourceFingerprint);
+  const currentEncodingIssue = selected && project.issues?.some(issue =>
+    issue.wolfEncoding && !issue.resolvedAt && issue.unitId === selected.id && issue.revision === selected.revision
+    && issue.sourceHash === selected.sourceHash && issue.sourceFingerprint === project.sourceFingerprint);
+  const checkReplacement = Boolean((currentEncodingIssue || decision) && translation !== selected?.translation);
   const pageCount = Math.ceil(result.total / pageSize);
   const currentPage = result.total ? Math.floor(offset / pageSize) + 1 : 0;
   const viewingReview = filter === "reviewed";
@@ -137,12 +150,14 @@ export default function Workbench({
   useEffect(() => {
     setOffset(0);
     setSelected(null);
-    setSearch("");
+    setSearch(initialLocation?.unitId ?? "");
+    setExactUnitId(initialLocation?.unitId);
+    pendingLocation.current = initialLocation;
     setFilter("all");
     setReviewRoundId(undefined);
     setTranslation("");
     setNotes("");
-    setMobileEditor(false);
+    setMobileEditor(Boolean(initialLocation));
   }, [project.id]);
 
   useEffect(() => {
@@ -156,6 +171,7 @@ export default function Workbench({
           limit: pageSize,
           search: search.trim(),
           filter,
+          ...(exactUnitId ? { unitId: exactUnitId } : {}),
           ...(viewingReview ? { reviewRoundId } : {}),
         });
         if (version !== loadVersion.current) return;
@@ -185,7 +201,38 @@ export default function Workbench({
       window.clearTimeout(timer);
       loadVersion.current++;
     };
-  }, [project.id, textVersion, offset, search, filter, reviewRoundId, reviewVersion, reload]);
+  }, [project.id, textVersion, offset, search, exactUnitId, filter, reviewRoundId, reviewVersion, reload]);
+
+  useEffect(() => {
+    const location = pendingLocation.current;
+    if (!location || location.unitId !== selected?.id || !editor.current) return;
+    pendingLocation.current = undefined;
+    editor.current.focus();
+    const loss = location.loss;
+    if (loss && location.revision === selected.revision && !dirty) {
+      const index = loss.editorOffset ?? (selected.tokens.length ? undefined : loss.offset);
+      const characters = Array.from(selected.translation);
+      if (index !== undefined && characters[index] === loss.character) {
+        const start = characters.slice(0, index).join("").length;
+        editor.current.setSelectionRange(start, start + loss.character.length);
+      }
+    }
+  }, [selected, reload]);
+
+  function locate(location: WolfLocation) {
+    if (dirty) {
+      onNotice(tr("修改未保存。请先保存或读取已保存版本。"));
+      return;
+    }
+    pendingLocation.current = location;
+    setSelected(null);
+    setSearch(location.unitId);
+    setExactUnitId(location.unitId);
+    setFilter("all");
+    setOffset(0);
+    setMobileEditor(true);
+    setReload(value => value + 1);
+  }
 
   function changeFilter(next: string) {
     if ((viewingReview || next === "reviewed") && dirty) {
@@ -200,6 +247,8 @@ export default function Workbench({
       setMobileEditor(false);
     }
     if (next === "reviewed") setReviewRoundId(project.reviewRound?.id);
+    if (exactUnitId) setSearch("");
+    setExactUnitId(undefined);
     setFilter(next);
     setOffset(0);
     setPageDraft("1");
@@ -253,7 +302,8 @@ export default function Workbench({
         translation,
         notes,
         expectedRevision: selected.revision,
-        action,
+        action: checkReplacement ? 'confirm' as const : action,
+        ...(checkReplacement ? { checkWolfEncoding: true } : {}),
       };
       const saved = await api.saveText(input);
       if (projectRef.current !== projectId || viewRef.current !== view) return;
@@ -269,7 +319,8 @@ export default function Workbench({
           unit.id === saved.id ? saved : unit,
         ),
       }));
-      onNotice(action === 'confirm' ? tr("此条已确认，关联条目的疑点未改动") : tr("译文与备注已保存。"));
+      onNotice(checkReplacement ? tr("替词已通过编码检查并保存。")
+        : action === 'confirm' ? tr("此条已确认，关联条目的疑点未改动") : tr("译文与备注已保存。"));
       await onRefresh();
     } catch (error) {
       onError(error);
@@ -311,6 +362,26 @@ export default function Workbench({
     }
   }
 
+  async function setUseSource(useSource: boolean) {
+    if (!selected || saving || dirty || viewingReview) return;
+    const projectId = project.id;
+    const view = viewRef.current;
+    setSaving(true);
+    try {
+      const saved = await api.setWolfExportDecision({ projectId, unitId: selected.id, expectedRevision: selected.revision, useSource });
+      if (projectRef.current !== projectId || viewRef.current !== view) return;
+      if (selectedRef.current?.id === saved.id && selectedRef.current.revision === saved.revision) setSelected(saved);
+      setResult(current => ({ ...current, units: current.units.map(unit =>
+        unit.id === saved.id && unit.revision === saved.revision ? saved : unit) }));
+      onNotice(useSource ? tr("已保存沿用原句的导出决定。") : tr("已撤销沿用原句的导出决定。"));
+      await onRefresh();
+    } catch (error) {
+      onError(error);
+    } finally {
+      setSaving(false);
+    }
+  }
+
   return (
     <>
       <Heading
@@ -327,6 +398,7 @@ export default function Workbench({
         </Button>
       </Heading>
       <ProgressPanel progress={readProgress(project)} compact onViewSceneReview={viewSceneResults} />
+      <WolfEncodingIssues key={project.id} issues={project.issues ?? []} onLocate={locate} />
       <div className="workbench-toolbar">
         <label className="search-field">
           <Search size={17} />
@@ -334,6 +406,7 @@ export default function Workbench({
             aria-label={tr("搜索文字")}
             value={search}
             onChange={(event) => {
+              setExactUnitId(undefined);
               setSearch(event.target.value);
               setOffset(0);
               setPageDraft("1");
@@ -477,7 +550,7 @@ export default function Workbench({
                     onClick={() => void save()}
                   >
                     <Save size={16} />
-                    {tr("保存译文")}
+                    {checkReplacement ? tr("校验并保存替词") : tr("保存译文")}
                   </Button>}
                   {!viewingReview && <Button
                     variant="ghost"
@@ -509,6 +582,7 @@ export default function Workbench({
                     {dirty && <small className="accent-text">{tr("本次修改待保存")}</small>}
                   </span>
                   <textarea
+                    ref={editor}
                     aria-label={viewingReview ? tr("场景校对译文") : tr("当前译文")}
                     readOnly={viewingReview}
                     value={translation}
@@ -526,6 +600,20 @@ export default function Workbench({
                     placeholder={tr("在这里填写译文")}
                   />
                 </label>
+                {!viewingReview && (currentEncodingIssue || decision) && (
+                  <div className="wolf-export-decision">
+                    <label>
+                      <input type="checkbox" checked={decisionCurrent}
+                        disabled={saving || loading || dirty || (!currentEncodingIssue && !decisionCurrent)}
+                        onChange={event => void setUseSource(event.target.checked)} />
+                      {tr("本次沿用原句")}
+                    </label>
+                    <p>{tr("勾选后，成品在此处使用原文，工作台保留当前译文。修改译文后需重新确认。")}</p>
+                    {decision && <p>{tr`已记录版本 ${decision.revision} · ${new Date(decision.decidedAt).toLocaleString(uiLocale)}`}
+                      {!decisionCurrent && <> · {tr("此决定已失效。重新生成可检查当前译文。")}</>}
+                    </p>}
+                  </div>
+                )}
                 {selected.tokens.length > 0 && (
                   <div className="token-strip">
                     <span>{tr("译文中按原顺序保留以下符号")}</span>

@@ -14,19 +14,31 @@ def integer(value):
     return struct.pack('<I', value)
 
 
-def string(value):
-    raw = value.encode('utf-8') + b'\0'
+def string(value, encoding='utf-8'):
+    raw = value.encode(encoding) + b'\0'
     return integer(len(raw)) + raw
 
 
-def sample_map(message):
+def sample_map(message, encoding='utf-8'):
     # One 1x1 map with one event page and a Show Message (101) command.
-    header = bytes(10) + b'WOLFM\0U\0\0\0'
+    marker = b'U' if encoding == 'utf-8' else b'\0'
+    header = bytes(10) + b'WOLFM\0' + marker + bytes(3)
     map_info = integer(100) + b'\0' + string('') + struct.pack('<4I', 0, 1, 1, 1)
     event = b'\x6f\x39\x30\0\0' + integer(0) + string('Landmark') + struct.pack('<4I', 0, 0, 1, 0)
     page = b'\x79' + integer(0) + string('') + bytes(4 + 37 + 4 + 2) + integer(0) + integer(1)
-    command = b'\x01' + integer(101) + b'\0\x01' + string(message) + b'\0'
+    command = b'\x01' + integer(101) + b'\0\x01' + string(message, encoding) + b'\0'
     return header + map_info + bytes(12) + event + page + command + bytes(7) + b'\x7a\x70\x66'
+
+
+def sample_database(message, encoding):
+    """One type, one row, one string-valued display field and its schema."""
+    marker = b'U' if encoding == 'utf-8' else b'\0'
+    dat = (b'\0W\0\0OL' + marker + b'FM\0\xc1' + integer(1) + b'\xfe\xff\xff\xff'
+           + struct.pack('<4I', 0, 1, 2000, 1) + string(message, encoding) + b'\xc1')
+    project = (integer(1) + string('Items') + integer(1) + string('description')
+               + integer(1) + string('Ferry') + string('') + integer(1) + b'\0'
+               + integer(1) + string('') + (integer(1) + integer(0)) * 3)
+    return dat, project
 
 
 def make_game(game):
@@ -53,17 +65,32 @@ class WolfChapterTests(unittest.TestCase):
             root = Path(directory)
             source, game, work = (root / name for name in ('authored', 'released', 'work'))
             make_game(source)
+            media = Path('Data/Pictures/clock.bin')
+            (source / media).parent.mkdir()
+            (source / media).write_bytes(bytes(range(256)))
             packer = wolf_native.archive_executable(worker.ROOT)
             subprocess.run([packer.name, '--pack', '4', str(source / 'Game.exe')], executable=str(packer),
                            cwd=source, capture_output=True, check=True, timeout=60)
             harbor = game / 'Data/MapData/Harbor/Arrival.mps'
             harbor.parent.mkdir(parents=True)
             harbor.write_bytes(sample_map('Last ferry tonight.'))
-            for name in ('Data/MapData.wolf', 'Data/BasicData.wolf', 'Game.exe'):
+            for name in ('Data/MapData.wolf', 'Data/BasicData.wolf', 'Data/Pictures.wolf', 'Game.exe'):
                 shutil.copyfile(source / name, game / name)
+            originals = {p.relative_to(game): p.read_bytes() for p in game.rglob('*') if p.is_file()}
             report = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
             self.assertEqual({row['source'] for row in report['units']},
                              {'Last ferry tonight.', 'The lamp is lit.', 'Chapter menu'})
+            edited = next(row for row in report['units'] if row['source'] == 'Last ferry tonight.')
+            build, output = root / 'build', root / 'output'
+            worker.build({'workspaceDir': str(work), 'outputDir': str(build),
+                          'translations': [{'id': edited['id'], 'translation': '今晚开船。'}]})
+            worker.assemble({'gameDir': str(game), 'workspaceDir': str(work),
+                             'buildDir': str(build), 'outputDir': str(output)})
+            self.assertEqual((output / harbor.relative_to(game)).read_bytes(), sample_map('今晚开船。'))
+            tower = 'Data/MapData/Tower/Arrival.mps'
+            self.assertEqual((output / tower).read_bytes(), (source / tower).read_bytes())
+            self.assertEqual((output / media).read_bytes(), bytes(range(256)))
+            self.assertTrue(all((game / rel).read_bytes() == raw for rel, raw in originals.items()))
 
     def test_unreadable_chapter_remains_a_named_gap_without_blocking_good_maps(self):
         with tempfile.TemporaryDirectory() as directory:

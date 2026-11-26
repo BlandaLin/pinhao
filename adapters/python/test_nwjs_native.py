@@ -10,6 +10,7 @@ import zipfile
 
 import worker
 import nwjs_native
+from test_support import cleanup_temporary
 from test_worker import font_fixture
 
 
@@ -40,7 +41,7 @@ class NwjsNativeTests(unittest.TestCase):
         self.before = self.executable.read_bytes()
 
     def tearDown(self):
-        self.temporary.cleanup()
+        cleanup_temporary(self.temporary)
 
     def test_probe_requires_structure_not_game_filename(self):
         info = nwjs_native.probe(self.game)

@@ -7,6 +7,37 @@ const attemptPattern = /^native-attempt-[a-f0-9-]{36}$/;
 const text = (value, length = 2048) => typeof value === 'string' ? value.slice(0, length) : undefined;
 const invalid = message => Object.assign(new Error(message), { code: 'NATIVE_ARTIFACT_INVALID', hostFailure: true });
 
+const pathPart = part => typeof part === 'string' || Number.isSafeInteger(part) && part >= 0;
+const sha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+
+// A partial list would make a different field appear eligible for an export decision.
+export function wolfRejectedTranslations(value) {
+  if (value?.code !== 'WOLF_TEXT_ENCODING' || !Array.isArray(value.rejectedTranslations) || !value.rejectedTranslations.length) return;
+  const rows = [];
+  for (const item of value.rejectedTranslations) {
+    if (!item || !['legacyId', 'file', 'physicalFile', 'pointer', 'encoding', 'location', 'reason'].every(key => typeof item[key] === 'string' && item[key].length)
+        || !sha(item.resourceSha256) || !sha(item.codecSha256) || item.pairSha256 !== undefined && !sha(item.pairSha256)
+        || !Array.isArray(item.targets) || !item.targets.length
+        || !item.targets.every(target => Array.isArray(target) && target.length && target.every(pathPart))
+        || !Array.isArray(item.characters) || !item.characters.length) return;
+    const characters = [];
+    for (const entry of item.characters) {
+      if (!entry || !Number.isSafeInteger(entry.offset) || entry.offset < 0
+          || entry.editorOffset !== undefined && (!Number.isSafeInteger(entry.editorOffset) || entry.editorOffset < 0) || typeof entry.character !== 'string'
+          || [...entry.character].length !== 1 || entry.codePoint !== 'U+' + entry.character.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')) return;
+      characters.push({ offset: entry.offset, ...(entry.editorOffset !== undefined ? { editorOffset: entry.editorOffset } : {}), character: entry.character, codePoint: entry.codePoint,
+        ...(typeof entry.roundtrip === 'string' ? { roundtrip: entry.roundtrip } : {}) });
+    }
+    const context = Object.fromEntries(Object.entries(item.context ?? {}).filter(([key, field]) =>
+      ['command_code', 'command_path', 'type_index', 'record', 'field', 'field_label', 'event', 'page', 'command'].includes(key)
+      && (pathPart(field) || Array.isArray(field) && field.every(pathPart))));
+    rows.push({ legacyId: item.legacyId, file: item.file, targets: item.targets, physicalFile: item.physicalFile,
+      pointer: item.pointer, encoding: item.encoding, location: item.location, reason: item.reason, resourceSha256: item.resourceSha256,
+      codecSha256: item.codecSha256, ...(item.pairSha256 ? { pairSha256: item.pairSha256 } : {}), context, characters });
+  }
+  return rows;
+}
+
 export function nativeErrorDetails(value = {}) {
   value ??= {};
   const result = {};
@@ -19,6 +50,8 @@ export function nativeErrorDetails(value = {}) {
     if (['ready', 'missing', 'invalid', 'unsupported'].includes(value.diagnostic.state)) result.diagnostic.state = value.diagnostic.state;
   }
   if (typeof value.attemptId === 'string' && attemptPattern.test(value.attemptId)) result.attemptId = value.attemptId;
+  const wolf = wolfRejectedTranslations(value);
+  if (wolf) result.rejectedTranslations = wolf;
   if (value.code === 'NATIVE_TEXT_REJECTED' && Array.isArray(value.rejectedTranslations)) {
     result.rejectedTranslations = value.rejectedTranslations.slice(0, 256).filter(item =>
       typeof item?.legacyId === 'string' && item.legacyId.length > 0 && item.legacyId.length <= 2048

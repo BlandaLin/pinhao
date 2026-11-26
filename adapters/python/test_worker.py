@@ -14,6 +14,7 @@ import zipfile
 import zlib
 
 import worker
+import native_cleanup
 from ruby_marshal import RObject, Reader, long_bytes
 from test_rpgmaker import archive_v3, json_game, marshal
 
@@ -545,9 +546,22 @@ class NativeWorkerTests(unittest.TestCase):
             if Path(source).name == 'report.json' and Path(target).name == 'PinHao-build-report.json':
                 raise OSError('interrupted report publication')
             return original_replace(source, target)
-        with mock.patch.object(worker.os, 'replace', side_effect=interrupt_report):
+        cleanup = tempfile.TemporaryDirectory.cleanup
+        locked = []
+        def delay_cleanup(directory):
+            if not locked and Path(directory.name).name.startswith('.pinhao-rgss-'):
+                locked.append(Path(directory.name))
+                error = OSError('directory pending deletion')
+                error.winerror = 145
+                raise error
+            cleanup(directory)
+        with mock.patch.object(worker.os, 'replace', side_effect=interrupt_report), \
+                mock.patch.object(native_cleanup, '_WINDOWS', True), \
+                mock.patch.object(tempfile.TemporaryDirectory, 'cleanup', delay_cleanup):
             with self.assertRaisesRegex(OSError, 'interrupted'):
                 worker.COMMANDS['finalizeRgssArchive'](args)
+        self.assertEqual(len(locked), 1)
+        self.assertFalse(locked[0].exists())
         self.assertEqual(snapshot(out), before)
         self.assertTrue(worker.COMMANDS['finalizeRgssArchive'](args)['rgssArchive']['memberReadback'])
         self.assertEqual((out / 'Game.rgss3a').read_bytes(), (game / 'Game.rgss3a').read_bytes())

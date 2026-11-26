@@ -3,7 +3,7 @@ import { restoreCommandError } from '../../../packages/contracts/command-errors.
 
 const methods = [
   'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listText', 'saveSettings',
-  'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'exportPackage',
+  'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision', 'exportPackage',
   'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject', 'chooseDirectory',
   'chooseFile', 'chooseSaveFile', 'openPath', 'revealPath', 'launchGame', 'assistSnapshot', 'assistCommand',
   'openAssistSave', 'listAssistSaveBackups', 'restoreAssistSave', 'configureAssist', 'setAppearance', 'setWorkspaceExecution',

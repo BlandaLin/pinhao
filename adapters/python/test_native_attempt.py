@@ -18,6 +18,7 @@ from native_attempt import NativeAttempt, filesystem_path, recovered_script
 from test_godot_native import simple_pack
 from test_renpy_native import compiled_fixture, mixed_archives_fixture
 from test_source_worker import rpa
+from test_support import cleanup_temporary
 
 
 class NativeAttemptTests(unittest.TestCase):
@@ -27,7 +28,7 @@ class NativeAttemptTests(unittest.TestCase):
         self.temp.name = str(filesystem_path(self.temp.name))
 
     def tearDown(self):
-        self.temp.cleanup()
+        cleanup_temporary(self.temp)
 
     def evidence(self, work, result):
         artifact = result['artifacts'][0]

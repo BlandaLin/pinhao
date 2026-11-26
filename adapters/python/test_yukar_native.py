@@ -17,6 +17,7 @@ import zipfile
 import worker
 import yukar_archive as archive
 import yukar_native as adapter
+from test_support import cleanup_temporary
 
 
 def string(value):
@@ -161,7 +162,7 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
 
     def tearDown(self):
-        self.temp.cleanup()
+        cleanup_temporary(self.temp)
 
     def make_game(self, engine):
         suffix = '.sgr' if engine == adapter.ENGINES[0] else '.rbr'

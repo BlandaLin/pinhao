@@ -2,10 +2,10 @@
 import os
 from pathlib import Path
 import shutil
-import tempfile
 
 import archive_tools
 from native_attempt import filesystem_path
+from native_cleanup import temporary_directory
 from rgss_archive import archive_entries, destination
 
 
@@ -103,7 +103,7 @@ def finalize(args, host):
         raise host.WorkerError('RGSS_ARCHIVE_CONFLICT', '暂存目录已有同名归档，请选择松散交付或重新生成。')
     original = destination(game, layout['file'])
     # Keep the tool receipt (which contains local paths) out of the distributed product.
-    with tempfile.TemporaryDirectory(prefix='.pinhao-rgss-', dir=filesystem_path(product.parent)) as temp:
+    with temporary_directory(prefix='.pinhao-rgss-', dir=filesystem_path(product.parent)) as temp:
         scratch = Path(temp)
         edits = scratch / 'edits'
         edits.mkdir()

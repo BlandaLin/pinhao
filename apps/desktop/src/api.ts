@@ -47,6 +47,8 @@ export function errorMessage(error: unknown): string {
     statusCode?: number; category?: string; retryAfterMs?: number; code?: string; name?: string;
   } : undefined;
   const status = detail?.statusCode, category = detail?.category;
+  if (detail?.code === "WOLF_TEXT_ENCODING")
+    return tr("游戏资源无法完整保存部分译文。请到文字工作台定位问题，换词或选择本次沿用原句，再重新生成。");
   if (detail?.code === "NATIVE_TEXT_REJECTED") return nativeTextRejectionMessage;
   if (detail?.code === "NATIVE_DEPENDENCY_MISSING" || detail?.code === "NATIVE_DEPENDENCY_INVALID")
     return tr("原生工具缺失或不完整。请修复工具文件或重新完整解压程序。已有成果会保留，不需要更换模型。");

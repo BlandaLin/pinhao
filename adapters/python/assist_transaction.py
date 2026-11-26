@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import tempfile
 
+from native_cleanup import retry_cleanup
+
 
 def sha(path):
     if not path.exists():
@@ -110,11 +112,11 @@ class InstallTransaction:
             except Exception as recovery:
                 raise self.helpers.WorkerError('ASSIST_INSTALL_RECOVERY_REQUIRED', 'Assistance recovery needs attention; preserve: ' + str(self.directory)) from recovery
             if self.directory is not None:
-                shutil.rmtree(self.directory)
+                retry_cleanup(lambda: shutil.rmtree(self.directory), error)
             return {'supported': False, 'status': 'install_failed', 'restored': True,
                     'detail': '游玩辅助安装未完成，本次触及的文件已恢复并核对；可不启用辅助继续游玩。',
                     'installationError': {'code': getattr(error, 'code', type(error).__name__), 'message': str(error)},
                     'recovery': proof}
         else:
-            shutil.rmtree(self.directory)
+            retry_cleanup(lambda: shutil.rmtree(self.directory))
             return {**result, 'status': 'installed' if result.get('supported') else 'unsupported'}

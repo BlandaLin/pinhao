@@ -11,6 +11,8 @@ import tempfile
 
 import rpgmaker as native
 import text_formats
+from native_cleanup import temporary_directory
+import wolf_encoding
 from rgss_archive import destination
 
 
@@ -48,7 +50,7 @@ def unpack_source(game, output, exe, helpers):
         group = [path for path in packed if path.parent == parent]
         if not group:
             continue
-        with tempfile.TemporaryDirectory(prefix='wolf-archives-', dir=output.parent) as scratch:
+        with temporary_directory(prefix='wolf-archives-', dir=output.parent) as scratch:
             stage = Path(scratch)
             for name in ('Game.exe', 'GamePro.exe'):
                 if (game / name).is_file():
@@ -115,12 +117,15 @@ def resources(data, helpers):
                 yield 'Data/' + rel, path
 
 
-def map_projection(exe, data, output, mode, helpers):
+def map_projection(exe, data, output, mode, helpers, selected=None):
     """WolfTL reads maps recursively, but identifies map JSON only by basename."""
     inputs = list(resources(data, helpers))
+    if selected is not None:
+        inputs = [(rel, path) for rel, path in inputs if rel in selected
+                  or rel in ('Data/BasicData/Game.dat', 'Data/BasicData/CommonEvent.dat')]
     maps = sorted(path.relative_to(data) for _, path in inputs if path.suffix.lower() == '.mps')
     # In the codec view, every map has an independent name regardless of its original folder.
-    with tempfile.TemporaryDirectory(prefix='wolf-map-view-', dir=output.parent) as scratch:
+    with temporary_directory(prefix='wolf-map-view-', dir=output.parent) as scratch:
         root = Path(scratch)
         view, codec_work = root / 'Data', root / 'codec'
         (view / 'BasicData').mkdir(parents=True)
@@ -176,7 +181,7 @@ def map_projection(exe, data, output, mode, helpers):
                 else:
                     (indexed / alias).replace(target)
             (output / 'patched').mkdir(parents=True)
-            patched.rename(output / 'patched' / 'data')
+            shutil.move(str(patched), str(output / 'patched' / 'data'))
         return sorted('Data/' + rel.as_posix() for rel in omitted)
 
 
@@ -196,7 +201,7 @@ def add_database(collector, file, doc):
                     continue
                 label = field.get('name', '')
                 value = field.get('value')
-                if isinstance(value, str) and display.search(label) and not excluded.search(label):
+                if isinstance(value, str) and display.search(label) and (label.lower() == 'description' or not excluded.search(label)):
                     collector.add(file, ['types', type_index, 'data', row_index, 'data', field_index, 'value'],
                                   value, 'database_display', {'type_index': type_index, 'record': row_index,
                                                               'field': field_index, 'field_label': label}, 'wolf')
@@ -210,7 +215,7 @@ def extract(game, work, exe, helpers, batch_size=120):
         source_files[path.relative_to(game).as_posix()] = helpers.digest_file(path)
     if not source_files:
         raise ValueError('WOLF native Data must be unpacked before extraction')
-    with tempfile.TemporaryDirectory(prefix='pinhao-wolf-export-', dir=work.parent) as temp:
+    with temporary_directory(prefix='pinhao-wolf-export-', dir=work.parent) as temp:
         source = game
         if packed:
             unpacker = archive_executable(helpers.ROOT)
@@ -253,13 +258,16 @@ def extract(game, work, exe, helpers, batch_size=120):
                 'additionalSourceRoots': [str((work / 'baseline').resolve())],
                 'archives': [path.relative_to(game).as_posix() for path in packed],
                 'codec': 'WolfTL', 'codecSha256': helpers.digest_file(exe)}
+    manifest, sheets = native.load_work(work)
+    metadata['wolfResources'] = wolf_encoding.registry(work / 'native-baseline', native_files,
+                                                        metadata['codecSha256'], manifest['files'])
     helpers.json_write(work / 'technical' / 'product-source.json', metadata)
     images = [{'file': rel, 'status': 'unreviewed_image'} for rel, path in helpers.files_in(source)
               if path.suffix.lower() in ('.png', '.jpg', '.bmp', '.webp') and not helpers.excluded(rel)]
     helpers.json_write(work / 'image-inventory.json', images)
     helpers.json_write(work / 'dynamic-candidates.json', [])
-    manifest, sheets = native.load_work(work)
-    rows = [{**row, 'legacyId': row['id'], 'file': manifest['units'][row['id']]['file']}
+    rows = [{**row, 'legacyId': row['id'], 'file': manifest['units'][row['id']]['file'],
+             'targets': manifest['units'][row['id']]['targets']}
             for sheet in sheets.values() for row in sheet['units']]
     return {**report, 'engine': 'WOLF', 'workDir': str(work), 'workspaceDir': str(work),
             'manifestPath': str(work / 'manifest.json'), 'sourceFingerprint': fingerprint,
@@ -269,11 +277,38 @@ def extract(game, work, exe, helpers, batch_size=120):
                              'oldDefaultNames': False, 'dynamicCandidates': False, 'runtimeVerified': False}}
 
 
-def check_native_baseline(work, helpers):
-    metadata = native.read(work / 'technical' / 'product-source.json')
-    for rel, expected in metadata.get('nativeFiles', metadata['sourceFiles']).items():
-        if helpers.digest_file(destination(work / 'native-baseline', rel)) != expected:
+def check_native_baseline(work, exe, helpers, game=None):
+    path = work / 'technical' / 'product-source.json'
+    metadata = native.read(path)
+    if metadata['engine'] != 'WOLF' or not exe or helpers.digest_file(exe) != metadata['codecSha256']:
+        raise ValueError('WOLF native codec identity changed')
+    if game:
+        helpers.source_unchanged(game, metadata)
+        current = {rel for rel, _ in resources(game / 'Data', helpers)}
+        current.update(p.relative_to(game).as_posix() for p in archives(game))
+        if current != set(metadata['sourceFiles']):
+            raise ValueError('WOLF original native resource set changed')
+    baseline = work / 'native-baseline'
+    hashes = metadata.get('nativeFiles', metadata['sourceFiles'])
+    if set(hashes) != {rel for rel, _ in resources(baseline / 'Data', helpers)}:
+        raise ValueError('WOLF frozen native resource set changed')
+    for rel, expected in hashes.items():
+        if helpers.digest_file(destination(baseline, rel)) != expected:
             raise ValueError('WOLF native baseline changed: ' + rel)
+    manifest, _ = native.load_work(work)
+    records = wolf_encoding.registry(baseline, hashes, metadata['codecSha256'], manifest['files'])
+    if 'wolfResources' not in metadata:
+        # Legacy projects only get evidence from their verified frozen resource tree.
+        metadata['wolfResources'] = records
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            try:
+                tmp.write(native.serialized(metadata))
+                tmp.close()
+                os.replace(tmp.name, path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+    elif metadata['wolfResources'] != records:
+        raise ValueError('WOLF frozen resource encoding evidence changed')
     return metadata
 
 
@@ -284,28 +319,73 @@ def verify_dump(expected, actual):
         raise ValueError('WOLF native re-export files differ from the accepted display projection')
     for rel in sorted(expected_names):
         before, after = native.read(expected / rel), native.read(actual / rel)
-        if before != after:
-            losses = []
-            def inspect(left, right):
-                if isinstance(left, str) and isinstance(right, str) and left != right:
-                    replaced = left.encode('cp932', errors='replace').decode('cp932')
-                    if replaced == right and replaced != left:
-                        losses.extend(char for char in left if char.encode('cp932', errors='replace') == b'?')
-                elif isinstance(left, dict) and isinstance(right, dict):
-                    for key in left.keys() & right.keys():
-                        inspect(left[key], right[key])
-                elif isinstance(left, list) and isinstance(right, list):
-                    for source, target in zip(left, right):
-                        inspect(source, target)
-            inspect(before, after)
-            if losses:
-                error = ValueError('WOLF current resource codec replaced characters outside CP932: ' + ''.join(sorted(set(losses)))[:40] + '; use a Unicode-capable resource route for this version: ' + rel)
-                error.code = 'WOLF_TEXT_ENCODING'
-                raise error
+        if json.dumps(before, sort_keys=True) != json.dumps(after, sort_keys=True):
             raise ValueError('WOLF native re-export changed protected structure: ' + rel)
 
 
-def native_projection(work, editable, folder, exe, helpers, font=None):
+def projection_hashes(dump):
+    return {p.relative_to(dump).as_posix(): native.sha(json.dumps(native.read(p), sort_keys=True).encode('utf-8'))
+            for p in dump.rglob('*.json')}
+
+
+def check_decisions(translations, manifest, records):
+    for change in translations or ():
+        if 'wolfExportDecision' not in change:
+            continue
+        ident = change.get('legacyId', change.get('id'))
+        unit = manifest['units'][ident]
+        decision = change['wolfExportDecision']
+        binding = wolf_encoding.binding(unit, records)
+        keys = ['file', 'targets', 'resourceSha256', 'codecSha256']
+        if 'pairSha256' in binding:
+            keys.append('pairSha256')
+        if (not isinstance(decision, dict) or any(decision.get(k) != binding[k] for k in keys)
+                or decision.get('sourceHash') != native.sha(unit['source'].encode('utf-8'))
+                or change['translation'] != unit['source']):
+            raise ValueError('WOLF export decision no longer matches the source or resource: ' + ident)
+
+
+def inspect_edits(manifest, editable, dump, records, helpers):
+    changed, issues, documents, rejected_files = set(), [], {}, set()
+    for name in manifest['sheets']:
+        for row in native.read(editable / name)['units']:
+            unit = manifest['units'][row['id']]
+            if row['translation'] == unit['source']:
+                continue
+            bound = wolf_encoding.binding(unit, records)
+            changed.add(bound['physicalFile'])
+            file = unit['file']
+            if file not in documents:
+                documents[file] = native.read(dump / file)
+            doc = documents[file]
+            for index, target in enumerate(unit['targets']):
+                # native.build has already restored every protected token here.
+                loss = wolf_encoding.losses(native.at(doc, target), bound['encoding'], bound['codecSha256'])
+                if not loss:
+                    continue
+                positions = wolf_encoding.editor_positions(row['translation'], unit['controls'])
+                for char in loss:
+                    char['editorOffset'] = positions[char['offset']]
+                issues.append({**bound, 'legacyId': row['id'], 'pointer': wolf_encoding.pointer(target),
+                               'location': wolf_encoding.location(doc, target, unit), 'context': unit['contexts'][0],
+                               'characters': loss, 'reason': '该资源编码无法原样保存所列字符'})
+                # Never submit a lossy string to WolfTL. Use the original only in
+                # the private structural check; any issue prevents delivery.
+                native.put(doc, target, native.restore(unit['source'], unit)[index])
+                rejected_files.add(file)
+    for file in rejected_files:
+        helpers.json_write(dump / file, documents[file])
+    return changed, issues
+
+
+def patch_group(exe, baseline, dump, stage, selected, helpers):
+    stage.mkdir()
+    shutil.copytree(dump, stage / 'dump')
+    map_projection(exe, baseline, stage, 'patch', helpers, selected)
+    return stage / 'patched' / 'data'
+
+
+def native_projection(work, editable, folder, exe, helpers, records, font=None):
     projected = folder / 'projection'
     report = native.build(work, editable, projected)
     native.verify(work, editable, projected)
@@ -319,20 +399,54 @@ def native_projection(work, editable, folder, exe, helpers, font=None):
         shutil.copyfile(projected / rel, dest)
     if font:
         game = native.read(dump / 'Game.json')
-        game['MainFont'] = helpers.font_family(font)
-        helpers.json_write(dump / 'Game.json', game)
-    map_projection(exe, work / 'native-baseline' / 'Data', patch_root, 'patch', helpers)
-    patched = patch_root / 'patched' / 'data'
+        family = helpers.font_family(font)
+        if game.get('MainFont') != family:
+            _, record = wolf_encoding.capability('Game.json', records)
+            if wolf_encoding.losses(family, record['encoding'], record['codecSha256']):
+                raise ValueError('WOLF Game.dat cannot represent the selected font family')
+            game['MainFont'] = family
+            helpers.json_write(dump / 'Game.json', game)
+    changed, issues = inspect_edits(manifest, editable, dump, records, helpers)
+    if font and native.read(work / 'baseline/Game.json').get('MainFont') != family:
+        changed.add('Data/BasicData/Game.dat')
+    baseline = work / 'native-baseline/Data'
+    original_view = folder / 'source-view'
+    map_projection(exe, baseline, original_view, 'create', helpers)
+    verify_dump(work / 'baseline', original_view / 'dump')
+    patched = folder / 'Data'
+    shutil.copytree(baseline, patched)
+    # The fixed codec stores its writer encoding in a process-global flag.
+    # Process each edited encoding in a separate view and accept only its
+    # authorized physical resources. Every other file stays at its frozen bytes.
+    for encoding in sorted({records[rel]['encoding'] for rel in changed}):
+        selected = {rel for rel, entry in records.items() if entry['encoding'] == encoding}
+        edited = changed & selected
+        if encoding == 'cp932':
+            control = patch_group(exe, baseline, original_view / 'dump', folder / 'legacy-control', selected, helpers)
+            compare = edited | {records[rel]['pairedFile'] for rel in edited if 'pairedFile' in records[rel]}
+            for rel in sorted(compare):
+                if helpers.digest_file(control / rel[5:]) != records[rel]['sha256']:
+                    raise ValueError('WOLF legacy source does not round-trip byte-for-byte: ' + rel)
+        candidate = patch_group(exe, baseline, dump, folder / encoding, selected, helpers)
+        for rel in sorted(edited):
+            physical = candidate / rel[5:]
+            if wolf_encoding.header_evidence(physical)['encoding'] != encoding:
+                raise ValueError('WOLF native writer changed the resource encoding: ' + rel)
+            shutil.copyfile(physical, patched / rel[5:])
     verified = folder / 'verified'
     map_projection(exe, patched, verified, 'create', helpers)
     verify_dump(dump, verified / 'dump')
-    return patched, report
+    if issues:
+        error = ValueError('WOLF 译文包含当前资源编码无法原样写回的字符。')
+        error.code, error.rejectedTranslations = 'WOLF_TEXT_ENCODING', issues
+        raise error
+    return patched, report, projection_hashes(dump)
 
 
 def roundtrip(work, exe, helpers):
-    metadata = check_native_baseline(work, helpers)
-    with tempfile.TemporaryDirectory(prefix='pinhao-wolf-roundtrip-', dir=work.parent) as temp:
-        native_projection(work, work / 'technical' / 'row-baseline', Path(temp), exe, helpers)
+    metadata = check_native_baseline(work, exe, helpers)
+    with temporary_directory(prefix='pinhao-wolf-roundtrip-', dir=work.parent) as temp:
+        native_projection(work, work / 'technical' / 'row-baseline', Path(temp), exe, helpers, metadata['wolfResources'])
     manifest, _ = native.load_work(work)
     # WolfTL decrypts and recompresses native resources. Equality is proved by a full
     # native re-export; unchanged delivery still uses the original bytes verbatim.
@@ -341,24 +455,19 @@ def roundtrip(work, exe, helpers):
             'status': 'native_roundtrip_structurally_equal', 'runtimeVerified': False}
 
 
-def build(work, editable, output, exe, helpers, font=None):
-    metadata = check_native_baseline(work, helpers)
+def build(work, editable, output, exe, helpers, font=None, game=None, translations=None):
+    metadata = check_native_baseline(work, exe, helpers, game)
     manifest, _, validation = native.validate(work, editable)
-    with tempfile.TemporaryDirectory(prefix='pinhao-wolf-build-', dir=work.parent) as temp:
-        patched, _ = native_projection(work, editable, Path(temp), exe, helpers, font)
-        output.mkdir(parents=True)
-        for rel, path in helpers.files_in(patched):
-            target = destination(output / 'Data', rel)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, target)
-        if validation['changed'] == 0 and not font:
-            for rel in metadata.get('nativeFiles', metadata['sourceFiles']):
-                shutil.copyfile(destination(work / 'native-baseline', rel), destination(output, rel))
+    check_decisions(translations, manifest, metadata['wolfResources'])
+    with temporary_directory(prefix='pinhao-wolf-build-', dir=work.parent) as temp:
+        patched, _, projection = native_projection(work, editable, Path(temp), exe, helpers, metadata['wolfResources'], font)
+        check_native_baseline(work, exe, helpers, game)
+        shutil.copytree(patched, output / 'Data')
     files = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(output)}
     report = {**validation, 'engine': 'WOLF', 'files': len(files), 'files_sha256': files,
               'manifest_sha256': helpers.digest_file(work / 'manifest.json'),
               'status': 'native_built_and_reexport_verified', 'runtimeVerified': False,
-              'nativeSemanticRoundtrip': True}
+              'nativeSemanticRoundtrip': True, 'wolfProjection': projection}
     if font:
         report['font'] = {'family': helpers.font_family(font), 'file': 'PinHaoChinese' + font.suffix.lower()}
     helpers.json_write(output / 'build-report.json', report)
@@ -368,19 +477,62 @@ def build(work, editable, output, exe, helpers, font=None):
 def install_font(game_root, built, exe, font, helpers, inventory):
     # Data already contains the accepted native build. Patch its Game.dat in a fresh
     # temporary export, then verify every exported field before replacing that file.
-    with tempfile.TemporaryDirectory(prefix='pinhao-wolf-font-', dir=game_root.parent) as temp:
+    with temporary_directory(prefix='pinhao-wolf-font-', dir=game_root.parent) as temp:
         patch_root = Path(temp) / 'patch'
         map_projection(exe, game_root / 'Data', patch_root, 'create', helpers)
         game = native.read(patch_root / 'dump' / 'Game.json')
         family = helpers.font_family(font)
-        game['MainFont'] = family
-        helpers.json_write(patch_root / 'dump' / 'Game.json', game)
-        map_projection(exe, game_root / 'Data', patch_root, 'patch', helpers)
-        patched = patch_root / 'patched' / 'data'
-        verified = Path(temp) / 'verified'
-        map_projection(exe, patched, verified, 'create', helpers)
-        verify_dump(patch_root / 'dump', verified / 'dump')
-        shutil.copyfile(patched / 'BasicData' / 'Game.dat', game_root / 'Data' / 'BasicData' / 'Game.dat')
+        if game['MainFont'] != family:
+            # Direct assemble callers can supply a font for a font-free build.
+            # Write through the same header-isolated view as the text builder.
+            rel = 'Data/BasicData/Game.dat'
+            info = wolf_encoding.header_evidence(game_root / rel)
+            if not info['encoding'] or wolf_encoding.losses(family, info['encoding'], helpers.digest_file(exe)):
+                raise ValueError('WOLF Game.dat cannot represent the selected font family')
+            selected = {p for p, path in resources(game_root / 'Data', helpers)
+                        if wolf_encoding.header_evidence(path)['encoding'] == info['encoding']}
+            if info['encoding'] == 'cp932':
+                control = patch_group(exe, game_root / 'Data', patch_root / 'dump', Path(temp) / 'control', selected, helpers)
+                if helpers.digest_file(control / rel[5:]) != helpers.digest_file(game_root / rel):
+                    raise ValueError('WOLF legacy Game.dat does not round-trip byte-for-byte')
+            game['MainFont'] = family
+            helpers.json_write(patch_root / 'dump' / 'Game.json', game)
+            patched = patch_group(exe, game_root / 'Data', patch_root / 'dump', Path(temp) / 'font', selected, helpers)
+            if wolf_encoding.header_evidence(patched / rel[5:]) != info:
+                raise ValueError('WOLF font writer changed Game.dat encoding')
+            shutil.copyfile(patched / rel[5:], game_root / rel)
+            verified = Path(temp) / 'verified'
+            map_projection(exe, game_root / 'Data', verified, 'create', helpers)
+            verify_dump(patch_root / 'dump', verified / 'dump')
     target = game_root / ('PinHaoChinese' + font.suffix.lower())
     shutil.copyfile(font, target)
     inventory['font'] = {'family': family, 'file': target.name, 'sha256': helpers.digest_file(target)}
+
+
+def verify_delivery(work, built, output, exe, helpers, game=None, font=None):
+    check_native_baseline(work, exe, helpers, game)
+    report = native.read(built / 'build-report.json')
+    if report['manifest_sha256'] != helpers.digest_file(work / 'manifest.json') or not report.get('wolfProjection'):
+        raise ValueError('WOLF build is missing the approved projection for this workspace')
+    expected_files = report['files_sha256']
+    current = dict(resources(output / 'Data', helpers))
+    if current.keys() != expected_files.keys():
+        raise ValueError('WOLF assembled resource set changed')
+    separate_font = font and not report.get('font')
+    for rel, path in current.items():
+        if rel == 'Data/BasicData/Game.dat' and separate_font:
+            continue
+        if helpers.digest_file(path) != expected_files[rel]:
+            raise ValueError('WOLF assembled native resource differs from the accepted build: ' + rel)
+    with temporary_directory(prefix='wolf-delivery-', dir=work.parent) as scratch:
+        root = Path(scratch)
+        expected = dict(report['wolfProjection'])
+        if separate_font:
+            map_projection(exe, built / 'Data', root / 'build', 'create', helpers)
+            settings = native.read(root / 'build/dump/Game.json')
+            settings['MainFont'] = helpers.font_family(font)
+            expected['Game.json'] = native.sha(json.dumps(settings, sort_keys=True).encode('utf-8'))
+        map_projection(exe, output / 'Data', root / 'actual', 'create', helpers)
+        if projection_hashes(root / 'actual/dump') != expected:
+            raise ValueError('WOLF assembled native re-export differs from the approved projection')
+    return {'files': len(current), 'nativeSemanticRoundtrip': True, 'runtimeVerified': False}

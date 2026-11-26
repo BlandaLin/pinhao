@@ -8,6 +8,7 @@ from unittest import mock
 
 import assist_transaction
 import assist_managed
+import native_cleanup
 import worker
 
 
@@ -37,6 +38,27 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(result['status'], 'install_failed')
         self.assertTrue(result['restored'])
         self.assertEqual(result['recovery']['files'], [])
+
+    def test_install_commits_once_and_cleans_a_transiently_locked_backup(self):
+        transaction = assist_transaction.InstallTransaction(self.root, worker)
+        target = self.root / 'new'
+        def install(current):
+            current.write(target, b'helper')
+            return {'supported': True}
+        real_remove = assist_transaction.shutil.rmtree
+        lock = OSError('backup still pending deletion')
+        lock.winerror = 145
+        def remove(path):
+            if cleanup.call_count == 1:
+                raise lock
+            return real_remove(path)
+        with mock.patch.object(native_cleanup, '_WINDOWS', True), \
+                mock.patch.object(assist_transaction.shutil, 'rmtree', side_effect=remove) as cleanup:
+            result = transaction.run(install)
+        self.assertEqual(result['status'], 'installed')
+        self.assertEqual(cleanup.call_count, 2)
+        self.assertFalse(transaction.directory.exists())
+        self.assertEqual(target.read_bytes(), b'helper')
 
     def test_managed_patch_preparation_failure_has_no_game_writes(self):
         report = {'supported': True, 'engine': 'Unity', 'assemblies': [

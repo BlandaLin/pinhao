@@ -14,7 +14,7 @@ export { seedDefaultFont } from './fonts.mjs';
 
 export const serviceMethods = new Set([
   'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listText', 'saveSettings',
-  'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText',
+  'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision',
   'exportPackage', 'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject',
   'getRecollection', 'scanRecollection', 'setWorkspaceExecution',
 ]);
@@ -38,6 +38,8 @@ export function makeWorker({ pythonPath, workerPath, toolkitPath, dependencyDir,
     let size = 0, running;
     try { running = launchManagedProcess({ program: pythonPath, args: ['-B', '-u', workerPath, command], spawnProcess, signal: options.signal, timeoutMs,
       env: processEnvironment({ APPDATA: process.env.APPDATA, LOCALAPPDATA: process.env.LOCALAPPDATA, USERPROFILE: process.env.USERPROFILE, PYTHONIOENCODING: 'utf-8', PINHAO_TOOLKIT: toolkitPath,
+        ...(!dependencyDir && process.env.PINHAO_WOLFTL ? { PINHAO_WOLFTL: process.env.PINHAO_WOLFTL } : {}),
+        ...(!dependencyDir && process.env.PINHAO_UBERWOLF ? { PINHAO_UBERWOLF: process.env.PINHAO_UBERWOLF } : {}),
         ...(dependencyDir ? { PINHAO_WOLFTL: path.join(dependencyDir, 'wolftl', 'WolfTL.exe'),
           PINHAO_LCF2XML: path.join(dependencyDir, 'lcf', 'lcf2xml.exe'),
           PINHAO_UBERWOLF: path.join(dependencyDir, 'uberwolf', 'UberWolfCli.exe'),

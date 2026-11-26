@@ -47,6 +47,7 @@ import {
   Status,
 } from "./components";
 import Workbench from "./Workbench";
+import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
 import {
   CompletionCard,
   NameCheckSummary,
@@ -136,6 +137,7 @@ const issueCategories: Record<string, string> = {
   "name-glossary": tr("人名与术语检查"),
   "technical-plan": tr("游戏文件处理方案"),
   "native-sample": tr("首批译文写入检查"),
+  "wolf-encoding": tr("资源文字编码"),
   "image-redraw": tr("图片文字修改记录"),
   "merge-conflict": tr("工作包译文冲突"),
   "text-question": tr("待确认的译文"),
@@ -170,6 +172,7 @@ const checkStatuses: Record<string, string> = {
 export default function App() {
   const { theme, toggleTheme } = useTheme();
   const [page, setCurrentPage] = useState<Page>("overview");
+  const [workbenchTarget, setWorkbenchTarget] = useState<{ projectId: string; location: WolfLocation }>();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [projectId, setProjectId] = useState("");
   const [project, setProject] = useState<ProjectDetail | null>(null);
@@ -202,13 +205,14 @@ export default function App() {
     setGuideOpen(false);
   }
 
-  function setPage(next: Page) {
+  function setPage(next: Page, location?: WolfLocation) {
     if (next === page) return true;
     if (page === "workbench" && editorDirty.current) {
       setPendingPage(next);
       return false;
     }
     editorDirty.current = false;
+    setWorkbenchTarget(location ? { projectId, location } : undefined);
     setCurrentPage(next);
     return true;
   }
@@ -285,6 +289,7 @@ export default function App() {
       return result;
     } catch (failure) {
       setError(errorMessage(failure));
+      if ((failure as { code?: string } | null)?.code === "WOLF_TEXT_ENCODING") await refresh();
       return undefined;
     } finally {
       setBusy("");
@@ -594,6 +599,7 @@ export default function App() {
           ) : page === "workbench" ? (
             <Workbench
               project={project}
+              initialLocation={workbenchTarget?.projectId === project.id ? workbenchTarget.location : undefined}
               onError={(failure) => setError(errorMessage(failure))}
               onNotice={setNotice}
               onRefresh={refresh}
@@ -604,6 +610,7 @@ export default function App() {
           ) : page === "release" ? (
             <Release
               project={project}
+              onLocate={location => setPage("workbench", location)}
               error={error}
               busy={busy}
               action={action}
@@ -1237,12 +1244,14 @@ type Action = <T>(
 ) => Promise<T | undefined>;
 function Release({
   project,
+  onLocate,
   busy,
   action,
   onError,
   error,
 }: {
   project: ProjectDetail;
+  onLocate: (location: WolfLocation) => void;
   busy: string;
   action: Action;
   error: string;
@@ -1286,6 +1295,7 @@ function Release({
     return () => { current = false; };
   }, [project.id, latest?.id]);
   const outstanding = project.issues.filter((issue) => !issue.resolvedAt && issue.severity !== "info");
+  const otherOutstanding = outstanding.filter(issue => !issue.wolfEncoding);
   const information = project.issues.filter((issue) => !issue.resolvedAt && issue.severity === "info");
   const resolved = project.issues.filter((issue) => issue.resolvedAt);
   async function share(event: FormEvent) {
@@ -1367,6 +1377,7 @@ function Release({
           {tr("生成汉化版")}
         </Button>
       </Heading>
+      <WolfEncodingIssues key={project.id} issues={project.issues} onLocate={onLocate} />
       <section className="panel">
         <div className="panel-heading">
           <h2>{tr("成品目录")}</h2>
@@ -1461,6 +1472,7 @@ function Release({
               </div>
             </div>
             <Checks build={latest} />
+            <WolfDecisionReceipt key={latest.id} build={latest} onLocate={onLocate} />
             {!latest.launchPath && <p className="muted">{tr("已生成资源或源码副本，启动程序尚未识别。请打开目录查看。")}</p>}
             {lastExport?.projectId === project.id && (
               <div className="build-summary">
@@ -1508,9 +1520,9 @@ function Release({
             )}
           </div>
         </div>
-        {outstanding.length ? (
-          <IssueList issues={outstanding} />
-        ) : (
+        {otherOutstanding.length ? (
+          <IssueList issues={otherOutstanding} />
+        ) : !outstanding.length && (
           <p className="muted spaced">{tr("当前待处理事项：0 项。")}</p>
         )}
         {information.length > 0 && (
@@ -1543,6 +1555,7 @@ function Release({
                     {new Date(build.createdAt).toLocaleString(uiLocale)}
                   </strong>
                   <p className="path-text">{build.path}</p>
+                  <WolfDecisionReceipt build={build} onLocate={onLocate} />
                 </div>
                 <Button
                   onClick={() =>
@@ -1644,6 +1657,26 @@ function Checks({ build }: { build: Build }) {
       ))}
     </details>
   );
+}
+
+function WolfDecisionReceipt({ build, onLocate }: { build: Build; onLocate: (location: WolfLocation) => void }) {
+  const [page, setPage] = useState(0);
+  const decisions = build.wolfExportDecisions;
+  if (!decisions?.length) return null;
+  const size = 10;
+  const pages = Math.ceil(decisions.length / size);
+  return <details className="checks">
+    <summary>{tr`此成品沿用原句 · ${decisions.length} 条`}</summary>
+    {decisions.slice(page * size, (page + 1) * size).map(decision => <p className="path-text" key={decision.unitId}>
+      <Button variant="ghost" onClick={() => onLocate({ unitId: decision.unitId })}>{decision.legacyId}</Button>
+      {tr`版本 ${decision.revision} · 原文摘要 ${decision.sourceHash}`}
+    </p>)}
+    {pages > 1 && <div className="button-row">
+      <Button disabled={!page} onClick={() => setPage(page - 1)}>{tr("上一页")}</Button>
+      <span aria-live="polite">{page + 1} / {pages}</span>
+      <Button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>{tr("下一页")}</Button>
+    </div>}
+  </details>;
 }
 
 function IssueList({ issues }: { issues: Issue[] }) {

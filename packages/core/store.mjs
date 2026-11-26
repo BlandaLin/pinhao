@@ -171,7 +171,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     'id',id,'path',json_extract(body,'$.path'),'createdAt',json_extract(body,'$.createdAt'),
     'changed',json_extract(body,'$.changed'),'checks',json_extract(body,'$.checks'),
     'launchPath',json_extract(body,'$.launchPath'),'launchArgs',json_extract(body,'$.launchArgs'),
-    'assistance',json_extract(body,'$.assistance')))`;
+    'wolfExportDecisions',json_extract(body,'$.wolfExportDecisions'),'assistance',json_extract(body,'$.assistance')))`;
   const countCache = new Map(), versions = new Map(), unitChanges = new Map(), taskViews = new Map();
   const unitChangeFloor = 4096, unitChangeCeiling = 65536;
   // 变更日志上限随项目规模缩放（约两个整轮）。21k 单元的整轮改动不再溢出成

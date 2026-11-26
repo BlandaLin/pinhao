@@ -24,18 +24,16 @@ async function main() {
     const selectedSuite = process.env.PINHAO_UI_TEST_SUITE;
     const suites = selectedSuite ? availableSuites.filter(suite => suite.fixture === selectedSuite) : availableSuites;
     if (!suites.length) throw new Error(`Unknown UI test suite: ${selectedSuite}`);
+    await build({
+      entryPoints: suites.map(({ fixture }) => path.join(root, `apps/desktop/electron/tests/fixtures/${fixture}.tsx`)),
+      outdir: directory,
+      bundle: true,
+      format: "esm",
+      platform: "browser",
+      jsx: "automatic",
+      define: { "process.env.NODE_ENV": '"production"' },
+    });
     for (const { fixture } of suites) {
-      await build({
-        entryPoints: [
-          path.join(root, `apps/desktop/electron/tests/fixtures/${fixture}.tsx`),
-        ],
-        outfile: path.join(directory, `${fixture}.js`),
-        bundle: true,
-        format: "esm",
-        platform: "browser",
-        jsx: "automatic",
-        define: { "process.env.NODE_ENV": '"production"' },
-      });
       await writeFile(
         path.join(directory, `${fixture}.html`),
         `<!doctype html><meta charset="utf-8">${fixture === "theme" ? '<link rel="stylesheet" href="./theme.css">' : ""}<script type="module" src="./${fixture}.js"></script>`,

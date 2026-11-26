@@ -42,15 +42,29 @@ It checks the staged archive against every member before publication. A build
 without changed members reproduces the source archive byte for byte. Original
 VX Ace player loading, fonts and gameplay require separate runtime acceptance.
 
-WOLF uses the separate MIT-licensed WolfTL codec. The adapter exports the frozen
-native data, selects display commands and schema-labelled database fields,
-applies accepted edits, builds native Data, exports it again and compares every
-JSON field. Since the codec may decrypt and recompress native bytes, its
-roundtrip is structural rather than byte-identical. Unchanged delivery resources
-are retained verbatim. The separate bundled MIT UberWolf CLI automatically
-unpacks `.wolf` archives into the private workspace. WOLF's original primary
-Title remains a read-only save identity; MainFont loads the selected bundled
-TTF from the game directory through WOLF's own font-loading mechanism.
+WOLF uses the MIT WolfTL codec for native text and the bundled MIT UberWolf CLI
+to unpack archives privately. The effective Data tree includes loose overrides.
+Each physical resource has its own encoding evidence, frozen file hash and
+codec hash. Database values bind to the matching `.dat` and `.project` pair.
+Older workspaces recover this evidence from their frozen baseline. An unknown
+format or inconclusive legacy encoding blocks edits to the affected resource.
+
+The adapter restores control sequences before checking each edited code point
+with the resource's encoder and decoder. A `WOLF_TEXT_ENCODING` diagnostic
+identifies the physical file, JSON pointer, unit and character position,
+including encodable aliases that decode as a different character. The pinned
+Windows WolfTL executable also rejects supplementary-plane characters such as
+U+20000 in Unicode resources. In the
+workbench, edit the translation or explicitly use the source for this export.
+The latter records the source digest and revision separately from the human
+final. Editing the final requires a new decision. Source and structure checks
+apply to every export, including units delivered in the original language.
+Unchanged native resources retain their baseline bytes. The finished Data tree
+is re-exported and compared with the approved display fields and surrounding
+structure. The primary Title remains a protected save identity.
+
+The pinned codecs establish resource-level readback. Loading this delivery
+in the target player, glyph rendering and save compatibility remain unverified.
 
 LCF 2000/2003 uses the MIT liblcf `lcf2xml` codec. It protects native command
 structure, groups dialogue continuations, selects database display fields and
