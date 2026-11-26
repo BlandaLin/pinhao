@@ -1,17 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { validateTranslation } from '../exchange/index.mjs';
+import { sha256 } from '../exchange/index.mjs';
 import { createDependencySnapshot, dependencyHash, dependenciesFresh, createReadReceipt, createQueryReceipt,
-  createSemanticState, createSemanticContext, publishSemanticDecisions, freshSemanticPreparation, semanticReuseRecords, retainDependencySnapshot } from './semantic-state.mjs';
+  createSemanticState, createSemanticContext, publishSemanticDecisions, freshSemanticPreparation, retainDependencySnapshot,
+  provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
 
 const row = (id, patch = {}) => ({ id, source: 'Rose', sourceHash: `source-${id}`, translation: 'Rose', notes: '',
   context: { file: 'scene.json', speaker: id }, tokens: [], revision: 0, status: 'pending', ...patch });
 const base = () => [row('actor'), row('item', { kind: 'database_name', context: { file: 'Items.json' } })];
 const decide = (units, extra = {}) => ({ id: 'rose-person', entity: 'actor:Rose', sense: 'person name',
   scope: { unitIds: [units[0].id] }, translation: '萝丝', evidenceIds: [units[0].id], expectedRevision: 0, ...extra });
-const publish = (units, extra, state) => publishSemanticDecisions(state, [decide(units, extra)],
-  { units, receipts: units.map(unit => createReadReceipt(unit, { translation: false })) });
+const publish = (units, extra, state, options) => publishSemanticDecisions(state, [decide(units, extra)],
+  { units, receipts: units.map(unit => createReadReceipt(unit, { translation: false })), ...options });
 
 test('dependency snapshots survive JSON persistence and preserve unrelated work', () => {
   const units = base(), snapshot = createDependencySnapshot({ units: [units[0]], promptVersion: 'v1', targetLanguage: 'zh-Hans' });
@@ -161,22 +162,110 @@ test('manual decisions are locked by host actor identity', () => {
   assert.throws(() => publish(units, { expectedRevision: 1 }, state), /锁定/);
 });
 
-test('equivalence requires an explicit scoped decision and native validator', () => {
-  const units = [row('from', { translation: '萝丝', status: 'proofread' }), row('to')];
-  const state = publish(units, { scope: { unitIds: ['from', 'to'] }, evidenceIds: ['from', 'to'], equivalence: { fromUnitId: 'from', toUnitIds: ['to'] } });
-  const decision = state.decisions[0];
-  assert.throws(() => semanticReuseRecords(decision, { units }), /原生/);
-  const records = semanticReuseRecords(decision, { units, validate: validateTranslation });
-  assert.equal(records[0].translation, '萝丝'); assert.equal(records[0].status, 'translated');
-  assert.equal(units[1].translation, 'Rose');
-  assert.throws(() => semanticReuseRecords(decision, { units: [units[0], { ...units[1], manualLock: true }], validate: validateTranslation }), /独立修改/);
-  assert.throws(() => semanticReuseRecords(decision, { units: [units[0], { ...units[1], status: 'translated', translation: '用户译名', revision: 1 }], validate: validateTranslation }), /独立修改/);
+const languages = { projectId: 'project-1', sourceLanguage: 'en', targetLanguage: 'zh-Hans' };
+function button(id, { source = 'Cancel', file = `${id}.tscn`, controlBindings = {}, context, proof, ...patch } = {}) {
+  return row(id, { kind: 'ui_text', source, sourceHash: sha256(source), translation: source,
+    tokens: source.match(/\{\{[^{}]+\}\}/g) ?? [],
+    context: { file, property: 'cancel_button_text', controlBindings, ...context },
+    nativeButtonProof: { version: 'godot-confirmation-cancel-1', controlClass: 'ConfirmationDialog',
+      action: 'cancel', semanticScope: 'confirmation-dialog', locator: { file, target: { start: 10, end: 20, render: 'quoted' } },
+      constraints: { title: 'Confirm', modal: true }, ...proof }, ...patch });
+}
+const group = (unit, options) => provenButtonEquivalence(unit, { ...languages, ...options });
+
+test('button keys are versioned, portable across physical files and scoped to the exact source and languages', () => {
+  const units = [button('info'), button('settings'), button('exit')], proofs = units.map(unit => group(unit));
+  assert.equal(proofs.filter(Boolean).length, 3);
+  assert.equal(new Set(proofs.map(proof => proof.groupKey)).size, 1);
+  assert.equal(new Set(proofs.map(proof => proof.locator.file)).size, 3);
+  assert.equal(proofs[0].ruleVersion, 'button-equivalence-1');
+  assert.equal(proofs[0].evidenceVersion, 'godot-confirmation-cancel-1');
+  assert.equal(proofs[0].sourceHash, units[0].sourceHash);
+  assert.equal(group(JSON.parse(JSON.stringify(units[0]))).groupKey, proofs[0].groupKey);
+  assert.equal(group(button('dialog', { proof: { constraints: { modal: true, title: 'Confirm' } } })).groupKey, proofs[0].groupKey);
+  for (const options of [{ projectId: 'project-2' }, { sourceLanguage: 'fr' }, { targetLanguage: 'ja' }]) {
+    assert.notEqual(group(units[0], options).groupKey, proofs[0].groupKey);
+  }
+  assert.ok(group(units[0], { targetLanguage: '简体中文' }));
+  assert.notEqual(group(button('settings', { source: 'Cancel ' })).groupKey, proofs[0].groupKey);
+  assert.notEqual(group(button('settings', { proof: { constraints: { title: 'Delete', modal: true } } })).groupKey, proofs[0].groupKey);
+  assert.equal(group(button('native', { proof: { sourceLanguage: 'en' } }), { sourceLanguage: undefined }).groupKey, proofs[0].groupKey);
+  assert.equal(group(button('native', { proof: { sourceLanguage: 'fr' } })), undefined);
 });
 
-test('native control validation remains authoritative during semantic reuse', () => {
-  const units = [row('from', { translation: '萝丝\\V[2]', status: 'proofread' }), row('to', { context: { protectedControlSyntax: 'rpgmaker-v1' } })];
-  const state = publish(units, { scope: { unitIds: ['from', 'to'] }, evidenceIds: ['from', 'to'], equivalence: { fromUnitId: 'from', toUnitIds: ['to'] } });
-  assert.throws(() => semanticReuseRecords(state.decisions[0], { units, validate: validateTranslation }));
+test('same spelling is ineligible without source language and independent native action proof', () => {
+  const base = button('reference'), same = { source: base.source, sourceHash: base.sourceHash };
+  const variants = [
+    row('dialogue', { ...same, kind: 'dialogue' }), row('item', { ...same, kind: 'database_name' }),
+    row('direction', { ...same, kind: 'direction' }), row('menu', { ...same, kind: 'ui_text', context: { file: 'menu.tscn' } }),
+    button('branch', { context: { choice: 'story branch' } }), button('linked', { context: { syncGroup: 'same native write' } }),
+    button('shared', { shared_value: true }), button('control', { proof: { controlClass: 'Button' } }),
+    button('action', { proof: { action: 'confirm' } }), button('scope', { proof: { semanticScope: 'navigation' } }),
+    button('locator', { proof: { locator: { file: 'other.tscn' } } }), button('version', { proof: { version: 'unrecognized' } }),
+    button('item-site', { context: { siteKind: 'item-caption' } }),
+    { ...base, nativeButtonProof: undefined, context: { ...base.context, nativeButtonProof: base.nativeButtonProof } },
+  ];
+  assert.equal(variants.filter(unit => group(unit)).length, 0);
+  for (const sourceLanguage of [undefined, '', 'und', 'unknown', 'not a locale']) assert.equal(group(base, { sourceLanguage }), undefined);
+  assert.equal(group(row('short', { kind: 'ui_text', source: 'No', sourceHash: sha256('No') })), undefined);
+});
+
+test('ordered real controls, proven parameter identities, and applicable glossary decisions bind button keys', () => {
+  const source = 'Cancel{{CTRL0001}}{{CTRL0002}}';
+  const a = button('info', { source, controlBindings: { '{{CTRL0001}}': '\n', '{{CTRL0002}}': '\t' } });
+  const b = button('exit', { source, controlBindings: { '{{CTRL0001}}': '\t', '{{CTRL0002}}': '\n' } });
+  assert.notEqual(group(a).groupKey, group(b).groupKey);
+  assert.equal(group(button('unbound', { source })), undefined);
+  const formatted = (id, parameterIdentities) => button(id, { source: 'Cancel {{CTRL0001}}',
+    controlBindings: { '{{CTRL0001}}': '{0}' }, context: { siteKind: 'format-template' },
+    proof: { template: { type: 'format-template', parameterIdentities } } });
+  assert.notEqual(group(formatted('room', { '0': 'room name' })).groupKey, group(formatted('item', { '0': 'item name' })).groupKey);
+  assert.equal(group(formatted('missing', {})), undefined);
+  assert.equal(group(formatted('unknown', { '1': 'item name' })), undefined);
+  for (const source of ['Cancel {0}', 'Cancel $name', 'Cancel %x']) assert.equal(group(button('interpolated', { source })), undefined);
+  const dynamic = formatted('dynamic', { '0': 'room name' }), mixedSource = 'Cancel %s {{CTRL0001}}';
+  assert.equal(group({ ...dynamic, source: mixedSource, sourceHash: sha256(mixedSource) }), undefined);
+  const left = button('left-term', { context: { semanticScope: 'one' } });
+  const right = button('right-term', { context: { semanticScope: 'two' } });
+  const term = { id: 'cancel', source: 'Cancel', translation: '取消', category: 'term', status: 'confirmed',
+    scope: { semanticScope: 'one' }, locked: true, revision: 1 };
+  assert.notEqual(group(left, { glossary: [term] }).groupKey, group(left).groupKey);
+  assert.notEqual(group(left, { glossary: [term] }).groupKey, group(left, { glossary: [{ ...term, revision: 2 }] }).groupKey);
+  assert.equal(group(right, { glossary: [term] }).groupKey, group(right).groupKey);
+  const lock = { id: 'name', revision: 1, entity: 'name', sense: 'name', translation: '名',
+    scope: { unitIds: [a.id] }, status: 'active', locked: true };
+  assert.notEqual(group(a, { preparation: { decisions: [lock] } }).groupKey, group(a).groupKey);
+  assert.equal(group(b, { preparation: { decisions: [lock] } }).groupKey, group(b).groupKey);
+});
+
+test('button destination snapshots reject source, text, notes, revisions, locks and confirmation changes', () => {
+  const unit = button('target'), input = buttonReuseInput(unit);
+  assert.equal(buttonReuseInputMatches(unit, JSON.parse(JSON.stringify(input))), true);
+  const changed = [
+    { id: 'other' }, { sourceHash: sha256('Stop') }, { translation: '人工译文' }, { notes: '人工备注' }, { revision: 1 },
+    { locked: true }, { manualLock: true }, { confirmation: { source: 'human' } }, { status: 'proofread' }, { buttonEquivalence: { detached: true } },
+  ];
+  assert.equal(changed.filter(patch => buttonReuseInputMatches({ ...unit, ...patch }, input)).length, 0);
+});
+
+test('model equivalence is only a suggestion until every destination passes the host proof gate', () => {
+  const decisionFor = units => {
+    const [fromUnitId, ...toUnitIds] = units.map(unit => unit.id);
+    return publish(units, { scope: { unitIds: [fromUnitId, ...toUnitIds] }, evidenceIds: [fromUnitId, ...toUnitIds],
+      equivalence: { fromUnitId, toUnitIds, groupKey: 'claimed-by-model' } }, undefined, languages).decisions[0];
+  };
+  const from = button('from'), to = button('to');
+  const valid = decisionFor([from, to]);
+  assert.deepEqual(valid.equivalence, { fromUnitId: from.id, toUnitIds: [to.id], groupKey: group(from).groupKey });
+  assert.deepEqual(valid.reuseInputs, [buttonReuseInput(to)]);
+  const unsupported = [row('no-proof', { kind: 'ui_text', source: from.source, sourceHash: from.sourceHash }),
+    button('wrong-action', { proof: { action: 'confirm' } }), button('same-file', { file: from.context.file })];
+  for (const target of unsupported) {
+    const suggestion = decisionFor([from, target]);
+    assert.equal(suggestion.equivalence, undefined);
+    assert.equal(suggestion.reuseInputs, undefined);
+    assert.equal(suggestion.equivalenceSuggestion.fromUnitId, from.id);
+  }
 });
 
 test('serialized semantic decisions and receipts remain valid in a fresh process', () => {

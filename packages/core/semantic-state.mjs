@@ -4,6 +4,8 @@ import { promptContext, glossaryPromptProjection, preparationPromptProjection } 
 import { legacyPromptContext } from './text-context.mjs';
 
 export const SEMANTIC_VERSION = 'pinhao-semantic-1';
+const BUTTON_EQUIVALENCE_VERSION = 'button-equivalence-1';
+const GODOT_CANCEL_PROOF_VERSION = 'godot-confirmation-cancel-1';
 const clone = value => structuredClone(value);
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => [key, stable(value[key])])) : value;
@@ -73,6 +75,88 @@ const decisionStamp = (decision, projection = 'prompt-1') => ({ id: decision.id,
 const glossaryKey = entry => digest([entry.id ?? null, entry.source, entry.category ?? null, entry.scope ?? null]);
 const scopedGlossary = (glossary, units) => relevantGlossary(Array.isArray(glossary) ? { entries: glossary } : glossary, units);
 const scopedGlossaryHash = (glossary, units) => !glossary ? null : digest(glossaryPromptProjection(scopedGlossary(glossary, units)));
+
+const record = value => value && typeof value === 'object' && !Array.isArray(value);
+function provenLanguage(value) {
+  if (typeof value !== 'string' || !value.trim()) return;
+  try {
+    const [language] = Intl.getCanonicalLocales(value.trim().replaceAll('_', '-'));
+    if (!/^(?:und|mul|zxx|mis|unknown)(?:-|$)/.test(language)) return language;
+  } catch { /* An unsupported language identifier is not source evidence. */ }
+}
+
+function provenButtonTemplate(context, proof, restored) {
+  if (/[\[\]]|%(?:[+\-0-9.#*]*[a-z]|[1-9]\d*)|[$\\][a-z]/iu.test(restored)) return;
+  if (context.siteKind !== 'format-template') {
+    // A native literal provides no binding evidence for interpolated values.
+    if (context.siteKind === undefined && !proof.template && !/[{}]/u.test(restored)) return { type: 'literal' };
+    return;
+  }
+  const { type, parameterIdentities } = proof.template ?? {};
+  if (type !== 'format-template' || !record(parameterIdentities)) return;
+  const syntax = /[^{}]+|\{\{|\}\}|\{([0-9]{1,7}) *(?:, *-?[0-9]{1,7} *)?(?::[^{}]*)?\}/gy;
+  const indices = new Set();
+  while (syntax.lastIndex < restored.length) {
+    const match = syntax.exec(restored);
+    if (!match) return;
+    if (match[1] !== undefined) indices.add(String(Number(match[1])));
+  }
+  if (!indices.size || Object.keys(parameterIdentities).length !== indices.size
+    || [...indices].some(index => !Object.hasOwn(parameterIdentities, index)
+      || typeof parameterIdentities[index] !== 'string' || !parameterIdentities[index].trim())) return;
+  return { type, parameterIdentities };
+}
+
+/** A native proof is installed from the verified manifest by the service. */
+export function provenButtonEquivalence(unit, { projectId, sourceLanguage, targetLanguage, glossary, preparation } = {}) {
+  const context = unit?.context ?? {}, proof = unit?.nativeButtonProof;
+  if (!projectId || unit?.kind !== 'ui_text' || !proof || proof.version !== GODOT_CANCEL_PROOF_VERSION
+    || proof.controlClass !== 'ConfirmationDialog' || proof.action !== 'cancel' || proof.semanticScope !== 'confirmation-dialog'
+    || !record(proof.constraints) || unit.syncGroup || context.syncGroup || context.sync_group
+    || unit.shared_value || unit.sharedValue || context.shared_value || context.sharedValue
+    || [context.speaker, context.speakerId, context.branch, context.branchPath, context.branch_path, context.choice,
+      context.choices, context.condition].some(value => value !== undefined)) return;
+  const { file, target } = proof.locator ?? {};
+  if (typeof file !== 'string' || !file || target?.render !== 'quoted' || !Number.isSafeInteger(target.start)
+    || !Number.isSafeInteger(target.end) || target.start < 0 || target.end <= target.start
+    || (context.file !== undefined && context.file !== file)
+    || (context.property !== undefined && context.property !== 'cancel_button_text')) return;
+  const nativeLanguage = provenLanguage(proof.sourceLanguage), projectLanguage = provenLanguage(sourceLanguage);
+  const sourceLocale = nativeLanguage ?? projectLanguage, targetLocale = typeof targetLanguage === 'string' && targetLanguage.trim();
+  if (!sourceLocale || !targetLocale || (nativeLanguage && projectLanguage && nativeLanguage !== projectLanguage)
+    || typeof unit.source !== 'string' || !unit.source.trim() || unit.sourceHash !== sha256(unit.source)) return;
+  const bindings = context.controlBindings ?? unit.controls ?? {};
+  const controls = unit.source.match(/\{\{[^{}]+\}\}/g) ?? [];
+  if (!Array.isArray(unit.tokens) || !record(bindings) || digest(controls) !== digest(unit.tokens)
+    || Object.keys(bindings).length !== new Set(controls).size
+    || controls.some(token => !Object.hasOwn(bindings, token) || typeof bindings[token] !== 'string' || !bindings[token])) return;
+  const restored = unit.source.replace(/\{\{[^{}]+\}\}/g, token => bindings[token]);
+  const template = provenButtonTemplate(context, proof, restored);
+  if (!template) return;
+  const terms = scopedGlossary(glossary, [unit]).map(({ id, source, translation, category, scope, revision, locked, manualLock, aliases }) =>
+    digest({ id, source, translation, category, scope, revision, locked, manualLock, aliases })).sort();
+  const lockedDecisions = (preparation?.decisions ?? []).filter(decision => decision.locked && !decision.equivalence
+    && !decision.equivalenceSuggestion && decision.status === 'active' && decision.scope.unitIds.includes(unit.id))
+    .map(({ id, revision, entity, sense, translation, scope }) => digest({ id, revision, entity, sense, translation, scope })).sort();
+  const groupKey = digest({
+    version: BUTTON_EQUIVALENCE_VERSION, evidenceVersion: proof.version, projectId, source: unit.source, sourceLanguage: sourceLocale,
+    targetLanguage: targetLocale, controlClass: proof.controlClass, action: proof.action, semanticScope: proof.semanticScope,
+    controls: controls.map(token => [token, bindings[token]]), template, terms, lockedDecisions,
+    constraints: { native: proof.constraints, semanticScope: context.semanticScope, scope: context.scope, meaning: context.meaning,
+      constraints: context.constraints, fragment: context.fragment, protectedControlSyntax: context.protectedControlSyntax },
+  });
+  return { groupKey, ruleVersion: BUTTON_EQUIVALENCE_VERSION, evidenceVersion: proof.version,
+    locator: clone(proof.locator), sourceHash: unit.sourceHash, sourceLanguage: sourceLocale, targetLanguage: targetLocale };
+}
+
+export const buttonReuseInput = unit => ({ id: unit.id, sourceHash: unit.sourceHash, revision: unit.revision,
+  translationHash: digest(unit.translation), notesHash: digest(unit.notes) });
+
+export function buttonReuseInputMatches(unit, input) {
+  return Boolean(input && unit?.status === 'pending' && !unit.locked && !unit.manualLock && !unit.confirmation && !unit.buttonEquivalence?.detached
+    && unit.review?.status !== 'needs_evidence'
+    && digest(buttonReuseInput(unit)) === digest(input));
+}
 
 export function createDependencySnapshot({ units = [], referenceUnits = [], glossary, preparation, receipts = [], promptVersion, targetLanguage, modelMaterial, candidateRecords = [] }) {
   const ids = new Set([...units, ...referenceUnits].map(unit => unit.id));
@@ -145,7 +229,7 @@ export function freshSemanticPreparation(state, { units, context }) {
   return next;
 }
 
-export function publishSemanticDecisions(state, decisions, { units, context, receipts = [], actor = 'agent' }) {
+export function publishSemanticDecisions(state, decisions, { units, context, receipts = [], actor = 'agent', projectId, sourceLanguage, targetLanguage, glossary }) {
   const next = createSemanticState(state), current = semanticContext(units, context);
   const receiptFresh = current.receiptFresh;
   if (!Array.isArray(decisions)) fail('语义决定需要完整列表。');
@@ -165,32 +249,25 @@ export function publishSemanticDecisions(state, decisions, { units, context, rec
     if (evidenceReceipts.some(receipt => !receipt) || !receipts.every(receiptFresh)) fail('语义证据已变化，请重新读取。');
     if (raw.equivalence && (typeof raw.equivalence.fromUnitId !== 'string' || !scope.unitIds.includes(raw.equivalence.fromUnitId)
       || !Array.isArray(raw.equivalence.toUnitIds) || raw.equivalence.toUnitIds.some(id => !scope.unitIds.includes(id)))) fail('译文复用需要完整的来源与目标范围。');
+    let equivalence;
+    if (raw.equivalence?.toUnitIds.length) {
+      const { fromUnitId, toUnitIds } = raw.equivalence;
+      const options = { projectId, sourceLanguage, targetLanguage, glossary, preparation: next };
+      const source = provenButtonEquivalence(current.unitById(fromUnitId), options);
+      const targets = toUnitIds.map(id => provenButtonEquivalence(current.unitById(id), options));
+      if (source && targets.every(target => target?.groupKey === source.groupKey && target.locator.file !== source.locator.file)
+        && new Set(targets.map(target => digest(target.locator))).size === targets.length) {
+        equivalence = { fromUnitId, toUnitIds: [...toUnitIds], groupKey: source.groupKey };
+      }
+    }
     const decision = { id: raw.id, entity: raw.entity, sense: raw.sense, scope: clone(scope), translation: raw.translation,
       evidenceIds: [...new Set(raw.evidenceIds)], receipts: clone(receipts), revision: (previous?.revision ?? 0) + 1,
       status: raw.status === 'revoked' ? 'revoked' : 'active', actor, locked: actor === 'manual' && Boolean(raw.locked),
-      ...(raw.equivalence ? { equivalence: clone(raw.equivalence), reuseInputs: raw.equivalence.toUnitIds.map(id => {
-        const unit = current.unitById(id);
-        return { id, revision: unit.revision, translationHash: digest(unit.translation), notesHash: digest(unit.notes) };
-      }) } : {}) };
+      ...(equivalence ? { equivalence, reuseInputs: equivalence.toUnitIds.map(id => buttonReuseInput(current.unitById(id))) }
+        : raw.equivalence ? { equivalenceSuggestion: clone(raw.equivalence) } : {}) };
     if (previous) next.history.push(clone(previous));
     next.decisions = [...next.decisions.filter(item => item.id !== decision.id), decision];
   }
   if (decisions.length) next.revision++;
   return next;
-}
-
-export function semanticReuseRecords(decision, { units, context, validate }) {
-  if (typeof validate !== 'function') fail('译文复用需要原生文字校验。');
-  const current = semanticContext(units, context);
-  if (!decision.equivalence || decision.status !== 'active' || !decision.receipts.every(current.receiptFresh)) fail('复用决定需要最新证据。');
-  const source = current.unitById(decision.equivalence.fromUnitId);
-  if (!source || !['translated', 'proofread'].includes(source.status)) fail('复用来源需要已接受译文。');
-  return decision.equivalence.toUnitIds.map(id => {
-    const target = current.unitById(id);
-    const input = decision.reuseInputs?.find(input => input.id === id);
-    if (!target || target.status !== 'pending' || target.locked || target.manualLock || !decision.scope.unitIds.includes(id)
-      || !input || target.revision !== input.revision || digest(target.translation) !== input.translationHash || digest(target.notes) !== input.notesHash) fail('复用目标已有独立修改。');
-    validate(target, source.translation);
-    return { id, translation: source.translation, notes: target.notes ?? '', expectedRevision: target.revision, status: 'translated', semanticDecision: { id: decision.id, revision: decision.revision } };
-  });
 }

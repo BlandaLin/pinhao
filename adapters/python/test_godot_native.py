@@ -367,6 +367,80 @@ ProjectSettings.load_resource_pack("other/episode.pck")
                     unit = collector.units[collector.rows[0]['id']]
                     self.assertEqual(list(unit['controls'].values()), ['[b]', '[/b]'])
 
+    def test_native_confirmation_button_proof_binds_one_literal_and_dialog_context(self):
+        scene = ('[gd_scene format=3]\n[node name="Root" type="Node"]\n'
+                 '[node name="Dialog" type="ConfirmationDialog" parent="."]\n'
+                 'title = "Discard changes?"\n'
+                 'dialog_text = "Your changes will be lost."\n'
+                 'ok_button_text = "Discard"\n'
+                 'cancel_button_text = "Cancel" ; keep editing\n'
+                 'dialog_close_on_escape = false\n')
+        source = self.root / 'source'
+        source.mkdir()
+        path = source / 'prompt.tscn'
+        path.write_text(scene, encoding='utf-8')
+        collector = worker.source_native.formats.Collector(source, 'Godot', 'spans', 120)
+        file, document = collector.document(path)
+        godot.scene_entries(document, collector, file, 4)
+        work = self.root / 'work'
+        collector.finish(work)
+        manifest = json.loads((work / 'manifest.json').read_bytes())
+        unit, = [unit for unit in manifest['units'].values() if 'button_equivalence_proof' in unit]
+        target, = unit['targets']
+        self.assertEqual(document[target['start']:target['end']], '"Cancel"')
+        self.assertEqual(unit['button_equivalence_proof'], {
+            'version': 'godot-confirmation-cancel-1', 'controlClass': 'ConfirmationDialog',
+            'action': 'cancel', 'semanticScope': 'confirmation-dialog',
+            'constraints': {'title': 'Discard changes?', 'dialog_text': 'Your changes will be lost.',
+                            'ok_button_text': 'Discard', 'dialog_close_on_escape': 'false'},
+            'locator': {'file': file, 'target': target},
+        })
+        self.assertFalse(unit.get('shared_value'))
+        self.assertTrue(all('button_equivalence_proof' not in row['context'] for row in collector.rows))
+
+    def test_native_confirmation_button_proof_declines_ambiguous_declarations(self):
+        scene = ('[gd_scene format=3]\n[node name="Root" type="Node"]\n'
+                 '[node name="Dialog" type="ConfirmationDialog" parent="."]\n'
+                 'cancel_button_text = "Cancel"\n')
+        for candidate in (
+                scene.replace('type="ConfirmationDialog"', 'type="Label"').replace('cancel_button_text', 'text'),
+                scene.replace('type="Node"', 'instance=ExtResource("base")'),
+                scene.replace('parent="."', 'parent="Missing"'),
+                scene + 'script = ExtResource("controller")\n',
+                scene + '[connection signal="canceled" from="Dialog" to="." method="_on_cancel"]\n',
+                scene + 'cancel_button_text = "Different"\n',
+                scene + 'title = StringName("Discard changes?")\n',
+                scene + '[node name="Dialog" type="Label" parent="."]\ntext = "Cancel"\n'):
+            with self.subTest(candidate=candidate):
+                collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+                godot.scene_entries(candidate, collector, 'menu.tscn', 4)
+                self.assertTrue(all('button_equivalence_proof' not in unit for unit in collector.units.values()))
+
+    def test_confirmation_proof_excludes_external_instances_and_keeps_independent_scene(self):
+        game = self.root / 'game'
+        game.mkdir()
+        (game / 'project.godot').write_text(
+            'config_version=5\n[application]\nrun/main_scene="res://independent.tscn"\n', encoding='utf-8')
+        for file, uid in (('instances.tscn', ''), ('uid_scene.tscn', ' uid="uid://cpanel"'), ('independent.tscn', '')):
+            (game / file).write_text(
+                f'[gd_scene format=3{uid}]\n[node name="Dialog" type="ConfirmationDialog"]\n'
+                'cancel_button_text = "Cancel"\n', encoding='utf-8')
+        (game / 'container.tscn').write_text(
+            '[gd_scene load_steps=4 format=3]\n'
+            '[ext_resource type="PackedScene" path="res://instances.tscn" id="1"]\n'
+            '[ext_resource type="PackedScene" path="uid://cpanel" id="2"]\n'
+            '[ext_resource type="PackedScene" path="res://independent.tscn" id="3"]\n'
+            '[node name="Choices" type="Node"]\n'
+            '[node name="First" parent="." instance=ExtResource("1")]\n'
+            '[node name="Second" parent="." instance=ExtResource("2")]\n'
+            '[connection signal="canceled" from="First" to="Second" method="show"]\n', encoding='utf-8')
+        work = self.root / 'work'
+        worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
+        manifest = json.loads((work / 'manifest.json').read_bytes())
+        self.assertEqual({unit['file']: 'button_equivalence_proof' in unit
+                          for unit in manifest['units'].values() if unit['source'] == 'Cancel'},
+                         {'instances.tscn': False, 'uid_scene.tscn': False, 'independent.tscn': True})
+
     def test_godot3_option_button_keeps_only_captions_that_survive_loading(self):
         items = 'items = [ "First", null, false, 10, null, "Second", null, true, 12, null ]\n'
         title = 'text = "Choose a route"\n'

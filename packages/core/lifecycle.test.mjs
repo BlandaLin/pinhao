@@ -1,15 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { access, mkdtemp, mkdir, writeFile, readFile, stat, rm } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { createStore as createDatabaseStore } from './store.mjs';
+import { productWorker } from '../../apps/desktop/electron/host.mjs';
+import { sha256 } from '../exchange/index.mjs';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
-async function eventually(check) {
-  const deadline = Date.now() + 8000;
+async function eventually(check, timeout = 8000) {
+  const deadline = Date.now() + timeout;
   while (Date.now() < deadline) { const value = await check(); if (value) return value; await tick(); }
   throw new Error('Lifecycle fixture timed out');
 }
@@ -314,6 +318,345 @@ const synchronizedUnits = () => [
   { id: 'title-b', kind: 'game_title', source: 'Neutral', tokens: [], context: { file: 'b.json', syncGroup: 'game-title' } },
   { id: 'healthy', kind: 'message', source: 'neutral line', tokens: [], context: { file: 'c.json' } },
 ];
+
+test('proven Godot cancel buttons share one initial send and export three independent revisions after reopen', { timeout: 90000 }, async t => {
+  const dependencyDir = path.resolve('local/dependencies');
+  const gdre = process.env.PINHAO_GDRE ?? path.join(dependencyDir, 'gdre', 'gdre_tools.exe');
+  if (!(await access(gdre).then(() => true, () => false))) return t.skip('GDRETools is required for the real Godot PCK fixture');
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-cancel-buttons-'));
+  const gameDir = path.join(root, 'original'), sourceDir = path.join(root, 'source'), dataDir = path.join(root, 'data');
+  let service, worker;
+  t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
+  await mkdir(gameDir); await mkdir(sourceDir);
+  const files = ['first.tscn', 'second.tscn', 'third.tscn'];
+  const originalScene = '[gd_scene format=3]\n\n[node name="Confirm" type="ConfirmationDialog"]\nsize = Vector2i(400, 220)\ncancel_button_text = "Cancel"\n';
+  await Promise.all(files.map(file => writeFile(path.join(sourceDir, file), originalScene)));
+  await writeFile(path.join(sourceDir, 'project.godot'), 'config_version=5\n[application]\nconfig/features=PackedStringArray("4.4")\nrun/main_scene="res://first.tscn"\n');
+  const pack = path.join(gameDir, 'Game.pck'), launcher = path.join(gameDir, 'Game.exe');
+  await writeFile(launcher, 'Synthetic launcher marker');
+  await promisify(execFile)(gdre, ['--headless', `--pck-create=${sourceDir}`, `--output=${pack}`,
+    '--pck-version=2', '--pck-engine-version=4.4.1'], { windowsHide: true });
+  const originalHashes = await Promise.all([pack, launcher].map(async file => sha256(await readFile(file))));
+  const bundledPython = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? await access(bundledPython).then(() => bundledPython, () => process.platform === 'win32' ? 'python' : 'python3');
+  const translationSends = [], reviewSends = [];
+  const provider = async ({ role, wire }) => {
+    const { units } = wire.payload;
+    const ids = units.map(unit => unit.id);
+    if (role === 'translation') {
+      translationSends.push(ids);
+      return { records: units.map(unit => ({ id: unit.id, translation: '取消', notes: '原始机器备注' })) };
+    }
+    reviewSends.push(ids);
+    return { review: { protocol: 'pinhao-review-1', reviewedIds: ids, edits: [], issues: [] } };
+  };
+  const open = () => {
+    worker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'),
+      toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir, timeoutMs: 60000 });
+    return createService({ dataDir, worker, scriptTools: null, deferCatalog: true, provider });
+  };
+  service = await open();
+  await service.saveSettings({ ...defaultSettings(), concurrency: 1, assistEnabled: false,
+    connection: { baseUrl: 'http://localhost:1/v1', model: 'synthetic-test' } });
+  const { id: projectId } = await service.beginProject({ gameDir, sourceLanguage: 'en' });
+  const waitFor = status => eventually(async () => {
+    const current = await service.getProject({ projectId });
+    assert.ok(!['failed', 'paused'].includes(current.status), `${current.stage}: ${current.lastError}`);
+    return current.status === status && current;
+  }, 60000);
+  await waitFor('ready');
+  const readUnits = async () => (await service.listText({ projectId })).units;
+  const initial = await readUnits();
+  assert.deepEqual(initial.map(unit => unit.context.file).sort(), files);
+  assert.ok(initial.every(unit => unit.nativeButtonProof?.action === 'cancel'));
+  assert.deepEqual(initial.map(unit => [unit.status, unit.revision]), Array(3).fill(['pending', 0]));
+  assert.equal(new Set(initial.map(unit => unit.id)).size, 3);
+  assert.equal(new Set(initial.map(unit => unit.legacyId)).size, 3);
+
+  await service.startProject({ projectId, mode: 'translation' });
+  await waitFor('completed');
+  const translated = await readUnits();
+  assert.equal(translationSends.length, 1);
+  const representativeId = translationSends[0][0];
+  assert.deepEqual(translationSends, [[representativeId]], 'Three pending positions buy one representative target');
+  assert.deepEqual(translated.map(unit => [unit.status, unit.revision, unit.translation]), Array(3).fill(['translated', 1, '取消']));
+  const groupKeys = new Set(translated.map(unit => unit.buttonEquivalence?.groupKey));
+  assert.equal(groupKeys.size, 1); assert.match([...groupKeys][0], /^[a-f0-9]{64}$/);
+  const receipt = translated.find(unit => unit.id === representativeId).buttonEquivalence.sourceResult;
+  assert.equal(receipt.unitId, representativeId); assert.equal(receipt.revision, 1); assert.ok(receipt.requestId);
+  for (const unit of translated) {
+    assert.equal(unit.context.syncGroup, undefined);
+    assert.equal(unit.buttonEquivalence.sourceHash, unit.sourceHash);
+    assert.equal(unit.buttonEquivalence.representativeId, representativeId);
+    assert.deepEqual(unit.buttonEquivalence.sourceResult, receipt);
+  }
+  assert.equal(new Set(translated.map(unit => unit.buttonEquivalence.locator.file)).size, 3);
+  const firstUsage = (await service.completionReport({ projectId })).textUsage.total;
+  assert.deepEqual([firstUsage.requests, firstUsage.httpAttempts], [1, 1]);
+  assert.equal(firstUsage.receivedRequests, 1);
+
+  await service.startProject({ projectId, mode: 'proofreading' });
+  await waitFor('completed');
+  assert.deepEqual(reviewSends.flat().sort(), initial.map(unit => unit.id).sort(), 'Default review actually sends every physical position once');
+  const reviewed = await readUnits();
+  assert.ok(reviewed.every(unit => unit.status === 'proofread' && unit.review?.reviewId));
+  assert.deepEqual(reviewed.map(unit => unit.buttonEquivalence), translated.map(unit => unit.buttonEquivalence));
+  const reviewedUsage = (await service.completionReport({ projectId })).textUsage.total;
+  assert.deepEqual([reviewedUsage.requests, reviewedUsage.httpAttempts], [1 + reviewSends.length, 1 + reviewSends.length]);
+
+  const representative = reviewed.find(unit => unit.id === representativeId);
+  const member = reviewed.find(unit => unit.id !== representativeId);
+  for (const [id, translation, notes] of [[member.id, '暂不继续', '成员人工备注'], [representative.id, '返回上一步', '代表人工备注']]) {
+    const before = await readUnits();
+    const current = before.find(unit => unit.id === id);
+    const edited = await service.saveText({ projectId, unitId: id, expectedRevision: current.revision, translation, notes, action: 'confirm' });
+    assert.deepEqual([edited.status, edited.revision, edited.translation, edited.notes, edited.confirmation.source],
+      ['proofread', current.revision + 1, translation, notes, 'human']);
+    assert.equal(edited.buttonEquivalence.detached, true);
+    assert.deepEqual(edited.buttonEquivalence.sourceResult, receipt);
+    assert.deepEqual((await readUnits()).filter(unit => unit.id !== id), before.filter(unit => unit.id !== id));
+  }
+  const beforeReopen = await readUnits();
+  await service.close();
+  const inspection = createStore(dataDir);
+  try {
+    const frozen = inspection.revision(projectId, receipt.unitId, receipt.revision);
+    assert.equal(frozen.translation, '取消');
+    assert.equal(sha256(frozen.translation), receipt.translationHash);
+    assert.equal(sha256(frozen.notes), receipt.notesHash);
+    inspection.patchProject(projectId, { prepared: false });
+  } finally { inspection.close(); }
+  service = await open();
+  assert.deepEqual(await readUnits(), beforeReopen);
+  assert.equal((await service.startProject({ projectId })).status, 'ready');
+  assert.deepEqual(await readUnits(), beforeReopen, 'Verified native reprepare preserves each physical unit and provenance');
+  await service.startProject({ projectId, mode: 'translation' });
+  await waitFor('completed');
+  assert.deepEqual(translationSends, [[representativeId]], 'Reopen and incremental rerun buy no initial targets');
+  const exported = await service.buildProject({ projectId, outputDir: path.join(root, 'export') });
+  const readback = path.join(root, 'readback');
+  const unpacked = await worker('native_unpack', { archive: path.join(exported.path, 'Game.pck'), outputDir: readback, format: 'pck', files });
+  assert.equal(Boolean(unpacked.error), false, JSON.stringify(unpacked.error));
+  for (const { context, translation } of beforeReopen) {
+    assert.equal(await readFile(path.join(readback, context.file), 'utf8'), originalScene.replace('"Cancel"', `"${translation}"`));
+  }
+  assert.deepEqual(await Promise.all([pack, launcher].map(async file => sha256(await readFile(file)))), originalHashes);
+});
+
+function cancelButton(id, { source = 'Cancel', controls = {}, parameter, kind = 'ui_text', proven = true, context = {} } = {}) {
+  const file = `${id}.tscn`, target = { start: 100, end: 102 + source.length, render: 'quoted' };
+  const row = { id, kind, source, tokens: source.match(/\{\{[^{}]+\}\}/g) ?? [], context: { file, ...context,
+    ...(parameter ? { siteKind: 'format-template' } : {}) } };
+  const proof = { version: 'godot-confirmation-cancel-1', controlClass: 'ConfirmationDialog', action: 'cancel',
+    semanticScope: 'confirmation-dialog', constraints: {}, locator: { file, target },
+    ...(parameter ? { template: { type: 'format-template', parameterIdentities: { 0: parameter } } } : {}) };
+  const native = { file, targets: [target], kind, source, controls, ...(proven ? { button_equivalence_proof: proof } : {}) };
+  return { row, native };
+}
+
+function buttonFixture(t, buttons, provider) {
+  return fixture(t, { provider, worker: async (command, args) => {
+    if (command === 'probe') return { engine: 'Godot' };
+    if (command !== 'extract') return;
+    await mkdir(args.workspaceDir, { recursive: true });
+    await writeFile(path.join(args.workspaceDir, 'manifest.json'), JSON.stringify({ units: Object.fromEntries(buttons.map(({ row, native }) => [row.id, native])) }));
+    return { units: buttons.map(({ row }) => row), workspaceDir: args.workspaceDir, sourceFingerprint: sha256('unchanged synthetic fixture assets') };
+  } });
+}
+
+test('a human racing the representative keeps their independent revision and an incremental position consumes the frozen machine result', async t => {
+  const buttons = ['a', 'b', 'c'].map(id => cancelButton(id));
+  const sent = deferred(), release = deferred();
+  t.after(() => release.resolve());
+  const f = await buttonFixture(t, buttons, async (args, payload) => {
+    sent.resolve(payload.units.map(unit => unit.id));
+    await release.promise;
+    return { records: payload.units.map(unit => ({ id: unit.id, translation: '取消', notes: '冻结机器结果' })) };
+  });
+  const { id: projectId, status, lastError } = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+  assert.equal(status, 'ready', lastError);
+  const units = async () => (await f.service.listText({ projectId })).units;
+  const initial = await units();
+  await f.service.startProject({ projectId, mode: 'translation' });
+  const sentIds = await sent.promise;
+  assert.equal(sentIds.length, 1);
+  const representativeId = sentIds[0];
+  const manual = initial.find(unit => unit.id !== representativeId);
+  let confirmed;
+  try {
+    confirmed = await f.service.saveText({ projectId, unitId: manual.id, translation: '保留我的决定', notes: '先于模型定稿', expectedRevision: 0, action: 'confirm' });
+  } finally { release.resolve(); }
+  await complete(f.service, projectId);
+  const after = await units();
+  assert.deepEqual(after.find(unit => unit.id === manual.id), confirmed);
+  assert.deepEqual([confirmed.revision, confirmed.status, confirmed.buttonEquivalence.detached], [1, 'proofread', true]);
+  assert.equal(confirmed.buttonEquivalence.sourceResult, undefined);
+  const machine = after.filter(unit => unit.id !== manual.id);
+  assert.deepEqual(machine.map(unit => [unit.status, unit.revision, unit.translation]), Array(2).fill(['translated', 1, '取消']));
+  assert.equal(f.requests.length, 1);
+  const representative = machine.find(unit => unit.id === representativeId);
+  const receipt = representative.buttonEquivalence.sourceResult;
+  await f.service.saveText({ projectId, unitId: representativeId, translation: '退回', notes: '代表人工定稿', expectedRevision: 1, action: 'confirm' });
+
+  buttons.push(cancelButton('new-position'));
+  const store = createStore(f.dataDir);
+  const otherMachine = machine.find(unit => unit.id !== representativeId);
+  try {
+    store.putUnit(projectId, { ...otherMachine, locked: true, manualLock: true });
+    const current = store.one('projects', projectId);
+    const staged = JSON.parse(await readFile(current.nativeStage.path, 'utf8'));
+    const extraction = await f.worker('extract', { workspaceDir: path.join(current.workspaceDir, 'incremental-native') });
+    await writeFile(current.nativeStage.path, JSON.stringify({ ...staged, extraction, allowAdditional: true }));
+    store.patchProject(projectId, { prepared: false, nativePrepared: false, nativeRetryRevision: undefined });
+  } finally { store.close(); }
+  const reprepare = await f.service.startProject({ projectId });
+  assert.equal(reprepare.status, 'ready', reprepare.lastError);
+  const beforeIncrement = await units();
+  const locked = beforeIncrement.find(unit => unit.id === otherMachine.id);
+  assert.equal(locked.locked, true); assert.equal(locked.manualLock, true);
+  const fresh = beforeIncrement.find(unit => unit.legacyId === 'new-position');
+  assert.deepEqual([fresh.status, fresh.revision], ['pending', 0]);
+  await f.service.startProject({ projectId, mode: 'translation' });
+  await complete(f.service, projectId);
+  const incremented = await units();
+  assert.equal(f.requests.length, 1, 'A newly discovered position costs no send when its machine receipt is still valid');
+  assert.deepEqual(incremented.filter(unit => unit.id !== fresh.id), beforeIncrement.filter(unit => unit.id !== fresh.id));
+  const reused = incremented.find(unit => unit.id === fresh.id);
+  assert.deepEqual([reused.status, reused.revision, reused.translation], ['translated', 1, '取消']);
+  assert.deepEqual(reused.buttonEquivalence.sourceResult, receipt);
+});
+
+test('a changed pending member returns to ordinary translation while an unchanged sibling still reuses the representative', async t => {
+  const sent = deferred(), release = deferred(), sends = [];
+  t.after(() => release.resolve());
+  const f = await buttonFixture(t, ['a', 'b', 'c'].map(id => cancelButton(id)), async (args, payload) => {
+    const ids = payload.units.map(unit => unit.id);
+    sends.push(ids);
+    const first = sends.length === 1;
+    if (first) { sent.resolve(ids); await release.promise; }
+    return { records: ids.map(id => ({ id, translation: first ? '取消' : '返回' })) };
+  });
+  const { id: projectId, status, lastError } = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+  assert.equal(status, 'ready', lastError);
+  const initial = (await f.service.listText({ projectId })).units;
+  await f.service.startProject({ projectId, mode: 'translation' });
+  const [representativeId] = await sent.promise;
+  const [changed, sibling] = initial.filter(unit => unit.id !== representativeId);
+  try {
+    const store = createStore(f.dataDir);
+    try {
+      // A work-package keep operation can accept an external note without submitting the pending text.
+      const edited = { ...changed, revision: changed.revision + 1, notes: '外部待校对备注', notesOrigin: 'external' };
+      store.transaction(projectId, () => { store.putUnit(projectId, edited); store.addRevision(projectId, edited); });
+    } finally { store.close(); }
+  } finally { release.resolve(); }
+  await complete(f.service, projectId);
+  assert.deepEqual(sends, [[representativeId], [changed.id]]);
+  const units = new Map((await f.service.listText({ projectId })).units.map(unit => [unit.id, unit]));
+  assert.deepEqual([units.get(changed.id).translation, units.get(changed.id).notes, units.get(changed.id).revision], ['返回', '外部待校对备注', 2]);
+  assert.notEqual(units.get(changed.id).buttonEquivalence?.sourceResult?.unitId, representativeId);
+  assert.deepEqual([units.get(sibling.id).translation, units.get(sibling.id).revision], ['取消', 1]);
+  assert.deepEqual(units.get(sibling.id).buttonEquivalence.sourceResult, units.get(representativeId).buttonEquivalence.sourceResult);
+});
+
+for (const [label, source, controls, parameter, invalid, valid] of [
+  ['reordered controls', 'Cancel {0:D2} {{CTRL0001}} or {{CTRL0002}}', { '{{CTRL0001}}': '<b>', '{{CTRL0002}}': '</b>' }, 'selection-id',
+    '取消 {0:D2} {{CTRL0002}} 或 {{CTRL0001}}', '取消 {0:D2} {{CTRL0001}} 或 {{CTRL0002}}'],
+  ['missing format slot', 'Cancel {0:D2}', {}, 'selection-id', '取消', '取消 {0:D2}'],
+  ['added format slot', 'Cancel {0:D2}', {}, 'selection-id', '取消 {0:D2} {1}', '取消 {0:D2}'],
+]) test(`button reuse rejects ${label} before writing any physical position`, async t => {
+  const buttons = ['a', 'b'].map(id => cancelButton(id, { source, controls, parameter }));
+  let calls = 0, projectId;
+  const f = await buttonFixture(t, buttons, async (args, payload) => {
+    calls++;
+    if (calls === 2) {
+      const { units } = await f.service.listText({ projectId });
+      assert.deepEqual(units.map(unit => [unit.status, unit.revision, unit.translation, unit.buttonEquivalence?.sourceResult]),
+        Array(2).fill(['pending', 0, source, undefined]), 'The rejected result reached zero physical positions');
+    }
+    return { records: payload.units.map(unit => ({ id: unit.id, translation: calls === 1 ? invalid : valid })) };
+  });
+  const prepared = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+  projectId = prepared.id;
+  assert.equal(prepared.status, 'ready', prepared.lastError);
+  await f.service.startProject({ projectId, mode: 'translation' });
+  await complete(f.service, projectId);
+  const { units } = await f.service.listText({ projectId });
+  assert.equal(calls, 2, JSON.stringify(f.requests.map(request => ({ targets: request.units.map(unit => unit.id), repair: request.repairInstruction }))));
+  assert.equal(f.requests[0].units.length, 1);
+  assert.deepEqual(f.requests[1].units.map(unit => unit.id), f.requests[0].units.map(unit => unit.id));
+  assert.deepEqual(units.map(unit => [unit.status, unit.revision, unit.translation]), Array(2).fill(['translated', 1, valid]));
+  assert.equal(new Set(units.map(unit => unit.buttonEquivalence?.sourceResult?.requestId)).size, 1);
+  assert.ok(units.every(unit => unit.buttonEquivalence?.sourceResult?.requestId));
+});
+
+const overlappingWrite = cancelButton('overlapping-write', { source: 'Another literal', kind: 'message', proven: false });
+overlappingWrite.row.context.file = overlappingWrite.native.file = 'overlap-a.tscn';
+overlappingWrite.native.targets[0].start++;
+
+for (const [label, buttons, sourceLanguage] of [
+  ['unknown source language', ['a', 'b'].map(id => cancelButton(id)), undefined],
+  ['different format argument identities', ['room', 'item'].map(parameter => cancelButton(parameter, { source: 'Cancel {0}', parameter })), 'en'],
+  ['short generic UI text across menu files', ['menu-a', 'menu-b'].map(id => cancelButton(id, { proven: false })), 'en'],
+  ['an overlapping physical write', [cancelButton('overlap-a'), cancelButton('overlap-b'), overlappingWrite], 'en'],
+  ['dialogue, item, direction and proven cancel button with identical text', [
+    cancelButton('dialogue', { kind: 'message', context: { speaker: 'Fixture speaker' }, proven: false }),
+    cancelButton('item', { kind: 'item_name', proven: false }),
+    cancelButton('direction', { kind: 'ui_text', context: { property: 'text' }, proven: false }),
+    cancelButton('cancel'),
+  ], 'en'],
+]) test(`button reuse sends all independent positions for ${label}`, async t => {
+  let translations;
+  const f = await buttonFixture(t, buttons, async (args, payload) => ({
+    records: payload.units.map(unit => ({ id: unit.id, translation: translations.get(unit.id) })),
+  }));
+  const { id: projectId, status, lastError } = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage });
+  assert.equal(status, 'ready', lastError);
+  const initial = (await f.service.listText({ projectId })).units;
+  translations = new Map(initial.map((unit, index) => [unit.id, `各自译文 ${index + 1}${unit.source.includes('{0}') ? ' {0}' : ''}`]));
+  await f.service.startProject({ projectId, mode: 'translation' });
+  await complete(f.service, projectId);
+  assert.deepEqual(f.requests.flatMap(request => request.units.map(unit => unit.id)).sort(), [...translations.keys()].sort());
+  const { units } = await f.service.listText({ projectId });
+  assert.deepEqual(units.map(unit => [unit.translation, unit.status, unit.revision]), initial.map(unit => [translations.get(unit.id), 'translated', 1]));
+  assert.equal(units.filter(unit => unit.buttonEquivalence?.sourceResult?.unitId !== undefined && unit.buttonEquivalence.sourceResult.unitId !== unit.id).length, 0);
+});
+
+test('a model-declared equivalent button with read evidence cannot bypass native proof', async t => {
+  const buttons = ['menu-a', 'menu-b'].map(id => cancelButton(id, { proven: false, context: { property: 'cancel_button_text' } }));
+  let source, target, proposed = false;
+  const f = await buttonFixture(t, buttons, async (args, payload) => {
+    const requested = payload.units[0];
+    if (!source) {
+      source = requested.id; target = initial.find(unit => unit.id !== source).id;
+      return { evidenceRequests: [{ query: { ids: [target] }, reason: 'Check the other cancellation control' }] };
+    }
+    if (requested.id === source && !proposed) {
+      assert.ok(payload.evidenceResults?.length || payload.evidenceHistory?.length);
+      proposed = true;
+      return { records: [{ id: source, translation: '取消' }], semanticDecisions: [{ id: 'self-described-equivalence',
+        entity: 'ConfirmationDialog', sense: 'cancel', scope: { unitIds: [source, target] }, evidenceIds: [source, target],
+        equivalence: { fromUnitId: source, toUnitIds: [target] } }] };
+    }
+    return { records: [{ id: requested.id, translation: '返回' }] };
+  });
+  const { id: projectId, status, lastError } = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+  assert.equal(status, 'ready', lastError);
+  const initial = (await f.service.listText({ projectId })).units;
+  await f.service.startProject({ projectId, mode: 'translation' });
+  await complete(f.service, projectId);
+  assert.equal(proposed, true);
+  assert.deepEqual(f.requests.map(request => request.units.map(unit => unit.id)), [[source], [source], [target]]);
+  const { units } = await f.service.listText({ projectId });
+  assert.equal(units.find(unit => unit.id === target).translation, '返回');
+  assert.ok(units.every(unit => unit.buttonEquivalence === undefined));
+  const inspection = createStore(f.dataDir);
+  try {
+    const decision = inspection.one('projects', projectId).semanticPreparation.decisions.find(item => item.id === 'self-described-equivalence');
+    assert.deepEqual(decision.equivalenceSuggestion, { fromUnitId: source, toUnitIds: [target] });
+    assert.equal(decision.equivalence, undefined);
+  } finally { inspection.close(); }
+});
 
 test('manual shared-field editing commits all linked translations atomically and keeps individual notes', async (t) => {
   const f = await fixture(t, { units: synchronizedUnits() });

@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import struct
@@ -26,7 +27,9 @@ import godot_csv_chapters
 import godot_direct_scene
 import godot_gettext
 import godot_spreadsheet
-from godot_scene_bindings import CHAPTER_CALL, nested_pack_name, translation_scenes
+from godot_scene_bindings import (ATTRIBUTES, CHAPTER_CALL, HEADER_FIELDS, QUOTED, SECTIONS,
+                                  _attributes, _resource_path, _scene_structure, nested_pack_name,
+                                  translation_scenes)
 import godot_source_trace
 import godot_csv_sources
 from native_attempt import NativeAttempt
@@ -45,6 +48,12 @@ SCENE_CONTROL_TEXT = {
         ('popup/item', 'text'): {'OptionButton', 'MenuButton'},
         ('tab', 'tooltip'): {'TabBar'}},
 }
+CONFIRMATION_NODE = re.compile(rf'(?:[ \t]+(?:(?:name|parent|type)={QUOTED}|unique_id=\d+))+[ \t]*')
+CONFIRMATION_TEXT = {'title', 'dialog_text', 'ok_button_text', 'cancel_button_text'}
+CONFIRMATION_FLAGS = {'dialog_close_on_escape': ('true', 'false'), 'dialog_hide_on_ok': ('true', 'false'),
+                      'auto_translate_mode': ('0', '1', '2')}
+CONFIRMATION_PROPERTIES = CONFIRMATION_TEXT | CONFIRMATION_FLAGS.keys()
+SCENE_ASSIGNMENT_END = re.compile(r'[ \t\r]*(?:;[^\n]*)?(?=\n|\Z)')
 DISPLAY_FIELDS = {'text', 'title', 'body', 'description', 'desc', 'caption', 'label',
                   'tooltip', 'hint', 'dialogue', 'dialog', 'message', 'prompt',
                   'say', 'pages', 'paragraphs', 'short', 'plea', 'summary'}
@@ -436,8 +445,96 @@ def scene_field_key(field):
     return indexed.groups() if indexed else field
 
 
+def confirmation_nodes(text, file, major):
+    if major != 4 or not file.lower().endswith('.tscn') or 'cancel_button_text' not in text:
+        return set()
+    # Proof is restricted to static scenes. A script, inherited node, or custom
+    # cancellation connection can change what pressing the captioned button does.
+    locations, paths, scene = set(), set(), False
+    for token in SECTIONS.finditer(text):
+        kind, header, prop, _ = token.groups()
+        if kind == 'gd_scene':
+            if scene:
+                return set()
+            scene = True
+        if prop == 'script':
+            return set()
+        if kind not in ('node', 'connection'):
+            continue
+        attributes = list(ATTRIBUTES.finditer(header))
+        fields = {match[1]: match[2] for match in attributes if match[1]}
+        if kind == 'connection':
+            signal = value_at(fields.get('signal', ''), 0)
+            if not signal or signal[0] in ('canceled', 'close_requested'):
+                return set()
+            continue
+        if not scene or not CONFIRMATION_NODE.fullmatch(header):
+            return set()
+        if len(attributes) != len(fields) or 'name' not in fields or 'type' not in fields:
+            return set()
+        name = value_at(fields['name'], 0)
+        if not name or not name[0] or re.search(r'[/.:@"%\\]', name[0]):
+            return set()
+        identity = ''
+        if 'parent' in fields:
+            parent = value_at(fields['parent'], 0)
+            if not parent:
+                return set()
+            parent_path = '' if parent[0] == '.' else parent[0]
+            if parent_path not in paths:
+                return set()
+            identity = '/'.join(filter(None, (parent_path, name[0])))
+        if identity in paths:
+            return set()
+        paths.add(identity)
+        if fields['type'] == '"ConfirmationDialog"':
+            locations.add(token.start())
+    return locations
+
+
+def remove_instanced_button_proofs(documents, units):
+    candidates = [unit for unit in units if 'button_equivalence_proof' in unit]
+    if not candidates:
+        return
+    scenes = {file: text for path, file, text in documents if path.suffix.lower() == '.tscn'}
+    known = {file.casefold(): file for file in scenes}
+    uids = {}
+    for file, text in scenes.items():
+        header = re.match(r'(?:\s|;[^\n]*(?:\n|\Z))*\[gd_scene\b' + HEADER_FIELDS, text)
+        uid = _attributes(header[1]).get('uid') if header else None
+        if uid:
+            uids.setdefault(uid, set()).add(file)
+
+    def resolve(file, path, uid=''):
+        if path.startswith('uid://'):
+            return uids.get(path)
+        target = posixpath.normpath(_resource_path(file, path)).casefold()
+        locations = set(uids.get(uid, ()))
+        for name in (target, target.removesuffix('.scn') + '.tscn' if target.endswith('.scn') else target):
+            if name in known:
+                locations.add(known[name])
+        return locations or None
+
+    instanced, unresolved = set(), False
+    for file, text in scenes.items():
+        if 'instance' not in text:
+            continue
+        _, _, instances, _, _ = _scene_structure(file, text, resolve)
+        for targets in instances.values():
+            if targets is None:
+                unresolved = True
+            else:
+                instanced.update(targets)
+    for unit in candidates:
+        # A containing scene may connect cancellation to arbitrary actions.
+        if unresolved or unit['file'] in instanced:
+            del unit['button_equivalence_proof']
+
+
 def scene_entries(text, collector, file, major=None):
     control_fields = SCENE_CONTROL_TEXT.get(major, {})
+    confirmation_locations = confirmation_nodes(text, file, major)
+    confirmation_context = None
     node, node_type = '', None
     option_count, option_selected, caption_reset = 0, -1, -1
     fields = []
@@ -458,7 +555,16 @@ def scene_entries(text, collector, file, major=None):
             if field_key not in control_fields or node_type in control_fields[field_key]:
                 plain_caption = isinstance(field_key, tuple) or field == 'text' and node_type in PLAIN_TEXT_NODES
                 markup = 'godot_plain' if plain_caption or field.startswith('items/') else 'renpy'
-                collector.add(file, formats.span(start, end, 'quoted'), source, 'ui_text', context, markup)
+                target = formats.span(start, end, 'quoted')
+                ident = collector.add(file, target, source, 'ui_text', context, markup)
+                if ident and field == 'cancel_button_text' and confirmation_context is not None:
+                    collector.units[ident]['button_equivalence_proof'] = {
+                        'version': 'godot-confirmation-cancel-1', 'controlClass': 'ConfirmationDialog',
+                        'action': 'cancel', 'semanticScope': 'confirmation-dialog',
+                        'constraints': {key: value for key, value in confirmation_context.items()
+                                        if key != 'cancel_button_text'},
+                        'locator': {'file': file, 'target': target},
+                    }
             elif node and node_type is None and source.strip():
                 collector.review.append({'file': file, 'kind': 'godot_control_type_required', **context})
         fields.clear()
@@ -469,6 +575,7 @@ def scene_entries(text, collector, file, major=None):
             continue
         if line[0].startswith('['):
             collect_node()
+            confirmation_context = {} if line.start() in confirmation_locations else None
             option_count, option_selected, caption_reset = 0, -1, -1
             node = line[0].strip() if line[0].startswith('[node ') else ''
             type_match = re.search(r'\stype="(\w+)"', node)
@@ -519,6 +626,16 @@ def scene_entries(text, collector, file, major=None):
                                          'line': number, 'message': '该实例的控件类型待确认，选项文字的位置需要核对。'})
             continue
         value = value_at(text, offset)
+        if confirmation_context is not None and field in CONFIRMATION_PROPERTIES:
+            if field in CONFIRMATION_TEXT:
+                proven = value[0] if value and SCENE_ASSIGNMENT_END.match(text, value[1]) else None
+            else:
+                literal = line[0][assignment.end():].partition(';')[0].strip()
+                proven = literal if literal in CONFIRMATION_FLAGS[field] else None
+            if proven is None or field in confirmation_context:
+                confirmation_context = None
+            else:
+                confirmation_context[field] = proven
         if value:
             source, string_end = value
             if scene_field_key(field) in control_fields or re.fullmatch(DISPLAY, field):
@@ -1727,6 +1844,7 @@ def _extract(game, work, info, helpers, args, attempt):
             continue
         else:
             scene_entries(text, collector, file, index['version'][0])
+    remove_instanced_button_proofs(documents, collector.units.values())
     native_messages, fallback_locales = set(), set()
     compiled_csv = set()
     if index['version'][0] == 4:

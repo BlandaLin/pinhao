@@ -35,7 +35,7 @@ import { outputManifest, verifyOutput } from './output-manifest.mjs';
 import { retainBuildArtifacts } from './build-repair.mjs';
 import { estimateProgress, progressLine, translationTaskCredit } from './progress.mjs';
 import { buildCompletionReport, completionReportText } from './completion-report.mjs';
-import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, semanticReuseRecords, createReadReceipt } from './semantic-state.mjs';
+import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, createReadReceipt, provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
 import { findMissingClueFiles } from './missing-clues.mjs';
 import { materializePartialReviewResponse } from './review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
@@ -192,6 +192,11 @@ function extractedUnit(projectId, raw) {
       ...(raw.locator ? { adaptationLocator: raw.locator, adaptationSourceHash: sha256(raw.rawSource ?? raw.source) } : {}),
       ...(raw.controls ? { controlFingerprint: sha256(raw.controls) } : {}), protectedControlSyntax: 'rpgmaker-v1' },
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
+}
+
+function sameButtonProof(left, right) {
+  return Boolean(left && right && left.groupKey === right.groupKey && left.evidenceVersion === right.evidenceVersion
+    && left.sourceHash === right.sourceHash && sha256(left.locator) === sha256(right.locator));
 }
 
 function compactReviewItems(items) {
@@ -701,18 +706,186 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     return value;
   };
   const recollection = createRecollectionManager({ projectFor: projectContext, worker: workerCall, connectionFor: () => connectionFor('technical'), onChanged: emit, tools: recollectionTools, diagnostics });
-  async function withControlEvidence(units, workbenchDir, scriptBinding) {
+  const buttonOptions = project => ({ projectId: project.id, sourceLanguage: project.sourceLanguage,
+    targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage,
+    glossary: project.nameGlossary, runId: project.runConfig?.runId, inScope: createRunScope(project.runConfig?.scopeUnitIds),
+    preparation: project.semanticPreparation?.decisions.some(decision => decision.locked)
+      ? freshSemanticPreparation(project.semanticPreparation, textSnapshot(project.id)) : undefined });
+  function translationOwners(projectId, tasks, targetLanguage) {
+    const owners = new Set();
+    for (const task of tasks) {
+      if (task.role !== 'translation' || task.kind || task.targetLanguage !== targetLanguage) continue;
+      for (const input of task.input) {
+        const current = store.unit(projectId, input.id);
+        if (current?.status === 'pending' && current.revision === input.revision && current.sourceHash === input.sourceHash) owners.add(input.id);
+      }
+    }
+    return owners;
+  }
+  const activeTranslations = projectId => store.tasks(projectId, { statuses: ['queued', 'running', 'paused'] });
+  const buttonReuseReleased = (unit, options) => options.runId && unit?.buttonReuseFallback === options.runId;
+  function releaseButtonTarget(projectId, unit, options, owners) {
+    if (options.runId && unit?.status === 'pending' && options.inScope(unit) && !owners.has(unit.id) && !buttonReuseReleased(unit, options)) {
+      store.putUnit(projectId, { ...unit, buttonReuseFallback: options.runId });
+    }
+  }
+  function freshButtonTarget(unit, input, sourceProof, options, owners) {
+    const { proof: expectedProof, ...baseline } = input;
+    if (owners.has(input.id) || !options.inScope(input) || buttonReuseReleased(unit, options) || !buttonReuseInputMatches(unit, baseline)) return;
+    const proof = provenButtonEquivalence(unit, options);
+    if (sameButtonProof(proof, expectedProof) && proof.groupKey === sourceProof.groupKey && proof.locator.file !== sourceProof.locator.file) return proof;
+  }
+  function refreshButtonReservations(task, pending) {
+    if (!task.buttonReuse) return task;
+    const { projectId } = task, options = buttonOptions(requiredProject(projectId));
+    const buttonReuse = { ...task.buttonReuse };
+    store.transaction(projectId, () => {
+      const owners = translationOwners(projectId, activeTranslations(projectId), options.targetLanguage);
+      for (const input of pending) {
+        const reservation = buttonReuse[input.id];
+        if (!reservation) continue;
+        const current = store.unit(projectId, input.id);
+        const proof = provenButtonEquivalence(current, options);
+        const eligible = sameButtonProof(proof, reservation.proof) && buttonReuseInputMatches(current, buttonReuseInput(input));
+        const targets = reservation.targets.filter(target => {
+          const unit = store.unit(projectId, target.id);
+          if (eligible && freshButtonTarget(unit, target, proof, options, owners)) return true;
+          releaseButtonTarget(projectId, unit, options, owners);
+          return false;
+        });
+        if (eligible) buttonReuse[input.id] = { ...reservation, targets };
+        else delete buttonReuse[input.id];
+      }
+    });
+    return { ...task, buttonReuse };
+  }
+  const buttonTarget = (unit, proof) => ({ ...buttonReuseInput(unit), proof });
+  function frozenButtonResult(projectId, unit, options) {
+    const membership = unit.buttonEquivalence, receipt = membership?.sourceResult;
+    if (!receipt || receipt.unitId !== unit.id || membership.invalidated || !['translated', 'proofread'].includes(unit.status)) return;
+    const proof = provenButtonEquivalence(unit, options);
+    if (!sameButtonProof(proof, receipt)) return;
+    const revision = store.revision(projectId, receipt.unitId, receipt.revision);
+    if (!revision || revision.sourceHash !== receipt.sourceHash || sha256(revision.translation) !== receipt.translationHash
+        || sha256(revision.notes) !== receipt.notesHash || glossaryConflicts(unit, revision.translation, options.glossary).length) return;
+    return { receipt, revision };
+  }
+  // The caller holds the project transaction. Each destination has its own compare-and-write
+  // baseline and receives the source revision receipt even when that source is later edited.
+  function distributeButtonResult(projectId, source, inputs, options, owners) {
+    let committed = 0;
+    for (const input of inputs) {
+      const target = store.unit(projectId, input.id);
+      const proof = freshButtonTarget(target, input, source.receipt, options, owners);
+      if (!proof) { releaseButtonTarget(projectId, target, options, owners); continue; }
+      const candidate = { id: target.id, translation: source.revision.translation };
+      const candidates = new Map([[target.id, candidate]]);
+      if (!reconcileCandidates({ units: [target], candidates, normalize: normalizeFragmentTranslation,
+        validate: (unit, translation) => validateTextTranslation(unit, translation, { submitted: true, targetLanguage: options.targetLanguage }),
+      }).accepted.length || glossaryConflicts(target, candidate.translation, options.glossary).length) {
+        releaseButtonTarget(projectId, target, options, owners); continue;
+      }
+      commitUnit(projectId, target, { translation: candidate.translation, notes: target.notes, status: 'translated', skipRole: undefined,
+        buttonReuseFallback: undefined,
+        buttonEquivalence: { ...proof, representativeId: source.receipt.unitId, sourceResult: source.receipt },
+      }, input.revision, { semanticIntent: true });
+      committed++;
+    }
+    return committed;
+  }
+  function planButtonReuse(project, units, selected, tasks) {
+    const options = buttonOptions(project), reservations = new Map(), held = new Set(), groups = new Map();
+    for (const unit of selected) {
+      const proof = provenButtonEquivalence(unit, options);
+      if (!proof || buttonReuseReleased(unit, options) || !buttonReuseInputMatches(unit, buttonReuseInput(unit))) continue;
+      const group = groups.get(proof.groupKey) ?? [];
+      group.push(buttonTarget(unit, proof)); groups.set(proof.groupKey, group);
+    }
+    if (!groups.size) return { reservations, held, reused: 0 };
+    const owners = translationOwners(project.id, tasks, options.targetLanguage), sources = new Map();
+    for (const unit of units) {
+      if (!groups.has(unit.buttonEquivalence?.groupKey)) continue;
+      const source = frozenButtonResult(project.id, unit, options);
+      if (!source) continue;
+      const group = sources.get(source.receipt.groupKey) ?? [];
+      group.push(source); sources.set(source.receipt.groupKey, group);
+    }
+    const distribution = new Map();
+    for (const [key, group] of groups) {
+      const available = group.filter(input => {
+        const source = !owners.has(input.id) && sources.get(key)?.find(({ receipt }) => receipt.locator.file !== input.proof.locator.file);
+        if (!source) return true;
+        const targets = distribution.get(source) ?? [];
+        targets.push(input); distribution.set(source, targets);
+        return false;
+      });
+      const representative = available.find(input => owners.has(input.id)) ?? available[0];
+      for (const input of available) reservations.set(input.id, { proof: input.proof, targets: [] });
+      for (const target of available) {
+        if (target === representative || owners.has(target.id) || target.proof.locator.file === representative.proof.locator.file) continue;
+        reservations.get(representative.id).targets.push(target); held.add(target.id);
+      }
+    }
+    const reused = distribution.size ? store.transaction(project.id, () => {
+      const currentOptions = buttonOptions(requiredProject(project.id));
+      const currentOwners = translationOwners(project.id, activeTranslations(project.id), currentOptions.targetLanguage);
+      let committed = 0;
+      for (const [source, targets] of distribution) {
+        const representative = store.unit(project.id, source.receipt.unitId);
+        const current = representative && frozenButtonResult(project.id, representative, currentOptions);
+        if (current) committed += distributeButtonResult(project.id, current, targets, currentOptions, currentOwners);
+      }
+      return committed;
+    }) : 0;
+    return { reservations, held, reused };
+  }
+
+  function acceptedButtonResult(unit, record, notes, reservation, options) {
+    if (!reservation || !record.terminalValidated || !record.requestId || !buttonReuseInputMatches(unit, buttonReuseInput(unit))) return;
+    const proof = provenButtonEquivalence(unit, options);
+    if (!sameButtonProof(proof, reservation.proof)
+        || glossaryConflicts({ ...unit, termChoices: record.termChoices ?? unit.termChoices }, record.translation, options.glossary).length) return;
+    return { ...proof, unitId: unit.id, revision: unit.revision + 1, requestId: record.requestId,
+      translationHash: sha256(record.translation), notesHash: sha256(notes) };
+  }
+  async function withControlEvidence(units, workbenchDir, scriptBinding, engine) {
     let nativeUnits = {};
     if (workbenchDir) {
       try { nativeUnits = JSON.parse(await readFile(path.join(workbenchDir, 'manifest.json'), 'utf8')).units ?? {}; }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    const overlappingTargets = new Set();
+    const spanKey = (file, target) => JSON.stringify([file, target.start, target.end]);
+    if (engine === 'Godot' && Object.values(nativeUnits).some(unit => unit.button_equivalence_proof)) {
+      const files = new Map();
+      for (const unit of Object.values(nativeUnits)) for (const target of unit.targets ?? []) {
+        if (!Number.isSafeInteger(target?.start) || !Number.isSafeInteger(target?.end)) continue;
+        const spans = files.get(unit.file) ?? [];
+        spans.push(target); files.set(unit.file, spans);
+      }
+      for (const [file, spans] of files) {
+        let longest;
+        for (const target of spans.sort((left, right) => left.start - right.start || right.end - left.end)) {
+          if (longest?.end > target.start) {
+            overlappingTargets.add(spanKey(file, longest)); overlappingTargets.add(spanKey(file, target));
+          }
+          if (!longest || target.end > longest.end) longest = target;
+        }
+      }
     }
     const scriptControls = new Map((scriptBinding?.files ?? []).flatMap((file) => file.candidates.map((candidate) => [candidate.id, candidate.controls])));
     return units.map((unit) => {
       const nativeUnit = nativeUnits[unit.legacyId ?? unit.id];
       const controls = scriptControls.get(unit.legacyId ?? unit.id) ?? nativeUnit?.controls;
       const fingerprint = controls && typeof controls === 'object' ? sha256(Object.fromEntries(Object.entries(controls).sort(([a], [b]) => a.localeCompare(b)))) : unit.context?.controlFingerprint ?? ((unit.tokens?.length ?? 0) ? undefined : sha256({}));
-      return { ...unit, context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}), ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}) } };
+      const proof = engine === 'Godot' ? nativeUnit?.button_equivalence_proof : undefined;
+      const target = proof && nativeUnit.targets?.[0];
+      const verifiedButton = proof?.locator && nativeUnit.source === unit.source && nativeUnit.kind === unit.kind
+        && nativeUnit.file === proof.locator.file && nativeUnit.file === unit.context?.file
+        && !nativeUnit.sync_group && !nativeUnit.shared_value && nativeUnit.targets?.length === 1
+        && target?.render === 'quoted' && sha256(target) === sha256(proof.locator.target) && !overlappingTargets.has(spanKey(nativeUnit.file, target));
+      return { ...unit, ...(verifiedButton ? { nativeButtonProof: proof } : {}),
+        context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}), ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}) } };
     });
   }
 
@@ -743,7 +916,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   })();
   if (!deferCatalog) await catalogReady;
 
-  function queue(project, index, role, units, kind, allUnits, predecessor) {
+  function queue(project, index, role, units, kind, allUnits, predecessor, buttonReservations) {
     const projectId = project.id;
     const selected = project.runConfig?.connections[role] ?? (settings.roles[role].useShared ? settings.connection : settings.roles[role].connection);
     const targetLanguage = project.runConfig?.targetLanguage ?? settings.targetLanguage;
@@ -756,6 +929,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       && (match.logicalStepId ?? match.id) !== (predecessor.logicalStepId ?? predecessor.id)
       ? sha256([fingerprint, predecessor.logicalStepId ?? predecessor.id]) : undefined;
     const existing = splitFingerprint ? index.byFingerprint(splitFingerprint) : match;
+    const previousReuse = existing?.requestCount ? existing.buttonReuse : predecessor?.requestCount ? predecessor.buttonReuse : undefined;
+    const reservations = role === 'translation' ? units.flatMap(unit => {
+      const reservation = existing?.requestCount || predecessor?.requestCount ? previousReuse?.[unit.id] : buttonReservations?.get(unit.id);
+      return reservation ? [[unit.id, reservation]] : [];
+    }) : [];
+    const buttonReuse = reservations.length ? Object.fromEntries(reservations) : undefined;
     if (existing) {
       if (['paused', 'stale', 'queued', 'succeeded'].includes(existing.status) && existing.status !== 'queued') {
         const hasEvidence = Boolean(existing.evidenceReplies?.length || existing.readingCheckpoint || existing.pendingEvidencePage);
@@ -763,7 +942,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const replaying = existing.requestHistory?.at(-1)?.status === 'receiving';
         const nextDependencies = replaying ? existing.dependencies
           : preserveEvidence ? retainDependencySnapshot(existing.dependencies, units.map(unit => unit.id)) : dependencies;
-        const next = { ...existing, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,
+        const next = { ...existing, buttonReuse, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,
           ...(hasEvidence && !preserveEvidence ? { ...staleReading, ...(existing.textStop?.code === 'TEXT_READING_STOP' ? { textStop: undefined } : {}) } : {}),
           status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, attempts: existing.attempts, windowAttempts: 0, transportWindowAttempts: 0, error: undefined };
         store.putTask(projectId, next); index.set(next);
@@ -772,7 +951,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       return existing;
     }
     const id = randomUUID(), unitIds = units.map(unit => unit.id);
-    const next = { id, projectId, role, ...(kind ? { kind } : {}), status: 'queued', fingerprint: splitFingerprint ?? fingerprint, dependencies, dependencyHash: depsHash, connection: clone(selected), targetLanguage, unitIds, input, attempts: 0, promptVersion: PROMPT_VERSION, createdAt: now(),
+    const next = { id, projectId, role, ...(kind ? { kind } : {}), ...(buttonReuse && Object.keys(buttonReuse).length ? { buttonReuse } : {}), status: 'queued', fingerprint: splitFingerprint ?? fingerprint, dependencies, dependencyHash: depsHash, connection: clone(selected), targetLanguage, unitIds, input, attempts: 0, promptVersion: PROMPT_VERSION, createdAt: now(),
       ...(role !== 'technical' ? { logicalStepId: predecessor?.logicalStepId ?? predecessor?.id ?? id, readNoProgress: 0 } : {}) };
     if (predecessor) {
       const owned = new Set(unitIds), fresh = predecessor.promptVersion === PROMPT_VERSION && predecessor.targetLanguage === targetLanguage;
@@ -1109,8 +1288,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       orderFor: task => store.taskOrder(task.id),
     });
     const queueWindow = settings.concurrency * 2;
-    let planningUnits;
-    const enqueue = (role, units, kind, predecessor) => queue(project, index, role, units, kind, planningUnits, predecessor);
+    let planningUnits, buttonReservations;
+    const enqueue = (role, units, kind, predecessor) => queue(project, index, role, units, kind, planningUnits, predecessor, buttonReservations);
     const adapting = project.adaptationRequest && !project.adaptationDeferred;
     if (adapting) {
       enqueue('technical', [], 'adaptation');
@@ -1123,23 +1302,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (['all', 'translation'].includes(project.runConfig?.mode ?? 'all') && (project.runConfig?.processImages ?? settings.processImages) && !project.imagesPrepared) { queueImages(projectId); return; }
     let units = planningUnits = textSnapshot(projectId).units;
     let glossary = project.nameGlossary ?? scanTerminology([], undefined, project.runConfig?.targetLanguage ?? settings.targetLanguage);
-    const preparation = freshSemanticPreparation(project.semanticPreparation, { units, context: textSnapshot(projectId).context });
-    if (!['proofreading', 'review-issues'].includes(project.runConfig?.mode)) for (const decision of preparation.decisions.filter(decision => decision.equivalence)) {
-      try {
-        const records = semanticReuseRecords(decision, { units, context: textSnapshot(projectId).context, validate: validateTextTranslation }).filter(record => {
-          const unit = units.find(unit => unit.id === record.id);
-          return unit?.status === 'pending' && inScope(unit) && !glossaryConflicts(unit, record.translation, glossary).length;
-        });
-        const candidates = new Map(records.map(record => [record.id, record]));
-        const selected = units.filter(unit => candidates.has(unit.id));
-        const accepted = reconcileCandidates({ units: selected, allUnits: units, candidates, validate: validateTextTranslation, normalize: normalizeFragmentTranslation }).accepted;
-        store.transaction(projectId, () => { for (const unit of accepted) {
-          const record = candidates.get(unit.id);
-          commitUnit(projectId, unit, { translation: record.translation, status: 'translated', semanticDecision: record.semanticDecision }, record.expectedRevision);
-        } });
-        if (accepted.length) units = planningUnits = textSnapshot(projectId).units;
-      } catch (error) { if (!['SEMANTIC_CONFLICT', 'REVISION_CONFLICT'].includes(error.code)) throw error; }
-    }
     let round = project.textRound?.phase === 'committed' ? { id: project.textRound.id, stage: 'committed' } : await loadRound(projectId);
     if (round?.format && round.stage !== 'committed') { await planReview(projectId, round); return; }
     if (!round || round.stage === 'committed') {
@@ -1148,7 +1310,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (targets.length) round = await persistRound(projectId, { id: randomUUID(), projectId, targetIds: targets.map(unit => unit.id), stage: 'translation', revision: 0, runId: project.runConfig.runId });
     }
     const roundIds = round && round.stage !== 'committed' ? new Set(round.targetIds) : undefined;
-    const scopedUnits = units.filter(unit => inScope(unit) && (!roundIds || roundIds.has(unit.id)));
+    const pendingInRound = unit => unit.status === 'pending' && inScope(unit) && (!roundIds || roundIds.has(unit.id))
+      && !['proofreading', 'review-issues'].includes(project.runConfig?.mode);
+    const reuse = planButtonReuse(project, units, units.filter(pendingInRound), tasks);
+    buttonReservations = reuse.reservations;
+    if (reuse.reused) units = planningUnits = textSnapshot(projectId).units;
+    const preparation = freshSemanticPreparation(project.semanticPreparation, { units, context: textSnapshot(projectId).context });
     const enqueueText = async (role, selected, kind) => {
       const version = store.unitVersion(projectId), runId = project.runConfig.runId, glossaryHash = project.nameGlossary?.hash;
       const preparationRevision = project.semanticPreparation?.revision;
@@ -1198,9 +1365,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         pauseAfterTextResponses({ projectId, role }, error); wake(); return;
       }
     };
-    const pendingGroups = groupUnits(scopedUnits.filter((u) => u.status === 'pending' && !['proofreading', 'review-issues'].includes(project.runConfig?.mode)));
-    const readyGroups = pendingGroups;
-    if (!project.sampleValidation && pendingGroups.length) {
+    const pending = units.filter(pendingInRound);
+    const readyGroups = groupUnits(pending.filter(unit => !reuse.held.has(unit.id)));
+    if (!project.sampleValidation && pending.length) {
       const sample = readyGroups.find((group) => group.some((u) => u.kind === 'message')) ?? readyGroups[0];
       if (sample) await enqueueText('translation', sample);
       return;
@@ -1208,12 +1375,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     await enqueueText('translation', readyGroups.flat());
     if (closing || closed || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) return;
     const proofreading = requiredProject(projectId).runConfig?.proofreading ?? settings.proofreading;
-    if (round?.stage === 'translation' && !pendingGroups.length
+    if (round?.stage === 'translation' && !pending.length
         && !store.tasks(projectId, { statuses: ['queued', 'running'] }).some(task => task.role === 'translation')) {
       ({ units, glossary } = finishTerminology(projectId, unit => inScope(unit) && (!roundIds || roundIds.has(unit.id))));
     }
     const toProofread = proofreading ? units.filter(u => inScope(u) && (!roundIds || roundIds.has(u.id)) && u.status === 'translated') : [];
-    if (proofreading && round?.stage === 'translation' && !pendingGroups.length
+    if (proofreading && round?.stage === 'translation' && !pending.length
         && !store.tasks(projectId, { statuses: ['queued', 'running'] }).some(task => task.role === 'translation')) {
       if (!toProofread.length && round.targetIds.length) {
         updateProject(projectId, { status: 'paused', stage: '本轮文字等待重试', lastError: '本轮尚未取得有效译文，已保留当前成果，可重试问题文字或导出工作包' }); return;
@@ -1222,7 +1389,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         targetIds: toProofread.map(unit => unit.id), story: buildStoryContext(units, { sourceRevision: project.sourceFingerprint }), glossary }));
       await planReview(projectId, round); return;
     }
-    if (!proofreading && round?.stage === 'translation' && !pendingGroups.length
+    if (!proofreading && round?.stage === 'translation' && !pending.length
         && !store.tasks(projectId, { statuses: ['queued', 'running'] }).some(task => task.role === 'translation')) {
       await persistRound(projectId, { ...round, stage: 'committed' }); wake();
     }
@@ -1540,6 +1707,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         if (staged?.receipts?.length && !staged.receipts.every(createSemanticContext(currentEvidenceUnits(task, allUnits)).receiptFresh)) {
           throw Object.assign(new Error('补查材料在发送前已更新，正在重新读取相关页'), { code: 'PRESEND_STALE' });
         }
+        task = refreshButtonReservations(task, pending);
         const capacity = assertTextRequestCapacity({ connection, system: prompt.system, prompt: prompt.prompt, unitIds: pending.map(unit => unit.id) });
         request.capacity = { estimatedInputTokens: capacity.estimatedInputTokens, contextWindow: capacity.contextWindow,
           maxOutputTokens: capacity.maxOutputTokens, capacitySource: capacity.capacitySource, overLimit: false };
@@ -1914,16 +2082,35 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         ({ accepted, remaining } = currentCandidates());
       }
       store.transaction(projectId, () => {
+        const buttonProofs = task.buttonReuse && buttonOptions(requiredProject(projectId));
+        const owners = buttonProofs && translationOwners(projectId, activeTranslations(projectId), buttonProofs.targetLanguage);
+        const committed = new Map();
         for (const unit of accepted) {
           const record = candidates.get(unit.id);
           validateRecord(unit, record.translation);
-          commitUnit(projectId, unit, { translation: record.translation, notes: modelNotes(unit, record.notes) ?? unit.notes,
+          const notes = modelNotes(unit, record.notes) ?? unit.notes;
+          const reservation = task.buttonReuse?.[unit.id];
+          const current = reservation && store.unit(projectId, unit.id);
+          const sourceResult = current && buttonReuseInputMatches(current, buttonReuseInput(unit))
+            && acceptedButtonResult(current, record, notes, reservation, buttonProofs);
+          const next = commitUnit(projectId, unit, { translation: record.translation, notes,
+            ...(task.role === 'translation' ? { buttonReuseFallback: undefined } : {}),
+            ...(sourceResult ? { buttonEquivalence: { ...reservation.proof, representativeId: unit.id, sourceResult } } : {}),
             ...(record.termChoices ? { termChoices: record.termChoices } : {}), status: task.role === 'proofreading' ? 'proofread' : 'translated', skipRole: undefined,
             // A paid answer replaces a fanned-out one, so the provenance marker must not outlive it.
             ...(unit.context?.translationSource ? { context: { ...unit.context, translationSource: undefined, translationSourceUnitId: undefined, fannedOutAt: undefined } } : {}),
             ...(task.reviewCandidate ? { review: { reviewId: task.reviewCandidate.reviewId, reviewedAt: now(),
               status: task.reviewCandidate.states.find(state => state.id === unit.id)?.status ?? 'proofread',
-              issues: task.reviewCandidate.issues.filter(issue => issue.unitId === unit.id || issue.unitIds?.includes(unit.id)) } } : {}) }, unit.revision);
+              issues: task.reviewCandidate.issues.filter(issue => issue.unitId === unit.id || issue.unitIds?.includes(unit.id)) } } : {}) }, unit.revision, { semanticIntent: Boolean(sourceResult) });
+          committed.set(unit.id, next.revision);
+          if (reservation?.targets.length) {
+            if (sourceResult) {
+              const revision = store.revision(projectId, unit.id, sourceResult.revision);
+              distributeButtonResult(projectId, { receipt: sourceResult, revision }, reservation.targets, buttonProofs, owners);
+            } else {
+              for (const target of reservation.targets) releaseButtonTarget(projectId, store.unit(projectId, target.id), buttonProofs, owners);
+            }
+          }
         }
         if (task.reviewCandidate) resolveIssues(projectId, ['review-evidence'], accepted.map(unit => unit.id));
         if (task.reviewCandidate) for (const issue of task.reviewCandidate.issues) {
@@ -1940,15 +2127,12 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           for (const batch of task.semanticCandidates) try {
             const used = new Set(batch.decisions.flatMap(decision => [...(decision.scope?.unitIds ?? []), ...(decision.evidenceIds ?? [])]));
             for (const input of batch.inputRevisions.filter(input => used.has(input.id))) {
-              const committed = accepted.find(unit => unit.id === input.id);
-              const record = committed && candidates.get(input.id);
-              const changed = committed && (record.translation !== committed.translation || (record.notes ?? committed.notes) !== committed.notes);
               const actual = actualById.get(input.id);
-              if (!actual || actual.revision !== input.revision + (changed ? 1 : 0) || actual.sourceHash !== input.sourceHash) {
+              if (!actual || actual.revision !== (committed.get(input.id) ?? input.revision) || actual.sourceHash !== input.sourceHash) {
                 throw new Error('语义资料中的文字已由用户更新，已保留当前文字和最新修改。');
               }
             }
-            preparation = publishSemanticDecisions(preparation, batch.decisions, { units: actualUnits, context, receipts: batch.receipts, actor: 'agent' });
+            preparation = publishSemanticDecisions(preparation, batch.decisions, { ...buttonOptions(current), units: actualUnits, context, receipts: batch.receipts, actor: 'agent' });
           } catch (error) { addIssue(projectId, 'semantic-evidence', errorMessage(error)); }
           updateProject(projectId, { semanticPreparation: preparation });
         }
@@ -2327,7 +2511,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           await mkdir(path.dirname(path.join(workbenchDir, file)), { recursive: true });
           await writeFile(path.join(workbenchDir, file), await readFile(path.join(current.workbenchDir, file)));
         }
-        const incoming = await withControlEvidence(extraction.units.map(raw => extractedUnit(projectId, raw)), workbenchDir, current.scriptBinding);
+        const incoming = await withControlEvidence(extraction.units.map(raw => extractedUnit(projectId, raw)), workbenchDir, current.scriptBinding, extraction.engine);
         const existing = new Map(store.units(projectId).map(unit => [unit.id, unit]));
         const seen = new Set(), additions = [];
         for (const unit of incoming) {
@@ -2998,7 +3182,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       seen.add(legacyId);
       return extractedUnit(id, raw);
     });
-    const units = await withControlEvidence(rawUnits, extractedWorkbench, extractedScripts.binding);
+    const units = await withControlEvidence(rawUnits, extractedWorkbench, extractedScripts.binding, extraction.engine ?? probe.engine);
     signal.throwIfAborted();
     const previousUnits = store.units(id);
     const incomingIndex = new Map(units.map(unit => [unit.id, unit]));
@@ -3067,7 +3251,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     }
   }
 
-  async function prepareProject({ gameDir, name, outputDir, workspaceParent, lcfEngine }, retryId, onStarted, supplied) {
+  async function prepareProject({ gameDir, name, outputDir, workspaceParent, lcfEngine, sourceLanguage }, retryId, onStarted, supplied) {
       if (lcfEngine !== undefined) checkLcfEngine(lcfEngine);
       if (!(await stat(gameDir)).isDirectory()) throw new Error('请选择游戏文件夹');
       if (closing || closed) throw new Error('工作台正在关闭');
@@ -3084,7 +3268,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       if (closing || closed) throw new Error('工作台正在关闭');
       if (preparing.has(id)) throw new Error('工程正在提取，请稍后核对版本');
       if (keepWorkbench && building.has(id)) throw new Error('请等待成品生成后核对 LCF 版本');
-      const project = { ...previous, ...(selected && !keepWorkbench ? { requestedLcfEngine: selected } : {}),
+      const project = { ...previous, ...(typeof sourceLanguage === 'string' && sourceLanguage.trim() ? { sourceLanguage: sourceLanguage.trim() } : {}),
+        ...(selected && !keepWorkbench ? { requestedLcfEngine: selected } : {}),
         id, name: name?.trim() || previous?.name || path.basename(gameDir), gameDir: path.resolve(gameDir), workspaceDir, storageLayout: PROJECT_LAYOUT,
         outputDir: outputDir ?? previous?.outputDir ?? path.dirname(workspaceDir), engine: previous?.engine ?? '识别中', prepared: keepWorkbench ? previous.prepared : false, nativeAttemptRevision: nativeRevision, status: 'preparing', stage: '识别引擎', createdAt: previous?.createdAt ?? now(), updatedAt: now(), targetLanguage: settings.targetLanguage };
       const controller = new AbortController();
@@ -3173,11 +3358,24 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           throw Object.assign(new Error('原生资源往返已完成，技术 Agent 继续定位显示文字'), { code: 'ZERO_TEXT_UNITS' });
         }
         store.transaction(id, () => {
+          const options = buttonOptions(requiredProject(id));
+          const proofs = new Map(units.filter(unit => unit.nativeButtonProof).map(unit => [unit.id, provenButtonEquivalence(unit, options)]));
           units.forEach((unit, index) => {
             const old = store.unit(id, unit.id);
+            const membership = old?.buttonEquivalence, source = membership?.sourceResult;
+            const invalidated = membership?.groupKey && (!sameButtonProof(proofs.get(unit.id), membership)
+              || source && !sameButtonProof(proofs.get(source.unitId), source));
             const next = old ? { ...unit, translation: old.translation, notes: old.notes, revision: old.revision, status: old.status,
+              ...(old.locked !== undefined ? { locked: old.locked } : {}),
+              ...(old.manualLock !== undefined ? { manualLock: old.manualLock } : {}),
               ...(old.confirmation !== undefined ? { confirmation: old.confirmation } : {}),
               ...(old.notesOrigin !== undefined ? { notesOrigin: old.notesOrigin } : {}),
+              ...(membership ? { buttonEquivalence: invalidated ? { ...membership, invalidated: true } : membership } : {}),
+              ...(old.termChoices !== undefined ? { termChoices: old.termChoices } : {}),
+              ...(old.terminologyReview !== undefined ? { terminologyReview: old.terminologyReview } : {}),
+              ...(old.terminologyNormalization !== undefined ? { terminologyNormalization: old.terminologyNormalization } : {}),
+              ...(!invalidated && old.reviewCoverage !== undefined ? { reviewCoverage: old.reviewCoverage } : {}),
+              ...(old.buttonReuseFallback !== undefined ? { buttonReuseFallback: old.buttonReuseFallback } : {}),
               ...(old.review !== undefined ? { review: old.review } : {}) } : unit;
             validateTranslation(next, next.translation); store.putUnit(id, next, index);
             if (!old) store.addRevision(id, next);
@@ -3696,7 +3894,11 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         for (const other of linked) {
           const confirmed = action === 'confirm' && other.id === unit.id;
           const textChanged = translation !== other.translation;
+          const ownEdit = other.id === unit.id && (confirmed || textChanged || notes !== undefined && notes !== other.notes);
+          const membership = ownEdit && (other.buttonEquivalence ?? (other.nativeButtonProof
+            ? provenButtonEquivalence(other, buttonOptions(project)) ?? {} : undefined));
           const updated = commitUnit(projectId, other, { translation, notes: other.id === unit.id ? notes ?? unit.notes : other.notes,
+            ...(membership ? { buttonEquivalence: { ...membership, detached: true } } : {}),
             ...(other.id === unit.id && notes !== undefined && notes !== unit.notes ? { notesOrigin: 'human' } : {}),
             status: confirmed ? 'proofread' : textChanged ? 'translated' : other.status,
             review: confirmed ? undefined : textChanged && other.review?.status !== 'needs_evidence' ? undefined : other.review,
