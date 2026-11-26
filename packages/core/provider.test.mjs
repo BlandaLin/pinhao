@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
+import { usageEntries } from './usage.mjs';
 
 const units = [{ id: 'u1', source: 'Start', revision: 1 }, { id: 'u2', source: 'Continue', revision: 1 }];
 const wire = createTextWire({ task: 'translation', units, referenceOnly: [], glossary: [] });
@@ -566,14 +567,23 @@ test('duplicate short references are rejected before a second checkpoint can ove
   assert.ok(checkpoints.length <= 1); assert.ok(checkpoints.every(record => record.translation === 'First'));
 });
 
-test('HTTP failures preserve the request ID and status for the service layer to retry', async t => {
+test('HTTP failures preserve request identity, status and usage reported by the error body', async t => {
+  const rawUsage = { prompt_tokens: 83, completion_tokens: 5, prompt_cache_hit_tokens: 22, total_cost: 0.02 };
+  const before = usageEntries().length;
   const { connection } = await localEndpoint(t, async response => {
     response.writeHead(503, { 'content-type': 'application/json', 'x-request-id': 'neutral-failed-request' });
-    response.end(JSON.stringify({ error: { message: 'neutral unavailable' } }));
+    response.end(JSON.stringify({ error: { message: 'neutral unavailable' }, usage: rawUsage }));
   });
   await assert.rejects(sdkProvider({ connection, ...request }), error => {
-    assert.equal(error.statusCode, 503); assert.equal(error.requestId, 'neutral-failed-request'); return true;
+    assert.equal(error.statusCode, 503); assert.equal(error.requestId, 'neutral-failed-request');
+    assert.deepEqual(error.rawUsage, rawUsage);
+    return true;
   });
+  const entries = usageEntries().slice(before);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].outcome, 'failed');
+  assert.deepEqual(entries[0].usage, { promptTokens: 83, completionTokens: 5, reasoningTokens: null,
+    totalTokens: 88, cacheReadTokens: 22, cacheWriteTokens: null, cost: 0.02 });
 });
 
 test('Retry-After supports seconds and HTTP dates with invalid and past values handled explicitly', () => {

@@ -327,11 +327,29 @@ export function taskPrompt(role, units, targetLanguage, referenceUnits = [], glo
       glossary: glossaryPromptProjection(glossary), preparation }, ...(differential ? { responseProtocol: REVIEW_PROTOCOL } : {}) };
 }
 
+function createRepairWire(payload, state) {
+  const { repairInstruction, task, responseProtocol, capabilities } = payload;
+  const wire = createTextWire(payload, state);
+  if (!repairInstruction || !capabilities) return wire;
+
+  // Use the negotiated markers and a material-free layout so source text and quoted headings
+  // in feedback cannot be mistaken for section boundaries.
+  const units = payload.units.map(({ id, tokens }) => ({ id, tokens, source: '' }));
+  const layout = createTextWire({ task, responseProtocol, capabilities, repairInstruction, units, referenceOnly: [] }, wire.state).prompt;
+  const repairStart = layout.indexOf('\n【本次需要修正的问题】\n');
+  const capabilityStart = layout.lastIndexOf('\n【按需能力】\n');
+  const materialStart = layout.lastIndexOf('\n【待处理文字】\n');
+  const { prompt } = wire;
+  if (!prompt.startsWith(layout.slice(0, materialStart))) return wire;
+  return { ...wire, prompt: prompt.slice(0, repairStart) + prompt.slice(capabilityStart, materialStart)
+    + prompt.slice(repairStart, capabilityStart) + prompt.slice(materialStart) };
+}
+
 export function rebindTextPrompt(prompt, state) {
   if (!prompt.wire || !state) return prompt;
   const limit = prompt.budget.limit;
   const fitted = Number.isFinite(limit) ? fitToBudget(prompt.wire.payload, prompt.system.length, limit, state) : prompt.wire.payload;
-  const wire = createTextWire(fitted, state);
+  const wire = createRepairWire(fitted, state);
   return { ...prompt, wire, prompt: wire.prompt, material: { ...prompt.material, referenceIds: fitted.referenceOnly.map(unit => unit.id) },
     budget: { purpose: 'optional-preview', limit, characters: prompt.system.length + wire.prompt.length, overLimit: Number.isFinite(limit) && prompt.system.length + wire.prompt.length > limit } };
 }
@@ -340,12 +358,7 @@ export function repairTextPrompt(prompt, message, { missingIds = prompt.wire.tar
   const targets = new Set(prompt.wire.targetIds);
   const repairInstruction = { message, code, missingIds: missingIds.filter(id => targets.has(id)),
     rejectedEntries: rejectedEntries.filter(entry => targets.has(entry.unitId)) };
-  // A repair keeps the same language evidence, not the optional publishing/terminology tutorial.
-  const capabilities = '若仍缺资料，单独返回附加信息区，使用 {"read":[{"text":"待查原文","reason":"所缺事实"}]}；'
-    + '完整场景使用 {"read":[{"story":{"kind":"scene","id":"材料标记"},"offset":0,"limit":16}]}；查人物把 kind 改为 character。'
-    + '每次至多两项，可按游标续读；不要重复查询已经提供的材料。'
-    + (prompt.wire.review ? '\n原作歧义可用 {"questions":[["目标标记","source_ambiguity","说明"]]}；仍缺证据用 needs_evidence，保留现译。' : '');
-  return rebindTextPrompt({ ...prompt, wire: { ...prompt.wire, payload: { ...prompt.wire.payload, capabilities, repairInstruction } } }, prompt.wire.state);
+  return rebindTextPrompt({ ...prompt, wire: { ...prompt.wire, payload: { ...prompt.wire.payload, repairInstruction } } }, prompt.wire.state);
 }
 
 export function retryAfterMilliseconds(value, now = Date.now()) {
@@ -550,7 +563,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       parsed.records.forEach(record => completedIds.add(record.id));
     }
     // One accounting record per request, in the shared shape the other two channels also use.
-    recordUsage({ role, model: connection.model, usage: usage ?? rawUsage, cost: rawUsage?.cost ?? rawUsage?.total_cost, outcome: 'succeeded' });
+    recordUsage({ role, model: connection.model, usage, rawUsage, outcome: 'succeeded' });
     return { ...parsed, usage, finishReason, transportRequests, textCharacters, reasoningCharacters,
       ...(rawUsage ? { rawUsage } : {}), ...(terminal.providerMetadata ? { providerMetadata: terminal.providerMetadata } : {}), ...(requestId ? { requestId } : {}) };
   } catch (error) {
@@ -586,6 +599,12 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       if (error.partialReview) failure.partialReview = error.partialReview;
       if (error.completedRecords) failure.completedRecords = error.completedRecords;
       const causes = []; for (let value = failure; value && !causes.includes(value); value = value.cause) causes.push(value);
+      if (statusCode >= 400 && rawUsage == null) {
+        const responseBody = causes.find(value => typeof value.responseBody === 'string')?.responseBody;
+        if (responseBody) {
+          try { rawUsage = JSON.parse(responseBody)?.usage; } catch { /* Non-JSON errors carry no structured usage. */ }
+        }
+      }
       // A missing stream terminator is a broken provider response, not JSON the model can repair.
       if (causes.some(value => /response stream ended without a finish reason/i.test(value.message ?? ''))) failure.code = 'ECONNRESET';
       else if (!failure.code && causes.some(value => /TypeValidation|InvalidResponseData|JSONParse/.test(value.name ?? ''))) failure.code = 'INVALID_RESPONSE';
@@ -608,7 +627,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         : failure.code === 'ETIMEDOUT' || /timeout|timed out/i.test(failure.message ?? '') ? 'timeout' : 'transport';
       // The failure record keeps only name/code/message/category; billing and reasoning totals ride
       // their own transport event so request evidence still records what the attempt cost.
-      recordUsage({ role, model: connection.model, usage: failure.usage ?? rawUsage, cost: rawUsage?.cost ?? rawUsage?.total_cost, outcome: 'failed' });
+      recordUsage({ role, model: connection.model, usage: failure.usage, rawUsage, outcome: 'failed' });
       // A failed attempt already paid for its tokens, so the shared backoff covers it too; the next
       // request from any channel on this connection waits instead of hammering the endpoint.
       if (failure.code === 'PROVIDER_CAPACITY' || [429, 500, 502, 503, 504].includes(failure.statusCode)) sharedCooldown.defer(key, failure);

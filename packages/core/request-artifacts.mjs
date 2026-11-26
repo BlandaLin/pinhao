@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile, appendFile, rename, unlink, lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { normalizeUsage, summarizeRequestArtifacts } from './usage.mjs';
+import { mergeUsage, summarizeRequestArtifacts } from './usage.mjs';
 
 const privateField = /^(?:authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret)$/i;
 const contentHash = value => createHash('sha256').update(value).digest('hex');
@@ -191,7 +191,7 @@ function textSink(file, secrets, captured) {
   };
 }
 
-function responseSummary(value, secrets) {
+function responseSummary(value, secrets, observedFailure) {
   const summary = {};
   if (typeof value?.fetchStarted === 'boolean') summary.fetchStarted = value.fetchStarted;
   for (const key of ['statusCode', 'finishReason', 'receivedBytes', 'requestId', 'transportRequests', 'textCharacters', 'reasoningCharacters']) {
@@ -199,7 +199,7 @@ function responseSummary(value, secrets) {
     else if (typeof value?.[key] === 'string') summary[key] = redactRequestMaterial(value[key], secrets).slice(0, 1024);
   }
   for (const key of ['records', 'evidenceRequests', 'decisions', 'equivalences']) if (Array.isArray(value?.[key])) summary[key] = value[key].length;
-  const usage = normalizeUsage(value?.usage ?? value?.rawUsage, { cost: value?.rawUsage?.cost ?? value?.rawUsage?.total_cost });
+  const usage = mergeUsage(value?.rawUsage ?? observedFailure?.rawUsage, value?.usage ?? observedFailure?.usage);
   if (usage) summary.usage = usage;
   return summary;
 }
@@ -251,7 +251,7 @@ export async function createRequestArtifact({ directory, contentDirectory = path
   };
   await writeFile(path.join(root, 'events.jsonl'), '', 'utf8');
   const sinks = new Map(), times = {}, files = ['request.json', 'events.jsonl'], counts = { textCharacters: 0, reasoningCharacters: 0 };
-  let queue = Promise.resolve(), closed = false, finalBodyCaptured = false, finalBodyStatus = 'not-captured', toolCalls = 0;
+  let queue = Promise.resolve(), closed = false, finalBodyCaptured = false, finalBodyStatus = 'not-captured', toolCalls = 0, observedFailure;
   const serial = action => { const next = queue.then(action); queue = next.catch(() => {}); return next; };
   const sink = file => {
     if (!sinks.has(file)) { sinks.set(file, textSink(path.join(root, file), secrets, file === 'final.txt' ? captured : undefined)); files.push(file); }
@@ -278,6 +278,7 @@ export async function createRequestArtifact({ directory, contentDirectory = path
       if (!times.firstOutputAt || at < times.firstOutputAt) times.firstOutputAt = at;
       if (!files.includes('tool-calls.json')) files.push('tool-calls.json');
     } else {
+      if (type === 'failure') observedFailure = { usage: details.usage, rawUsage: details.rawUsage };
       const timeKeys = { queued: 'queuedAt', cooldown: 'cooldownAt', prepared: 'preparedAt', send: 'sentAt', headers: 'responseAt', 'body-start': 'firstBodyAt', 'body-end': 'bodyEndedAt', parsed: 'parsedAt', accepted: 'acceptedAt' };
       if (timeKeys[type]) times[timeKeys[type]] ??= at;
       const record = clean({ type, at, ...(diagnostics ? details : eventSummary(details, secrets)) });
@@ -294,7 +295,8 @@ export async function createRequestArtifact({ directory, contentDirectory = path
       finalBodyStatus = status === 'received' || !interrupted ? 'complete' : 'partial';
     }
     files.push('result.json');
-    await json('result.json', { status, ...(error ? { error } : {}), summary: responseSummary({ ...value, ...responseMetadata }, secrets), ...reference() });
+    const summary = responseSummary({ ...value, ...responseMetadata }, secrets, status === 'failed' ? observedFailure : undefined);
+    await json('result.json', { status, ...(error ? { error } : {}), summary, ...reference() });
     return reference();
   });
   return { observe, reference, finish: value => complete('received', value), fail: (error, responseMetadata) => complete('failed', error, responseMetadata) };

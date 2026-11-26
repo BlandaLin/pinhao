@@ -9,43 +9,65 @@ const TOKEN_KEYS = ['promptTokens', 'completionTokens', 'reasoningTokens', 'tota
 
 const finite = value => (typeof value === 'number' && Number.isFinite(value) ? value : undefined);
 const record = value => (value && typeof value === 'object' && !Array.isArray(value) ? value : undefined);
+const unknownTokens = () => Object.fromEntries(TOKEN_KEYS.map(key => [key, null]));
 
-// A missing number stays `null` instead of becoming zero: an unreported cost must never read as free.
-function known(value) {
-  return finite(value) ?? null;
+function maxReported(...values) {
+  let largest;
+  for (const value of values) if (value !== undefined) largest = Math.max(largest ?? value, value);
+  return largest;
 }
 
-/**
- * Normalise any supported usage dialect into `{promptTokens, completionTokens, reasoningTokens, totalTokens, cost}`.
- * Accepts AI SDK (`inputTokens`/`outputTokens`), OpenAI-compatible (`prompt_tokens`/`completion_tokens`)
- * and already normalised objects; every key of the result is always present.
- */
-export function normalizeUsage(source, { cost } = {}) {
-  const value = record(source);
-  if (!value) return undefined;
-  const prompt = record(value.prompt_tokens_details) ?? record(value.inputTokenDetails);
-  const completion = record(value.completion_tokens_details) ?? record(value.outputTokenDetails);
-  const promptTokens = finite(value.promptTokens) ?? finite(value.inputTokens) ?? finite(value.prompt_tokens);
-  const completionTokens = finite(value.completionTokens) ?? finite(value.outputTokens) ?? finite(value.completion_tokens);
-  const reasoningTokens = finite(value.reasoningTokens) ?? finite(value.reasoning_tokens)
-    ?? finite(completion?.reasoning_tokens) ?? finite(completion?.reasoningTokens) ?? finite(prompt?.reasoning_tokens);
-  const stated = finite(value.totalTokens) ?? finite(value.total_tokens);
-  const totalTokens = stated ?? (promptTokens === undefined && completionTokens === undefined ? undefined : (promptTokens ?? 0) + (completionTokens ?? 0));
-  const cacheReadTokens = finite(value.cacheReadTokens) ?? finite(value.cachedInputTokens) ?? finite(value.prompt_cache_hit_tokens)
-    ?? finite(value.cache_read_input_tokens) ?? finite(prompt?.cached_tokens) ?? finite(prompt?.cacheReadTokens);
-  const cacheWriteTokens = finite(value.cacheWriteTokens) ?? finite(value.cache_creation_input_tokens)
-    ?? finite(prompt?.cacheWriteTokens);
+function usageFields(source, hasProvenance = false) {
+  const value = record(source) ?? {};
+  const prompt = record(value.prompt_tokens_details), input = record(value.inputTokenDetails);
+  const completion = record(value.completion_tokens_details), output = record(value.outputTokenDetails);
+  const sdkRead = finite(input?.cacheReadTokens);
+  return {
+    promptTokens: finite(value.promptTokens) ?? finite(value.inputTokens) ?? finite(value.prompt_tokens),
+    completionTokens: finite(value.completionTokens) ?? finite(value.outputTokens) ?? finite(value.completion_tokens),
+    reasoningTokens: finite(value.reasoningTokens) ?? finite(value.reasoning_tokens)
+      ?? finite(completion?.reasoning_tokens) ?? finite(completion?.reasoningTokens) ?? finite(output?.reasoning_tokens)
+      ?? finite(output?.reasoningTokens) ?? finite(prompt?.reasoning_tokens) ?? finite(input?.reasoning_tokens),
+    totalTokens: finite(value.totalTokens) ?? finite(value.total_tokens),
+    cacheReadTokens: maxReported(finite(value.cacheReadTokens), finite(value.cachedInputTokens),
+      finite(value.prompt_cache_hit_tokens), finite(value.cache_read_input_tokens),
+      finite(prompt?.cached_tokens), finite(prompt?.cacheReadTokens), finite(input?.cached_tokens),
+      // SDKs may default this detail to zero. With raw provenance available, an explicit zero is read there.
+      hasProvenance && sdkRead === 0 ? undefined : sdkRead),
+    cacheWriteTokens: maxReported(finite(value.cacheWriteTokens), finite(value.cache_creation_input_tokens),
+      finite(prompt?.cacheWriteTokens), finite(input?.cacheWriteTokens)),
+    cost: finite(value.cost) ?? finite(value.totalCost) ?? finite(value.total_cost),
+  };
+}
+
+/** Combine two views of one response. Keep explicitly reported fields and infer a total only after merging. */
+export function mergeUsage(rawUsage, sdkUsage, { cost } = {}) {
+  const raw = usageFields(rawUsage);
+  const provenance = record(sdkUsage?.raw);
+  const sdkRaw = usageFields(provenance);
+  const sdk = usageFields(sdkUsage, provenance !== undefined);
+  const reported = key => raw[key] ?? sdkRaw[key] ?? sdk[key];
+  const promptTokens = reported('promptTokens'), completionTokens = reported('completionTokens');
+  const totalTokens = reported('totalTokens')
+    ?? (promptTokens === undefined && completionTokens === undefined ? null : (promptTokens ?? 0) + (completionTokens ?? 0));
   const normalized = {
-    promptTokens: known(promptTokens), completionTokens: known(completionTokens), reasoningTokens: known(reasoningTokens),
-    totalTokens: known(totalTokens),
-    cacheReadTokens: known(cacheReadTokens), cacheWriteTokens: known(cacheWriteTokens),
-    cost: known(finite(cost) ?? finite(value.cost) ?? finite(value.totalCost) ?? finite(value.total_cost)),
+    promptTokens: promptTokens ?? null,
+    completionTokens: completionTokens ?? null,
+    reasoningTokens: reported('reasoningTokens') ?? null,
+    totalTokens,
+    cacheReadTokens: maxReported(raw.cacheReadTokens, sdkRaw.cacheReadTokens, sdk.cacheReadTokens) ?? null,
+    cacheWriteTokens: maxReported(raw.cacheWriteTokens, sdkRaw.cacheWriteTokens, sdk.cacheWriteTokens) ?? null,
+    cost: finite(cost) ?? reported('cost') ?? null,
   };
   return TOKEN_KEYS.every(key => normalized[key] === null) && normalized.cost === null ? undefined : normalized;
 }
 
-const emptyTotals = () => ({ requests: 0, ...Object.fromEntries(TOKEN_KEYS.map(key => [key, 0])), cacheReadTokens: null,
-  cacheWriteTokens: null, cost: 0, costedRequests: 0 });
+/** Normalise a single SDK, wire, or already normalised usage record. */
+export function normalizeUsage(source, options) {
+  return mergeUsage(undefined, source, options);
+}
+
+const emptyTotals = () => ({ requests: 0, ...unknownTokens(), cost: 0, costedRequests: 0 });
 
 function add(into, usage) {
   into.requests += 1;
@@ -61,8 +83,8 @@ const ledger = { entries: [], roles: new Map(), total: emptyTotals() };
  * batch can later be told apart from a recollection run. Returns the stored entry, or undefined when
  * the transport reported no billing at all.
  */
-export function recordUsage({ role = 'unknown', model, usage, cost, outcome = 'succeeded', at = new Date().toISOString() } = {}) {
-  const normalized = normalizeUsage(usage, { cost });
+export function recordUsage({ role = 'unknown', model, usage, rawUsage, cost, outcome = 'succeeded', at = new Date().toISOString() } = {}) {
+  const normalized = mergeUsage(rawUsage, usage, { cost });
   if (!normalized) return undefined;
   const entry = { role, model: model ?? null, outcome, at, usage: normalized };
   ledger.entries.push(entry);
@@ -99,7 +121,7 @@ export function summarizeRequestArtifacts(artifacts = []) {
   const empty = () => ({ requests: 0, httpAttempts: 0, receivedRequests: 0, failedRequests: 0, cancelledRequests: 0,
     uncertainDispatchAttempts: 0, incompleteRequests: 0, evidenceRequests: 0, unknownCostAttempts: 0, unknownUsageAttempts: 0,
     unknownCostRequests: 0, unknownUsageRequests: 0, knownCost: null,
-    ...Object.fromEntries(TOKEN_KEYS.map(key => [key, null])) });
+    ...unknownTokens() });
   const total = empty(), byProject = {}, byTask = {}, seen = new Set();
   for (const artifact of artifacts) {
     const { request = {}, result = {}, events = [] } = artifact;
@@ -117,7 +139,10 @@ export function summarizeRequestArtifacts(artifacts = []) {
     const attempts = declaredAttempts ?? headers.size;
     const uncertain = declaredAttempts === undefined ? Math.max(0, sends.size - attempts) : 0;
     const exposed = attempts + uncertain;
-    const usage = normalizeUsage(summary.usage ?? summary.rawUsage);
+    let usage = mergeUsage(summary.rawUsage, summary.usage);
+    const failure = result.status === 'failed' ? events.findLast(event => event.type === 'failure') : undefined;
+    // Older failed receipts can omit usage already captured in the terminal event.
+    if (failure) usage = mergeUsage(usage, mergeUsage(failure.rawUsage, failure.usage));
     const groups = [total, byProject[projectId] ??= empty(), byTask[JSON.stringify([projectId, taskId])] ??= empty()];
     for (const group of groups) {
       group.requests++; group.httpAttempts += attempts;

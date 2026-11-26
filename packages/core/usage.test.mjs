@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeUsage, summarizeRequestArtifacts, recordUsage, resetUsage, usageSummary } from './usage.mjs';
+import { mergeUsage, normalizeUsage, summarizeRequestArtifacts, recordUsage, resetUsage, usageSummary } from './usage.mjs';
 import { loadRequestUsageSummary } from './request-artifacts.mjs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -19,6 +19,38 @@ test('cache read/write dialects normalize without inventing unreported counts or
   assert.equal(usageSummary().total.cacheReadTokens, 0); resetUsage();
 });
 
+test('usage merge distinguishes cache hits, reported zero, and unknown counts', () => {
+  const sdkDefault = { inputTokens: 100, inputTokenDetails: { cacheReadTokens: 0 }, raw: { prompt_tokens: 100 } };
+  const sdkExplicit = { ...sdkDefault, raw: { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 0 } } };
+  const cases = [
+    ['raw hit and SDK default zero', { prompt_cache_hit_tokens: 64 }, sdkDefault, 64],
+    ['both report zero', { prompt_cache_hit_tokens: 0 }, sdkExplicit, 0],
+    ['raw-only explicit zero', { prompt_cache_hit_tokens: 0 }, undefined, 0],
+    ['SDK-only explicit zero with provenance', undefined, sdkExplicit, 0],
+    ['SDK-only explicit zero without provenance', undefined, { inputTokenDetails: { cacheReadTokens: 0 } }, 0],
+    ['SDK raw provenance contains a hit', undefined, { ...sdkDefault, raw: { prompt_cache_hit_tokens: 64 } }, 64],
+    ['SDK default without a report', { prompt_tokens: 100 }, sdkDefault, null],
+    ['both null or missing', { prompt_tokens: 100, prompt_cache_hit_tokens: null }, { inputTokens: 100 }, null],
+    ['larger SDK hit', { prompt_cache_hit_tokens: 32 }, { inputTokenDetails: { cacheReadTokens: 64 } }, 64],
+  ];
+  for (const [description, raw, sdk, expected] of cases) {
+    assert.equal(mergeUsage(raw, sdk).cacheReadTokens, expected, description);
+  }
+  assert.equal(mergeUsage(undefined, { cacheReadTokens: null }), undefined);
+});
+
+test('usage merge fills individual fields and derives a total after merging', () => {
+  const raw = { prompt_tokens: 100, cache_creation_input_tokens: 5, total_cost: 0 };
+  const sdk = { inputTokens: 99, outputTokens: 12, outputTokenDetails: { reasoningTokens: 3 },
+    inputTokenDetails: { cacheWriteTokens: 8 }, cost: 0.2 };
+  assert.deepEqual(mergeUsage(raw, sdk), {
+    promptTokens: 100, completionTokens: 12, reasoningTokens: 3, totalTokens: 112,
+    cacheReadTokens: null, cacheWriteTokens: 8, cost: 0,
+  });
+  assert.equal(mergeUsage(raw, { ...sdk, totalTokens: 115 }).totalTokens, 115);
+  assert.equal(mergeUsage({ ...raw, total_tokens: 114 }, { ...sdk, totalTokens: 115 }).totalTokens, 114);
+});
+
 test('saved artifact reconstruction deduplicates identities and keeps retry/cancellation/unknown attempts visible after restart', () => {
   const artifact = { request: { requestContext: { projectId: 'project', taskId: 'text' } },
     result: { id: 'a', status: 'received', summary: { transportRequests: 2, usage: { inputTokens: 10, outputTokens: 2, cacheReadTokens: 4, cost: 0.1 } } },
@@ -34,6 +66,29 @@ test('saved artifact reconstruction deduplicates identities and keeps retry/canc
   assert.equal(before.total.cacheReadTokens, 4); assert.equal(before.total.cacheWriteTokens, null);
   assert.equal(before.byProject.other.knownCost, null);
   assert.equal(before.total.acceptedUnits, undefined, 'received candidates are never counted as accepted delivery');
+});
+
+test('historical failure artifacts reconcile sparse live usage once per request', t => {
+  resetUsage();
+  t.after(resetUsage);
+  const usage = { inputTokens: 100, outputTokens: 12, inputTokenDetails: { cacheReadTokens: 0 } };
+  const rawUsage = { prompt_cache_hit_tokens: 64, total_cost: 0.25 };
+  const artifact = { result: { id: 'historical-failure', status: 'failed', summary: { fetchStarted: true, usage, rawUsage } } };
+  recordUsage({ usage, rawUsage, outcome: 'failed' });
+  const { total } = summarizeRequestArtifacts([artifact, structuredClone(artifact)]);
+  assert.equal(total.requests, 1);
+  assert.equal(total.failedRequests, 1);
+  assert.equal(total.httpAttempts, 1);
+  assert.equal(total.cacheReadTokens, 64);
+  assert.equal(total.totalTokens, 112);
+  assert.equal(total.knownCost, 0.25);
+  assert.equal(total.unknownUsageAttempts, 0);
+  assert.equal(total.unknownCostAttempts, 0);
+  assert.equal(total.reasoningTokens, null);
+  const { cost, costedRequests, ...live } = usageSummary().total;
+  assert.deepEqual(Object.fromEntries(Object.keys(live).map(key => [key, total[key]])), live);
+  assert.equal(cost, total.knownCost);
+  assert.equal(costedRequests, 1);
 });
 
 test('on-demand usage reads persistent artifacts beyond task-history projections and reports incomplete evidence', async t => {

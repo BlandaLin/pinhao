@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:http';
-import { mkdtemp, readFile, readdir, rm, writeFile, unlink, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile, unlink, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, textRequestBindingHash } from './request-artifacts.mjs';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, textRequestBindingHash, loadRequestUsageSummary } from './request-artifacts.mjs';
 import { sdkProvider } from './provider.mjs';
+import { createService, defaultSettings } from './service.mjs';
+import { resetUsage, usageEntries, usageSummary } from './usage.mjs';
 
 test('unfinished capture replays only the verified exact prefix bound to this request', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-crash-capture-'));
@@ -196,6 +201,145 @@ test('local validation failures retain the already returned provider usage witho
   assert.equal(result.summary.transportRequests, 1); assert.equal(result.finalBodyStatus, 'complete');
 });
 
+test('SDK text request usage agrees with its receipt and a fresh-process completion report', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'pinhao-sdk-usage-'));
+  const gameDir = path.join(root, 'original'), dataDir = path.join(root, 'data');
+  let service;
+  t.after(async () => {
+    await service?.close();
+    resetUsage();
+    await rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  });
+  const source = 'The bell rang.';
+  await mkdir(gameDir);
+  await writeFile(path.join(gameDir, 'original.txt'), source);
+
+  const cases = [
+    { name: 'raw hit with SDK zero', cache: { prompt_cache_hit_tokens: 64 }, expectedRead: 64 },
+    { name: 'explicit zero', cache: { prompt_tokens_details: { cached_tokens: 0 } }, expectedRead: 0 },
+    { name: 'unreported cache hit', cache: {}, expectedRead: null },
+    { name: 'paid truncated stream', cache: { prompt_cache_hit_tokens: 23, cache_creation_input_tokens: 4 },
+      expectedRead: 23, expectedWrite: 4, failure: 'MODEL_OUTPUT_TRUNCATED' },
+  ];
+  const rawUsage = { prompt_tokens: 80, completion_tokens: 12, total_tokens: 92,
+    completion_tokens_details: { reasoning_tokens: 3 }, cost: 0.125 };
+  let active, requests = 0, terminal;
+  const server = createServer((request, response) => {
+    request.resume();
+    requests++;
+    const usage = { ...rawUsage, ...active.cache };
+    if (active.failure) {
+      response.writeHead(200, { 'content-type': 'text/event-stream' });
+      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '[u1]\n钟声' } }] })}\n\n`);
+      response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }], usage })}\n\ndata: [DONE]\n\n`);
+    } else {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ choices: [{ index: 0, message: { content: '[u1]\n钟声响了。\n[完成]' }, finish_reason: 'stop' }], usage }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  service = await createService({ dataDir, scriptTools: null, imageTools: null,
+    provider: async input => {
+      try { return terminal = await sdkProvider(input); }
+      catch (error) { terminal = error; throw error; }
+    },
+    worker: async (command, input) => {
+      if (command === 'probe') return { engine: 'MV' };
+      if (command === 'extract') {
+        await mkdir(input.workspaceDir, { recursive: true });
+        await writeFile(path.join(input.workspaceDir, 'manifest.json'), '{}');
+        return { workspaceDir: input.workspaceDir,
+          units: [{ id: 'neutral-bell', kind: 'message', source, context: { file: 'scene.json' }, tokens: [] }] };
+      }
+      if (command === 'build') {
+        await mkdir(input.outputDir, { recursive: true });
+        return { buildDir: input.outputDir };
+      }
+      if (command === 'assemble') {
+        await mkdir(input.outputDir, { recursive: true });
+        const launchPath = path.join(input.outputDir, 'Game.exe');
+        await writeFile(launchPath, 'Neutral fixture executable.');
+        return { outputDir: input.outputDir, launchPath };
+      }
+      assert.ok(['catalog', 'roundtrip', 'validate'].includes(command), command);
+      return {};
+    } });
+  await service.saveSettings({ ...defaultSettings(), concurrency: 1,
+    connection: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'neutral-usage-fixture' } });
+
+  const reports = [];
+  for (const scenario of cases) await t.test(scenario.name, async () => {
+    active = scenario;
+    requests = 0;
+    terminal = undefined;
+    resetUsage();
+    const failed = Boolean(scenario.failure);
+    const { id: projectId, workspaceDir, status } = await service.createProject({ gameDir });
+    assert.equal(status, 'ready');
+    await service.startProject({ projectId, mode: 'translation' });
+    const deadline = Date.now() + 8000;
+    let project;
+    do {
+      project = await service.getProject({ projectId });
+      if (project.status !== 'running') break;
+      await delay(10);
+    } while (Date.now() < deadline);
+    assert.equal(project.status, failed ? 'paused' : 'completed', project.lastError ?? project.stage);
+    assert.equal(requests, 1);
+    assert.deepEqual(terminal.rawUsage, { ...rawUsage, ...scenario.cache });
+    assert.equal(terminal.usage.inputTokenDetails.cacheReadTokens, 0, 'the SDK normalizes an absent cache count to zero');
+    if (failed) assert.equal(terminal.code, scenario.failure);
+
+    const expected = { promptTokens: 80, completionTokens: 12, totalTokens: 92, reasoningTokens: 3,
+      cacheReadTokens: scenario.expectedRead, cacheWriteTokens: scenario.expectedWrite ?? null, cost: 0.125 };
+    const entries = usageEntries({ role: 'translation' });
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].outcome, failed ? 'failed' : 'succeeded');
+    assert.deepEqual(entries[0].usage, expected);
+    assert.deepEqual(usageSummary().total, { requests: 1, ...expected, costedRequests: 1 });
+
+    const requestDir = path.join(workspaceDir, 'requests');
+    const [id, ...extra] = (await readdir(requestDir)).filter(name => name !== '.request-content');
+    assert.deepEqual(extra, []);
+    const receiptDir = path.join(requestDir, id);
+    const receipt = JSON.parse(await readFile(path.join(receiptDir, 'result.json'), 'utf8'));
+    assert.equal(receipt.status, failed ? 'failed' : 'received');
+    assert.equal(receipt.summary.transportRequests, 1);
+    assert.deepEqual(receipt.summary.usage, expected);
+    if (failed) {
+      const events = (await readFile(path.join(receiptDir, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+      const failures = events.filter(event => event.type === 'failure');
+      assert.equal(failures.length, 1);
+      assert.equal(receipt.error.code, scenario.failure);
+      assert.deepEqual(failures[0].usage, expected);
+    }
+
+    const report = await service.completionReport({ projectId });
+    const { cost, ...tokens } = expected;
+    const counters = { requests: 1, httpAttempts: 1, receivedRequests: failed ? 0 : 1, failedRequests: failed ? 1 : 0,
+      unknownUsageAttempts: 0, unknownCostAttempts: 0, knownCost: cost, ...tokens };
+    assert.deepEqual(Object.fromEntries(Object.keys(counters).map(key => [key, report.textUsage.total[key]])), counters);
+    assert.equal(report.textUsage.evidenceComplete, true);
+    assert.match(report.text, new RegExp(`缓存读取 ${scenario.expectedRead ?? '未知'}；`));
+    assert.equal(report.textUsage.delivery.acceptedSourceCharacters, failed ? 0 : source.length);
+    reports.push({ projectId, report });
+  });
+
+  await service.close();
+  const { stdout } = await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import { createService } from ${JSON.stringify(import.meta.resolve('./service.mjs'))};
+    const [dataDir, ...projectIds] = process.argv.slice(1);
+    const service = await createService({ dataDir, worker: async () => ({}) });
+    try {
+      const reports = await Promise.all(projectIds.map(async projectId => ({ projectId, report: await service.completionReport({ projectId }) })));
+      process.stdout.write(JSON.stringify(reports));
+    } finally { await service.close(); }
+  `, dataDir, ...reports.map(({ projectId }) => projectId)], { timeout: 15000, windowsHide: true });
+  assert.deepEqual(JSON.parse(stdout), JSON.parse(JSON.stringify(reports)));
+  assert.equal(requests, 1, 'opening the saved reports does not send another request');
+});
+
 test('failed reasoning-only streams retain counters, usage and timings but not repeated provider payloads', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-reasoning-only-artifact-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }));
@@ -205,8 +349,10 @@ test('failed reasoning-only streams retain counters, usage and timings but not r
     await artifact.observe({ type: 'raw-chunk', text: 'data: repeated wire material\n\n' });
     await artifact.observe({ type: 'reasoning-delta', at: '2026-10-24T00:00:01.000Z', text: 'thinking ' });
   }
-  await artifact.observe({ type: 'failure', code: 'ETIMEDOUT', category: 'timeout', providerMetadata: { unbounded: 'ignored' }, rawUsage: { prompt_tokens: 30, completion_tokens: 100, cost: 0.01 } });
-  const reference = await artifact.fail(Object.assign(new Error('Response timed out'), { code: 'ETIMEDOUT', category: 'timeout', usage: { inputTokens: 30, outputTokens: 100 } }));
+  await artifact.observe({ type: 'failure', code: 'ETIMEDOUT', category: 'timeout', providerMetadata: { unbounded: 'ignored' },
+    rawUsage: { prompt_tokens: 30, completion_tokens: 100, prompt_cache_hit_tokens: 17, cost: 0.01 } });
+  const reference = await artifact.fail(Object.assign(new Error('Response timed out'), { code: 'ETIMEDOUT', category: 'timeout',
+    transportRequests: 1, usage: { inputTokens: 30, outputTokens: 100, cacheReadTokens: 0 } }));
   assert.equal(reference.reasoningCharacters, 900);
   assert.equal(reference.firstOutputAt, '2026-10-24T00:00:01.000Z');
   assert.equal(reference.sentAt, '2026-10-24T00:00:00.000Z');
@@ -216,10 +362,23 @@ test('failed reasoning-only streams retain counters, usage and timings but not r
   assert.doesNotMatch(eventsText, /Duplicate material|providerMetadata|unbounded|thinking/);
   const failureEvent = JSON.parse(eventsText.trim().split('\n')[1]);
   assert.equal(failureEvent.usage.cost, 0.01);
-  const result = JSON.parse(await readFile(path.join(reference.directory, 'result.json'), 'utf8'));
-  assert.equal(result.summary.usage.totalTokens, 130);
+  const resultPath = path.join(reference.directory, 'result.json');
+  const result = JSON.parse(await readFile(resultPath, 'utf8'));
+  assert.deepEqual(result.summary.usage, failureEvent.usage);
   assert.equal(result.error.code, 'ETIMEDOUT');
   assert.equal(result.finalBodyStatus, 'not-captured');
+
+  const current = await loadRequestUsageSummary(root);
+  assert.equal(current.total.requests, 1);
+  assert.equal(current.total.httpAttempts, 1);
+  assert.equal(current.total.failedRequests, 1);
+  assert.equal(current.total.totalTokens, 130);
+  assert.equal(current.total.cacheReadTokens, 17);
+  assert.equal(current.total.knownCost, 0.01);
+  result.summary.usage.cacheReadTokens = 0;
+  result.summary.usage.cost = null;
+  await writeFile(resultPath, JSON.stringify(result));
+  assert.deepEqual(await loadRequestUsageSummary(root), current, 'an older failed receipt can recover usage from its own terminal event');
 });
 
 test('interrupted final text is preserved once and labelled partial, with split credentials removed', async t => {
