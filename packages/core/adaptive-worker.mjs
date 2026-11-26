@@ -252,7 +252,7 @@ async function mergeContainerMembers(builds, staging, signal, composedTables) {
   return { inputDir, hashes };
 }
 
-export async function applySupplementalText({ adapterBuilds = [], gameDir, buildDir, outputDir, signal, lab }) {
+export async function applySupplementalText({ adapterBuilds = [], gameDir, buildDir, outputDir, signal, lab, rgssStaging, workspaceDir }) {
   const containers = new Map();
   for (const item of adapterBuilds.filter(item => item.sourceView)) {
     const carrier = carrierPath(outputDir, item);
@@ -263,7 +263,15 @@ export async function applySupplementalText({ adapterBuilds = [], gameDir, build
   for (const builds of containers.values()) {
     const [item] = builds;
     const target = path.resolve(outputDir, item.resourceRoot ?? '.');
-    if (builds.length > 1) {
+    if (rgssStaging && carrierPath(outputDir, item) === path.resolve(outputDir, relativeFile(rgssStaging.file))) {
+      const metadata = JSON.parse(await readFile(await checkedPath(workspaceDir, 'technical/product-source.json'), 'utf8'));
+      const archive = metadata.rgssArchive;
+      if (metadata.rgssArchiveVersion !== 3 || archive?.file !== rgssStaging.file || archive.sha256 !== rgssStaging.sha256 ||
+          metadata.sourceFiles?.[archive.file] !== archive.sha256 || !Array.isArray(archive.members)) {
+        throw formatFailure('FORMAT_SOURCE_STALE', 'RGSS3A 暂存与导入时的原包身份不符');
+      }
+      await lab.applyContainerBuilds({ builds, outputDir: target, rgssArchive: archive, signal });
+    } else if (builds.length > 1) {
       if (!lab?.applyContainerBuilds) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器多批写入需要宿主联合封包能力');
       await lab.applyContainerBuilds({ builds, outputDir: target, signal, mergeMembers: mergeContainerMembers });
     } else {
@@ -338,15 +346,25 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
       nativeArgs.adapterOverlayFiles = [...merged.values()].map(({ file, sha256, sourceHash, allowedLineSpans, checkedUtf8 }) =>
         ({ file, sha256, sourceHash, ...(allowedLineSpans ? {allowedLineSpans} : {}), ...(checkedUtf8 ? {checkedUtf8} : {}) }));
     }
+    // A composite workbench can be called directly, without the desktop's late writers.
+    // Keep an RGSS3A member tree open until this layer has applied its own supplements.
+    nativeArgs.deferRgssFinalize = true;
     const native = await baseWorker();
     if (native?.ok === false) return native;
     const wrapped = native?.ok === true && Object.hasOwn(native, 'result');
     const result = wrapped ? native.result : native;
     if (!args.deferSupplementalText) {
-      await applySupplementalText({ adapterBuilds: builds, gameDir: args.gameDir, buildDir: args.buildDir, outputDir: result.outputDir ?? args.outputDir, signal: control.signal, lab });
+      await applySupplementalText({ adapterBuilds: builds, gameDir: args.gameDir, buildDir: args.buildDir, outputDir: result.outputDir ?? args.outputDir, signal: control.signal, lab,
+        workspaceDir: args.workspaceDir, rgssStaging: result.rgssStaging });
       if (result.structuralStatus === 'pending-container') result.structuralStatus = 'passed';
     }
     for (const item of builds.filter(item => !item.sourceView && item.buildReceiptId && path.resolve(item.sourceRoot) === path.resolve(args.gameDir,item.resourceRoot ?? '.'))) await lab.assertBuildOutputFresh({ projectId:args.projectId,workspaceDir:item.workspaceDir,buildDir:item.buildDir,buildReceiptId:item.buildReceiptId,unitIds:item.unitIds,outputDir:args.deferSupplementalText ? undefined : path.resolve(result.outputDir ?? args.outputDir,item.resourceRoot ?? '.'),signal:control.signal });
+    if (result.rgssFinalizePending && !args.deferSupplementalText && !args.deferRgssFinalize) {
+      const final = await nativeWorker('finalizeRgssArchive', { projectId: args.projectId, gameDir: args.gameDir,
+        workspaceDir: args.workspaceDir, outputDir: result.outputDir ?? args.outputDir }, control);
+      if (final?.ok === false) return final;
+      Object.assign(result, final?.ok === true && Object.hasOwn(final, 'result') ? final.result : final);
+    }
     return native;
   };
   worker.executionRuntime = nativeWorker.executionRuntime;

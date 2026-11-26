@@ -37,6 +37,36 @@ def decode(raw):
     raise ValueError('RGSS script text encoding is unavailable')
 
 
+def encode_exact(text, encoding):
+    raw = text.encode(encoding)
+    actual = raw.decode(encoding)
+    if actual != text:
+        changed = next((char for char, other in zip(text, actual) if char != other), '')
+        detail = ' U+%04X' % ord(changed) if changed else ''
+        raise UnicodeError('Ruby script text cannot round-trip through ' + encoding + detail)
+    return raw
+
+
+def patch_literals(original, raw, encoding, edits):
+    # Preserve non-canonical CP932 spellings outside the selected literal spans.
+    codec = 'utf-8' if encoding == 'utf-8-sig' else encoding
+    offset = 3 if encoding == 'utf-8-sig' else 0
+    chunks = [raw[:offset]]
+    cursor = 0
+    for start, end, replacement in sorted(edits):
+        if cursor > start:
+            raise ValueError('Overlapping Ruby display literals')
+        prefix = original[cursor:start]
+        boundary = offset + len(prefix.encode(codec))
+        next_offset = boundary + len(original[start:end].encode(codec))
+        if raw[offset:boundary].decode(codec) != prefix or raw[boundary:next_offset].decode(codec) != original[start:end]:
+            raise ValueError('Could not locate exact Ruby script byte span')
+        chunks.extend((raw[offset:boundary], encode_exact(replacement, codec)))
+        offset, cursor = next_offset, end
+    chunks.append(raw[offset:])
+    return b''.join(chunks)
+
+
 def project_script(game_root, resource_root, extension, helpers):
     """Resolve [Game] Scripts against the same loose tree or archive used at startup."""
     ini = helpers.clean_path(destination(game_root, 'Game.ini'))
@@ -266,17 +296,11 @@ def build_native_files(raw_files, manifest, values, patch_raw_strings):
                 value = rgss_display.literal_value(token)
                 if translation != value:
                     edits.append((start, end, rgss_display.render_literal(translation, token)))
-            result, boundary = original, len(original)
-            for start, end, replacement in sorted(edits, reverse=True):
-                if end > boundary:
-                    raise ValueError('Overlapping Ruby display literals')
-                result = result[:start] + replacement + result[end:]
-                boundary = start
             if edits:
                 try:
-                    encoded = result.encode(encoding)
+                    encoded = patch_literals(original, original_raw, encoding, edits)
                 except UnicodeError as error:
-                    raise ValueError('Translation is not representable in the original Ruby script encoding') from error
+                    raise ValueError('Translation is not representable in the original Ruby script encoding: ' + str(error)) from error
                 changes[payload.index] = zlib.compress(encoded)
         if not changes:
             continue
@@ -315,9 +339,12 @@ def apply(game_root, work, args, helpers, inventory):
         baseline = destination(view, name).read_bytes()
         if digest(baseline) != info['viewSha256'] or row['sourceHash'] != info['viewSha256']:
             raise helpers.WorkerError('RGSS_SCRIPT_SOURCE', 'RGSS script source baseline changed: ' + name)
-        text = staged[name].read_bytes().decode('utf-8')
+        staged_bytes = staged[name].read_bytes()
+        if staged_bytes == baseline:
+            continue
+        text = staged_bytes.decode('utf-8')
         try:
-            raw_source = text.encode(info['encoding'])
+            raw_source = encode_exact(text, info['encoding'])
         except UnicodeError as error:
             raise helpers.WorkerError('RGSS_SCRIPT_ENCODING', 'Translation is not representable in the original Ruby script encoding: ' + name) from error
         if digest(raw_source) == info['sourceSha256']:

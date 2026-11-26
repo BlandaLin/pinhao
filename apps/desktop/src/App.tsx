@@ -1250,6 +1250,8 @@ function Release({
 }) {
   const [outputDir, setOutputDir] = useState("");
   const [archive, setArchive] = useState(false);
+  const [rgssMode, setRgssMode] = useState<"original" | "loose" | undefined>();
+  useEffect(() => setRgssMode(undefined), [project.id, project.assistEnabled]);
   const [cleanup, setCleanup] = useState(false);
   const [filePath, setFilePath] = useState("");
   const [lastExport, setLastExport] = useState<{
@@ -1311,6 +1313,7 @@ function Release({
         api.buildProject({
           projectId: project.id,
           outputParent: outputDir.trim() || undefined,
+          ...(project.rgssArchiveVersion === 3 ? { rgssArchiveMode: rgssMode } : {}),
         }),
       tr("游戏文件已生成，请查看成品检查"),
     );
@@ -1387,6 +1390,17 @@ function Release({
           placeholder={tr("在此位置新建“游戏名-汉化版”文件夹；默认在工程旁边")}
           onError={onError}
         />
+        {project.rgssArchiveVersion === 3 && (
+          <label className="field">
+            <span>{tr("VX Ace 资源交付方式")}</span>
+            <select value={rgssMode ?? (project.assistEnabled === false ? "original" : "loose")}
+              onChange={event => setRgssMode(event.target.value === "original" ? "original" : "loose")}>
+              <option value="original">{tr("原格式包（RGSS3A）")}</option>
+              <option value="loose">{tr("松散资源文件")}</option>
+            </select>
+            {project.assistEnabled !== false && <small>{tr("生成原格式包前，请在游玩辅助中关闭实时辅助。")}</small>}
+          </label>
+        )}
         {latest ? (
           <>
             <div className="build-summary">

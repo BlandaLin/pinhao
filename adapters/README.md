@@ -13,6 +13,8 @@ JSON object on stdout. Success is `{ "ok": true, "result": ... }`; failures are
 | `roundtrip` | `workspaceDir` | No-change native roundtrip proof |
 | `build` | `workspaceDir`, `outputDir`, `translations` | Native game data with a verified build manifest |
 | `assemble` | `gameDir`, `workspaceDir`, `buildDir`, `outputDir`, optional `fontPath` | Full copied game, font/display runtime, source fingerprint check and absolute protocol-only `launchPath` |
+| `finalizeRgssArchive` | `gameDir`, `workspaceDir`, `outputDir` of a deferred VX Ace assembly | Verified RGSS3A and member readback receipt after supplemental text and images |
+| `verifyRgssSource` | `gameDir`, `workspaceDir` | Rechecks the original RGSS3A and the loose delivery inputs against their import hashes |
 | `zip` | `sourceDir`, `filePath`, optional `release` | ZIP and SHA-256; release mode filters private saves/caches |
 | `unzip` | `filePath`, `outputDir` | New directory with path/collision/symlink validation |
 
@@ -25,8 +27,20 @@ The product owns the portable unit IDs; native bindings stay in the local work.
 
 MV/MZ use JSON native data. VX Ace, VX and XP use Marshal string-span patching,
 including XP's command-101 first line and the older vocabulary structures.
-RGSS v1/v3 archives are unpacked completely into a private workspace, then
-assembled as independent loose-resource copies.
+RGSS v1/v3 archives are unpacked into a private workspace. VX Ace records archive
+ownership, loose overrides and shadowed startup scripts. For RGSS3A,
+`assemble` accepts `rgssArchiveMode` (`original` or `loose`). The desktop
+uses `deferRgssFinalize` to stage all edits before sealing the original format.
+External fonts and bootstrap files travel with the product. Live assist needs
+a loose script for restoration, so the desktop defaults to loose delivery when
+assist is on. Ambiguous loose overrides block original-format delivery.
+
+The v3 writer requires the original archive and its SHA-256 (or a current
+unpack receipt). It accepts replacements for existing members, preserves table
+order, path bytes, keys, gaps and trailing data, and copies unchanged ciphertext.
+It checks the staged archive against every member before publication. A build
+without changed members reproduces the source archive byte for byte. Original
+VX Ace player loading, fonts and gameplay require separate runtime acceptance.
 
 WOLF uses the separate MIT-licensed WolfTL codec. The adapter exports the frozen
 native data, selects display commands and schema-labelled database fields,

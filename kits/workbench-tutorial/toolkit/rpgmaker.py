@@ -9,6 +9,11 @@ import re
 import sys
 from pathlib import Path
 
+if __name__ == '__main__' and sys.flags.isolated:
+    # Embedded Python omits the script directory from its module search path.
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from rgss_archive import destination, unpack
 from ruby_marshal import Reader, RObject, RString
 

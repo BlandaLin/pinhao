@@ -421,27 +421,157 @@ class NativeWorkerTests(unittest.TestCase):
         with mock.patch.object(worker.wolf_native, 'executable', return_value=None):
             self.assertFalse(worker.probe({'gameDir': str(wolf)})['capabilities']['nativeBuild'])
 
-    def test_packed_rgss_assembles_all_resources_and_removes_archive(self):
+    def packed_project(self, loose_override=None):
         source = ruby_game(self.root / 'unpacked-fixture', 'VX Ace')
         game = self.root / 'packed'
         game.mkdir()
         resources = [(rel, path.read_bytes()) for rel, path in worker.files_in(source) if rel.startswith('Data/')]
-        resources.append(('Graphics/Pictures/fixture.png', b'neutral image bytes'))
+        resources.extend([('Graphics/Pictures/fixture.png', b'neutral image bytes'),
+                          ('Text/chapter.txt', b'original chapter')])
         archive_v3(game / 'Game.rgss3a', resources)
         (game / 'Game.exe').write_bytes(b'neutral launcher')
-        work, built, out = self.root / 'work', self.root / 'built', self.root / 'out'
+        (game / 'external.txt').write_bytes(b'loose-only file')
+        if loose_override:
+            target = game / loose_override
+            target.parent.mkdir(parents=True)
+            target.write_bytes(b'unused loose draft' if 'Scripts' in target.name else (source / loose_override).read_bytes())
+        work, built = self.root / 'work', self.root / 'built'
         result = worker.extract({'gameDir': str(game), 'workspaceDir': str(work)})
         self.assertEqual(result['engine'], 'VX Ace')
+        self.assertEqual(result['rgssArchiveVersion'], 3)
         worker.roundtrip({'workspaceDir': str(work)})
         worker.build({'workspaceDir': str(work), 'outputDir': str(built), 'translations': []})
+        return game, work, built, dict(resources)
+
+    def test_rgss3a_noop_product_is_identical_and_loose_delivery_remains_available(self):
+        game, work, built, resources = self.packed_project()
+        before = snapshot(game)
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built)}
+        out = self.root / 'out'
+        packed = worker.assemble({**args, 'outputDir': str(out)})
+        self.assertEqual(packed['rgssArchive']['changedMembers'], [])
+        self.assertEqual((out / 'Game.rgss3a').read_bytes(), before['Game.rgss3a'])
+        for name in resources:
+            self.assertFalse((out / name).exists())
+        self.assertEqual((out / 'external.txt').read_bytes(), before['external.txt'])
+        self.assertFalse(any(name.endswith('.pinhao-archive.json') for name in snapshot(out)))
+        out = self.root / 'loose'
         with mock.patch.object(worker.shutil, 'copyfile', wraps=worker.shutil.copyfile) as copied:
-            worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(out)})
+            worker.assemble({**args, 'rgssArchiveMode': 'loose', 'outputDir': str(out)})
         self.assertEqual([Path(call.args[0]) for call in copied.call_args_list
                           if Path(call.args[1]) == out / 'Data' / 'System.rvdata2'],
                          [built / 'Data' / 'System.rvdata2'])
         self.assertFalse((out / 'Game.rgss3a').exists())
         self.assertEqual((out / 'Graphics' / 'Pictures' / 'fixture.png').read_bytes(), b'neutral image bytes')
-        self.assertEqual((out / 'Data' / 'System.rvdata2').read_bytes(), (source / 'Data' / 'System.rvdata2').read_bytes())
+        self.assertEqual((out / 'Data' / 'System.rvdata2').read_bytes(), resources['Data/System.rvdata2'])
+        self.assertEqual(snapshot(game), before)
+
+    def test_rgss3a_finalizes_font_late_images_and_text_using_archive_startup(self):
+        startup = 'Data/Scripts.rvdata2'
+        game, work, built, resources = self.packed_project(startup)
+        before = snapshot(game)
+        meta = worker.native.read(work / 'technical/product-source.json')
+        members = {row['file']: row for row in meta['rgssArchive']['members']}
+        self.assertEqual(members[startup]['origin'], 'shadowed-script')
+        self.assertEqual(members[startup]['looseSha256'], worker.digest_file(game / startup))
+        out = self.root / 'out'
+        font = self.root / 'neutral.ttf'
+        font_fixture(font)
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(out)}
+        assembly = worker.assemble({**args, 'deferRgssFinalize': True, 'fontPath': str(font)})
+        self.assertTrue(assembly['rgssFinalizePending'])
+        self.assertFalse((out / 'Game.rgss3a').exists())
+        resources['Graphics/Pictures/fixture.png'] = b'final redraw'
+        resources['Text/chapter.txt'] = b'supplemental final'
+        for name in ('Graphics/Pictures/fixture.png', 'Text/chapter.txt'):
+            (out / name).write_bytes(resources[name])
+        resources[startup] = (out / startup).read_bytes()
+        self.assertIn(b'PinHaoLocalization.rb', zlib.decompress(Reader(resources[startup]).root[-1][2].raw))
+        with self.assertRaisesRegex(worker.WorkerError, '松散交付'):
+            worker.assist_install({'outputDir': str(out)})
+        receipt = worker.COMMANDS['finalizeRgssArchive'](args)
+        self.assertFalse(receipt['rgssFinalizePending'])
+        self.assertEqual(set(receipt['rgssArchive']['changedMembers']), {startup, 'Graphics/Pictures/fixture.png', 'Text/chapter.txt'})
+        checked = self.root / 'readback'
+        worker.unpack(out / 'Game.rgss3a', checked, all_resources=True)
+        self.assertEqual(snapshot(checked), resources)
+        self.assertTrue((out / 'PinHaoLocalization.rb').is_file())
+        self.assertEqual((out / 'Fonts/PinHaoChinese.ttf').read_bytes(), font.read_bytes())
+        self.assertEqual(snapshot(game), before)
+
+    def test_rgss3a_blocks_ambiguous_ownership_and_preserves_loose_assist_recovery(self):
+        name = 'Data/System.rvdata2'
+        game, work, built, _ = self.packed_project(name)
+        before = snapshot(game)
+        meta = worker.native.read(work / 'technical/product-source.json')
+        self.assertEqual(next(row['origin'] for row in meta['rgssArchive']['members'] if row['file'] == name), 'loose-override')
+        out = self.root / 'out'
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(out)}
+        with self.assertRaisesRegex(worker.WorkerError, '松散交付') as refused:
+            worker.assemble(args)
+        self.assertEqual(refused.exception.code, 'RGSS_ARCHIVE_CONFLICT')
+        self.assertFalse(out.exists())
+        worker.assemble({**args, 'rgssArchiveMode': 'loose'})
+        startup = out / 'Data/Scripts.rvdata2'
+        expected = startup.read_bytes()
+        self.assertTrue(worker.assist_install({'outputDir': str(out)})['supported'])
+        self.assertTrue(worker.COMMANDS['assistUninstall']({'outputDir': str(out)})['restored'])
+        self.assertEqual(startup.read_bytes(), expected)
+        self.assertEqual(snapshot(game), before)
+
+    def test_rgss3a_detects_new_shadow_between_staging_and_sealing_and_retries(self):
+        game, work, built, _ = self.packed_project()
+        out = self.root / 'staging'
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(out)}
+        with self.assertRaisesRegex(worker.WorkerError, '松散交付') as refused:
+            worker.assemble({**args, 'installAssist': True})
+        self.assertEqual(refused.exception.code, 'RGSS_ARCHIVE_ASSIST')
+        worker.assemble({**args, 'deferRgssFinalize': True})
+        name = game / 'Text/chapter.txt'
+        name.parent.mkdir()
+        name.write_bytes(b'late loose override')
+        with self.assertRaisesRegex(worker.WorkerError, 'chapter.txt'):
+            worker.COMMANDS['finalizeRgssArchive'](args)
+        self.assertFalse((out / 'Game.rgss3a').exists())
+        name.unlink()
+        (out / '.pinhao-assist-install').mkdir()
+        with self.assertRaisesRegex(worker.WorkerError, '松散交付'):
+            worker.COMMANDS['finalizeRgssArchive'](args)
+        (out / '.pinhao-assist-install').rmdir()
+        # Simulate failure between the archive rename and the public report rename.
+        before = snapshot(out)
+        original_replace = worker.os.replace
+        def interrupt_report(source, target):
+            if Path(source).name == 'report.json' and Path(target).name == 'PinHao-build-report.json':
+                raise OSError('interrupted report publication')
+            return original_replace(source, target)
+        with mock.patch.object(worker.os, 'replace', side_effect=interrupt_report):
+            with self.assertRaisesRegex(OSError, 'interrupted'):
+                worker.COMMANDS['finalizeRgssArchive'](args)
+        self.assertEqual(snapshot(out), before)
+        self.assertTrue(worker.COMMANDS['finalizeRgssArchive'](args)['rgssArchive']['memberReadback'])
+        self.assertEqual((out / 'Game.rgss3a').read_bytes(), (game / 'Game.rgss3a').read_bytes())
+
+    def test_rgss3a_older_workbench_and_modified_unpacked_view(self):
+        game, work, built, _ = self.packed_project()
+        args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built), 'outputDir': str(self.root / 'out')}
+        path = work / 'technical/product-source.json'
+        metadata = worker.native.read(path)
+        unknown = Path(metadata['nativeSource']) / 'unexpected.txt'
+        unknown.write_bytes(b'unregistered file')
+        with self.assertRaisesRegex(worker.WorkerError, 'unexpected.txt'):
+            worker.assemble(args)
+        unknown.unlink()
+        for key in ('rgssArchive', 'archiveFormat', 'rgssArchiveVersion'):
+            metadata.pop(key)
+        worker.json_write(path, metadata)
+        with self.assertRaisesRegex(worker.WorkerError, '松散交付') as caught:
+            worker.assemble(args)
+        self.assertEqual(caught.exception.code, 'RGSS_ARCHIVE_PROVENANCE')
+        self.assertFalse(Path(args['outputDir']).exists())
+        loose = worker.assemble({**args, 'rgssArchiveMode': 'loose'})
+        self.assertNotIn('rgssFinalizePending', loose)
+        self.assertEqual((Path(loose['outputDir']) / 'Text/chapter.txt').read_bytes(), b'original chapter')
 
     def test_javascript_runtime_message_and_default_name_behavior(self):
         script = Path(__file__).parent / 'test_runtime.cjs'

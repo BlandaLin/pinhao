@@ -71,7 +71,7 @@ export function engineOperations(engine = '', tools) {
   if (has('native_unpack')) sections.push({
   "id": "archives",
   "title": "归档与成员",
-  "text": "先用native_archive_index查看成员目录，可传--contains、--offset、--limit（至多100）；它不展开媒体。native_unpack接收归档相对路径、可省略的格式及--files后的一个JSON数组字符串，只读取所选成员；返回完整性、opaqueMembers与原档身份。未展开成员仍在原档，不是丢失。native_repack使用修改目录、输出路径、格式和同一原档，保留其余成员并回读；部分视图不能当完整包。按返回capabilities判断读写，ASAR只读展开，RGSS原格式重包仅v1，不把解包成功当重包支持。"
+  "text": "先用native_archive_index查看成员目录，可传--contains、--offset、--limit（至多100）；它不展开媒体。native_unpack接收归档相对路径、可省略的格式及--files后的一个JSON数组字符串，只读取所选成员；返回完整性、opaqueMembers与原档身份。未展开成员仍在原档。native_repack使用修改目录、输出路径、格式和同一原档，保留其余成员并回读。按返回capabilities判断读写，ASAR只读展开。RGSS v3 绑定原包 SHA-256，仅替换已有成员，原样重包逐字节相同。VX Ace 产品在补充文本和图片完成后统一封包。松散覆盖冲突或需要实时辅助时选择松散交付。"
 });
   sections.push({
   "id": "verification",

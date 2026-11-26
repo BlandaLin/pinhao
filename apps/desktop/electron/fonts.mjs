@@ -68,7 +68,7 @@ export async function fontPreview(fonts, id) {
   });
 }
 
-export async function copyFontLicense(fonts, selectedPath, outputDir) {
+export async function copyFontLicense(fonts, selectedPath, outputDir, copy = cp) {
   const resolved = path.resolve(selectedPath || '.');
   const selected = fonts.find(font => path.resolve(font.path) === resolved
     || font.legacyPath && path.resolve(font.legacyPath) === resolved);
@@ -77,5 +77,5 @@ export async function copyFontLicense(fonts, selectedPath, outputDir) {
   // Old settings may still reference an existing managed copy; never identify a custom font by basename.
   if (path.resolve(selected.path) !== resolved && hash(await readFile(resolved)) !== definition.hash) return;
   const filename = definition.id === 'kai' ? 'LXGWWenKai-OFL.txt' : definition.licenseFile;
-  await cp(selected.licensePath, path.join(outputDir, filename));
+  await copy(selected.licensePath, path.join(outputDir, filename));
 }

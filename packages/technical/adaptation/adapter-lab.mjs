@@ -123,7 +123,7 @@ function manifestRecord(value) {
   if (!Array.isArray(sources) || sources.length > 40 || sources.some(source => typeof source.license !== 'string' || !source.license || !/^https:\/\//.test(source.url ?? ''))) throw new Error('参考资料需要公开 HTTPS 来源和许可证');
   const launchFile = value.launchFile === undefined ? undefined : relativeFile(value.launchFile);
   const container = value.container ? { file: relativeFile(value.container.file), format: value.container.format } : undefined;
-  if (container && !['zip', 'xp3', 'rgss', 'rgssad', 'pck'].includes(container.format)) throw new Error('归档配方请选择已登记的成熟封包格式');
+  if (container && !['zip', 'xp3', 'rgss', 'rgssad', 'rgss3a', 'pck'].includes(container.format)) throw new Error('归档配方请选择已登记的成熟封包格式');
   const execution = value.execution;
   if (value.verification !== undefined && (value.schemaVersion !== 2 || !value.verification || typeof value.verification !== 'object' || Array.isArray(value.verification) || JSON.stringify(value.verification).length > 24000)) throw new Error('格式验证提案需要schemaVersion 2及有限声明；提案不会授予宿主资格');
   if (execution && (execution.runtime !== 'python' || !Array.isArray(execution.wheels ?? []) || (execution.wheels ?? []).length > 80)) throw new Error('脚本配方请选择受管 Python 和锁定的 wheel 依赖');
@@ -697,11 +697,11 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     async applyContainerBuild({ outputDir, signal, ...build }) {
       return lab.applyContainerBuilds({ builds: [build], outputDir, signal });
     },
-    async applyContainerBuilds({ builds, outputDir, signal, mergeMembers }) {
+    async applyContainerBuilds({ builds, outputDir, signal, mergeMembers, rgssArchive }) {
       const conflict = message => formatFailure('FORMAT_SCOPE_CONFLICT', message);
       if (!Array.isArray(builds) || !builds.length) throw conflict('缺少容器构建批次');
       const joint = builds.length > 1;
-      if (joint && typeof mergeMembers !== 'function') throw conflict('归档的多批文字需要先合并到同一成员视图');
+      if (joint && !rgssArchive && typeof mergeMembers !== 'function') throw conflict('归档的多批文字需要先合并到同一成员视图');
       const checked = [], writers = new Map();
       for (const item of builds) {
         signal?.throwIfAborted();
@@ -715,12 +715,16 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         if (!buildDir) throw formatFailure('FORMAT_BUILD_PROOF_REQUIRED', '缺少实际构建的成员目录');
         const proofInput = { workspaceDir, buildDir, buildReceiptId, signal };
         const fresh = await lab.assertBuildOutputFresh(proofInput);
-        if (!joint) {
+        if (!joint && !rgssArchive) {
           checked.push({ proofInput, sourceView: view, buildDir });
           continue;
         }
         const first = checked[0]?.sourceView;
-        if (view.container.format !== 'zip' || first && (view.container.file !== first.container.file || view.archiveHash !== first.archiveHash)) {
+        if (rgssArchive) {
+          if (!['rgss', 'rgss3a'].includes(view.container.format) || view.container.file !== rgssArchive.file || view.archiveHash !== rgssArchive.sha256) {
+            throw conflict('补充配方绑定的 RGSS3A 与本次导入的原包不同');
+          }
+        } else if (view.container.format !== 'zip' || first && (view.container.file !== first.container.file || view.archiveHash !== first.archiveHash)) {
           throw conflict('共同封包需要同一原版 ZIP 和物理路径');
         }
         const context = { ...executionContext.getStore(), recordRoot: binding.recordNamespace?.root ?? storageRoot() };
@@ -753,6 +757,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
             ? 'table' : !group && fields.every(unit => typeof unit.locator.pointer === 'string' && !unit.locator.segment) ? 'json' : 'exclusive';
           const positions = fields.map(unit => kind === 'table' ? unit.locator.byteStart : unit.locator.pointer);
           const previous = writers.get(file);
+          if (rgssArchive && previous) throw conflict(`多个补充配方写入同一 RGSS3A 成员：${file}`);
           if (previous && (kind === 'exclusive' || previous.kind !== kind || positions.some(position => previous.positions.has(position)))) throw conflict('同一归档成员的写入范围重叠，需要联合修正配方');
           const claims = previous ?? { kind, positions: new Set(), count: 0 };
           claims.count++;
@@ -764,6 +769,28 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
           buildHashes: receipt.resourceHashes, representationContracts: receipt.representationContracts });
       }
       const { sourceView: view, buildDir } = checked[0], { container, originalGameDir, archiveHash: baseline } = view, carrier = container.file;
+      if (rgssArchive) {
+        const members = new Map(rgssArchive.members.map(member => [member.file, member]));
+        for (const batch of checked) {
+          for (const file of batch.files) {
+            signal?.throwIfAborted();
+            const member = members.get(file);
+            if (!member || !['archive', 'shadowed-script'].includes(member.origin) || member.sha256 !== batch.baselineHashes[file]) {
+              throw conflict(`RGSS3A 补充写入缺少明确的原包成员归属：${file}`);
+            }
+            if (batch.buildHashes[file] === member.sha256) continue;
+            const target = await checkedPath(outputDir, file), temporary = `${target}.${randomUUID()}.tmp`;
+            try {
+              await copyFile(await checkedPath(batch.buildDir, file), temporary);
+              if (hash(await readFile(temporary, { signal })) !== batch.buildHashes[file]) throw formatFailure('FORMAT_SOURCE_STALE', '补充构建资源在暂存期间变化');
+              if (await archiveHash(outputDir, file, signal) !== member.sha256) throw conflict(`原生或辅助已写入同一 RGSS3A 成员：${file}`);
+              signal?.throwIfAborted();
+              await rename(temporary, target);
+            } finally { await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
+          }
+        }
+        return { carrier, stagedMembers: [...writers.keys()] };
+      }
       if (await archiveHash(outputDir, carrier, signal) !== baseline) throw conflict('成品容器已有其他写入，请联合适配，不能覆盖原生改动');
       if (!archiveResolver?.repackArchive || !archiveResolver.resolveArchive) throw formatFailure('FORMAT_INTEGRATION_UNSUPPORTED', '容器缺少成熟封包和回读能力');
       const staging = await ensureRoot(path.join(storageRoot(), 'runs', `supplement-repack-${randomUUID()}`));
@@ -800,7 +827,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         }
         const outputFile = await checkedPath(packedRoot, carrier, { write: true });
         await mkdir(path.dirname(outputFile), { recursive: true });
-        await archiveResolver.repackArchive({ gameDir: originalGameDir, container, inputDir, outputFile, signal });
+        await archiveResolver.repackArchive({ gameDir: originalGameDir, container, inputDir, outputFile, originalSha256: baseline, signal });
         const reopened = await archiveResolver.resolveArchive({ gameDir: packedRoot, container, workDir: path.join(staging, 'readback'), signal });
         if (joint) await buildFingerprintsMatch(reopened.sourceDir, hashes, signal);
         await buildFingerprintsMatch(reopened.sourceDir, tableHashes, signal);
@@ -851,13 +878,14 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
           const validation=await readJson(fileFor('validations',binding.validationId));
           let outputDir=item.outputDir,artifactDir=item.artifactDir,artifactFiles=item.artifactFiles,expectedArtifactHashes,nativeMetadataRef,releaseReadback;
           const nativePacked=item.sourceRoot&&item.gameDir&&path.resolve(item.sourceRoot)!==path.resolve(item.gameDir,item.resourceRoot??'.')&&!candidate.manifest.container;
-          if(nativePacked&&!item.finalProofRef){
+          const looseRgss = item.rgssDelivery === 'loose' && ['rgss', 'rgss3a'].includes(binding.sourceView?.container.format);
+          if((nativePacked || looseRgss)&&!item.finalProofRef){
             if(typeof archiveResolver?.resolveFinalView!=='function')throw formatFailure('FORMAT_FINAL_VIEW_REQUIRED','原生归档已组装，但该补充适配尚无可信最终成员回读；保留产物等待验证',{workspaceDir:item.workspaceDir});
             const files=[...new Set([...candidate.manifest.scope.files,...Object.values(binding.representationContracts??{}).flatMap(contract=>Object.keys(contract.dependencies??{}))])];
-            const resolved=await archiveResolver.resolveFinalView({gameDir:item.gameDir,outputDir:item.finalGameDir??item.outputDir,nativeWorkspaceDir:item.nativeWorkspaceDir,files,workDir:path.join(storageRoot(),'final-native-readback'),signal});
+            const resolved=await archiveResolver.resolveFinalView({gameDir:item.gameDir,outputDir:item.finalGameDir??item.outputDir,nativeWorkspaceDir:item.nativeWorkspaceDir,files,workDir:path.join(storageRoot(),'final-native-readback'),signal,rgssDelivery:item.rgssDelivery});
             outputDir=resolved.sourceDir;artifactDir=resolved.artifactDir;artifactFiles=resolved.artifactFiles;expectedArtifactHashes=resolved.artifactHashes;nativeMetadataRef=resolved.nativeMetadataRef;releaseReadback=resolved.release;
           }
-          if(candidate.manifest.container&&!item.finalProofRef){
+          if(candidate.manifest.container&&!looseRgss&&!item.finalProofRef){
             artifactDir=item.finalGameDir??item.outputDir;artifactFiles=[candidate.manifest.container.file];
             const resolved=await sourceView(candidate,artifactDir,signal);outputDir=resolved.gameDir;expectedArtifactHashes={[candidate.manifest.container.file]:resolved.sourceView.archiveHash};
           }else if((candidate.manifest.container||nativePacked)&&item.finalProofRef){
@@ -1373,7 +1401,7 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         const staging = await ensureRoot(path.join(storageRoot(), 'runs', `repack-${randomUUID()}`));
         const outputFile = path.join(staging, path.basename(binding.sourceView.container.file));
         // The codec overlays only changed members on the complete original archive.
-        assembled = await archiveResolver.repackArchive({ gameDir: binding.sourceView.originalGameDir, container: binding.sourceView.container, inputDir: payload.buildDir, outputFile, signal });
+        assembled = await archiveResolver.repackArchive({ gameDir: binding.sourceView.originalGameDir, container: binding.sourceView.container, inputDir: payload.buildDir, outputFile, originalSha256: binding.sourceView.archiveHash, signal });
         const target = await checkedPath(payload.outputDir, binding.sourceView.container.file, { write: true });
         await mkdir(path.dirname(target), { recursive: true });
         await copyFile(outputFile, target);

@@ -1,21 +1,51 @@
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import shutil
 import struct
 import tempfile
+import threading
 import unittest
 from unittest import mock
 import zipfile
 
 import worker
 import archive_tools
+import rgss_archive
 import godot_native
 import xp3_archive
 from native_attempt import filesystem_path
 from test_godot_native import simple_pack
 from test_source_worker import asar
 from test_rpgmaker import archive_v3
+
+
+def layout_fixture(resources, physical, seed, terminator_words):
+    """Build the expected on-disk bytes independently, including opaque ranges."""
+    mask = (seed * 9 + 3) % (1 << 32)
+    directory = bytearray(b'RGSSAD\0\x03' + struct.pack('<I', seed))
+    payload = bytearray(b'\xfa\x15first-gap')
+    start = len(directory) + sum(16 + len(n.encode()) for n, _, _ in resources) + 4 * terminator_words
+    offsets = {}
+    for i in physical:
+        name, key, data = resources[i]
+        offsets[i] = start + len(payload)
+        for pos, value in enumerate(data):
+            payload.append(value ^ (key >> (8 * (pos % 4)) & 255))
+            if pos % 4 == 3:
+                key = (key * 7 + 3) % (1 << 32)
+        payload.extend(bytes([i + 1, 0]))  # Every physical gap has distinct bytes.
+    slots = []
+    for i, (name, key, data) in enumerate(resources):
+        slots.append(len(directory))
+        raw = name.encode()
+        directory.extend(struct.pack('<4I', *(field ^ mask for field in (offsets[i], len(data), key, len(raw)))))
+        directory.extend(b ^ (mask >> (8 * (pos % 4)) & 255) for pos, b in enumerate(raw))
+    end = len(directory)
+    directory.extend(struct.pack('<I', mask) * terminator_words)
+    return bytes(directory + payload + b'opaque trailing metadata\0'), slots, end
 
 
 class ArchiveToolTests(unittest.TestCase):
@@ -375,13 +405,279 @@ class ArchiveToolTests(unittest.TestCase):
             archive_tools.repack({'inputDir': str(self.source), 'outputFile': str(self.root / 'bad.asar')}, worker)
         self.assertEqual(error.exception.code, 'REPACK_UNSUPPORTED')
 
-    def test_rgss3_directory_does_not_claim_original_format_repacking(self):
+    def test_rgss3_directory_requires_original_for_repacking(self):
         archive = self.root / 'Game.rgss3a'
         archive_v3(archive, [('Data/story.txt', b'A complete caption')])
         result = archive_tools.unpack({'archive': str(archive), 'indexOnly': True}, worker)
         self.assertEqual(result['archiveVersion'], 3)
         self.assertTrue(result['capabilities']['select'])
-        self.assertFalse(result['capabilities']['repack'])
+        self.assertTrue(result['capabilities']['repack'])
+        self.assertTrue(result['capabilities']['repackRequiresOriginal'])
+
+    def test_rgss3_rebuild_matches_independent_bytes_for_all_lengths_and_layouts(self):
+        sizes = [0, 1, 2, 3, 4, 5, 65535, 65536, 65537]
+        resources = [('画像\\絵%02d.bin' % (9 - i), 0xfe900387 + i * 17,
+                      (bytes(range(251)) * 262)[:n]) for i, n in enumerate(sizes)]
+        physical = [7, 4, 8, 0, 6, 1, 3, 5, 2]
+        for words, seed in ((1, 31), (4, 0xfefefeff)):
+            with self.subTest(terminator=words):
+                original = self.root / ('layout%d.rgss3a' % words)
+                original.write_bytes(layout_fixture(resources, physical, seed, words)[0])
+                overlay = self.root / ('overlay%d' % words)
+                view = archive_tools.unpack({'archive': str(original), 'outputDir': str(overlay)}, worker)
+                for name, _, data in resources:
+                    self.assertEqual((overlay / name.replace('\\', '/')).read_bytes(), data)
+                before = worker.digest_file(original)
+                no_op = self.root / ('copy%d.rgss3a' % words)
+                args = {'originalArchive': str(original), 'inputDir': str(overlay), 'outputFile': str(no_op)}
+                same = archive_tools.repack(args, worker)
+                self.assertEqual(same['changedMembers'], [])
+                self.assertEqual(no_op.read_bytes(), original.read_bytes())
+                self.assertTrue(archive_tools.repack(args, worker)['reused'])
+                revised = list(resources)
+                for i in [0, 2, 3, 4, 6, 7, 8]:
+                    name, key, raw = resources[i]
+                    replacement = b'Z' * sizes[-1 - i]
+                    revised[i] = (name, key, replacement)
+                    (overlay / name.replace('\\', '/')).write_bytes(replacement)
+                built = self.root / ('built%d.rgss3a' % words)
+                args['outputFile'] = str(built)
+                result = archive_tools.repack(args, worker)
+                self.assertEqual(result['archiveVersion'], 3)
+                self.assertEqual(result['originalSha256'], view['archiveHash'])
+                self.assertEqual(built.read_bytes(), layout_fixture(revised, physical, seed, words)[0])
+                self.assertEqual({r['path']: r['sha256'] for r in result['members']},
+                                 {n.replace('\\', '/'): hashlib.sha256(raw).hexdigest() for n, _, raw in revised})
+                self.assertEqual(before, worker.digest_file(original))
+
+    def test_rgss3_rejects_ambiguous_and_truncated_inputs_and_keeps_last_product(self):
+        original = self.root / 'base.rgss3a'
+        resources = [('B.bin', 123, b'one'), ('A.bin', 456, b'two')]
+        seed, mask = 0xab, 0xab * 9 + 3
+        binary, slots, end = layout_fixture(resources, [1, 0], seed, 1)
+        overlay = self.root / 'overlay'
+        overlay.mkdir()
+        good = self.root / 'last.rgss3a'
+        original.write_bytes(binary)
+        args = {'originalArchive': str(original), 'originalSha256': worker.digest_file(original),
+                'inputDir': str(overlay), 'outputFile': str(good)}
+        archive_tools.repack(args, worker)
+        def word_at(data, index, value):
+            return data[:index] + struct.pack('<I', value ^ mask) + data[index + 4:]
+        second_offset = struct.unpack_from('<I', binary, slots[1])[0] ^ mask
+        malformed = {
+            'missing sentinel': binary[:end] + binary[end + 4:],
+            'short table': binary[:slots[0] + 9], 'short name': binary[:slots[0] + 18],
+            'short payload': binary[:second_offset + 1],
+            'overlap': word_at(binary, slots[0], second_offset + 1),
+            'inside table': word_at(binary, slots[0], slots[1]),
+            'out of bounds': word_at(binary, slots[1], len(binary) + 1),
+            '32-bit overflow': word_at(binary, slots[1] + 4, 0xffffffff),
+        }
+        for path1, path2 in [('../esc', 'valid'), ('x/a', 'X\\a'), ('a', 'A/b'), ('x/a', 'x'),
+                             ('aux.txt', 'valid'), ('a/b.', 'valid'), ('D:foo', 'valid'), ('a/b?', 'valid'),
+                             ('bad\x00name', 'valid'), ('ok/a', 'OK/b'), ('a\\b', 'a/b')]:
+            malformed[path1 + path2] = layout_fixture([(path1, 1, b''), (path2, 2, b'x')], [1, 0], seed, 4)[0]
+        for label, data in malformed.items():
+            with self.subTest(label=label):
+                invalid = self.root / 'invalid.rgss3a'
+                invalid.write_bytes(data)
+                failed = self.root / 'rejected.rgss3a'
+                with self.assertRaises(ValueError):
+                    archive_tools.repack({**args, 'originalArchive': str(invalid), 'originalSha256': worker.digest_file(invalid),
+                                          'outputFile': str(failed)}, worker)
+                self.assertFalse(failed.exists())
+                self.assertEqual(invalid.read_bytes(), data)
+                self.assertEqual(worker.digest_file(good), args['originalSha256'])
+        self.assertTrue(archive_tools.repack(args, worker)['reused'])
+
+    def test_rgss3_requires_current_template_and_rejects_new_members_or_stale_receipts(self):
+        original, v1 = self.root / 'template.rgss3a', self.root / 'legacy.rgssad'
+        archive_v3(original, [('a', b'record')])
+        archive_tools.repack({'inputDir': str(self.source), 'outputFile': str(v1)}, worker)
+        overlay = self.root / 'overlay'
+        archive_tools.unpack({'archive': str(original), 'outputDir': str(overlay)}, worker)
+        output = self.root / 'product.rgss3a'
+        args = {'originalArchive': str(original), 'inputDir': str(overlay), 'outputFile': str(output)}
+        good = archive_tools.repack(args, worker)
+        for override in [{'originalArchive': None, 'inputDir': str(self.source)},
+                         {'originalArchive': None, 'outputFile': str(self.root / 'downgraded.rgssad')},
+                         {'originalArchive': str(v1), 'inputDir': str(self.source)},
+                         {'originalArchive': str(v1), 'inputDir': str(self.source),
+                          'originalSha256': worker.digest_file(original), 'format': 'rgss',
+                          'outputFile': str(self.root / 'wrong.rgss')},
+                         {'format': 'zip'}, {'format': 'rgssad'}, {'originalSha256': '0' * 64},
+                         {'inputDir': str(self.source)}]:
+            with self.subTest(override=override), self.assertRaises(worker.WorkerError):
+                archive_tools.repack({**args, **override}, worker)
+        receipt = archive_tools.receipt_path(overlay)
+        correct = receipt.read_bytes()
+        stale = json.loads(correct)
+        stale['identity']['tool'] = 'pinhao-archive-tools-v3'
+        receipt.write_text(json.dumps(stale))
+        with self.assertRaisesRegex(worker.WorkerError, 'receipt'):
+            archive_tools.repack(args, worker)
+        receipt.write_bytes(correct)
+        extra = overlay / 'new'
+        extra.touch()
+        rejected = self.root / 'add.rgss3a'
+        with self.assertRaisesRegex(ValueError, 'existing member'):
+            archive_tools.repack({**args, 'outputFile': str(rejected)}, worker)
+        self.assertFalse(rejected.exists())
+        extra.unlink()
+        self.assertEqual(worker.digest_file(output), good['sha256'])
+        self.assertEqual(worker.digest_file(original), good['originalSha256'])
+        self.assertTrue(archive_tools.repack(args, worker)['reused'])
+
+    def test_rgss3_rejects_growth_past_u32_before_creating_staging_file(self):
+        original = self.root / 'template.rgss3a'
+        archive_v3(original, [('a', b'x')])
+        staged = self.root / 'staged.rgss3a'
+        with self.assertRaisesRegex(ValueError, '32-bit'):
+            rgss_archive.repack_v3(original, staged, {'a': self.source / 'texture.bin'},
+                                   {'a': {'path': 'a', 'sha256': '0' * 64, 'size': 0xffffffff}})
+        self.assertFalse(staged.exists())
+
+    def test_rgss3_reopens_and_detects_damage_to_replacements_original_ciphertext_and_padding(self):
+        original = self.root / 'template.rgss3a'
+        original.write_bytes(layout_fixture([('z', 11, b'original'), ('a', 2, b'kept')], [1, 0], 27, 4)[0])
+        overlay = self.root / 'overlay'
+        overlay.mkdir()
+        (overlay / 'z').write_bytes(b'revised payload')
+        output = self.root / 'product.rgss3a'
+        args = {'originalArchive': str(original), 'originalSha256': worker.digest_file(original),
+                'inputDir': str(overlay), 'outputFile': str(output)}
+        parse = rgss_archive.read_v3
+        for location in ('edited', 'unchanged', 'gap', 'trailer'):
+            def corrupt_staged(stream):
+                layout = parse(stream)
+                if Path(stream.name).name == 'staged.rgss3a':
+                    _, entries, table_end, length = layout
+                    pos = {'edited': entries[0].offset, 'unchanged': entries[1].offset,
+                           'gap': table_end + 1, 'trailer': length - 1}[location]
+                    with Path(stream.name).open('r+b') as disk:
+                        disk.seek(pos)
+                        value = disk.read(1)[0]
+                        disk.seek(pos)
+                        disk.write(bytes([value ^ 1]))
+                    # Discard any buffered prefix read before corruption.
+                    stream.seek(0, os.SEEK_END)
+                return layout
+            with self.subTest(location=location), mock.patch.object(rgss_archive, 'read_v3', side_effect=corrupt_staged):
+                with self.assertRaisesRegex(ValueError, 'readback'):
+                    archive_tools.repack(args, worker)
+            self.assertFalse(output.exists())
+        self.assertEqual(worker.digest_file(original), args['originalSha256'])
+        self.assertTrue(archive_tools.repack(args, worker)['memberReadback'])
+        self.assertTrue(archive_tools.repack(args, worker)['reused'])
+
+    def test_rgss3_detects_mid_build_changes_and_recovers_interrupted_publication(self):
+        original = self.root / 'template.rgss3a'
+        archive_v3(original, [('a', b'original')])
+        overlay = self.root / 'overlay'
+        overlay.mkdir()
+        replacement = overlay / 'a'
+        replacement.write_bytes(b'approved')
+        last, output = self.root / 'last.rgss3a', self.root / 'new.rgss3a'
+        args = {'originalArchive': str(original), 'originalSha256': worker.digest_file(original),
+                'inputDir': str(overlay), 'outputFile': str(last)}
+        previous = archive_tools.repack(args, worker)
+        args['outputFile'] = str(output)
+        write = archive_tools.repack_v3
+        for changing in (replacement, original):
+            with self.subTest(changing=changing.name):
+                previous_bytes = changing.read_bytes()
+                def mutate_input(*params):
+                    result = write(*params)
+                    changing.write_bytes(previous_bytes + b'concurrent writer')
+                    return result
+                with mock.patch.object(archive_tools, 'repack_v3', side_effect=mutate_input):
+                    with self.assertRaisesRegex(worker.WorkerError, 'changed during'):
+                        archive_tools.repack(args, worker)
+                self.assertFalse(output.exists())
+                self.assertEqual(changing.read_bytes(), previous_bytes + b'concurrent writer')
+                changing.write_bytes(previous_bytes)
+        install = archive_tools.install_new
+        for phase in ('archive', 'receipt'):
+            args['outputFile'] = str(self.root / (phase + '.rgss3a'))
+            target = Path(args['outputFile'])
+            fail_at = target if phase == 'archive' else archive_tools.receipt_path(target)
+            def interrupt(source, destination):
+                if Path(destination).name == fail_at.name:
+                    raise OSError('interrupted publication')
+                return install(source, destination)
+            with self.subTest(phase=phase), mock.patch.object(archive_tools, 'install_new', side_effect=interrupt):
+                with self.assertRaisesRegex(OSError, 'interrupted publication'):
+                    archive_tools.repack(args, worker)
+            self.assertEqual(worker.digest_file(original), args['originalSha256'])
+            self.assertEqual(worker.digest_file(last), previous['sha256'])
+            self.assertEqual(archive_tools.repack(args, worker)['sha256'], previous['sha256'])
+            self.assertTrue(archive_tools.repack(args, worker)['reused'])
+
+    def test_rgss3_verifies_inputs_after_claim_and_binds_receipt_to_published_path(self):
+        original = self.root / 'template.rgss3a'
+        archive_v3(original, [('a', b'base')])
+        overlay = self.root / 'overlay'
+        overlay.mkdir()
+        edit = overlay / 'a'
+        edit.write_bytes(b'approved')
+        output = self.root / 'final.rgss3a'
+        args = {'originalArchive': str(original), 'originalSha256': worker.digest_file(original),
+                'inputDir': str(overlay), 'outputFile': str(output)}
+        install = archive_tools.install_new
+        def change_after_claim(source, target):
+            install(source, target)
+            if target.suffix == '.pending':
+                edit.write_bytes(b'modified during claim')
+        with mock.patch.object(archive_tools, 'install_new', side_effect=change_after_claim):
+            with self.assertRaisesRegex(worker.WorkerError, 'changed during'):
+                archive_tools.repack(args, worker)
+        self.assertFalse(output.exists())
+        self.assertFalse(archive_tools.receipt_path(output).exists())
+        edit.write_bytes(b'approved')
+        previous = archive_tools.repack(args, worker)
+        moved = self.root / 'moved.rgss3a'
+        shutil.copyfile(output, moved)
+        shutil.copyfile(archive_tools.receipt_path(output), archive_tools.receipt_path(moved))
+        with self.assertRaisesRegex(worker.WorkerError, 'inputs changed'):
+            archive_tools.repack({**args, 'outputFile': str(moved)}, worker)
+        self.assertEqual(worker.digest_file(output), previous['sha256'])
+        self.assertEqual(worker.digest_file(original), previous['originalSha256'])
+        self.assertTrue(archive_tools.repack(args, worker)['reused'])
+
+    def test_rgss3_concurrent_distinct_replacements_never_clobber_published_archive(self):
+        original = self.root / 'template.rgss3a'
+        archive_v3(original, [('a', b'base')])
+        output = self.root / 'final.rgss3a'
+        args = {'originalArchive': str(original), 'originalSha256': worker.digest_file(original),
+                'outputFile': str(output)}
+        edits = {}
+        for choice in ('left', 'right'):
+            root = self.root / choice
+            root.mkdir()
+            (root / 'a').write_bytes(choice.encode())
+            edits[choice] = {**args, 'inputDir': str(root)}
+        barrier = threading.Barrier(2)
+        install = archive_tools.install_new
+        def simultaneous_claim(source, target):
+            if target.suffix == '.pending':
+                barrier.wait(timeout=10)
+            install(source, target)
+        with mock.patch.object(archive_tools, 'install_new', side_effect=simultaneous_claim), ThreadPoolExecutor(2) as pool:
+            futures = {choice: pool.submit(archive_tools.repack, request, worker) for choice, request in edits.items()}
+        winners = [choice for choice, job in futures.items() if job.exception() is None]
+        self.assertEqual(len(winners), 1)
+        for choice, job in futures.items():
+            if choice == winners[0]:
+                self.assertEqual(worker.digest_file(output), job.result()['sha256'])
+                self.assertEqual(job.result()['members'][0]['sha256'], hashlib.sha256(choice.encode()).hexdigest())
+                self.assertTrue(archive_tools.repack(edits[choice], worker)['reused'])
+            else:
+                self.assertIsInstance(job.exception(), worker.WorkerError)
+                with self.assertRaises(worker.WorkerError):
+                    archive_tools.repack(edits[choice], worker)
+        self.assertFalse(list(self.root.glob('*.pending')))
+        self.assertEqual(worker.digest_file(original), args['originalSha256'])
 
     def test_pck_repack_uses_fixed_native_codec_and_complete_readback(self):
         if godot_native.executable(worker.ROOT) is None:

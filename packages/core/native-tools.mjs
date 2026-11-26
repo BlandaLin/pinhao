@@ -23,7 +23,8 @@ const within = (root, file) => {
   return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 };
 const archiveReadFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'pck', 'asar'];
-const archiveWriteFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'pck'];
+const archiveWriteFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss3a', 'pck'];
+const archiveToolVersion = 'pinhao-archive-tools-v4';
 const zipMemberLimit = 16, zipFileBytes = 256 * 1024, zipTotalBytes = 1024 * 1024;
 const packageMetadata = /^(?:package(?:-lock)?|npm-shrinkwrap|(?:ts|js)config(?:\.[^.]+)?)\.json$/i;
 const dialogueMember = /\.(?:txt|csv|tsv|ks|rpy|po|srt|vtt|ass|ssa|ink|yarn)$/i;
@@ -290,16 +291,17 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
         sidecars.push([entry.path, await stamp(await checkedPath(`${archive}.unpacked`, entry.path))]);
       }
     }
-    const artifactId = `archive-${hash(JSON.stringify(['v3', container.file, container.format ?? '', archiveHash, selected ?? null, sidecars])).slice(0, 40)}`;
+    const artifactId = `archive-${hash(JSON.stringify([archiveToolVersion, container.file, container.format ?? '', archiveHash, selected ?? null, sidecars])).slice(0, 40)}`;
     const outputDir = path.join(workDir, 'native-archives', artifactId);
     await mkdir(path.dirname(outputDir), { recursive: true });
     const unpacked = await call('native_unpack', { archive, outputDir, ...(container.format ? { format: container.format } : {}), ...(selected ? { files: selected } : {}) }, signal);
     if (unpacked.archiveHash !== archiveHash || await stamp(archive) !== version) throw new Error('归档在解包期间发生变化，请从当前基线继续');
-    return { ...unpacked, artifactId, archiveHash, sourceDir: await realpath(unpacked.outputDir ?? outputDir), container: { file: container.file, format: unpacked.format ?? container.format } };
+    const format = unpacked.format === 'rgss' && unpacked.archiveVersion === 3 ? 'rgss3a' : unpacked.format ?? container.format;
+    return { ...unpacked, artifactId, archiveHash, sourceDir: await realpath(unpacked.outputDir ?? outputDir), container: { file: container.file, format } };
   };
-  const repackArchive = async ({ gameDir, container, inputDir, outputFile, signal }) => {
+  const repackArchive = async ({ gameDir, container, inputDir, outputFile, originalSha256, signal }) => {
     const originalArchive = await checkedPath(gameDir, container.file);
-    return call('native_repack', { inputDir, outputFile, format: container.format, originalArchive }, signal);
+    return call('native_repack', { inputDir, outputFile, format: container.format, originalArchive, originalSha256 }, signal);
   };
   const inspectZipMembers = async (options, archive, version) => {
     const { gameDir, workDir, signal } = options;
@@ -371,7 +373,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
       if (--shared.readers === 0 && signal?.aborted) shared.controller.abort(signal.reason);
     }
   };
-  const resolveFinalView = async ({gameDir,outputDir,nativeWorkspaceDir,files,workDir,signal}) => {
+  const resolveFinalView = async ({gameDir,outputDir,nativeWorkspaceDir,files,workDir,signal,rgssDelivery}) => {
     const pending = message => Object.assign(new Error(message),{code:'FORMAT_FINAL_VIEW_REQUIRED'});
     const stale = message => Object.assign(new Error(message), { code: 'FORMAT_SOURCE_STALE' });
     if(!nativeWorkspaceDir||!Array.isArray(files)||!files.length)throw pending('缺少原生工作台的容器来源和最终成员范围');
@@ -424,7 +426,19 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
       await verifySource(await checkedPath(gameDir,archive),metadata.sourceFiles[archive]);
     };
     for(const archive of archives) await verifyArchive(archive);
-    const grouped=new Map(),loose=[],artifactFiles=new Set(archives);
+    const rgss = metadata.rgssArchive, looseRgss = rgssDelivery === 'loose';
+    if (rgss || looseRgss) {
+      if (metadata.rgssArchiveVersion !== 3 || metadata.archiveFormat !== 'rgss3a' || archives.length !== 1 ||
+          rgss?.file !== archives[0] || rgss.sha256 !== metadata.sourceFiles[rgss.file] || !Array.isArray(rgss.members)) {
+        throw pending('RGSS3A 最终成员缺少已核对的原包和来源记录');
+      }
+      if (looseRgss) {
+        try { await checkedPath(outputDir, rgss.file); throw stale('松散交付中仍有 RGSS3A 容器'); }
+        catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+    }
+    const rgssMembers = new Map((rgss?.members ?? []).map(member => [member.file, member]));
+    const grouped=new Map(),loose=[],artifactFiles=new Set(looseRgss ? [] : archives);
     for(const file of requested){
       if (yukarMembers?.has(file)) {
         if (!file.startsWith(yukarPrefix)) throw pending('章节成员不属于已登记的原生包');
@@ -434,10 +448,19 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
         continue;
       }
       const member=root?(file.startsWith(`${root}/`)?file.slice(root.length+1):null):file;
+      if (rgssMembers.has(member)) {
+        const owner = rgssMembers.get(member);
+        if (looseRgss) { loose.push(file); artifactFiles.add(file); continue; }
+        if (!['archive', 'shadowed-script'].includes(owner.origin)) throw pending('RGSS3A 成品成员与松散来源有冲突');
+        const group = grouped.get(rgss.file) ?? [];
+        group.push({ file, member }); grouped.set(rgss.file, group);
+        continue;
+      }
       const chapter = directScenes.get(member)?.archive ?? chapterOwners.get(member);
       if(!chapter&&Object.hasOwn(metadata.sourceFiles,file)&&!archives.includes(file)){
         await verifySource(await checkedPath(gameDir,file),metadata.sourceFiles[file]);loose.push(file);artifactFiles.add(file);continue;
       }
+      if (rgss) throw pending('RGSS3A 资源未登记在原包或松散文件清单中');
       if (yukar) throw pending('该章节文件未登记在原版资源清单中');
       if(!member)throw pending('待验证成员不在已登记的资源根目录中');
       let archive;
@@ -694,7 +717,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
       cache.set(path.resolve(workDir), record);
     },
     trustedTools: {
-      native_archive_index: { version: 'pinhao-archive-tools-v3', description: '只读归档成员目录，不展开媒体；分页查看成员大小、可落盘状态及实际重包能力，随后用 native_unpack --files 选择成员', argsHint: '["data.xp3","xp3","--contains",".ks","--offset","0","--limit","50"]；格式可省略', validateArgs: args => validArchiveOptions(args, true),
+      native_archive_index: { version: archiveToolVersion, description: '只读归档成员目录，不展开媒体；分页查看成员大小、可落盘状态及实际重包能力，随后用 native_unpack --files 选择成员', argsHint: '["data.xp3","xp3","--contains",".ks","--offset","0","--limit","50"]；格式可省略', validateArgs: args => validArchiveOptions(args, true),
         capabilities: { protocol: 1, operation: 'index', formats: archiveReadFormats, materializesFiles: false }, timeoutMs: 900000,
         execute: async ({ args, ...input }) => {
           const query = archiveOptions(args, true), catalog = await indexArchive({ ...input, container: query });
@@ -704,7 +727,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
             nextOffset: query.offset + members.length < rows.length ? query.offset + members.length : null,
             filter: query.contains ?? null, nextAction: 'native_unpack --files 读取选中成员；重包必须引用同一原档' };
         } },
-      native_unpack: { version: 'pinhao-archive-tools-v3', description: '解包归档或指定成员，返回已落盘成员、opaqueMembers和完整性；未选择成员保留在原档，同输入及相同选择复用工件。ASAR只读展开，RGSS原格式重包仅v1', argsHint: '["data.xp3","xp3","--files","[\"scenario/a.ks\"]"]；格式和--files可省略，先用native_archive_index查看目录', validateArgs: args => validArchiveOptions(args),
+      native_unpack: { version: archiveToolVersion, description: '解包归档或指定成员，返回已落盘成员、opaqueMembers和完整性；未选择成员保留在原档，同输入及相同选择复用工件。ASAR只读展开，RGSS支持v1和带原包身份的RGSS3A v3', argsHint: '["data.xp3","xp3","--files","[\"scenario/a.ks\"]"]；格式和--files可省略，先用native_archive_index查看目录', validateArgs: args => validArchiveOptions(args),
         capabilities: { protocol: 1, operation: 'unpack', formats: archiveReadFormats, results: ['archive-members-v1', 'utf8-span', 'json-pointer'], preservesMembers: true, selection: true }, timeoutMs: 900000,
         execute: async ({ args, ...input }) => {
           const query = archiveOptions(args), artifact = await resolveArchive({ ...input, container: query, files: query.files });
@@ -713,7 +736,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
             selectedFiles: artifact.selectedFiles ?? null, completeFilesystemView: artifact.completeFilesystemView,
             unselectedMembers: artifact.unselectedMembers, capabilities: artifact.capabilities, reused: artifact.reused };
         } },
-      native_repack: { version: 'pinhao-archive-tools-v3', description: '将修改覆盖层与同一原归档合并，保留所有未展开/未改成员并逐成员回读；ASAR不支持原格式重包，RGSS仅v1，PCK需要固定工具', argsHint: '["native-archives/archive-id","output/data.xp3","xp3","data.xp3"]', validateArgs: args => args.length === 4 && archiveWriteFormats.includes(args[2]),
+      native_repack: { version: archiveToolVersion, description: '将修改覆盖层与同一原归档合并，保留所有未展开/未改成员并逐成员回读；ASAR不支持原格式重包，RGSS3A只替换已登记原包成员，PCK需要固定工具', argsHint: '["native-archives/archive-id","output/data.xp3","xp3","data.xp3"]', validateArgs: args => args.length === 4 && archiveWriteFormats.includes(args[2]),
         capabilities: { protocol: 1, operation: 'repack', formats: archiveWriteFormats, preservesMembers: true, memberReadback: true }, timeoutMs: 900000,
         execute: async ({ args, gameDir, workDir, signal }) => {
           const inputDir = await checkedPath(workDir, args[0], { directory: true });

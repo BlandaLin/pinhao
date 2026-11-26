@@ -31,6 +31,8 @@ def atomic_write(path, raw):
 def startup_target(root, host):
     info = host.native.probe(root)
     engine = info['engine']
+    if engine == 'packed_RGSS' and any(name.lower().endswith('.rgss3a') for name in info['archives']):
+        return host.probe({'gameDir': str(root)})['engine'], None
     if engine in rgss_scripts.ENGINES:
         game_root, extension = root / info['root'], info['extension']
     else:
@@ -44,6 +46,12 @@ def startup_target(root, host):
         return engine, None
     route = rgss_scripts.project_script(game_root, game_root, extension, host)
     return engine, game_root / route['file'] if route['file'] else None
+
+
+def require_packable(root, host, *, requested=False):
+    # The v1 recovery receipt restores a loose Scripts file; packing it would strand the backup.
+    if requested or (root / '.pinhao-assist-install').exists():
+        raise host.WorkerError('RGSS_ARCHIVE_ASSIST', '当前游玩辅助凭证只能恢复松散启动脚本，请选择松散交付或关闭辅助后重新生成。')
 
 
 def load_receipt(root, host, scripts):
@@ -87,6 +95,9 @@ def restore(paths, originals):
 
 
 def install(root, scripts, engine, host):
+    report = host.clean_path(root / 'PinHao-build-report.json')
+    if report.is_file() and host.native.read(report).get('rgssFinalizePending'):
+        require_packable(root, host, requested=True)
     target = host.clean_path(root / 'PinHaoAssist.rb')
     directory, receipt = load_receipt(root, host, scripts)
     before = scripts.read_bytes()

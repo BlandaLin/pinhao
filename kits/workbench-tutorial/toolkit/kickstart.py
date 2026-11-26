@@ -8,6 +8,10 @@ import sys
 import zlib
 from pathlib import Path
 
+if __name__ == '__main__' and sys.flags.isolated:
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import rpgmaker as core
 import text_formats
 from rgss_archive import unpack as rgss_unpack

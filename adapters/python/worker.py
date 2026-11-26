@@ -26,6 +26,7 @@ import wolf_native
 import lcf_native
 import source_native
 import rgss_scripts
+import rgss_product
 import godot_native
 import kirikiri_native
 import yukar_native
@@ -164,13 +165,18 @@ def probe(args):
         if len(info['archives']) != 1:
             raise WorkerError('AMBIGUOUS_ARCHIVE', 'Choose a game directory containing one RGSS resource archive')
         if len(info['archives']) == 1:
-            _, entries = archive_entries(game / info['archives'][0])
+            archive = game / info['archives'][0]
+            version, entries = archive_entries(filesystem_path(archive))
+            if archive.suffix.casefold() == '.rgss3a' and version != 3:
+                raise WorkerError('RGSS_ARCHIVE_VERSION', 'RGSS3A 扩展名与归档头版本不一致，请核对原包。')
             for engine, ext in (('VX Ace', '.rvdata2'), ('VX', '.rvdata'), ('XP', '.rxdata')):
                 if any(name.casefold() == 'data/system' + ext for name, *_ in entries):
                     if info['engine'] not in ('packed_RGSS', engine):
                         raise WorkerError('AMBIGUOUS_ENGINE', 'Loose and packed resources target different engines')
                     info.update(engine=engine, support='packed_native_text_roundtrip', extension=ext,
                                 data_dir='Data', packed=True)
+                    if version == 3 and engine == 'VX Ace' and archive.suffix.casefold() == '.rgss3a':
+                        info['rgssArchiveVersion'] = 3
                     break
     if info['engine'] == 'unknown':
         if (game / 'RPG_RT.ldb').is_file():
@@ -245,9 +251,11 @@ def catalog(args):
     return {'engines': engines, 'dependencyHealth': native_environment.catalog_health()}
 
 
-def source_info(game, work, info, native_source, startup=None):
+def source_info(game, work, info, native_source, startup=None, rgss_record=None):
     manifest, _ = native.load_work(work)
-    if info.get('packed'):
+    if rgss_record:
+        _, source_files = rgss_record
+    elif info.get('packed'):
         source_files = {name: digest_file(game / name) for name in info['archives']}
         shadowed = {name.casefold() for name in (startup or {}).get('shadowedLooseFiles', [])}
         for rel, path in files_in(game):
@@ -257,7 +265,7 @@ def source_info(game, work, info, native_source, startup=None):
     else:
         source_files = {str(PurePosixPath(info.get('root', '.')) / file): meta['sha256']
                         for file, meta in manifest['files'].items()}
-    if startup and startup['iniSha256'] is not None:
+    if not rgss_record and startup and startup['iniSha256'] is not None:
         source_files[(PurePosixPath(info.get('root', '.')) / 'Game.ini').as_posix()] = startup['iniSha256']
     fingerprint = native.sha(native.serialized(source_files))
     metadata = {'schema': 'pinhao-native-source-v1', 'engine': info['engine'],
@@ -267,6 +275,9 @@ def source_info(game, work, info, native_source, startup=None):
                 'archives': info.get('archives', [])}
     if startup:
         metadata['rgssStartupScript'] = startup
+    if rgss_record:
+        metadata.update(archiveFormat='rgss3a', rgssArchiveVersion=3, rgssArchive=rgss_record[0])
+        rgss_product.verify_sources(game, metadata, sys.modules[__name__])
     json_write(work / 'technical' / 'product-source.json', metadata)
     return fingerprint
 
@@ -298,19 +309,23 @@ def extract(args):
                                    batch_size=int(args.get('batchSize', 120)))
     if info['engine'] == 'RPG Maker 2000/2003':
         return lcf_native.extract(game, work, lcf_native.executable(ROOT), sys.modules[__name__], args, info)
-    source, startup = game, None
+    source, startup, rgss_record = game, None, None
     if info.get('packed'):
         source = fresh(work.parent / (work.name + '-native-source'), (game, work))
-        unpack(game / info['archives'][0], source, all_resources=True)
+        archive = game / info['archives'][0]
+        archive_hash = digest_file(archive) if info.get('rgssArchiveVersion') == 3 else None
+        unpack(archive, source, all_resources=True)
     resource_root = source / info.get('root', '.')
     if info['engine'] in rgss_scripts.ENGINES:
         startup = rgss_scripts.project_script(game / info['root'], resource_root, info['extension'], sys.modules[__name__])
     if info.get('packed'):
+        if info.get('rgssArchiveVersion') == 3:
+            rgss_record = rgss_product.record(game, info['archives'][0], archive_hash, source, startup, sys.modules[__name__])
         # A loose data override is retained when a previous unpacked edition ships
         # alongside its archive. RGSS always reads its startup script from the archive.
         shadowed = {name.casefold() for name in (startup or {}).get('shadowedLooseFiles', [])}
         for rel, path in files_in(game):
-            if rel.casefold().startswith('data/') and path.suffix.lower() in ('.rxdata', '.rvdata', '.rvdata2'):
+            if rgss_product.loose_database(rel):
                 if rel.casefold() in shadowed:
                     continue
                 target = destination(source, rel)
@@ -318,7 +333,7 @@ def extract(args):
                 shutil.copyfile(path, target)
     report = native.extract(source, work, batch_size=int(args.get('batchSize', 120)), embedded_text=args.get('embeddedText'),
                             rgss_startup=startup)
-    fingerprint = source_info(game, work, info, source, startup)
+    fingerprint = source_info(game, work, info, source, startup, rgss_record)
     scripts = rgss_scripts.prepare(work, resource_root, sys.modules[__name__])
     if scripts.get('nativeDisplayUnits'):
         report = native.read(work / 'extraction-report.json')
@@ -333,7 +348,7 @@ def extract(args):
     return {**report, 'engine': info['engine'], 'workDir': str(work), 'workspaceDir': str(work),
             'manifestPath': str(work / 'manifest.json'), 'sourceFingerprint': fingerprint,
             'units': rows, 'reviewItems': review, 'dynamicCandidates': dynamic, 'images': images,
-            'additionalSourceRoots': scripts['sourceRoots'],
+            'additionalSourceRoots': scripts['sourceRoots'], **({'rgssArchiveVersion': 3} if rgss_record else {}),
             'capabilities': info['capabilities']}
 
 
@@ -470,6 +485,13 @@ def source_unchanged(game, metadata):
         path = destination(game, rel)
         if not filesystem_path(path).is_file() or digest_file(path) != expected:
             raise WorkerError('SOURCE_CHANGED', 'Original native resources changed; extract a new revision: ' + rel)
+
+
+def verify_rgss_source(args):
+    game, work = path_arg(args, 'gameDir'), path_arg(args, 'workspaceDir', 'workDir')
+    metadata = native.read(work / 'technical/product-source.json')
+    layout = rgss_product.verify_sources(game, metadata, sys.modules[__name__])
+    return {'file': layout['file'], 'sha256': layout['sha256']}
 
 
 def materialize_source(args):
@@ -749,6 +771,13 @@ def patch_raw_strings(reader, replacements):
 def install_rgss_runtime(game_root, work, build_dir, font, inventory):
     manifest, _ = native.load_work(work)
     config = {'font': None, 'names': name_mappings(work, build_dir)}
+    if inventory.get('rgssFinalizePending') and (font or config['names']):
+        generated = ['PinHaoLocalization.rb']
+        if font:
+            generated.append('Fonts/PinHaoChinese' + font.suffix.lower())
+        for name in generated:
+            if (game_root / name).exists():
+                raise WorkerError('RGSS_ARCHIVE_CONFLICT', '本次字体或引导文件与现有资源重名，请选择松散交付：' + name)
     if font:
         family = font_family(font)
         dest = game_root / 'Fonts' / ('PinHaoChinese' + font.suffix.lower())
@@ -864,7 +893,26 @@ def assemble(args):
     if manifest['engine'] in yukar_native.ENGINES:
         return yukar_native.assemble(args, sys.modules[__name__])
     metadata = native.read(work / 'technical' / 'product-source.json')
-    source_unchanged(game, metadata)
+    rgss3a = (manifest['engine'] == 'VX Ace' and metadata.get('packed')
+              and any(name.lower().endswith('.rgss3a') for name in metadata['archives']))
+    layout = None
+    original_mode = False
+    if args.get('rgssArchiveMode') == 'original' and not rgss3a:
+        raise WorkerError('RGSS_ARCHIVE_VERSION', '原格式重包需要登记的 VX Ace RGSS3A 原档，请选择松散交付。')
+    if rgss3a:
+        mode = args.get('rgssArchiveMode', 'original')
+        if mode not in ('original', 'loose'):
+            raise WorkerError('RGSS_ARCHIVE_MODE', 'RGSS3A 交付模式请选择原格式或松散交付。')
+        original_mode = mode == 'original'
+        if original_mode or metadata.get('rgssArchive'):
+            layout = rgss_product.verify_sources(game, metadata, sys.modules[__name__])
+        if original_mode:
+            rgss_product.check_ownership(layout, metadata, sys.modules[__name__])
+            assist_install_rgss.require_packable(game, sys.modules[__name__], requested=bool(args.get('installAssist')))
+        if layout:
+            rgss_product.check_expanded(layout, metadata, sys.modules[__name__])
+    if layout is None:
+        source_unchanged(game, metadata)
     build_report = native.read(built / 'build-report.json')
     if build_report['manifest_sha256'] != digest_file(work / 'manifest.json'):
         raise WorkerError('WRONG_BUILD', 'Build belongs to another workbench revision')
@@ -873,6 +921,9 @@ def assemble(args):
             raise WorkerError('BUILD_CHANGED', 'Built resource changed: ' + rel)
     inventory = {'copied': 0, 'linked': 0, 'skipped': 0, 'excluded': [], 'warnings': [], 'runtimeVerified': False,
                  'sourceFingerprint': metadata['sourceFingerprint'], 'engine': manifest['engine']}
+    if layout:
+        inventory.update(rgssStaging={'file': layout['file'], 'sha256': layout['sha256']},
+                         rgssFinalizePending=original_mode)
     font = clean_path(Path(args['fontPath']).resolve()) if args.get('fontPath') else None
     if font:
         font_family(font)
@@ -889,7 +940,7 @@ def assemble(args):
     if manifest['engine'] == "Ren'Py" and not mixed_renpy:
         omitted.extend(str(Path(metadata['root']) / file).replace('\\', '/') + 'c' for file in manifest['files'] if file.endswith('.rpy'))
     keep_copies = link_exclusions(manifest, build_report, args, metadata['root'])
-    hardlink = bool(args.get('hardLink', False))
+    hardlink = bool(args.get('hardLink', False)) and not rgss3a
     xp3 = metadata.get('archiveFormat') == 'xp3'
     overlay = build_report['files_sha256'] if manifest['engine'] in ('WOLF', 'RPG Maker 2000/2003') else manifest['files']
     sources = {}
@@ -978,6 +1029,8 @@ def assemble(args):
             '本汉化成果由拼好汉化免费分享。\n'
             '切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n' + usage +
             '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。\n', encoding='utf-8')
+    if original_mode and not args.get('deferRgssFinalize'):
+        inventory.update(rgss_product.finalize(args, sys.modules[__name__]))
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
             'launchPath': str(output / launch) if launch else None}
 
@@ -1141,6 +1194,8 @@ def unzip_command(args):
 
 
 COMMANDS = {'catalog': catalog, 'probe': probe, 'extract': extract, 'validate': validate, 'roundtrip': roundtrip, 'assistInstall': assist_install,
+            'finalizeRgssArchive': lambda args: rgss_product.finalize(args, sys.modules[__name__]),
+            'verifyRgssSource': verify_rgss_source,
             'materialize_source': materialize_source,
             'fontCoverage': font_coverage,
             'assistUninstall': lambda args: assist_install_rgss.uninstall(args, sys.modules[__name__]),

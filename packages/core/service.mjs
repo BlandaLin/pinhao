@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { mkdir, stat, readFile, writeFile, readdir, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, stat, readFile, writeFile, readdir, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { createStore } from './workspace-store.mjs';
 import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-budget.mjs';
@@ -19,7 +19,7 @@ import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '
 import { resourcePrefilterReason } from '../technical/resource-routing.mjs';
 import { findCheckpointFile } from '../technical/adaptation/checkpoint-files.mjs';
 import { createCoverageBatcher } from '../technical/coverage-batcher.mjs';
-import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from '../technical/adaptation/paths.mjs';
+import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath, independentRoot } from '../technical/adaptation/paths.mjs';
 import { createDisplaySourceResolver } from '../technical/adaptation/source-origins.mjs';
 import { selectSupplementalUnits, adaptationUnitLocationKey } from './adaptation-results.mjs';
 import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } from './native-tools.mjs';
@@ -523,6 +523,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     // which reported 0 handled for a fully translated project whose review never committed.
     return { id: project.id, name: project.name, gameDir: project.gameDir, workspaceDir: project.workspaceDir, engine: project.engine,
       ...(project.engine === lcfFamily ? lcfFields(project) : {}),
+      ...(project.rgssArchiveVersion === 3 ? { rgssArchiveVersion: 3 } : {}),
       status: project.status, stage: project.stage, runMode: project.runConfig?.mode ?? 'all', textVersion: store.unitVersion(project.id), total: counts.total, done: counts.translated + counts.proofread, translated: counts.translated, proofread: counts.proofread, needsEvidence: counts.needsEvidence ?? 0, pending: counts.total - counts.translated - counts.proofread - counts.skipped, skipped: counts.skipped, createdAt: project.createdAt, updatedAt: project.updatedAt, ...(project.lastError ? { lastError: project.lastError } : {}) };
   };
   const projectContext = id => {
@@ -2770,6 +2771,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       processedResources: extraction.processedResources ?? [], unitCount: units.length, kinds: [...new Set(units.map(unit => unit.kind))],
       capabilities: probe.capabilities, scriptUnits: extractedScripts.units?.length ?? 0 };
     const layout = { technicalSourceRoots, workbenchDir: extractedWorkbench, resourceRoot, imageReadRoot, scriptBinding: extractedScripts.binding,
+      ...(extraction.rgssArchiveVersion === 3 ? { rgssArchiveVersion: 3 } : {}),
       inventory, sourceFingerprint: sha256({ native: extraction.sourceFingerprint ?? sha256(units.map(unit => [unit.legacyId, unit.sourceHash])),
         ...(extraction.lcfEngine ? { lcfEngine: extraction.lcfEngine } : {}),
         scripts: (extractedScripts.units ?? []).map(unit => [unit.id, sha256(unit.source)]) }) };
@@ -3520,18 +3522,31 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
       emit(); wake(); return { accepted: patches.length, unchanged, conflicts: [] };
       } finally { if (!retainedMaterials) await discardArtifact(projectId, directory, path.join(project.workspaceDir, 'exchange')); }
     },
-    async buildProject({ projectId, outputDir, outputParent, signal }) {
+    async buildProject({ projectId, outputDir, outputParent, rgssArchiveMode, signal }) {
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后生成成品');
       availableProject(projectId);
       const currentProduction = requiredProject(projectId);
+      if (rgssArchiveMode !== undefined && (!['original', 'loose'].includes(rgssArchiveMode) || currentProduction.engine !== 'VX Ace'
+          || rgssArchiveMode === 'original' && currentProduction.rgssArchiveVersion !== 3)) {
+        throw new Error('此交付方式需要已登记原包及成员来源的 VX Ace 工程，请重新导入或使用松散交付');
+      }
+      const delivery = currentProduction.rgssArchiveVersion === 3
+        ? rgssArchiveMode ?? (currentProduction.assistEnabled === false ? 'original' : 'loose') : undefined;
+      if (delivery === 'original' && currentProduction.assistEnabled !== false) throw Object.assign(
+        new Error('游玩辅助的恢复凭证需要松散脚本。请关闭实时辅助后生成原格式包，或选择松散交付。'), { code: 'RGSS_ARCHIVE_ASSIST_CONFLICT' });
       if (currentProduction.engine === lcfFamily && preparing.has(projectId)) throw new Error('LCF 工作台正在提取，请在核对完成后生成成品');
       if (currentProduction.status === 'running' && currentProduction.adaptationRequest && !currentProduction.adaptationDeferred) {
         throw Object.assign(new Error('技术资源仍在接入。已就绪文字可继续翻译；暂停技术制作后可生成当前部分成品。'), { code: 'ADAPTATION_BUILD_BUSY' });
       }
       if (building.has(projectId)) {
         const pending = await building.get(projectId);
-        if ((await verifyOutput(pending.path, pending.outputManifest)).valid) return pending;
-        return api.buildProject({ projectId, outputDir, outputParent, signal });
+        const sameRequest = !delivery || pending.rgssArchiveMode === delivery && (!outputDir || path.resolve(outputDir) === pending.path)
+          && (!outputParent || path.resolve(outputParent) === path.dirname(pending.path));
+        if (sameRequest && (await verifyOutput(pending.path, pending.outputManifest)).valid) {
+          if (delivery) await workerCall('verifyRgssSource', { projectId, gameDir: currentProduction.gameDir, workspaceDir: currentProduction.workbenchDir }, signal);
+          return pending;
+        }
+        return api.buildProject({ projectId, outputDir, outputParent, rgssArchiveMode, signal });
       }
       const controller = new AbortController();
       buildControllers.set(projectId, controller);
@@ -3583,6 +3598,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           catch (error) { if (error.code !== 'ENOENT') throw error; }
         }
         const inputHash = sha256({ recipe: ['MV', 'MZ'].includes(project.engine) ? 7 : 6, nativeRevision, adapterBindings, generation,
+          ...(delivery ? { rgssArchiveMode: delivery, rgssAssemblyVersion: 1 } : {}),
           ...(project.engine === lcfFamily ? lcfFields(project) : {}),
           compositeManifestRef: project.publication?.compositeManifestRef, workbenchDir: project.workbenchDir,
           source: project.sourceFingerprint, units: units.map((u) => [u.legacyId, u.translation]), fontHash, assistEnabled: project.assistEnabled !== false, processImages: project.runConfig?.processImages ?? settings.processImages });
@@ -3597,11 +3613,13 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           addIssue(projectId, 'output-modified', outputProof.reason);
         }
         if (outputProof?.valid) {
+          if (delivery) await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
           const reused = { ...latest, checks: [coverageCheck, ...latest.checks.filter(check => check.name !== coverageCheck.name).map((check) => check.name === '专名与术语一致性' ? { ...check, status: termConflicts.length || unconfirmed ? 'pending' : 'passed', detail: `统一 ${glossary.entries.length - unconfirmed} 项；${termConflicts.length} 条文字、${unconfirmed} 项术语待核对` }
             : check.name === '校对证据' ? { ...check, status: reviewPending ? 'pending' : 'passed', detail: reviewPending ? `${reviewPending} 条文字校对未完成，保留已有文字；可在文字工作台重试或查看待补证据` : '当前审阅问题已分别记录' } : check)] };
           return publishBuild(latest.validationProofs ?? [], proofs => {
             reused.validationProofs = proofs;
             store.put('builds', reused, projectId);
+            if (delivery) resolveIssues(projectId, ['rgss-archive']);
             if (currentInputs()) updateProject(projectId, { status: 'completed', stage: completedStage, lastError: undefined });
             return { ...reused, completion: completionFor(projectId, { units, glossary, builds: [reused] }) };
           });
@@ -3613,7 +3631,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const relative = path.relative(project.gameDir, output);
         if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) throw new Error('成品目录需要位于原版目录之外');
         updateProject(projectId, { stage: '校验与构建' });
-        let completed = false, outputCollision = false, phase = 'build', buildResult;
+        let completed = false, outputCollision = false, phase = 'build', buildResult, staging, publishedDirectory = false;
         try {
         const translations = units.filter((u) => !u.legacyId.startsWith('script:') && !u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, legacyId: u.legacyId, translation: u.translation, notes: u.notes }));
         const data = await workerCall('build', { projectId, workspaceDir: project.workbenchDir, outputDir: buildDir, translations, fontPath: settings.fontPath || undefined }, signal);
@@ -3633,21 +3651,42 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           } catch (error) { addIssue(projectId, 'image-redraw', `图片重绘保留原图：${errorMessage(error)}`); }
         }
         phase = 'assemble';
-        const assembly = await workerCall('assemble', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, adapterBuilds: data.adapterBuilds, deferSupplementalText: true, outputDir: output, fontPath: settings.fontPath || undefined, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
+        if (delivery === 'original') {
+          staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-rgss-${id}`));
+        }
+        const assemblyDir = staging ? path.join(staging, 'game') : output;
+        const assembly = await workerCall('assemble', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, adapterBuilds: data.adapterBuilds, deferSupplementalText: true,
+          ...(project.engine === 'VX Ace' ? { rgssArchiveMode: delivery ?? 'loose', deferRgssFinalize: true } : {}),
+          outputDir: assemblyDir, fontPath: settings.fontPath || undefined, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
         if (signal?.aborted) throw new Error('构建已暂停');
-        const resultPath = assembly.outputDir ?? output;
+        let resultPath = assembly.outputDir ?? assemblyDir;
+        if (staging && (!assembly.rgssFinalizePending || path.resolve(resultPath) !== assemblyDir)) throw new Error('缺少 RGSS3A 暂存包的组装记录');
         phase = 'supplemental-text';
         const scriptAdapter = await loadScripts();
         if (scriptAdapter && project.scriptBinding) await scriptAdapter.applyDisplayText({ outputDir: resultPath, binding: project.scriptBinding, translations: units.filter((u) => u.legacyId.startsWith('script:')).map((u) => ({ id: u.legacyId, translation: u.translation })) });
-        await applySupplementalText({ adapterBuilds: data.adapterBuilds, gameDir: project.gameDir, buildDir: data.buildDir ?? buildDir, outputDir: resultPath, signal, lab: await getLab() });
+        await applySupplementalText({ adapterBuilds: data.adapterBuilds, gameDir: project.gameDir, buildDir: data.buildDir ?? buildDir, outputDir: resultPath,
+          rgssStaging: assembly.rgssStaging, workspaceDir: project.workbenchDir, signal, lab: await getLab() });
         if (!packImages && project.imageBinding && (project.runConfig?.processImages ?? settings.processImages)) {
           try {
             const imageAdapter = await loadImages();
             if (imageAdapter) {
               const redraw = await imageAdapter.applyImageText({ outputDir: path.resolve(resultPath, project.resourceRoot ?? '.'), binding: project.imageBinding, translations: units.filter((u) => u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, translation: u.translation })), fontPath: settings.fontPath });
+              const conflict = assembly.rgssFinalizePending && redraw.issues?.find(issue => issue.code === 'IMAGE_BASELINE_CHANGED');
+              if (conflict) throw Object.assign(new Error(`图片与其他改动写入同一成员：${conflict.file}。请协调后重试或选择松散交付。`), { code: 'RGSS_ARCHIVE_IMAGE_CONFLICT' });
               for (const issue of redraw.issues ?? []) addIssue(projectId, 'image-redraw', `${issue.file ? `${issue.file}：` : ''}${issue.message}`, units.find((unit) => unit.legacyId === issue.unitId)?.id);
             }
-          } catch (error) { addIssue(projectId, 'image-redraw', `图片重绘保留原图：${errorMessage(error)}`); }
+          } catch (error) {
+            if (error.code === 'RGSS_ARCHIVE_IMAGE_CONFLICT') throw error;
+            addIssue(projectId, 'image-redraw', `图片重绘保留原图：${errorMessage(error)}`);
+          }
+        }
+        let archiveReceipt;
+        if (assembly.rgssFinalizePending) {
+          phase = 'rgss-repack';
+          const finalized = await workerCall('finalizeRgssArchive', { projectId, workspaceDir: project.workbenchDir, gameDir: project.gameDir, outputDir: resultPath }, signal);
+          archiveReceipt = finalized.rgssArchive;
+          if (!archiveReceipt?.memberReadback || archiveReceipt.archiveVersion !== 3 || archiveReceipt.originalSha256 !== assembly.rgssStaging?.sha256
+              || archiveReceipt.file !== assembly.rgssStaging?.file) throw new Error('RGSS3A 成品缺少与原档匹配的回读记录');
         }
         let nameIdentity;
         if (['MV', 'MZ'].includes(project.engine)) {
@@ -3655,9 +3694,10 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           const { finalizeRpgMakerNameIdentity } = await import('../technical/rpgmaker-name-build.mjs');
           nameIdentity = await finalizeRpgMakerNameIdentity({ outputDir: resultPath, engine: project.engine, resourceRoot: project.resourceRoot, signal });
         }
-        const launchPath = assembly.launchPath ?? assembly.report?.launchPath;
+        let launchPath = assembly.launchPath ?? assembly.report?.launchPath;
         const checks = [
           { name: '结构与保护标记', status: 'passed' },
+          ...(archiveReceipt ? [{ name: 'RGSS3A 原格式回读', status: 'passed', detail: `已回读全部成员，替换 ${archiveReceipt.changedMembers.length} 个成员` }] : []),
           coverageCheck,
           { name: assembly.sourceOnly ? '源码工程副本' : '独立副本组装', status: 'passed', detail: '原版资源与当前文字已写入新副本' },
           { name: '专名与术语一致性', status: termConflicts.length || unconfirmed ? 'pending' : 'passed', detail: `统一 ${glossary.entries.length - unconfirmed} 项；${termConflicts.length} 条文字、${unconfirmed} 项术语待核对` },
@@ -3679,6 +3719,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         }
         phase = 'output-proof';
         const finalManifest = await outputManifest(resultPath);
+        if (archiveReceipt && finalManifest.files.find(file => file.path === archiveReceipt.file)?.sha256 !== archiveReceipt.sha256) throw new Error('RGSS3A 成品与回读摘要不一致');
         checks.push({ name: '成品内容核验', status: 'passed', detail: `已核对 ${finalManifest.files.length} 个成品文件` });
         let runtime;
         if (runtimeVerifier) {
@@ -3688,10 +3729,24 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           if (runtime && ['passed', 'failed', 'pending'].includes(runtime.status)) checks.push({ name: '运行观察', status: runtime.status, detail: runtime.detail ?? '运行观察已记录' });
           if (runtime?.blocking && runtime.status === 'failed') throw new Error(runtime.detail ?? '成品运行检查待修复');
         }
+        if (staging) {
+          await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
+          if (runtimeVerifier && !(await verifyOutput(resultPath, finalManifest)).valid) throw Object.assign(
+            new Error('运行检查期间暂存成品发生变化，请重新生成。'), { code: 'RGSS_ARCHIVE_STAGING' });
+          try {
+            await lstat(output);
+            throw Object.assign(new Error('成品目录已存在'), { code: 'OUTPUT_EXISTS' });
+          } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          await rename(resultPath, output);
+          publishedDirectory = true;
+          if (launchPath) launchPath = path.join(output, path.relative(resultPath, launchPath));
+          resultPath = output;
+        }
         const assistModes = assembly.assist?.supported ? ['live'] : assembly.assist?.modes?.filter(mode => mode === 'save') ?? [];
         const build = { id, path: resultPath, launchPath, ...(assembly.launchArgs ? { launchArgs: assembly.launchArgs } : {}),
-          snapshotId: sha256([generation, project.workbenchDir, project.publication?.compositeManifestRef, unitsDigest, fontHash]),
+          snapshotId: sha256([generation, project.workbenchDir, project.publication?.compositeManifestRef, unitsDigest, fontHash, ...(delivery ? [delivery] : [])]),
           integrationGeneration: generation, unitsDigest, snapshotComplete: true,
+          ...(delivery ? { rgssArchiveMode: delivery } : {}), ...(archiveReceipt ? { rgssArchive: archiveReceipt } : {}),
           ...(assembly.assist ? { assistance: assistanceProjection(project, { supported: assistModes.length > 0, modes: assistModes, detail: assembly.assist.detail, ...(assembly.assist.status ? { status: assembly.assist.status } : {}) }) } : {}),
           createdAt: now(), changed: units.filter((u) => u.translation !== u.source).length, checks, inputHash,
           ...(outputOwner && path.resolve(resultPath) === output ? { managedOwner: outputOwner } : {}),
@@ -3701,6 +3756,7 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
             gameDir: project.gameDir, outputDir: path.resolve(resultPath, project.resourceRoot ?? '.'), finalGameDir: resultPath }] : []),
           ...(data.adapterBuilds ?? []).filter(item => item.buildReceiptId && !item.primaryContainer).map(item => ({ workspaceDir: item.workspaceDir, buildDir: item.buildDir,
             buildReceiptId: item.buildReceiptId, unitIds: item.unitIds, sourceRoot: item.sourceRoot, resourceRoot: item.resourceRoot,
+            ...(assembly.rgssStaging && delivery === 'loose' ? { rgssDelivery: 'loose' } : {}),
             gameDir: project.gameDir, nativeWorkspaceDir: project.workbenchDir,
             outputDir: path.resolve(resultPath, item.resourceRoot ?? '.'), finalGameDir: item.sourceView ? path.resolve(resultPath, item.resourceRoot ?? '.') : resultPath })),
         ];
@@ -3711,10 +3767,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         });
         await pruneOldBuilds(projectId);
         for (const directory of project.buildRepair?.artifactDirs ?? (project.buildRepair?.artifactDir ? [project.buildRepair.artifactDir] : [])) await discardArtifact(projectId, directory, path.join(project.workspaceDir, 'technical', 'build-repairs', 'artifacts'));
-        resolveIssues(projectId, ['build']);
+        resolveIssues(projectId, delivery ? ['build', 'rgss-archive'] : ['build']);
         completed = true;
         return { ...build, completion: completionFor(projectId, { units, glossary, builds: [build] }) };
         } catch (error) {
+          if (error.code?.startsWith('RGSS_ARCHIVE_')) {
+            addIssue(projectId, 'rgss-archive', errorMessage(error), undefined, 'warning', { code: error.code });
+            throw error;
+          }
           if (['OUTPUT_EXISTS', 'EEXIST'].includes(error.code)) {
             outputCollision = true;
             error.message = '成品位置已有其他文件，未覆盖或移动。请重新选择保存位置后再生成。';
@@ -3727,14 +3787,14 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           }
           if (error.hostFailure) {
             const retained = await retainBuildArtifacts({ workspaceDir: project.workspaceDir, attemptId: id, buildDir,
-              outputDir: output, outputOwner, retainOutput: Boolean(outputOwner) });
+              outputDir: output, outputOwner, retainOutput: Boolean(outputOwner) && (!staging || publishedDirectory) });
             addIssue(projectId, 'build-validation-artifacts', '待验证产物已保留在工作目录；不会为宿主验证缺口自动购买修复请求',
               undefined, 'warning', { code: error.code, artifactDir: retained.directory, artifacts: retained.artifacts });
             throw error;
           }
           if (!signal?.aborted) {
             const retained = await retainBuildArtifacts({ workspaceDir: project.workspaceDir, attemptId: id, buildDir,
-              outputDir: output, outputOwner, retainOutput: Boolean(outputOwner) });
+              outputDir: output, outputOwner, retainOutput: Boolean(outputOwner) && (!staging || publishedDirectory) });
             const repairBundle = { schema: 'pinhao-build-repair-1', createdAt: now(), phase, error: errorMessage(error),
               sourceFingerprint: project.sourceFingerprint, nativeRevision, workbenchDir: project.workbenchDir,
               units: units.map(({ id, legacyId, source, translation, context, revision }) => ({ id, legacyId, source, translation, context, revision })),
@@ -3756,7 +3816,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
           throw error;
         } finally {
           await discardArtifact(projectId, path.dirname(buildDir), path.join(project.workspaceDir, 'builds'));
-          if (!completed && outputOwner && !outputCollision) await discardArtifact(projectId, output, outputOwner);
+          if (staging) await discardArtifact(projectId, staging, path.dirname(staging));
+          if (!completed && !outputCollision && (publishedDirectory || outputOwner && !staging)) await discardArtifact(projectId, output, outputOwner ?? path.dirname(output));
           if (outputOwner) await releaseProductDirectory(output, projectId);
         }
       })();

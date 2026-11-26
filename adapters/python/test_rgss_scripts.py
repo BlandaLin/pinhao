@@ -18,6 +18,15 @@ def script_slots(label):
 
 
 class RgssScriptTests(unittest.TestCase):
+    def test_cp932_script_roundtrip_and_untouched_alias_bytes(self):
+        raw = LABELS.encode('ascii') + b'# \xfb\xfc\n'
+        original = raw.decode('cp932')
+        start = original.index('Buy goods')
+        rewrite = lambda text: worker.rgss_scripts.patch_literals(original, raw, 'cp932', [(start, start + 9, text)])
+        self.assertEqual(rewrite('中文'), raw.replace(b'Buy goods', '中文'.encode('cp932')))
+        with self.assertRaisesRegex(UnicodeError, 'cp932 U\\+301C'):
+            rewrite('\u301c')
+
     def test_startup_config_and_archive_ownership_through_product(self):
         for engine, ext, archive, pack in (('XP', 'rxdata', 'Game.rgssad', archive_v1),
                                           ('VX', 'rvdata', 'Game.rgss2a', archive_v1),
@@ -47,7 +56,7 @@ class RgssScriptTests(unittest.TestCase):
                     worker.build({'workspaceDir': str(work), 'outputDir': str(built),
                                   'translations': [{'legacyId': targets[0]['id'], 'translation': '登上渡船'}]})
                     args = {'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
-                            'outputDir': str(product), 'share': False}
+                            'outputDir': str(product), 'share': False, 'rgssArchiveMode': 'loose'}
                     worker.assemble(args)
                     slots = Reader((product / active).read_bytes()).root
                     self.assertIn('登上渡船'.encode(), zlib.decompress(slots[0][2].raw))

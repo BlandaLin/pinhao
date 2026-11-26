@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { productWorker, makeWorker } from '../host.mjs';
 
 function options(result, extra = {}) {
@@ -30,6 +33,28 @@ test('only verified restored assist failures can continue as a normal assembled 
     assistInstaller: async () => ({ supported: false, status: 'install_failed' }),
   }));
   await assert.rejects(unsafe('assemble', {}), { code: 'ASSIST_INSTALL_RECOVERY_REQUIRED', hostFailure: true });
+});
+
+test('RGSS3A export blocks a loose-only assist receipt before touching the staged scripts', async () => {
+  let calls = 0;
+  const worker = productWorker(options({ ok: true, result: { outputDir: 'stage', rgssFinalizePending: true } },
+    { assistInstaller: async () => { calls++; } }));
+  await assert.rejects(worker('assemble', { assistEnabled: true }), { code: 'RGSS_ARCHIVE_ASSIST_CONFLICT', hostFailure: true });
+  assert.equal((await worker('assemble', { assistEnabled: false })).assist.status, 'disabled');
+  assert.equal(calls, 0);
+});
+
+test('an external font license cannot overwrite an RGSS3A member awaiting finalization', async t => {
+  const stage = await mkdtemp(path.join(os.tmpdir(), 'ace-license-'));
+  t.after(() => rm(stage, { recursive: true, force: true }));
+  const source = path.join(stage, 'license-source'), target = path.join(stage, 'LXGWWenKai-OFL.txt');
+  await writeFile(source, 'bundled license');
+  await writeFile(target, 'archive member');
+  const worker = productWorker(options({ ok: true, result: { outputDir: stage, rgssFinalizePending: true } },
+    { defaultFontPath: 'fixture.ttf', fontLicensePath: source }));
+  await assert.rejects(worker('assemble', { assistEnabled: false, fontPath: 'fixture.ttf', deferRgssFinalize: true }),
+    { code: 'RGSS_ARCHIVE_FONT_CONFLICT' });
+  assert.equal(await readFile(target, 'utf8'), 'archive member');
 });
 
 test('unrecoverable installation errors are host failures, not native build repair work', async () => {

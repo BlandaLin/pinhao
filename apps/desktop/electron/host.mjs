@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { access, cp, readFile, readdir, realpath, stat } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, copyFile, cp, readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { installAssistPlugin } from '../../../packages/runtime/assist.mjs';
@@ -111,11 +112,17 @@ export function productWorker(options) {
       const embeddedText = await discoverNativeEmbedded({ gameDir: input.gameDir, signal: requestOptions?.signal });
       if (embeddedText) input = { ...input, embeddedText };
     }
-    const result = await worker(command, input, requestOptions);
+    if (command === 'assemble' && input.assistEnabled !== false) {
+      input = { ...input, rgssArchiveMode: input.rgssArchiveMode ?? 'loose', installAssist: true };
+    }
+    const result = await worker(command, command === 'assemble' ? { ...input, deferRgssFinalize: true } : input, requestOptions);
     if (command === 'catalog') result.nativeRevision = createHash('sha256').update(await (revision ??= nativePipelineRevision(options))).update(JSON.stringify(result.engines)).update(result.dependencyHealth?.fingerprint ?? '').digest('hex');
     if (command === 'assemble' && result.outputDir) {
       let assist;
       try {
+        if ((result.rgssFinalizePending || result.rgssArchive?.archiveVersion === 3) && input.assistEnabled !== false) {
+          throw Object.assign(new Error('游玩辅助需要松散脚本才能恢复。请关闭实时辅助或选择松散交付。'), { code: 'RGSS_ARCHIVE_ASSIST_CONFLICT' });
+        }
         assist = input.assistEnabled === false
           ? { supported: false, status: 'disabled', detail: '实时辅助已关闭，未安装辅助插件' }
           : await (options.assistInstaller ?? installAssistPlugin)(result.outputDir, { worker });
@@ -129,9 +136,20 @@ export function productWorker(options) {
         const legacy = await installLegacyRunner({ outputDir: result.outputDir, dependencyDir: options.dependencyDir, fontPath: input.fontPath, encoding: result.encoding });
         if (legacy) Object.assign(result, legacy);
       }
-      if (options.fonts) await copyFontLicense(options.fonts, input.fontPath, result.outputDir);
+      const copyLicense = result.rgssFinalizePending ? async (source, target) => {
+        try { await copyFile(source, target, constants.COPYFILE_EXCL); }
+        catch (error) {
+          if (error.code !== 'EEXIST') throw error;
+          throw Object.assign(new Error(`字体许可与现有文件重名：${path.basename(target)}。请选择松散交付。`), { code: 'RGSS_ARCHIVE_FONT_CONFLICT' });
+        }
+      } : cp;
+      if (options.fonts) await copyFontLicense(options.fonts, input.fontPath, result.outputDir, copyLicense);
       else if (options.defaultFontPath && input.fontPath === options.defaultFontPath && options.fontLicensePath) {
-        await cp(options.fontLicensePath, path.join(result.outputDir, 'LXGWWenKai-OFL.txt'));
+        await copyLicense(options.fontLicensePath, path.join(result.outputDir, 'LXGWWenKai-OFL.txt'));
+      }
+      if (result.rgssFinalizePending && !input.deferRgssFinalize && !input.deferSupplementalText) {
+        Object.assign(result, await worker('finalizeRgssArchive', { gameDir: input.gameDir, workspaceDir: input.workspaceDir,
+          outputDir: result.outputDir }, requestOptions));
       }
     }
     return result;

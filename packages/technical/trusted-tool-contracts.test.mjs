@@ -19,6 +19,15 @@ test('native unpack accepts its registered optional format through the Agent sur
   assert.throws(() => prepareTrustedToolArgs('native_unpack', []), /位置参数/);
 });
 
+test('the trusted repacker advertises RGSS3A and requires its original carrier argument', () => {
+  const args = ['members', 'output/Story.rgss3a', 'rgss3a', 'Story.rgss3a'];
+  assert.equal(native.native_repack.version, 'pinhao-archive-tools-v4');
+  assert.ok(native.native_repack.capabilities.formats.includes('rgss3a'));
+  assert.ok(native.native_repack.validateArgs(args));
+  assert.deepEqual(prepareTrustedToolArgs('native_repack', args).args, args);
+  assert.equal(native.native_repack.validateArgs(args.slice(0, 3)), false);
+});
+
 test('trusted native decisions use their structured batch contract, not a generic argument string ceiling', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-trusted-contract-'));
   t.after(async () => { assert.equal(path.dirname(root), os.tmpdir()); await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 }); });

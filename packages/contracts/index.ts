@@ -36,6 +36,7 @@ export interface EngineCapability {
 export interface ProjectSummary {
   id: string; name: string; gameDir: string; workspaceDir: string; engine: string;
   lcfEngine?: LcfEngine;
+  rgssArchiveVersion?: 3;
   lcfEngineSource?: 'database' | 'explicit' | 'unconfirmed' | 'legacy-unconfirmed';
   lcfEngineEvidence?: string;
   status: ProjectStatus; stage: string; total: number; done: number; skipped: number;
@@ -218,7 +219,7 @@ export interface DesktopApi {
   saveText(input: { projectId: string; unitId: string; translation: string; notes?: string; expectedRevision: number; action?: 'save' | 'confirm' }): Promise<TextUnit>;
   exportPackage(input: { projectId: string; filePath: string; profile?: 'json' | 'text'; taskStage?: 'translation' | 'proofreading' }): Promise<{ path: string }>;
   importPackage(input: { projectId: string; filePath: string }): Promise<ImportResult>;
-  buildProject(input: { projectId: string; outputDir?: string; outputParent?: string }): Promise<Build>;
+  buildProject(input: { projectId: string; outputDir?: string; outputParent?: string; rgssArchiveMode?: 'original' | 'loose' }): Promise<Build>;
   completionReport(input: { projectId: string }): Promise<{ report: CompletionReport; text: string }>;
   exportRelease(input: { projectId: string; filePath: string; buildId?: string; target?: 'windows' | 'joiplay' }): Promise<{ path: string; warnings?: string[] }>;
   cleanupProject(input: { projectId: string }): Promise<{ removed: number; retained: number; freedBytes: number }>;

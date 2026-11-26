@@ -9,8 +9,30 @@ import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
 import { adaptationTools } from '../technical/adaptation.mjs';
 import { scanCoverage } from '../technical/coverage.mjs';
+import { tableAdapterCode } from '../technical/adaptation/table-format.mjs';
+import { applySupplementalText, createAdaptiveWorker } from './adaptive-worker.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
+function rgss3a(files) {
+  const word = value => { const bytes = Buffer.alloc(4); bytes.writeUInt32LE(value >>> 0); return bytes; };
+  const seed = 0x892ce, mask = seed * 9 + 3;
+  const directory = [Buffer.from('RGSSAD\x00\x03', 'binary'), word(seed)], payloads = [];
+  let offset = 12 + 4 + files.reduce((sum, [file]) => sum + 16 + Buffer.byteLength(file), 0);
+  for (const [file, value, key] of files) {
+    const name = Buffer.from(file), payload = Buffer.from(value);
+    directory.push(...[offset, payload.length, key, name.length].map(field => word(field ^ mask)));
+    for (let index = 0; index < name.length; index++) name[index] ^= mask >>> (8 * (index % 4));
+    directory.push(name);
+    let stream = key;
+    for (let index = 0; index < payload.length; index++) {
+      payload[index] ^= stream >>> (8 * (index % 4));
+      if (index % 4 === 3) stream = (Math.imul(stream, 7) + 3) >>> 0;
+    }
+    payloads.push(payload);
+    offset += payload.length;
+  }
+  return Buffer.concat([...directory, word(mask), ...payloads]);
+}
 async function fixture(t) {
   const parent = path.join(os.tmpdir(), 'pinhao-native-archive-selection');
   await mkdir(parent, { recursive: true });
@@ -32,9 +54,14 @@ async function fixture(t) {
 
 test('Agent indexes, selects, reuses and safely repacks actual ZIP/XP3/RGSS carriers', { timeout: 120000 }, async t => {
   const f = await fixture(t);
-  for (const format of ['zip', 'xp3', 'rgss']) {
+  for (const format of ['zip', 'xp3', 'rgss', 'rgss3a']) {
     const file = `game.${format === 'rgss' ? 'rgssad' : format}`, archive = path.join(f.gameDir, file);
-    await f.realWorker('native_repack', { inputDir: f.source, outputFile: archive, format });
+    if (format === 'rgss3a') {
+      await writeFile(archive, rgss3a([
+        ['media.bin', await readFile(path.join(f.source, 'media.bin')), 0xadfe812],
+        ['data\\story.txt', await readFile(path.join(f.source, 'data/story.txt')), 0xfffffffb],
+      ]));
+    } else await f.realWorker('native_repack', { inputDir: f.source, outputFile: archive, format });
     const before = digest(await readFile(archive)), tools = f.native.trustedTools;
     const page = await tools.native_archive_index.execute({ ...f, args: [file, format, '--limit', '1'] });
     assert.equal(page.archiveMembers, 2); assert.equal(page.total, 2); assert.equal(page.nextOffset, 1);
@@ -54,6 +81,11 @@ test('Agent indexes, selects, reuses and safely repacks actual ZIP/XP3/RGSS carr
     await writeFile(path.join(selectedDir, 'data/story.txt'), 'A changed and much longer complete caption.');
     const result = await tools.native_repack.execute({ ...f, args: [selected.memberRoot, `output/${file}`, format, file] });
     assert.equal(result.files, 2); assert.equal(result.memberReadback, true);
+    if (format === 'rgss3a') {
+      assert.equal(page.archiveVersion, 3);
+      assert.equal(result.originalSha256, before);
+      assert.deepEqual(result.changedMembers, ['data/story.txt']);
+    }
     const checked = path.join(f.root, `checked-${format}`);
     await f.realWorker('native_unpack', { archive: path.join(f.workDir, 'output', file), outputDir: checked, format });
     assert.equal(await readFile(path.join(checked, 'data/story.txt'), 'utf8'), 'A changed and much longer complete caption.');
@@ -62,6 +94,75 @@ test('Agent indexes, selects, reuses and safely repacks actual ZIP/XP3/RGSS carr
     // Preserve the previous task output, but use another task for the next carrier's no-materialization assertion.
     f.workDir = path.join(f.root, `task-${format}`); await mkdir(f.workDir);
   }
+});
+
+test('an accepted RGSS3A supplement stages its owned member once and refuses competing writers', { timeout: 120000 }, async t => {
+  const f = await fixture(t), file = 'chapter.csv', carrier = 'Story.rgss3a';
+  const text = 'id,text,flag\nfirst,First line.,KEEP\n', member = { file, sha256: digest(text), origin: 'archive' };
+  const startupFile = 'Data/Opening.rvdata2', startup = 'packed slot', draft = 'loose draft';
+  const original = rgss3a([[file, text, 0x381afa27], [startupFile, startup, 72]]), rgssStaging = { file: carrier, sha256: digest(original) };
+  const shadowed = { file: startupFile, origin: 'shadowed-script', sha256: digest(startup), looseFile: startupFile, looseSha256: digest(draft) };
+  const rgssArchive = { ...rgssStaging, members: [member, shadowed] }, outputDir = path.join(f.root, 'stage');
+  const workspaceDir = path.join(f.root, 'native-workbench'), recipeWorkspace = path.join(f.root, 'recipe-workbench');
+  const metadata = { schema: 'pinhao-native-source-v1', root: '.', packed: true, engine: 'VX Ace', archiveFormat: 'rgss3a',
+    nativeSource: workspaceDir + '-native-source', archives: [carrier], rgssArchiveVersion: 3, rgssArchive,
+    sourceFiles: { [carrier]: digest(original), [startupFile]: digest(draft) } };
+  await mkdir(path.join(workspaceDir, 'technical'), { recursive: true });
+  await writeFile(path.join(workspaceDir, 'technical/product-source.json'), JSON.stringify(metadata));
+  await writeFile(path.join(f.gameDir, carrier), original);
+  await mkdir(path.join(f.gameDir, 'Data')); await writeFile(path.join(f.gameDir, startupFile), draft);
+  await mkdir(outputDir); await writeFile(path.join(outputDir, file), text);
+  const lab = await createAdapterLab({ dataDir: path.join(f.root, 'lab'), archiveResolver: f.native, trustedTools: f.native.trustedTools });
+  const table = { delimiter: ',', keyColumn: 'id', sourceColumn: 'text', targetColumn: 'text', key: 'first' };
+  const candidate = await lab.writeAdapter({ manifest: { schemaVersion: 1, id: 'chapter-table', version: '1.0.0', engine: 'VX Ace',
+    scope: { files: [file] }, container: { file: carrier, format: 'rgss3a' }, license: 'GPL-3.0-or-later', sources: [] },
+    code: tableAdapterCode([{ id: 'first', file, table }]) });
+  const validation = await lab.validateAdapter({ ...candidate, gameDir: f.gameDir, workspaceDir: recipeWorkspace });
+  assert.equal(validation.passed, true, validation.error?.message);
+  const { recipeId } = await lab.submitRecipe({ ...candidate, validationId: validation.validationId });
+  await lab.extractRecipe({ recipeId, gameDir: f.gameDir, workspaceDir: recipeWorkspace });
+  const translations = { first: '第一句。' }, built = await lab.dispatch('build', {
+    workspaceDir: recipeWorkspace, translations, outputDir: path.join(f.root, 'build') });
+  assert.equal(built.sourceView.container.format, 'rgss3a');
+  const item = { ...built, workspaceDir: recipeWorkspace, translations };
+  const stage = (builds = [item]) => applySupplementalText({ adapterBuilds: builds, outputDir,
+    buildDir: built.buildDir, workspaceDir, rgssStaging, gameDir: f.gameDir, lab });
+  const expected = text.replace('First line.', `"${translations.first}"`);
+  await assert.rejects(stage([item, item]), { code: 'FORMAT_SCOPE_CONFLICT' });
+  await writeFile(path.join(workspaceDir, 'pinhao-composite-adapter.json'), JSON.stringify({ format: 'pinhao-composite-adapter-1', adapters: [] }));
+  const phases = [];
+  const directWorker = createAdaptiveWorker({ getLab: async () => lab, nativeWorker: async (command, args) => {
+    phases.push(command);
+    if (command === 'assemble') {
+      assert.equal(args.deferRgssFinalize, true);
+      return { outputDir, rgssFinalizePending: true, rgssStaging };
+    }
+    assert.equal(await readFile(path.join(outputDir, file), 'utf8'), expected);
+    return { rgssFinalizePending: false };
+  } });
+  const direct = await directWorker('assemble', { workspaceDir, buildDir: built.buildDir, outputDir, adapterBuilds: [item], gameDir: f.gameDir });
+  assert.deepEqual(phases, ['assemble', 'finalizeRgssArchive']);
+  assert.equal(direct.rgssFinalizePending, false);
+  assert.equal(await readFile(path.join(outputDir, file), 'utf8'), expected);
+  assert.equal(f.calls.filter(call => call.command === 'native_repack').length, 0);
+  await assert.rejects(stage(), { code: 'FORMAT_SCOPE_CONFLICT' });
+  const publication = { ...item, gameDir: f.gameDir, finalGameDir: outputDir, outputDir, nativeWorkspaceDir: workspaceDir };
+  const loose = await lab.withBuildPublication({ builds: [{ ...publication, rgssDelivery: 'loose' }], commit: proofs => proofs });
+  assert.ok(loose.proofs[0].finalProofRef);
+  const packedRoot = path.join(f.root, 'packed');
+  await mkdir(packedRoot);
+  await f.native.repackArchive({ gameDir: f.gameDir, container: built.sourceView.container, originalSha256: digest(original),
+    inputDir: outputDir, outputFile: path.join(packedRoot, carrier) });
+  const packed = await lab.withBuildPublication({ builds: [{ ...publication, outputDir: packedRoot, finalGameDir: packedRoot }], commit: proofs => proofs });
+  assert.ok(packed.proofs[0].finalProofRef);
+  const finalView = await f.native.resolveFinalView({ gameDir: f.gameDir, outputDir: packedRoot, nativeWorkspaceDir: workspaceDir,
+    workDir: path.join(f.root, 'readback'), files: [file, startupFile] });
+  try {
+    assert.equal(await readFile(path.join(finalView.sourceDir, startupFile), 'utf8'), startup);
+    assert.equal(await readFile(path.join(finalView.sourceDir, file), 'utf8'), expected);
+    assert.deepEqual(finalView.artifactFiles, [carrier]);
+  } finally { await finalView.release(); }
+  assert.deepEqual(await readFile(path.join(f.gameDir, carrier)), original);
 });
 
 test('ZIP discovery shares member and byte limits across JSON, CSV and TSV and binds bytes to the original archive', async t => {
