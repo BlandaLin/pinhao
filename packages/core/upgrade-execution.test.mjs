@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, writeFile, readFile, rm } from 'node:fs/promises';
+import fs from 'node:fs';
+import { mkdir, mkdtemp, writeFile, readFile, rm, stat } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { createStore as createDatabaseStore } from './store.mjs';
 
-const parent = path.resolve('local/upgrade-execution-tests');
+const parent = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local/upgrade-execution-tests');
 await mkdir(parent, { recursive: true });
 
 async function fixture(t, options = {}) {
@@ -41,6 +43,29 @@ async function finish(service, projectId) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
   throw new Error('Neutral service verification timed out');
+}
+
+async function measureOutputReads(directory, run, onChunk) {
+  const createReadStream = fs.createReadStream;
+  let bytes = 0;
+  fs.createReadStream = (file, ...args) => {
+    const stream = createReadStream(file, ...args);
+    if (typeof file !== 'string') return stream;
+    const relative = path.relative(directory, file);
+    if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return stream;
+    const input = { [Symbol.asyncIterator]: stream[Symbol.asyncIterator].bind(stream) };
+    stream[Symbol.asyncIterator] = async function* () {
+      for await (const chunk of input) {
+        bytes += chunk.length;
+        if (onChunk) await onChunk();
+        yield chunk;
+      }
+    };
+    return stream;
+  };
+  syncBuiltinESMExports();
+  try { return { result: await run(), bytes }; }
+  finally { fs.createReadStream = createReadStream; syncBuiltinESMExports(); }
 }
 
 test('exception recovery isolates divergent linked candidates and retains unrelated completed records', async t => {
@@ -140,12 +165,51 @@ test('cleanup checks old output again after a later text edit changed the build 
   const f = await fixture(t);
   await f.service.startProject({ projectId: f.project.id });
   const first = (await finish(f.service, f.project.id)).builds.at(-1);
-  await writeFile(path.join(first.path, 'text.json'), 'user edited product');
+  const oldTextPath = path.join(first.path, 'text.json');
+  const oldText = await readFile(oldTextPath, 'utf8');
+  const userText = oldText.replace('quiet', 'noisy');
+  assert.notEqual(userText, oldText);
+  await writeFile(oldTextPath, userText);
   const unit = (await f.service.listText({ projectId: f.project.id })).units[0];
   await f.service.saveText({ projectId: f.project.id, unitId: unit.id, translation: '后来修订的译文', expectedRevision: unit.revision });
   const second = await f.service.buildProject({ projectId: f.project.id });
   assert.notEqual(first.id, second.id);
-  const cleaned = await f.service.cleanupProject({ projectId: f.project.id });
+  const { result: cleaned, bytes } = await measureOutputReads(first.path, () => f.service.cleanupProject({ projectId: f.project.id }));
+  assert.equal(bytes, first.outputManifest.files.reduce((sum, file) => sum + file.size, 0));
+  assert.equal(cleaned.removed, 0);
   assert.equal(cleaned.retained, 1);
-  assert.equal(await readFile(path.join(first.path, 'text.json'), 'utf8'), 'user edited product');
+  assert.equal(await readFile(oldTextPath, 'utf8'), userText);
+  t.diagnostic(`Modified old output digest read ${bytes} bytes`);
+});
+
+test('automatic cleanup rechecks a save created during old output verification', async t => {
+  const f = await fixture(t);
+  const projectId = f.project.id;
+  const unit = (await f.service.listText({ projectId })).units[0];
+  const first = await f.service.buildProject({ projectId });
+  const oldTextPath = path.join(first.path, 'text.json');
+  const oldText = await readFile(oldTextPath, 'utf8');
+  const save = path.join(first.path, 'file1.rpgsave');
+  await assert.rejects(stat(save), { code: 'ENOENT' });
+  await f.service.saveText({ projectId, unitId: unit.id, translation: '第二版的译文', expectedRevision: unit.revision });
+
+  let saved = false;
+  const { result: second, bytes } = await measureOutputReads(first.path, () => f.service.buildProject({ projectId }), async () => {
+    if (saved) return;
+    await writeFile(save, 'progress made during verification');
+    saved = true;
+  });
+  assert.equal(saved, true);
+  assert.equal(bytes, first.outputManifest.files.reduce((sum, file) => sum + file.size, 0));
+  assert.notEqual(second.id, first.id);
+  assert.deepEqual((await f.service.getProject({ projectId })).builds.map(build => build.id), [first.id, second.id]);
+  assert.equal(await readFile(save, 'utf8'), 'progress made during verification');
+  assert.equal(await readFile(oldTextPath, 'utf8'), oldText);
+
+  const { result: cleaned, bytes: savedBytes } = await measureOutputReads(first.path, () => f.service.cleanupProject({ projectId }));
+  assert.equal(savedBytes, 0);
+  assert.equal(cleaned.removed, 0);
+  assert.equal(cleaned.retained, 1);
+  assert.equal(await readFile(save, 'utf8'), 'progress made during verification');
+  t.diagnostic(`Old output digest read ${bytes} bytes while a save appeared, then ${savedBytes} bytes during manual cleanup`);
 });

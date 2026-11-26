@@ -13,7 +13,7 @@ import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
 import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
 import { scanTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates } from './glossary.mjs';
-import { removeArtifact, managedBuildOwner } from './artifacts.mjs';
+import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
 import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
@@ -451,11 +451,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const result = { removed: 0, retained: 0, freedBytes: 0 };
     for (const build of builds.slice(0, -1)) {
       const owner = managedBuildOwner(project, build), relative = path.relative(project.gameDir, build.path);
-      if (!owner || build.outputModified || relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) { result.retained++; continue; }
-      const proof = await verifyOutput(build.path, build.outputManifest);
-      if (!proof.valid) { result.retained++; continue; }
+      if (!owner || build.outputModified || !build.outputManifest?.hash
+          || relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) { result.retained++; continue; }
       try {
-        const cleaned = await removeArtifact(build.path, owner, { protectSaves: true });
+        const protection = { protectSaves: true };
+        if (!(await inspectArtifact(build.path, owner, protection)).eligible) { result.retained++; continue; }
+        const proof = await verifyOutput(build.path, build.outputManifest);
+        if (!proof.valid) { result.retained++; continue; }
+        // A game can create a save while verification is reading the output.
+        const cleaned = await removeArtifact(build.path, owner, protection);
         if (cleaned.removed) { store.removeBuild(projectId, build.id); result.removed++; result.freedBytes += cleaned.bytes; }
         else result.retained++;
       } catch { result.retained++; }

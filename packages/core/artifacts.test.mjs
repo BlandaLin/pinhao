@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, cp, rm, symlink, stat, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, cp, rm, link, symlink, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createService } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { removeArtifact } from './artifacts.mjs';
 
-const root = path.resolve('local/artifact-tests');
+const root = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local/artifact-tests');
 await mkdir(root, { recursive: true });
 async function fixture(t) {
   const directory = await mkdtemp(path.join(root, 'artifact-'));
@@ -43,6 +43,26 @@ async function fixture(t) {
 async function edit(f, translation, notes = '') {
   const unit = (await f.service.listText({ projectId: f.project.id })).units[0];
   return f.service.saveText({ projectId: f.project.id, unitId: unit.id, translation, notes, expectedRevision: unit.revision });
+}
+
+async function digestBytesDuring(outputs, action) {
+  const createReadStream = fs.createReadStream;
+  let bytes = 0;
+  fs.createReadStream = (file, ...args) => {
+    const stream = createReadStream(file, ...args);
+    if (typeof file === 'string' && outputs.some(output => file.startsWith(`${output}${path.sep}`))) {
+      stream.on('data', chunk => { bytes += chunk.length; });
+    }
+    return stream;
+  };
+  syncBuiltinESMExports();
+  try {
+    const result = await action();
+    return { result, bytes };
+  } finally {
+    fs.createReadStream = createReadStream;
+    syncBuiltinESMExports();
+  }
 }
 
 async function plainArtifact(t) {
@@ -150,7 +170,11 @@ test('build cache follows writable content, not notes, revisions or the font fil
 test('successful builds prune old managed outputs and manual cleanup releases remaining known overlays', async (t) => {
   const f = await fixture(t);
   await edit(f, '初版'); const first = await f.service.buildProject({ projectId: f.project.id });
-  await edit(f, '新版'); const latest = await f.service.buildProject({ projectId: f.project.id });
+  const expectedBytes = first.outputManifest.files.reduce((total, file) => total + file.size, 0);
+  await edit(f, '新版');
+  const { result: latest, bytes } = await digestBytesDuring([first.path], () => f.service.buildProject({ projectId: f.project.id }));
+  assert.ok(bytes > 0);
+  assert.equal(bytes, expectedBytes);
   await assert.rejects(stat(first.path), { code: 'ENOENT' });
   const oldOverlay = path.join(f.project.workspaceDir, 'builds', latest.id);
   await mkdir(oldOverlay, { recursive: true }); await writeFile(path.join(oldOverlay, 'cache.dat'), 'old overlay');
@@ -171,11 +195,53 @@ test('history cleanup retains old games containing saves and custom output locat
   await edit(f, '版本一'); const saved = await f.service.buildProject({ projectId: f.project.id });
   await mkdir(path.join(saved.path, 'save')); await writeFile(path.join(saved.path, 'save', 'file1.rmmzsave'), 'private progress');
   await edit(f, '版本二'); const custom = await f.service.buildProject({ projectId: f.project.id, outputDir: path.join(f.directory, 'chosen-output') });
-  await edit(f, '版本三'); const latest = await f.service.buildProject({ projectId: f.project.id });
-  const result = await f.service.cleanupProject({ projectId: f.project.id });
+  const oldOutputs = [saved.path, custom.path];
+  await edit(f, '版本三');
+  const { result: latest, bytes: buildBytes } = await digestBytesDuring(oldOutputs, () => f.service.buildProject({ projectId: f.project.id }));
+  const { result, bytes: cleanupBytes } = await digestBytesDuring(oldOutputs, () => f.service.cleanupProject({ projectId: f.project.id }));
+  assert.equal(buildBytes, 0);
+  assert.equal(cleanupBytes, 0);
   assert.equal(result.removed, 0); assert.equal(result.retained, 2);
   assert.equal(await readFile(path.join(saved.path, 'save', 'file1.rmmzsave'), 'utf8'), 'private progress');
-  assert.ok((await stat(custom.launchPath)).isFile()); assert.ok((await stat(latest.launchPath)).isFile());
+  assert.equal(await readFile(saved.launchPath, 'utf8'), 'neutral fixture');
+  assert.equal(await readFile(custom.launchPath, 'utf8'), 'neutral fixture');
+  assert.ok((await stat(latest.launchPath)).isFile());
+});
+
+test('history cleanup preserves linked managed outputs without hashing their contents', async t => {
+  for (const kind of ['directory link', 'hardlink']) await t.test(kind, async t => {
+    const f = await fixture(t);
+    await edit(f, '初版');
+    const first = await f.service.buildProject({ projectId: f.project.id });
+    const outside = path.join(f.directory, 'outside');
+    await mkdir(outside);
+    const original = await readFile(first.launchPath);
+    const target = path.join(outside, 'keep.txt');
+    await writeFile(target, original);
+    let linkedFile = first.launchPath;
+    if (kind === 'directory link') {
+      // The mutable directory is excluded from the content manifest, but its link still protects the output.
+      const mutableDirectory = path.join(first.path, '.pinhao-assist');
+      const linkedDirectory = path.join(mutableDirectory, 'linked');
+      await mkdir(mutableDirectory);
+      await symlink(outside, linkedDirectory, process.platform === 'win32' ? 'junction' : 'dir');
+      linkedFile = path.join(linkedDirectory, 'keep.txt');
+    } else {
+      await unlink(first.launchPath);
+      await link(target, first.launchPath);
+    }
+    await edit(f, '新版');
+    const { result: latest, bytes: buildBytes } = await digestBytesDuring([first.path], () => f.service.buildProject({ projectId: f.project.id }));
+    const { result, bytes: cleanupBytes } = await digestBytesDuring([first.path], () => f.service.cleanupProject({ projectId: f.project.id }));
+    assert.equal(buildBytes, 0);
+    assert.equal(cleanupBytes, 0);
+    assert.deepEqual(result, { removed: 0, retained: 1, freedBytes: 0 });
+    assert.deepEqual(await readFile(first.launchPath), original);
+    assert.deepEqual(await readFile(linkedFile), original);
+    assert.deepEqual(await readFile(target), original);
+    if (kind === 'hardlink') assert.equal((await stat(target)).nlink, 2);
+    assert.deepEqual((await f.service.getProject({ projectId: f.project.id })).builds.map(({ id }) => id), [first.id, latest.id]);
+  });
 });
 
 test('an output with a missing launcher is rebuilt instead of reused', async (t) => {
