@@ -10,6 +10,7 @@ import { createNativeTools } from './native-tools.mjs';
 import { readSupplementManifest } from './adaptive-worker.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
 import { runAdaptation } from '../technical/adaptation.mjs';
+import { planAdaptationJobs, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
@@ -20,7 +21,7 @@ const secondTranslation = '同一章节的第二幕。';
 const translations = { 'a.pak': '第一份档案的完整译文。', 'b.dat': '第二份档案的不同译文。' };
 const nativeTranslation = '保留已有人工校对的原生译文。';
 
-async function fixture(t, unknownEngine) {
+async function fixture(t, unknownEngine, archiveEntries) {
   const carriers = unknownEngine ? ['a.pak'] : ['a.pak', 'b.dat'];
   const base = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? path.join(os.tmpdir(), 'pinhao-service-container'));
   await mkdir(base, { recursive: true });
@@ -53,7 +54,10 @@ async function fixture(t, unknownEngine) {
     if (index === 0) document.dialogue = secondCaption;
     const binary = Buffer.from([0, index, 2, 3, 255]);
     memberDocuments.set(carrier, document); binaryMembers.set(carrier, binary);
-    await writeFile(path.join(loose, member), JSON.stringify(document));
+    for (const [file, bytes] of archiveEntries?.(carrier) ?? [[member, JSON.stringify(document)]]) {
+      await mkdir(path.join(loose, path.dirname(file)), { recursive: true });
+      await writeFile(path.join(loose, file), bytes);
+    }
     await writeFile(path.join(loose, 'untouched.bin'), binary);
     const packed = await realCodec('native_repack', { inputDir: loose, outputFile: path.join(root, carrier), format: 'zip' });
     assert.equal(packed.memberReadback, true, JSON.stringify(packed.error));
@@ -258,3 +262,47 @@ test('default service coverage publishes separate batches in one ZIP member and 
 
 test('an unknown game builds a single ZIP using its first accepted workbench and a supplemental writer for another field',
   { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: true }));
+
+test('preparation schedules independent CSV and TSV chapter cells in renamed ZIPs alongside native text', async t => {
+  const chapter = 'data/chapters.csv', epilogue = 'data/epilogue.tsv';
+  const caption = 'Wait, "listen" to the bell.', farewell = 'Take the last boat home.';
+  const entries = carrier => [
+    [chapter, '\ufeffid,text,bgm\r\nintro,"Wait, ""listen"" to the bell.",SFX_BELL\r\n'],
+    ...(carrier === 'a.pak' ? [[epilogue, `key\tdialogue\noutro\t${farewell}\n`]] : []),
+    ['docs/LICENSE.csv', 'id,text\npermit,You may distribute this software.\n'],
+    ['data/config.csv', 'id,text\nsetting,Restore the default settings.\n'],
+    ['data/parameters.tsv', 'key\tvalue\ninternal\tReload the configuration on startup.\n'],
+    ['data/codes.csv', 'id,text\nsound,SFX_BELL\nvolume,123\nlookup,ui.dialogue.key\nfile,audio/bell.ogg\n'],
+    ['data/invalid.csv', Buffer.concat([Buffer.from('id,text\nintro,Listen to the bell.'), Buffer.from([0xff])])],
+  ];
+  const f = await fixture(t, false, entries);
+  const { project, carriers } = f;
+  assert.equal(project.total, 1);
+  assert.deepEqual((await f.service.listText({ projectId: project.id })).units.map(row => row.context.file), ['data/native.json']);
+  const coverage = f.withStore(store => store.one('projects', project.id).coverage);
+  assert.equal(coverage.needsAdaptation, true);
+  assert.deepEqual(planAdaptationJobs(coverage, { partition: true }).map(job => job.files), carriers.map(file => [file]));
+  const ids = new Set();
+  for (const carrier of carriers) {
+    const scoped = scopeAdaptationCoverage(coverage, [carrier]);
+    const members = carrier === 'a.pak' ? [chapter, epilogue] : [chapter];
+    assert.equal(scoped.needsAdaptation, true);
+    assert.deepEqual(scoped.resources[0].archiveMembers.toSorted(), members);
+    assert.deepEqual(scoped.dynamicCandidates.map(item => item.locator.file).toSorted(), members);
+    for (const candidate of scoped.dynamicCandidates) {
+      const { locator } = candidate, csv = locator.file === chapter;
+      assert.equal(candidate.file, carrier);
+      assert.deepEqual(candidate.container, { file: carrier, format: 'zip' });
+      assert.equal(candidate.carrierHash, f.originalHashes.get(carrier));
+      assert.equal(candidate.source, csv ? caption : farewell);
+      assert.equal(locator.format, 'table-cell');
+      assert.deepEqual(locator.table, { delimiter: csv ? ',' : '\t', keyColumn: csv ? 'id' : 'key',
+        sourceColumn: csv ? 'text' : 'dialogue', targetColumn: csv ? 'text' : 'dialogue', key: csv ? 'intro' : 'outro' });
+      const bytes = Buffer.from(entries(carrier).find(([file]) => file === locator.file)[1]);
+      assert.equal(bytes.subarray(locator.byteStart, locator.byteEnd).toString(), csv ? '"Wait, ""listen"" to the bell."' : farewell);
+      ids.add(candidate.id);
+    }
+    assert.equal(sha256(await readFile(path.join(f.gameDir, carrier))), f.originalHashes.get(carrier));
+  }
+  assert.equal(ids.size, 3, 'Identical CSV bytes in two physical ZIPs must have different candidate identities');
+});

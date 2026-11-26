@@ -3,7 +3,7 @@ import { createReadStream } from 'node:fs';
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, copyFile } from 'node:fs/promises';
 import path from 'node:path';
 import { checkedPath, independentRoot } from '../technical/adaptation/paths.mjs';
-import { detectZipFile } from '../technical/archive-discovery.mjs';
+import { detectZipFile, isMetadataTable } from '../technical/archive-discovery.mjs';
 import { isPrivateGamePath } from './private-paths.mjs';
 import { createEvidenceStore } from '../technical/adaptation/evidence.mjs';
 import { unitFileMatches } from '../technical/adaptation/unit-location.mjs';
@@ -23,7 +23,7 @@ const within = (root, file) => {
 };
 const archiveReadFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 'pck', 'asar'];
 const archiveWriteFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'pck'];
-const zipJsonMemberLimit = 16, zipJsonFileBytes = 256 * 1024, zipJsonTotalBytes = 1024 * 1024;
+const zipMemberLimit = 16, zipFileBytes = 256 * 1024, zipTotalBytes = 1024 * 1024;
 const packageMetadata = /^(?:package(?:-lock)?|npm-shrinkwrap|(?:ts|js)config(?:\.[^.]+)?)\.json$/i;
 const dialogueMember = /\.(?:txt|csv|tsv|ks|rpy|po|srt|vtt|ass|ssa|ink|yarn)$/i;
 const documentationMember = /^(?:licen[cs]es?|copying|notices?|third[-_ ]?party[-_ ]?notices?|readme|changelog)(?:[._ -]|$)/i;
@@ -304,13 +304,13 @@ export function createNativeTools({ worker }) {
     const selected = [], members = [];
     let size = 0, truncated = false;
     for (const row of catalog.members) {
-      if (!isGameArchiveMember(row.path)) continue;
-      if (!/\.json$/i.test(row.path)) {
+      if (!isGameArchiveMember(row.path) || isMetadataTable(row.path)) continue;
+      if (!/\.(?:json|csv|tsv)$/i.test(row.path)) {
         if (row.size > 0 && dialogueMember.test(row.path) && !documentationMember.test(path.posix.basename(row.path))) truncated = true;
         continue;
       }
-      if (row.materializable !== true || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > zipJsonFileBytes
-          || selected.length >= zipJsonMemberLimit || size + row.size > zipJsonTotalBytes) { truncated = true; continue; }
+      if (row.materializable !== true || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > zipFileBytes
+          || selected.length >= zipMemberLimit || size + row.size > zipTotalBytes) { truncated = true; continue; }
       selected.push(row); size += row.size;
     }
     if (selected.length) {

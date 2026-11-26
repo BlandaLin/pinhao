@@ -5,6 +5,9 @@ import { isPrivateGamePath } from '../core/private-paths.mjs';
 const zipSuffixes = new Set(['', '.zip', '.pak', '.bin', '.dat']);
 export const isZipCandidate = file => zipSuffixes.has(path.posix.extname(file).toLowerCase()) && !isPrivateGamePath(file);
 
+const metadataTablePath = /(?:^|\/)(?:configs?|configurations?|settings?|parameters?|licen[cs]es?|copying|notices?|third[-_ ]?party(?:[-_ ]?notices?)?|readme|changelog|docs?)(?:[._ /-]|$)/i;
+export const isMetadataTable = file => /\.(?:csv|tsv)$/i.test(file) && metadataTablePath.test(file);
+
 const sameFile = (a, b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size
   && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 

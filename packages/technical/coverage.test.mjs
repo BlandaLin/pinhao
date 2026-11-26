@@ -188,6 +188,39 @@ test('identical ZIP members in two carriers and a loose file receive separate wr
   assert.deepEqual(partial.dynamicCandidates.map(item => item.file).sort(), [member, carriers[1]].sort());
 });
 
+test('cached ZIP table cells keep their identity across carriers with identical bytes', async t => {
+  const { root, known } = await fixture(t);
+  const carriers = ['part-one.dat', 'part-two.pak'], member = 'chapters/lines.csv';
+  const archive = Buffer.from([0x50, 0x4b, 3, 4, 9]), carrierHash = hash(archive);
+  const bytes = Buffer.from('\uFEFFid,text\r\nintro,"Wait, traveler!"\r\n');
+  for (const file of carriers) await writeFile(path.join(root, file), archive);
+  let reads = 0;
+  const scan = extra => scanCoverage({ rootDir: root, units: [known, ...extra], scanCacheFile: path.join(root, '.index', 'cache.json'),
+    readZipJsonMembers: async () => {
+      reads++;
+      return { archiveHash: carrierHash, truncated: false, members: [{ file: member, bytes },
+        { file: 'chapters/broken.csv', bytes: Buffer.concat([bytes, Buffer.from([0xff])]) }] };
+    } });
+  const report = await scan([]);
+  const cells = report.dynamicCandidates;
+  assert.equal(cells.length, 2);
+  assert.equal(new Set(cells.map(cell => cell.id)).size, 2);
+  assert.deepEqual(cells.map(cell => cell.container.file).sort(), carriers);
+  for (const cell of cells) {
+    assert.equal(cell.locator.file, member);
+    assert.equal(cell.locator.format, 'table-cell');
+    assert.equal(cell.carrierHash, carrierHash);
+    assert.equal(bytes.subarray(cell.locator.byteStart, cell.locator.byteEnd).toString(), '"Wait, traveler!"');
+    assert.notEqual(displayCandidateIdentity({ ...cell, carrierHash: hash('new-version') }), cell.id);
+  }
+  const [first] = cells;
+  const unit = { source: first.source, locator: first.locator, context: { carrier: first.file, carrierHash } };
+  const partial = await scan([unit, { ...unit, context: { carrier: cells[1].file, carrierHash: hash('previous-version') } }]);
+  assert.deepEqual(partial.dynamicCandidates.map(cell => cell.id), [cells[1].id]);
+  assert.equal(partial.summary.archiveInspectionIncomplete, 2);
+  assert.equal(reads, 2, 'Ownership is recomputed from cached facts without reopening either ZIP');
+});
+
 test('unreadable and partly inspected ZIPs keep coverage pending without inventing dialogue', async t => {
   const { root, known } = await fixture(t);
   for (const name of ['partial.zip', 'bad.dat']) await writeFile(path.join(root, name), Buffer.from([0x50, 0x4b, 3, 4]));

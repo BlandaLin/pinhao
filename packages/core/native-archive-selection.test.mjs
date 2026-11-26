@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { createNativeTools } from './native-tools.mjs';
@@ -11,7 +12,7 @@ import { scanCoverage } from '../technical/coverage.mjs';
 
 const digest = value => createHash('sha256').update(value).digest('hex');
 async function fixture(t) {
-  const parent = path.resolve('local/native-archive-selection-tests');
+  const parent = path.join(os.tmpdir(), 'pinhao-native-archive-selection');
   await mkdir(parent, { recursive: true });
   const root = await mkdtemp(path.join(parent, 'case-'));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 }));
@@ -63,7 +64,7 @@ test('Agent indexes, selects, reuses and safely repacks actual ZIP/XP3/RGSS carr
   }
 });
 
-test('ZIP discovery selects only bounded game JSON and returns bytes bound to the original archive', async t => {
+test('ZIP discovery shares member and byte limits across JSON, CSV and TSV and binds bytes to the original archive', async t => {
   const f = await fixture(t);
   const pack = async (name, entries) => {
     const source = path.join(f.root, 'members-' + name), archive = path.join(f.gameDir, name);
@@ -77,17 +78,19 @@ test('ZIP discovery selects only bounded game JSON and returns bytes bound to th
   };
   const inspect = (file, native = f.native) => native.readZipJsonMembers({ gameDir: f.gameDir, workDir: f.workDir, container: { file, format: 'zip' } });
   const text = '{"text":"A new beginning."}', big = '"' + 'x'.repeat(256 * 1024 - 2) + '"';
-  const metadata = ['package.json', 'node_modules/lib/story.json', 'package-lock.json', 'save/slot.json', '__MACOSX/cache.json', 'movie.bin'];
+  const metadata = ['package.json', 'node_modules/lib/story.json', 'package-lock.json', 'save/slot.json', '__MACOSX/cache.json',
+    'docs/LICENSE.csv', 'data/config.tsv', 'movie.bin'];
   const empty = await pack('framework.dat', metadata.map(file => [file, text]));
   assert.deepEqual(await inspect('framework.dat'), { archiveHash: digest(await readFile(empty)), members: [], truncated: false });
   assert.ok(f.calls.every(call => call.input.indexOnly), 'No payloads materialized for dependencies, private data or media');
-  const archive = await pack('story.pak', [['data/story.json', text], ['oversize.json', big + ' '], ...[0, 1, 2, 3].map(i => ['samples/' + i + '.json', big])]);
+  const samples = ['samples/0.json', 'samples/1.csv', 'samples/2.tsv', 'samples/3.json'];
+  const archive = await pack('story.pak', [['data/story.json', text], ['oversize.csv', big + ' '], ...samples.map(file => [file, big])]);
   const found = await inspect('story.pak');
   assert.equal(found.archiveHash, digest(await readFile(archive))); assert.equal(found.truncated, true);
-  assert.deepEqual(found.members.map(row => row.file), ['data/story.json', 'samples/0.json', 'samples/1.json', 'samples/2.json']);
+  assert.deepEqual(found.members.map(row => row.file), ['data/story.json', ...samples.slice(0, 3)]);
   assert.deepEqual(found.members[0].bytes, Buffer.from(text));
   assert.deepEqual(f.calls.at(-1).input.files, found.members.map(row => row.file));
-  await pack('many', Array.from({ length: 17 }, (_, i) => ['row-' + i + '.json', text]));
+  await pack('many', Array.from({ length: 17 }, (_, i) => [`row-${i}.${['json', 'csv', 'tsv'][i % 3]}`, text]));
   const many = await inspect('many');
   assert.equal(many.members.length, 16); assert.equal(many.truncated, true);
   await writeFile(path.join(f.gameDir, 'plain.bin'), Buffer.from('plain material'));

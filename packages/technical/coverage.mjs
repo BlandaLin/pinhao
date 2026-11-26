@@ -168,7 +168,7 @@ function createScanIndex(file) {
   };
 }
 
-const SCAN_INDEX_VERSION = `pinhao-coverage-index-5:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
+const SCAN_INDEX_VERSION = `pinhao-coverage-index-6:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
 const SCAN_INDEX_LIMIT = 64 * 1024 * 1024;
 const scanIndexMemory = new Map();
 // mtime alone can be replayed (archive extraction, `touch -d`, copy tools); the inode change
@@ -955,7 +955,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           kind = 'display-text-candidate';
           candidateCount += pendingFields;
           archiveCandidates.push(...archive.candidates);
-          evidence = 'ZIP 成员中的 JSON 显示字段尚未接入，需核对实际显示用途';
+          evidence = 'ZIP 成员中发现尚未接入的文字字段，需核对实际显示用途';
         }
         resources.push({ file, root: context.sourceIndex, bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount,
           ...(archive && { archiveHint: archive.hint, carrierHash: archive.hash, archiveMembers: archive.members ?? [], archivePendingFields: pendingFields, archiveInspectionTruncated: archive.truncated, sourceIndex: context.sourceIndex }),
