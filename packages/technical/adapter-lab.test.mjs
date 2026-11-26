@@ -7,6 +7,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, rm, symlink, appendFile }
 import os from 'node:os';
 import path from 'node:path';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
+import { tableAdapterCode } from './adaptation/table-format.mjs';
 import { godotLineSources } from './adaptation/godot-line-source.mjs';
 import { runSandbox } from './adaptation/sandbox.mjs';
 
@@ -38,6 +39,48 @@ async function fixture(t, options = {}) {
   const lab = await createAdapterLab({ dataDir, ...options });
   return { root, gameDir, dataDir, lab, workspaceDir: path.join(root, 'workbench') };
 }
+
+test('a multi-batch ZIP table rejects a modified non-target cell even when the merger supplies a matching hash', async t => {
+  const file = 'chapter.csv', container = { file: 'chapter.pak', format: 'zip' };
+  const original = Buffer.from('fixture carrier'), sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+  let sourceDir, repacks = 0;
+  const { root, gameDir, lab } = await fixture(t, { archiveResolver: {
+    resolveArchive: async () => ({ sourceDir, archiveHash: sha256(original), container }),
+    repackArchive: async () => { repacks++; throw new Error('Unverified changes reached the repacker'); },
+  } });
+  sourceDir = path.join(root, 'members');
+  const outputDir = path.join(root, 'product');
+  await mkdir(sourceDir); await mkdir(outputDir);
+  await writeFile(path.join(sourceDir, file), 'id,text,flag\nfirst,First line.,KEEP\nsecond,Second line.,KEEP\n');
+  for (const directory of [gameDir, outputDir]) await writeFile(path.join(directory, container.file), original);
+  const builds = [];
+  for (const key of ['first', 'second']) {
+    const workspaceDir = path.join(root, key);
+    const table = { delimiter: ',', keyColumn: 'id', sourceColumn: 'text', targetColumn: 'text', key };
+    const candidate = await lab.writeAdapter({ manifest: { ...manifest, id: 'table-' + key, scope: { files: [file] }, container },
+      code: tableAdapterCode([{ id: key, file, table }]) });
+    const validation = await lab.validateAdapter({ ...candidate, gameDir, workspaceDir });
+    assert.equal(validation.passed, true, validation.error?.message);
+    const { recipeId } = await lab.submitRecipe({ ...candidate, validationId: validation.validationId });
+    await lab.extractRecipe({ recipeId, gameDir, workspaceDir });
+    const translations = { [key]: '变长的中文对白。' };
+    const built = await lab.dispatch('build', { workspaceDir, translations, outputDir: path.join(root, 'build-' + key) });
+    builds.push({ ...built, workspaceDir, translations });
+  }
+  let attempted = false;
+  await assert.rejects(lab.applyContainerBuilds({ builds, outputDir, mergeMembers: async (_batches, staging, _signal, tables) => {
+    attempted = true;
+    const canonical = tables.get(file);
+    const offset = canonical.indexOf('KEEP');
+    assert.ok(offset >= 0);
+    canonical.write('EDIT', offset);
+    await writeFile(path.join(staging, file), canonical);
+    return { inputDir: staging, hashes: { [file]: sha256(canonical) } };
+  } }), { code: 'FORMAT_SOURCE_STALE' });
+  assert.equal(attempted, true);
+  assert.equal(repacks, 0);
+  for (const directory of [gameDir, outputDir]) assert.deepEqual(await readFile(path.join(directory, container.file)), original);
+});
 
 test('generated adapter validates byte roundtrip, protected sample and persistent reuse', async t => {
   const { root, gameDir, dataDir, lab, workspaceDir } = await fixture(t);

@@ -12,6 +12,7 @@ import { RESOURCE_ROUTES } from '../resource-routing.mjs';
 import { DISPLAY_REVIEW_PROOF_VERSION } from '../coverage-decisions.mjs';
 import { embeddedText, jsonStringTarget } from '../embedded-text.mjs';
 import { decodeGameJson, gameJsonEncoding } from '../game-json.mjs';
+import { createTableSourceReader } from './table-format.mjs';
 import { createDisplayFactStore, normalizeDisplaySubject, displayReviewContext, displayFactHash, normalizeConsumerHints } from './display-facts.mjs';
 
 export const DISPLAY_REVIEW_PROTOCOL = DISPLAY_REVIEW_PROOF_VERSION;
@@ -106,7 +107,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
     const selected = await factStoreFor?.(input) ?? (project.workspaceDir && path.join(project.workspaceDir, 'display-facts'));
     return typeof selected === 'string' ? input.projectId ?? project.id ? createDisplayFactStore({ directory: selected, projectId: input.projectId ?? project.id }) : null : selected;
   };
-  const subjectFor = async (unit, input, current) => {
+  const verifiedField = async (unit, input, current) => {
     const locator = unit.locator ?? unit.context?.adaptationLocator, file = locator?.file ?? unit.context?.file;
     if (!file || !(typeof locator?.pointer === 'string' || Number.isSafeInteger(locator?.byteStart) && Number.isSafeInteger(locator?.byteEnd))) return null;
     const sourceIndex = unit.sourceIndex ?? 0, root = current.roots[sourceIndex];
@@ -122,18 +123,30 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
         const document = snapshot.document ??= /\.json$/i.test(file) ? decodeGameJson(bytes).value : JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
         const target = jsonStringTarget(document, locator.pointer);
         actual = locator.segment ? embeddedText(target.parent[target.key], locator.segment) : target.parent[target.key];
+      } else if (locator.format === 'table-cell') {
+        snapshot.tableSource ??= createTableSourceReader({ file, bytes });
+        actual = snapshot.tableSource(locator);
       } else {
         if (/\.json$/i.test(file) && gameJsonEncoding(bytes) !== 'utf-8') return null;
         if (locator.byteStart < 0 || locator.byteEnd < locator.byteStart || locator.byteEnd > bytes.length) return null;
         actual = bytes.subarray(locator.byteStart, locator.byteEnd).toString('utf8');
       }
       if (actual !== (unit.rawSource ?? unit.source)) return null;
+      return { file, locator, sourceIndex, snapshot, actual };
+    } catch (error) { if (input.signal?.aborted) throw error; return null; }
+  };
+  const subjectFor = async (unit, input, current) => {
+    const field = await verifiedField(unit, input, current);
+    if (!field) return null;
+    const { file, locator, sourceIndex, snapshot, actual } = field;
+    try {
       if (current.sourceResolver && !snapshot.origin) snapshot.origin = await current.sourceResolver.resolve({ file, sourceIndex });
       const origin = snapshot.origin;
       if (origin && origin.hash !== snapshot.baselineHash) return null;
       return normalizeDisplaySubject({ projectId: input.projectId ?? current.project.id, originId: origin?.originId ?? current.origins[sourceIndex], relativeFile: file,
         baselineHash: snapshot.baselineHash, locator, rawSource: actual,
-        sourceViewKey: unit.context?.sourceViewKey, containerRef: unit.context?.containerRef });
+        sourceViewKey: unit.context?.sourceViewKey, containerRef: locator.format === 'table-cell' && input.candidate?.manifest?.container
+          ? { ...input.candidate.manifest.container, carrierHash: input.candidate.expectedArchiveHash } : unit.context?.containerRef });
     } catch (error) { if (input.signal?.aborted) throw error; return null; }
   };
   const fresh = async (record, input = {}) => {
@@ -426,9 +439,11 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
               const source = item.evidenceIds.some(id => reads.get(id)?.nonempty && reads.get(id).file === row.file && reads.get(id).sourceIndex === row.sourceIndex);
               const invalid = [...new Set([...item.evidenceIds.filter(id => !reads.has(id)), ...item.consumerEvidenceIds.filter(id => !reads.get(id)?.nonempty)])];
               if (invalid.length || item.status !== 'unresolved' && (!source || !item.consumerEvidenceIds.length)) await evidenceError(row, invalid);
-              if (item.status !== 'unresolved' && item.evidenceIds.some(id => reads.get(id)?.file === row.file && reads.get(id).sourceIndex === row.sourceIndex && reads.get(id).textEncoding)) {
+              if (item.status !== 'unresolved' && (row.locator?.format === 'table-cell'
+                  || item.evidenceIds.some(id => reads.get(id)?.file === row.file && reads.get(id).sourceIndex === row.sourceIndex && reads.get(id).textEncoding))) {
                 const unit = units.find(unit => unit.id === row.id);
-                if (!subjects.get(row.id) && !await subjectFor(unit, input, current)) throw new Error('UTF-16 JSON 的字段定位或原文与实际资源不符');
+                const checked = row.locator?.format === 'table-cell' ? verifiedField : subjectFor;
+                if (!subjects.get(row.id) && !await checked(unit, input, current)) throw new Error('表格或 UTF-16 JSON 的字段定位或原文与实际资源不符');
               }
             }
             if (found.size !== rows.length) throw new Error('必须覆盖本批全部ref，不能只审抽样');

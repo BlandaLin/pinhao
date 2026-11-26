@@ -202,7 +202,7 @@ async function mergeResources(item, nativeRoot, outputRoot, signal, previous = n
 
 const carrierPath = (root, item) => path.resolve(root, item.resourceRoot ?? '.', relativeFile(item.sourceView.container.file));
 
-async function mergeContainerMembers(builds, staging, signal) {
+async function mergeContainerMembers(builds, staging, signal, composedTables) {
   const inputDir = await ensureRoot(path.join(staging, 'members'));
   const byMember = new Map();
   for (const item of builds) {
@@ -215,6 +215,14 @@ async function mergeContainerMembers(builds, staging, signal) {
   const hashes = Object.create(null);
   for (const [file, writers] of byMember) {
     signal?.throwIfAborted();
+    if (composedTables?.has(file)) {
+      const bytes = composedTables.get(file);
+      const target = await checkedPath(inputDir, file, { write: true });
+      await ensureRoot(path.dirname(target));
+      await writeFile(target, bytes, { signal });
+      hashes[file] = formatDigest(bytes);
+      continue;
+    }
     if (writers.length === 1) {
       await copyRelative(writers[0].buildDir, inputDir, file);
       hashes[file] = writers[0].buildHashes[file];

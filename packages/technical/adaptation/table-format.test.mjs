@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { tableCells, readTable, verifyTable, tableAdapterCode, renderTableCell } from './table-format.mjs';
+import { tableCells, readTable, composeTable, verifyTable, tableAdapterCode, renderTableCell } from './table-format.mjs';
 import { createAdapterLab } from './adapter-lab.mjs';
 import { createFormatCapabilities } from './format-capabilities.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
@@ -56,6 +56,18 @@ test('table oracle rejects old flat-span exploit, malformed structure, wrong sch
   assert.throws(() => verifyTable({ before: duplicate, after: duplicate, units: [unitFor(duplicate)] }), /unique/);
   assert.throws(() => verifyTable({ before, after: before, units: [{ ...unit, locator: { ...unit.locator, byteEnd: unit.locator.byteEnd + 1 } }] }), /span/);
   assert.throws(() => readTable({ bytes: Buffer.from([0xff, 0xfe, 0]), file: 'a.csv' }), /UTF-8/);
+});
+
+test('joint table projection uses original keyed cells even after an earlier variable-length edit', () => {
+  const before = Buffer.from('\ufeffkey,text,caption,flag\r\nintro,"Hello, friend!",Start,01\r\nend,Goodbye,"Ring ""twice""!",02\r\n');
+  const first = unitFor(before);
+  const second = { ...unitFor(before, { ...schema('end'), sourceColumn: 'caption', targetColumn: 'caption' }), id: 'end' };
+  const apply = units => composeTable({ before, units, translations: { intro: '出发吧，朋友！', end: '敲,"两次"。' } });
+  assert.deepEqual(apply([second, first]), Buffer.from('\ufeffkey,text,caption,flag\r\nintro,"出发吧，朋友！",Start,01\r\nend,Goodbye,"敲,""两次""。",02\r\n'));
+  assert.throws(() => apply([first, { ...first, id: 'overlap' }]), /Duplicate table field target/);
+  assert.throws(() => apply([first, { ...second, locator: { ...second.locator, byteStart: first.locator.byteStart } }]), /span/);
+  const incompatible = unitFor(before, { ...schema('01'), keyColumn: 'flag' });
+  assert.throws(() => apply([second, incompatible]), /consistent/);
 });
 
 test('explicit empty target/source columns keep source and untouched target bytes', () => {

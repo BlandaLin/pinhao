@@ -23,6 +23,7 @@ const serialize = (directory, action) => {
 export function normalizeDisplaySubject({ projectId, originId, relativeFile, baselineHash, locator, rawSource, sourceViewKey, containerRef, claimKind = 'display-text' }) {
   if (!projectId || !originId || !baselineHash || typeof rawSource !== 'string' || !locator) throw new Error('Incomplete display subject');
   const position = Object.fromEntries(['pointer', 'byteStart', 'byteEnd', 'segment', 'nativePath', 'profile', 'recordId', 'field'].filter(key => locator[key] !== undefined).map(key => [key, locator[key]]));
+  if (locator.format === 'table-cell') Object.assign(position, { format: locator.format, table: locator.table });
   if (!Object.keys(position).length) throw new Error('Display subject needs a verified locator');
   const subject = canonical({ schemaVersion: 1, projectId, originId, relativeFile: relative(relativeFile), baselineHash,
     locator: position, rawSourceHash: displayFactHash(rawSource), sourceViewKey, containerRef, claimKind });

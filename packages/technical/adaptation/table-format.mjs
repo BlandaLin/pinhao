@@ -93,6 +93,21 @@ function select(doc, schema) {
   return { cell: cells[columns[2]], source: cells[columns[1]].value };
 }
 
+// Display review must compare the decoded field value while checking its original lexical span.
+export function createTableSourceReader({ bytes, file }) {
+  const delimiter = path.extname(file).toLowerCase() === '.tsv' ? '\t' : ',';
+  const doc = document(bytes, delimiter), indexes = new Map();
+  return locator => {
+    const schema = schemaFor(locator);
+    if (locator.file !== file || schema.delimiter !== delimiter) fail('Table locator file or delimiter differs from the source');
+    const indexed = indexes.get(schema.keyColumn) ?? { ...doc };
+    const { cell, source } = select(indexed, schema);
+    indexes.set(schema.keyColumn, indexed);
+    if (locator.byteStart !== cell.byteStart || locator.byteEnd !== cell.byteEnd) fail('Table locator differs from the keyed cell span');
+    return cell.value || source;
+  };
+}
+
 export function readTable({ bytes, file }) {
   const delimiter = path.extname(file).toLowerCase() === '.tsv' ? '\t' : ',';
   const doc = document(bytes, delimiter);
@@ -104,37 +119,58 @@ export function readTable({ bytes, file }) {
     rendering: 'double-quoted field; double each embedded quote; preserve all other bytes; offsets include BOM' };
 }
 
-export function verifyTable({ before, after, units, translations = {}, requestedIds = Object.keys(translations) }) {
-  const selected = new Map(), requested = new Set(requestedIds); let doc, delimiter, schemaIdentity;
+function tableProjection({ before, units, translations = {}, requestedIds = Object.keys(translations) }, joint) {
+  const selected = new Map(), requested = new Set(requestedIds); let doc, schemaIdentity;
   for (const unit of units) {
     const schema = schemaFor(unit.locator);
-    const identity = JSON.stringify([schema.delimiter, schema.keyColumn, schema.sourceColumn, schema.targetColumn]);
+    // Independently verified batches may own different display columns under the same row identity.
+    const identity = JSON.stringify(joint ? [schema.delimiter, schema.keyColumn]
+      : [schema.delimiter, schema.keyColumn, schema.sourceColumn, schema.targetColumn]);
     if (schemaIdentity !== undefined && schemaIdentity !== identity) fail('One table write group requires one consistent key/source/target schema');
     schemaIdentity = identity;
-    if (delimiter !== undefined && delimiter !== schema.delimiter) fail('Conflicting table dialects for one resource');
-    delimiter = schema.delimiter; doc ??= document(before, delimiter);
+    doc ??= document(before, schema.delimiter);
     const { cell, source } = select(doc, schema);
     const start = cell.byteStart, end = cell.byteEnd;
     if (unit.locator.byteStart !== start || unit.locator.byteEnd !== end || (cell.value || source) !== unit.rawSource) fail('Table field span/source no longer matches the unique key and column');
     if (selected.has(start)) fail('Duplicate table field target');
-    selected.set(start, { end, value: requested.has(unit.id) ? translations[unit.id] : cell.value });
+    selected.set(start, { cell, value: requested.has(unit.id) ? translations[unit.id] : cell.value });
   }
   if (!doc) fail('Table verification needs selected fields');
-  const output = document(after, delimiter);
-  if (JSON.stringify(output.header) !== JSON.stringify(doc.header) || output.rows.length !== doc.rows.length || output.bom !== doc.bom) fail('Table header, row count or BOM changed');
-  let cursor = 0; const pieces = [];
-  for (let row = 0; row < doc.rows.length; row++) for (let column = 0; column < doc.header.length; column++) {
-    const cell = doc.rows[row][column], actual = output.rows[row][column];
-    const start = cell.byteStart, target = selected.get(start);
-    if (actual.value !== (target ? target.value : cell.value)) fail('Table target readback or non-target value differs');
-    if (target) {
-      // A writer may retain the lexical representation of an unchanged field.
-      const encoded = target.value === cell.value ? before.subarray(start, target.end) : Buffer.from(renderTableCell(target.value));
-      pieces.push(before.subarray(cursor, start), encoded); cursor = target.end;
-    }
+  return { doc, selected };
+}
+
+function projectedBytes(before, selected) {
+  let cursor = 0;
+  const pieces = [];
+  for (const { cell, value } of [...selected.values()].sort((a, b) => a.cell.byteStart - b.cell.byteStart)) {
+    if (cell.value === value) continue;
+    pieces.push(before.subarray(cursor, cell.byteStart), Buffer.from(renderTableCell(value)));
+    cursor = cell.byteEnd;
   }
   pieces.push(before.subarray(cursor));
-  if (!Buffer.concat(pieces).equals(after)) fail('Table writer changed non-target bytes or did not use the qualified field rendering');
+  return Buffer.concat(pieces);
+}
+
+function verifyTableValues({ doc, selected }, after) {
+  const output = document(after, doc.delimiter);
+  if (JSON.stringify(output.header) !== JSON.stringify(doc.header) || output.rows.length !== doc.rows.length || output.bom !== doc.bom) fail('Table header, row count or BOM changed');
+  for (let row = 0; row < doc.rows.length; row++) for (let column = 0; column < doc.header.length; column++) {
+    const cell = doc.rows[row][column], actual = output.rows[row][column];
+    if (actual.value !== (selected.get(cell.byteStart)?.value ?? cell.value)) fail('Table target readback or non-target value differs');
+  }
+}
+
+export function composeTable(input) {
+  const projection = tableProjection(input, true);
+  const after = projectedBytes(input.before, projection.selected);
+  verifyTableValues(projection, after);
+  return after;
+}
+
+export function verifyTable(input) {
+  const projection = tableProjection(input, false);
+  verifyTableValues(projection, input.after);
+  if (!projectedBytes(input.before, projection.selected).equals(input.after)) fail('Table writer changed non-target bytes or did not use the qualified field rendering');
   return { status: 'passed', claims: { structure: 'passed', targets: 'passed', preservation: 'passed', derivedFields: 'passed' } };
 }
 

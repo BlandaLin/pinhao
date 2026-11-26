@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { access, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { createNativeTools } from './native-tools.mjs';
 import { readSupplementManifest } from './adaptive-worker.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
+import { readTable, tableAdapterCode } from '../technical/adaptation/table-format.mjs';
 import { runAdaptation } from '../technical/adaptation.mjs';
 import { planAdaptationJobs, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
@@ -20,6 +22,16 @@ const secondCaption = 'A second scene in the same chapter.';
 const secondTranslation = '同一章节的第二幕。';
 const translations = { 'a.pak': '第一份档案的完整译文。', 'b.dat': '第二份档案的不同译文。' };
 const nativeTranslation = '保留已有人工校对的原生译文。';
+
+async function selectChapterField(tools, carrier, candidate) {
+  const unpacked = await tools.run_tool.execute({ tool: 'native_unpack', args: [carrier, 'zip', '--files', '["screen.mjs"]'] });
+  assert.equal(unpacked.error, undefined, JSON.stringify(unpacked.error));
+  const consumer = await tools.read_resource.execute({ root: 'work', file: unpacked.memberRoot + '/screen.mjs' });
+  const { file, table } = candidate.locator;
+  const usage = `render(lookup("${file}", "${table.keyColumn}", "${table.key}").${table.sourceColumn})`;
+  assert.ok(consumer.content.includes(usage));
+  return tools.write_table_adapter.execute({ selections: [{ candidateId: candidate.id, reason: `screen.mjs: ${usage}` }] });
+}
 
 async function fixture(t, unknownEngine, archiveEntries) {
   const carriers = unknownEngine ? ['a.pak'] : ['a.pak', 'b.dat'];
@@ -37,8 +49,11 @@ async function fixture(t, unknownEngine, archiveEntries) {
     codecCalls.push({ command, archive: args.archive, outputFile: args.outputFile });
     return codec(command, args, options);
   };
-  const archiveResolver = createNativeTools({ worker: realCodec });
-  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab'), archiveResolver, trustedTools: archiveResolver.trustedTools });
+  const openLab = () => {
+    const archiveResolver = createNativeTools({ worker: realCodec });
+    return createAdapterLab({ dataDir: path.join(root, 'lab'), archiveResolver, trustedTools: archiveResolver.trustedTools });
+  };
+  let lab = await openLab();
   await mkdir(path.join(gameDir, 'data'), { recursive: true });
   await mkdir(path.join(gameDir, 'save'));
   await writeFile(path.join(gameDir, 'Game.exe'), 'Neutral marker, not a playable game.');
@@ -130,10 +145,12 @@ async function fixture(t, unknownEngine, archiveEntries) {
         while (true) {
           const coverage = await tools.inspect_coverage.execute({ kind: 'display-text-candidate' });
           assert.deepEqual(coverage.records.map(item => item.file), [carrier]);
-          assert.deepEqual(coverage.records[0].archiveMembers, [member]);
-          const next = coverage.dynamicCandidates.find(candidate => [originalCaption, secondCaption].includes(candidate.source));
+          const next = coverage.dynamicCandidates.find(candidate => archiveEntries
+            ? candidate.kind === 'table_display_cell_candidate' : [originalCaption, secondCaption].includes(candidate.source));
           assert.ok(next && !submitted.has(next.id), `Expected a remaining display field in ${carrier}, got ${JSON.stringify(coverage.dynamicCandidates)}`);
-          const saved = await tools.write_text_adapter.execute({ candidateIds: [next.id] });
+          if (!archiveEntries) assert.deepEqual(coverage.records[0].archiveMembers, [member]);
+          const saved = archiveEntries ? await selectChapterField(tools, carrier, next)
+            : await tools.write_text_adapter.execute({ candidateIds: [next.id] });
           assert.ok(saved.candidateId, JSON.stringify(saved.error));
           const validated = await tools.validate_adapter.execute({ candidateId: saved.candidateId });
           assert.equal(validated.passed, true, JSON.stringify(validated.error));
@@ -166,14 +183,11 @@ async function fixture(t, unknownEngine, archiveEntries) {
     await service.saveText({ projectId: project.id, unitId: existing.id, expectedRevision: existing.revision,
       translation: nativeTranslation, notes: 'Preserved independent native edit.', action: 'confirm' });
   }
-  const reopen = async () => { await service.close(); service = await openService(); return service; };
-  return { service, reopen, project, carriers, gameDir, root, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
+  const reopen = async () => { await service.close(); lab = await openLab(); service = await openService(); return service; };
+  return { service, reopen, project, carriers, gameDir, root, lab, codec: realCodec, codecCalls, calls, originalHashes, memberDocuments, binaryMembers, withStore };
 }
 
-async function checkPublishedProject(t, { unknownEngine }) {
-  const f = await fixture(t, unknownEngine);
-  const { carriers } = f;
-  const batchCount = carriers.length + 1;
+async function publish(f) {
   await f.service.startProject({ projectId: f.project.id });
   let completed;
   const deadline = Date.now() + 60000;
@@ -186,6 +200,14 @@ async function checkPublishedProject(t, { unknownEngine }) {
     await delay(15);
   }
   assert.ok(completed, 'The service did not reach a published build');
+  return completed;
+}
+
+async function checkPublishedProject(t, { unknownEngine }) {
+  const f = await fixture(t, unknownEngine);
+  const { carriers } = f;
+  const batchCount = carriers.length + 1;
+  const completed = await publish(f);
   assert.equal(completed.total, batchCount + (unknownEngine ? 0 : 1), JSON.stringify({ calls: f.calls, issues: completed.issues,
     tasks: f.withStore(store => store.tasks(f.project.id)).map(task => ({ role: task.role, status: task.status, error: task.error })) }));
   assert.equal(completed.publication.integrated, batchCount);
@@ -263,11 +285,18 @@ test('default service coverage publishes separate batches in one ZIP member and 
 test('an unknown game builds a single ZIP using its first accepted workbench and a supplemental writer for another field',
   { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: true }));
 
-test('preparation schedules independent CSV and TSV chapter cells in renamed ZIPs alongside native text', async t => {
-  const chapter = 'data/chapters.csv', epilogue = 'data/epilogue.tsv';
-  const caption = 'Wait, "listen" to the bell.', farewell = 'Take the last boat home.';
-  const entries = carrier => [
-    [chapter, '\ufeffid,text,bgm\r\nintro,"Wait, ""listen"" to the bell.",SFX_BELL\r\n'],
+const chapter = 'data/chapters.csv', epilogue = 'data/epilogue.tsv', duplicate = 'data/alternate.csv';
+const caption = 'Wait, "listen" to the bell.', farewell = 'Take the last boat home.';
+function chapterEntries(carrier, extraRow = false) {
+  const secondRow = extraRow && carrier === 'a.pak';
+  const lookups = ['render(lookup("data/chapters.csv", "id", "intro").text)'];
+  if (secondRow) lookups.push('render(lookup("data/chapters.csv", "id", "return").text)');
+  if (carrier === 'a.pak') lookups.push('render(lookup("data/epilogue.tsv", "key", "outro").dialogue)');
+  return [
+    ['screen.mjs', `export function showChapter(lookup, render) {\n  ${lookups.join(';\n  ')};\n}\n`],
+    [duplicate, 'id,text\nintro,Alternate opening.\nintro,Conflicting opening.\n'],
+    [chapter, '\ufeffid,text,bgm\r\nintro,"Wait, ""listen"" to the bell.",SFX_BELL\r\n'
+      + (secondRow ? `return,${secondCaption},SFX_WIND\r\n` : '') + 'cue,SFX_ONLY,SFX_END\r\n'],
     ...(carrier === 'a.pak' ? [[epilogue, `key\tdialogue\noutro\t${farewell}\n`]] : []),
     ['docs/LICENSE.csv', 'id,text\npermit,You may distribute this software.\n'],
     ['data/config.csv', 'id,text\nsetting,Restore the default settings.\n'],
@@ -275,7 +304,10 @@ test('preparation schedules independent CSV and TSV chapter cells in renamed ZIP
     ['data/codes.csv', 'id,text\nsound,SFX_BELL\nvolume,123\nlookup,ui.dialogue.key\nfile,audio/bell.ogg\n'],
     ['data/invalid.csv', Buffer.concat([Buffer.from('id,text\nintro,Listen to the bell.'), Buffer.from([0xff])])],
   ];
-  const f = await fixture(t, false, entries);
+}
+
+test('preparation schedules independent CSV and TSV chapter cells in renamed ZIPs alongside native text', async t => {
+  const f = await fixture(t, false, chapterEntries);
   const { project, carriers } = f;
   assert.equal(project.total, 1);
   assert.deepEqual((await f.service.listText({ projectId: project.id })).units.map(row => row.context.file), ['data/native.json']);
@@ -298,11 +330,80 @@ test('preparation schedules independent CSV and TSV chapter cells in renamed ZIP
       assert.equal(locator.format, 'table-cell');
       assert.deepEqual(locator.table, { delimiter: csv ? ',' : '\t', keyColumn: csv ? 'id' : 'key',
         sourceColumn: csv ? 'text' : 'dialogue', targetColumn: csv ? 'text' : 'dialogue', key: csv ? 'intro' : 'outro' });
-      const bytes = Buffer.from(entries(carrier).find(([file]) => file === locator.file)[1]);
+      const bytes = Buffer.from(chapterEntries(carrier).find(([file]) => file === locator.file)[1]);
       assert.equal(bytes.subarray(locator.byteStart, locator.byteEnd).toString(), csv ? '"Wait, ""listen"" to the bell."' : farewell);
       ids.add(candidate.id);
     }
     assert.equal(sha256(await readFile(path.join(f.gameDir, carrier))), f.originalHashes.get(carrier));
   }
   assert.equal(ids.size, 3, 'Identical CSV bytes in two physical ZIPs must have different candidate identities');
+});
+
+test('verified ZIP table cells preserve a manual final on reopen and rebuild both archives in the exported copy', { timeout: 120000 }, async t => {
+  const entries = carrier => chapterEntries(carrier, true);
+  const f = await fixture(t, false, entries);
+  const { project, carriers } = f;
+  const completed = await publish(f);
+  assert.equal(completed.publication.integrated, 4, JSON.stringify(f.calls.outcomes));
+  assert.equal(completed.coverage.needsAdaptation, false);
+  assert.equal(f.calls.accepted.length, 4, 'Two CSV rows in the same physical member were validated in separate batches');
+  const { units } = await f.service.listText({ projectId: project.id, limit: 10 });
+  const target = units.find(unit => unit.context.carrier === carriers[0] && unit.source === caption);
+  const other = units.find(unit => unit.context.carrier === carriers[1] && unit.source === caption);
+  assert.ok(target && other); assert.notEqual(target.id, other.id);
+  const final = '请先停下来,仔细听一听远岸的钟声,"第二声响过后"才可以上船。';
+  const confirmed = await f.service.saveText({ projectId: project.id, unitId: target.id,
+    translation: final, expectedRevision: target.revision, action: 'confirm' });
+  const reopened = await f.reopen();
+  assert.equal((await reopened.reconnectProject({ workspaceDir: project.workspaceDir })).id, project.id);
+  const { units: restored } = await reopened.listText({ projectId: project.id, limit: 10 });
+  const saved = restored.find(unit => unit.id === target.id);
+  assert.equal(saved.translation, final); assert.equal(saved.status, 'proofread');
+  assert.equal(saved.revision, confirmed.revision); assert.equal(saved.confirmation.source, 'human');
+  assert.equal(restored.find(unit => unit.id === other.id).translation, translations[carriers[1]]);
+  const product = await reopened.buildProject({ projectId: project.id, outputDir: path.join(f.root, 'final-game') });
+  assert.equal(product.validationProofs.length, 4);
+  assert.ok(product.validationProofs.every(proof => proof.finalProofRef));
+  for (const carrier of carriers) {
+    const unpackDir = path.join(f.root, 'readback-' + carrier);
+    const result = await f.codec('native_unpack', { archive: path.join(product.path, carrier), outputDir: unpackDir, format: 'zip' });
+    assert.equal(result.files, entries(carrier).length + 1, JSON.stringify(result.error));
+    const first = carrier === carriers[0], views = new Map();
+    for (const [file, original] of entries(carrier)) {
+      const bytes = await readFile(path.join(unpackDir, file));
+      let expected = original;
+      if (file === chapter) {
+        const intro = first ? '请先停下来,仔细听一听远岸的钟声,""第二声响过后""才可以上船。' : translations[carrier];
+        expected = `\ufeffid,text,bgm\r\nintro,"${intro}",SFX_BELL\r\n`
+          + (first ? `return,"${secondTranslation}",SFX_WIND\r\n` : '') + 'cue,SFX_ONLY,SFX_END\r\n';
+      } else if (file === epilogue) expected = `key\tdialogue\noutro\t"${translations[carrier]}"\n`;
+      assert.deepEqual(bytes, Buffer.from(expected), carrier + '/' + file);
+      if ([chapter, epilogue].includes(file)) views.set(file, readTable({ file, bytes }));
+    }
+    assert.deepEqual(await readFile(path.join(unpackDir, 'untouched.bin')), f.binaryMembers.get(carrier));
+    const shown = [];
+    const { showChapter } = await import(pathToFileURL(path.join(unpackDir, 'screen.mjs')).href);
+    showChapter((file, keyColumn, key) => {
+      const { header, rows } = views.get(file);
+      const row = rows.find(cells => cells[header.indexOf(keyColumn)].value === key);
+      return Object.fromEntries(header.map((name, index) => [name, row[index].value]));
+    }, text => shown.push(text));
+    assert.deepEqual(shown, first ? [final, secondTranslation, translations[carrier]] : [translations[carrier]]);
+    assert.notEqual(sha256(await readFile(path.join(product.path, carrier))), f.originalHashes.get(carrier));
+  }
+  await assert.rejects(access(path.join(product.path, chapter)), { code: 'ENOENT' });
+  for (const [file, hash] of f.originalHashes) assert.equal(sha256(await readFile(path.join(f.gameDir, file))), hash);
+});
+
+test('table recipe validation rejects a duplicate key inside the actual ZIP member before repacking', async t => {
+  const f = await fixture(t, false, chapterEntries), carrier = f.carriers[0];
+  const table = { delimiter: ',', keyColumn: 'id', sourceColumn: 'text', targetColumn: 'text', key: 'intro' };
+  const candidate = await f.lab.writeAdapter({ manifest: { schemaVersion: 1, id: 'duplicate-archive-table',
+    version: '1.0.0', engine: 'Neutral', scope: { files: [duplicate] }, container: { file: carrier, format: 'zip' },
+    license: 'GPL-3.0-or-later', sources: [] }, code: tableAdapterCode([{ id: 'intro', file: duplicate, table }]) });
+  const repacks = f.codecCalls.filter(call => call.command === 'native_repack').length;
+  const result = await f.lab.validateAdapter({ ...candidate, gameDir: f.gameDir });
+  assert.equal(result.passed, false); assert.match(result.error.message, /duplicat|unique/i);
+  assert.equal(f.codecCalls.filter(call => call.command === 'native_repack').length, repacks);
+  assert.equal(sha256(await readFile(path.join(f.gameDir, carrier))), f.originalHashes.get(carrier));
 });

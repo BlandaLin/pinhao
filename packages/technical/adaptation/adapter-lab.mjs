@@ -21,6 +21,7 @@ import { createFormatCapabilities, formatFailure, needsGodotLineSource, verifyCh
 import { godotLineSources, verifyGodotLines } from './godot-line-source.mjs';
 import { normalizedEngine } from '../engine-operations.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
+import { composeTable } from './table-format.mjs';
 import { decodeGameJson } from '../game-json.mjs';
 import { assertScriptFieldsWritable, SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
 import { launchManagedProcess, processEnvironment } from '../../core/managed-process.mjs';
@@ -413,6 +414,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
     if (!/^[a-z0-9-]{8,160}$/.test(id ?? '')) throw new Error('适配记录 ID 无效');
     return path.join(shared ? root : storageRoot(), folder, `${id}.json`);
   };
+  const jointTableReceipt = (buildReceiptId, archiveHash) =>
+    fileFor('joint-table-builds', `table-${hash([buildReceiptId, archiveHash])}`);
   const readCandidate = async candidateId => {
     let candidate;
     try { candidate = await readJson(fileFor('candidates', candidateId)); }
@@ -730,8 +733,9 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
         const unitIds = item.unitIds ?? binding.units.map(unit => unit.id);
         const selected = new Set(unitIds), units = binding.units.filter(unit => selected.has(unit.id));
         const translations = Array.isArray(item.translations) ? item.translations : Object.entries(item.translations ?? {}).map(([id, translation]) => ({ id, translation }));
+        const rawTargets = rawTranslations(units, translations);
         if (!units.length || units.length !== unitIds.length || selected.size !== unitIds.length ||
-            hash(rawTranslations(units, translations)) !== fresh.targetSetHash) throw conflict('归档批次与实际构建的文字或译文不符');
+            hash(rawTargets) !== fresh.targetSetHash) throw conflict('归档批次与实际构建的文字或译文不符');
         const groups = receipt.verificationPlan?.writeGroups ?? [];
         if (groups.some(group => group.unitIds.some(id => !selected.has(id)))) throw conflict('格式写入组不能按部分文字封包');
         const groupFiles = new Set(groups.flatMap(group => group.writeSet));
@@ -745,16 +749,18 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
           const fields = units.filter(unit => unit.locator.file === file);
           const group = groups.find(group => group.writeSet.includes(file));
           if (group && fields.some(unit => !group.unitIds.includes(unit.id))) throw conflict('独占成员的格式写入组与其他文字范围重叠');
-          const exclusive = groupFiles.has(file) || fields.some(unit => typeof unit.locator.pointer !== 'string' || unit.locator.segment);
-          const pointers = fields.map(unit => unit.locator.pointer);
+          const kind = group?.capabilityId === 'builtin-table-cells' && fields.length && fields.every(unit => unit.locator.format === 'table-cell')
+            ? 'table' : !group && fields.every(unit => typeof unit.locator.pointer === 'string' && !unit.locator.segment) ? 'json' : 'exclusive';
+          const positions = fields.map(unit => kind === 'table' ? unit.locator.byteStart : unit.locator.pointer);
           const previous = writers.get(file);
-          if (previous && (exclusive || previous.exclusive || pointers.some(pointer => previous.pointers.has(pointer)))) throw conflict('同一归档成员的写入范围重叠，需要联合修正配方');
-          const claims = previous ?? { exclusive, pointers: new Set() };
-          for (const pointer of pointers) claims.pointers.add(pointer);
+          if (previous && (kind === 'exclusive' || previous.kind !== kind || positions.some(position => previous.positions.has(position)))) throw conflict('同一归档成员的写入范围重叠，需要联合修正配方');
+          const claims = previous ?? { kind, positions: new Set(), count: 0 };
+          claims.count++;
+          for (const position of positions) claims.positions.add(position);
           writers.set(file, claims);
         }
         checked.push({ proofInput: { ...proofInput, unitIds }, sourceView: view, buildDir, units, files,
-          translations, baselineDir: validation.gameDir, baselineHashes: validation.resourceHashes,
+          translations, rawTargets, context, baselineDir: validation.gameDir, baselineHashes: validation.resourceHashes,
           buildHashes: receipt.resourceHashes, representationContracts: receipt.representationContracts });
       }
       const { sourceView: view, buildDir } = checked[0], { container, originalGameDir, archiveHash: baseline } = view, carrier = container.file;
@@ -764,23 +770,49 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       try {
         const packedRoot = await ensureRoot(path.join(staging, 'packed'));
         let inputDir = buildDir, hashes;
+        const tableHashes = Object.create(null);
         if (joint) {
           const mergeRoot = await ensureRoot(path.join(staging, 'merge'));
-          const merged = await mergeMembers(checked, mergeRoot, signal);
+          const tables = new Map();
+          for (const [file, claims] of writers) {
+            if (claims.kind !== 'table' || claims.count === 1) continue;
+            const batches = checked.filter(batch => batch.files.includes(file));
+            const before = await readFile(await checkedPath(batches[0].baselineDir, file), { signal });
+            const baselineHash = hash(before);
+            if (batches.some(batch => batch.baselineHashes[file] !== baselineHash)) throw conflict('共同写回的表格需要同一份已验证成员基线');
+            const units = batches.flatMap(batch => batch.units.filter(unit => unit.locator.file === file));
+            if (new Set(units.map(unit => unit.id)).size !== units.length) throw conflict('共同写回的表格文字 ID 重复');
+            const translations = Object.fromEntries(batches.flatMap(batch => batch.units
+              .filter(unit => unit.locator.file === file && Object.hasOwn(batch.rawTargets, unit.id))
+              .map(unit => [unit.id, batch.rawTargets[unit.id]])));
+            const bytes = composeTable({ before, units, translations });
+            tableHashes[file] = hash(bytes);
+            tables.set(file, bytes);
+          }
+          const merged = await mergeMembers(checked, mergeRoot, signal, tables);
           inputDir = await checkedPath(mergeRoot, path.relative(mergeRoot, merged.inputDir).split(path.sep).join('/'), { directory: true });
           hashes = merged.hashes;
           const expectedFiles = [...writers.keys()].sort(), actual = await listFiles(inputDir, '', expectedFiles.length + 1);
           if (actual.truncated || !isDeepStrictEqual(actual.files.map(row => row.path).sort(), expectedFiles)
               || !isDeepStrictEqual(Object.keys(hashes).sort(), expectedFiles)) throw conflict('合并输出与已登记成员范围不一致');
           await buildFingerprintsMatch(inputDir, hashes, signal);
+          await buildFingerprintsMatch(inputDir, tableHashes, signal);
         }
         const outputFile = await checkedPath(packedRoot, carrier, { write: true });
         await mkdir(path.dirname(outputFile), { recursive: true });
         await archiveResolver.repackArchive({ gameDir: originalGameDir, container, inputDir, outputFile, signal });
         const reopened = await archiveResolver.resolveArchive({ gameDir: packedRoot, container, workDir: path.join(staging, 'readback'), signal });
         if (joint) await buildFingerprintsMatch(reopened.sourceDir, hashes, signal);
+        await buildFingerprintsMatch(reopened.sourceDir, tableHashes, signal);
         for (const batch of checked) {
-          await lab.assertBuildOutputFresh({ ...batch.proofInput, outputDir: reopened.sourceDir, strictResourceHashes: !joint });
+          const shared = Object.fromEntries((batch.files ?? []).filter(file => Object.hasOwn(tableHashes, file)).map(file => [file, tableHashes[file]]));
+          let mergedArtifact;
+          if (Object.keys(shared).length) {
+            await executionContext.run(batch.context, () => appendRecord(jointTableReceipt(batch.proofInput.buildReceiptId, reopened.archiveHash), shared));
+            mergedArtifact = { artifactDir: packedRoot, artifactFiles: [carrier], expectedArtifactHashes: { [carrier]: reopened.archiveHash } };
+          }
+          await lab.assertBuildOutputFresh({ ...batch.proofInput, outputDir: reopened.sourceDir, strictResourceHashes: !joint,
+            ...mergedArtifact });
         }
         const target = await checkedPath(outputDir, carrier, { write: true }), temporary = `${target}.${randomUUID()}.tmp`;
         try {
@@ -927,7 +959,20 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       if (outputDir) {
         if (strictResourceHashes) await buildFingerprintsMatch(outputDir,proof.resourceHashes,signal);
         await assertEmbeddedContractsFresh(proof.representationContracts,outputDir,{purpose:'final'});
-        for (const group of proof.groupReceipts ?? []) await buildFingerprintsMatch(outputDir,group.outputHashes,signal);
+        const archiveHash = binding.sourceView?.container.format === 'zip' && expectedArtifactHashes?.[binding.sourceView.container.file];
+        let jointTables;
+        for (const group of proof.groupReceipts ?? []) {
+          let hashes = group.outputHashes;
+          if (archiveHash && group.capabilityRef?.capabilityId === 'builtin-table-cells') {
+            // Only canonical merged cells reopened from this exact ZIP qualify for a combined hash.
+            jointTables ??= await readJson(jointTableReceipt(buildReceiptId, archiveHash)).catch(error => {
+              if (error.code !== 'ENOENT') throw error;
+              return {};
+            });
+            hashes = Object.fromEntries(Object.entries(hashes).map(([file, value]) => [file, Object.hasOwn(jointTables, file) ? jointTables[file] : value]));
+          }
+          await buildFingerprintsMatch(outputDir, hashes, signal);
+        }
         const pointers = binding.units.filter(unit => typeof unit.locator.pointer === 'string' && (!unitIds || unitIds.includes(unit.id)));
         for (const file of new Set(pointers.map(unit => unit.locator.file))) {
           const [before, after] = jsonWritebackPair(await readFile(await checkedPath(buildDir, file)), await readFile(await checkedPath(outputDir, file)), file);

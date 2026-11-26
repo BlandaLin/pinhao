@@ -8,12 +8,13 @@ const fileOf = unit => String(unit.locator?.file ?? unit.context?.adaptationLoca
 const folded = file => file.toLowerCase();
 
 /** Agent chooses evidenced fields; the host supplies syntax and lexical spans. */
-export async function createTableSelections({ selections, gameDir, engine, assignment, existingUnits = [], id, onSelection }) {
+export async function createTableSelections({ selections, gameDir, engine, assignment, existingUnits = [], container, id, onSelection }) {
   if (!Array.isArray(selections) || !selections.length || selections.length > 2000) throw new Error('Select 1..2000 complete table display fields');
   const documents = new Map(), specs = [], seen = new Set(), producerHints = [], names = new Map();
+  const sameCarrier = existingUnits.filter(unit => unit.context?.carrier === container?.file);
   for (const selection of selections) {
     const file = relativeFile(selection.file);
-    if (assignment && !assignment.files.includes(file)) throw new Error('Table field is outside the current assignment; request scope first');
+    if (assignment && !assignment.files.includes(container?.file ?? file)) throw new Error('Table field is outside the current assignment; request scope first');
     if (typeof selection.reason !== 'string' || !selection.reason.trim() || selection.reason.length > 4000) throw new Error('Table field needs actual display consumer evidence in reason');
     if (names.has(folded(file)) && names.get(folded(file)) !== file) throw new Error('Table files collide on Windows');
     names.set(folded(file), file);
@@ -36,9 +37,12 @@ export async function createTableSelections({ selections, gameDir, engine, assig
     const cell = rows[0][targetColumn], source = cell.value || rows[0][sourceColumn].value;
     if (!source.trim()) throw new Error('Table selection has no complete nonempty display source');
     const locator = { file, format: 'table-cell', encoding: 'utf-8', table, byteStart: cell.byteStart, byteEnd: cell.byteEnd };
-    const unitId = `table:${hash([file, table.keyColumn, table.targetColumn, table.key])}`;
+    if (selection.candidate && (selection.candidate.source !== source || selection.candidate.locator.byteStart !== cell.byteStart
+        || selection.candidate.locator.byteEnd !== cell.byteEnd)) throw new Error('Archive table source or span differs from the selected coverage candidate');
+    const identity = [file, table.keyColumn, table.targetColumn, table.key];
+    const unitId = `table:${hash(container ? [container.file, ...identity] : identity)}`;
     if (seen.has(unitId)) throw new Error('Duplicate table field selection');
-    for (const unit of existingUnits) {
+    for (const unit of sameCarrier) {
       if (folded(fileOf(unit)) !== folded(file)) continue;
       const owned = unit.locator ?? unit.context?.adaptationLocator;
       const sameCell = owned?.table?.keyColumn === table.keyColumn && owned.table.targetColumn === table.targetColumn && owned.table.key === table.key;
@@ -57,5 +61,5 @@ export async function createTableSelections({ selections, gameDir, engine, assig
   }
   specs.sort((a, b) => a.file.localeCompare(b.file) || a.id.localeCompare(b.id));
   return { manifest: { schemaVersion: 1, id: id ?? `table-${hash(specs.map(({ reason, ...spec }) => spec))}`, version: '1.0.0', engine: engine || 'unknown',
-    scope: { files: [...documents.keys()].sort() }, license: 'GPL-3.0-or-later', sources: [] }, code: tableAdapterCode(specs), producerHints };
+    scope: { files: [...documents.keys()].sort() }, ...(container && { container }), license: 'GPL-3.0-or-later', sources: [] }, code: tableAdapterCode(specs), producerHints };
 }
