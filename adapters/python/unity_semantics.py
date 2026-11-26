@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
+
+from unity_managed_tool import run_json
 
 VERSION = 'pinhao-unity-display-sites-v2'
 _REPORTS = {}
@@ -190,11 +191,7 @@ def executable():
 
 
 def run(arguments):
-    result = subprocess.run([str(executable()), *map(str, arguments)], capture_output=True, encoding='utf-8-sig',
-                            timeout=90, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if result.returncode:
-        raise ValueError('Unity display consumer validation failed: ' + result.stderr[-800:])
-    return json.loads(result.stdout)
+    return run_json(executable(), arguments)
 
 
 def managed_root(carrier, metadata=None):

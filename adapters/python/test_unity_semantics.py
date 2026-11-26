@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 import unity_semantics as semantic
+from unity_managed_tool import run_json
 
 COMPILER = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 SOURCE = Path(__file__).resolve().parents[2] / 'packages/runtime/managed/DisplayFixture.cs'
@@ -29,6 +30,17 @@ class UnitySemanticTests(unittest.TestCase):
 
     def inspect(self, name='Neutral.Choice'):
         return semantic.run(['inspect', self.assembly, name])
+
+    def test_deep_non_ascii_workspace_preserves_managed_display_evidence(self):
+        directory = self.root / '中文工程'
+        while len(str(directory)) < 270:
+            directory /= 'episode-workbench-native-source'
+        directory.mkdir(parents=True)
+        assembly = directory / self.assembly.name
+        assembly.write_bytes(self.assembly.read_bytes())
+        expected = semantic.run(['inspect-code', self.assembly])
+        self.assertTrue(expected['groups'])
+        self.assertEqual(semantic.run(['inspect-code', assembly]), expected)
 
     def test_direct_and_indirect_display_consumers_keep_logic_and_saved_identity(self):
         original = self.assembly.read_bytes()
@@ -325,6 +337,23 @@ class UnitySemanticTests(unittest.TestCase):
         self.assertTrue(result['originalBusinessIlUnchanged'])
         actual = subprocess.run([str(output), 'array'], check=True, capture_output=True).stdout.decode('utf-8').splitlines()
         self.assertEqual(actual, ['中性数组对白', 'Neutral array sentence.', 'Neutral array sentence.'])
+
+
+class ManagedToolDiagnosticTests(unittest.TestCase):
+    def test_failed_tool_preserves_exit_status_with_non_utf8_or_absent_stderr(self):
+        for stderr, message in ((b'missing assembly: \xff', 'missing assembly'), (None, 'no diagnostic output')):
+            with self.subTest(stderr=stderr), mock.patch('unity_managed_tool.subprocess.run',
+                    return_value=subprocess.CompletedProcess([], 2, stdout=b'', stderr=stderr)):
+                with self.assertRaisesRegex(ValueError, 'test-tool exited with code 2: ' + message):
+                    run_json('test-tool', [])
+
+    def test_missing_or_invalid_report_cannot_be_accepted_as_success(self):
+        for stdout, message in ((None, 'invalid UTF-8 JSON'), (b'\xff', 'invalid UTF-8 JSON'),
+                                (b'null', 'an unexpected JSON report type')):
+            with self.subTest(stdout=stdout), mock.patch('unity_managed_tool.subprocess.run',
+                    return_value=subprocess.CompletedProcess([], 0, stdout=stdout, stderr=b'')):
+                with self.assertRaisesRegex(ValueError, 'test-tool returned ' + message):
+                    run_json('test-tool', [])
 
 
 class UnityDisplayUsageTests(unittest.TestCase):

@@ -9,11 +9,11 @@ import { decodeGameJson, gameJsonEncoding } from './game-json.mjs';
 import { inspectDisplayCalls } from './coverage-calls.mjs';
 import { COVERAGE_DECISION_VERSION, coverageContextIdentity, coverageDecisionFresh, coverageDigest, displayCandidateIdentity, displayCandidatePosition, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
 import { isPrivateGamePath } from '../core/private-paths.mjs';
-import { groupReviewDiagnostics, REVIEW_DIAGNOSTICS_VERSION } from './review-diagnostics.mjs';
+import { groupReviewDiagnostics, reviewResourcePath, REVIEW_DIAGNOSTICS_VERSION } from './review-diagnostics.mjs';
 import { readNativeTargetManifest } from './native-targets.mjs';
 import { jsonFieldIdentity, JSON_FIELD_POLICY_VERSION } from './json-field-policy.mjs';
 import { SCRIPT_FIELD_POLICY_VERSION } from './script-field-policy.mjs';
-import { RESOURCE_ROUTING_VERSION, resourceRoute, isDisplaySampleResource, isSourceContextResource, isUnityRuntimeConfig, resourceRouteSummary } from './resource-routing.mjs';
+import { RESOURCE_ROUTING_VERSION, resourceRoute, isDisplaySampleResource, isSourceContextResource, resourcePrefilterReason, resourceRouteSummary } from './resource-routing.mjs';
 
 const displayEvidence = /(?:dialog(?:ue)?|caption|subtitle|message|description|speaker|drawText|setText|addText|tr\s*\(|\.text\s*=|["'](?:text|lines|paragraphs|content)["']\s*:)/i;
 // Unknown formats need a concrete display-like shape, not a stray word in framework/config text.
@@ -675,7 +675,7 @@ async function resolveByteCandidates(candidates, units, roots, signal, store) {
 }
 
 /** A resource ledger records extraction evidence separately from translated-unit progress. */
-export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inventory = {}, units = [], decisions = [], signal, maxFiles = 100000, sampleFiles = 96, scanCache, scanCacheFile, readZipJsonMembers }) {
+export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inventory = {}, engine = inventory.engine, units = [], decisions = [], signal, maxFiles = 100000, sampleFiles = 96, scanCache, scanCacheFile, readZipJsonMembers }) {
   // All stages share bounded source bytes for this scan; a later scan re-reads only changed files.
   const documents = scanDocuments(signal);
   const readBytes = target => documents.bytes(target);
@@ -708,7 +708,16 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   const processed = new Set();
   const unitLocations = new Set(evidenceUnits.filter(unit => Number.isSafeInteger(unit.locator?.start ?? unit.context?.start))
     .map(unit => JSON.stringify([resourcePath(unit.context?.file ?? unit.locator?.file ?? unit.file), unit.source, unit.locator?.start ?? unit.context?.start])));
-  const nativeCandidates = inventory.dynamicCandidates ?? [];
+  const prefiltered = new Map();
+  const prefilter = file => {
+    const reason = resourcePrefilterReason(file, engine);
+    if (reason) prefiltered.set(file, reason);
+    return reason;
+  };
+  const nativeCandidates = (inventory.dynamicCandidates ?? []).filter(item => !prefilter(reviewResourcePath(item)));
+  // Older inventories can carry a host-generated binding from a differently ordered read view.
+  const previouslyLocated = new Set(nativeCandidates.filter(item => Number.isSafeInteger(item.sourceIndex) && item.sourceHash &&
+    item.evidenceHash === coverageDigest([COVERAGE_DECISION_VERSION, item.sourceIndex, item.sourceHash, displayCandidatePosition(item), item.source])));
   const canvasExpressions = nativeCandidates.filter(item => item.kind === 'godot_canvas_display_expression');
   const classifiedCandidates = await classifyCandidates(canvasExpressions.length ? nativeCandidates.filter(item => item.kind !== 'godot_canvas_display_expression') : nativeCandidates, roots, signal, documents);
   const byteMatches = await resolveByteCandidates(classifiedCandidates, evidenceUnits, roots, signal, documents);
@@ -789,8 +798,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         // non-symlink Dirent, so the joined path is its own real path; no per-file realpath.
         index.touch(target, info);
         const extension = path.extname(entry.name).toLowerCase();
+        const prefilteredReason = prefilter(file);
         let route = resourceRoute(file), archive;
-        if (inspectZip) {
+        if (inspectZip && !prefilteredReason) {
           try { archive = await inspectZip({ gameDir: canonical, file, target, info, sourceIndex: seenRoots.size - 1 }); }
           catch (error) {
             abort(signal);
@@ -804,6 +814,11 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         const parts = file.split('/');
         const native = nativeByFile.get(file) ?? parts.map((_, index) => nativeByFile.get(parts.slice(index).join('/'))).find(Boolean);
         const extracted = processedSuffixes.has(file) || parts.some((_, index) => processed.has(parts.slice(index).join('/'))) || native?.units > 0 || ['text_extracted', 'extracted'].includes(native?.status);
+        if (prefilteredReason) {
+          resources.push({ file, root: context.sourceIndex, bytes: info.size, route, kind: extracted ? 'extracted' : 'technical-metadata',
+            hasExtractedText: extracted, unresolvedCandidates: 0, classificationEvidence: { rule: prefilteredReason, file: entry.name } });
+          continue;
+        }
         const bindings = [...(supplementalByFile.get(file)?.values() ?? [])].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
         let kind = extracted ? 'extracted' : route === 'image' ? 'image-candidate' : route === 'script' ? 'script-resource' : 'unclassified';
         let evidence, metadata, resourceReview, completeJsonScan = false;
@@ -819,13 +834,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           evidence = '已校验原生文字视图；工程定位信息不作为游戏文字重复检查';
           if (!extracted && !candidateCount) kind = 'technical-metadata';
         }
-        const unityRuntimeConfig = isUnityRuntimeConfig(file);
-        if (unityRuntimeConfig && !generatedView) {
-          metadata = { rule: 'unity-runtime-config', file: entry.name };
-          kind = extracted ? 'extracted' : 'technical-metadata';
-          if (!extracted) evidence = 'Unity 引擎运行时引导/服务配置，不含游戏剧情对白';
-        }
-        if (!generatedView && !unityRuntimeConfig && extension === '.json' && !runtimeResource(file) && !/^(?:package(?:-lock)?|plugins)\./i.test(entry.name) && info.size <= 4 * 1024 * 1024) {
+        if (!generatedView && extension === '.json' && !runtimeResource(file) && !/^(?:package(?:-lock)?|plugins)\./i.test(entry.name) && info.size <= 4 * 1024 * 1024) {
           const cached = index.hit(target, info);
           let json;
           if (cached && cached.j !== undefined) {
@@ -948,7 +957,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
           archiveCandidates.push(...archive.candidates);
           evidence = 'ZIP 成员中的 JSON 显示字段尚未接入，需核对实际显示用途';
         }
-        resources.push({ file, root: roots.indexOf(root), bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount,
+        resources.push({ file, root: context.sourceIndex, bytes: info.size, route, kind, hasExtractedText: extracted, unresolvedCandidates: candidateCount,
           ...(archive && { archiveHint: archive.hint, carrierHash: archive.hash, archiveMembers: archive.members ?? [], archivePendingFields: pendingFields, archiveInspectionTruncated: archive.truncated, sourceIndex: context.sourceIndex }),
           ...(evidence ? { evidence } : {}), ...(metadata ? { classificationEvidence: metadata } : {}), ...resourceReview });
       }
@@ -961,8 +970,11 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     if (resources.length >= maxFiles) { truncated = true; break; }
     const hasExtractedText = native.units > 0 || ['text_extracted', 'extracted'].includes(native.status);
     const unresolvedCandidates = candidateCounts.get(file) ?? 0;
-    const kind = unresolvedCandidates || native.status === 'display_candidates' && !representedCandidateFiles.has(file) ? 'display-text-candidate' : hasExtractedText ? 'extracted' : native.status === 'image_candidate' ? 'image-candidate' : 'unclassified';
-    resources.push({ file, root: 'native-manifest', bytes: native.bytes ?? 0, route: resourceRoute(file), kind, hasExtractedText, unresolvedCandidates, nativeStatus: native.status });
+    const reason = prefilter(file);
+    const kind = !reason && (unresolvedCandidates || native.status === 'display_candidates' && !representedCandidateFiles.has(file)) ? 'display-text-candidate'
+      : hasExtractedText ? 'extracted' : reason ? 'technical-metadata' : native.status === 'image_candidate' ? 'image-candidate' : 'unclassified';
+    resources.push({ file, root: 'native-manifest', bytes: native.bytes ?? 0, route: resourceRoute(file), kind, hasExtractedText, unresolvedCandidates,
+      nativeStatus: native.status, ...(reason ? { classificationEvidence: { rule: reason } } : {}) });
     listed.add(file);
   }
   // Reuse scanned text bytes; large assets contribute names and sizes, not another full read.
@@ -974,7 +986,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     index.want(target, info, { h: hash });
     return hash;
   };
-  const reviewItems = (inventory.reviewItems ?? []).map(item => ({ ...item }));
+  const reviewItems = (inventory.reviewItems ?? []).filter(item => !prefilter(reviewResourcePath(item))).map(item => ({ ...item }));
+  for (const [file, reason] of prefiltered) reviewItems.push({ file, category: 'info', kind: 'prefiltered-resource', prefiltered: reason });
   await registerCanvasExpressions(canvasExpressions, inventory, contextFiles, documents, classifiedCandidates, displaySites, reviewItems, signal);
   const expressionCandidates = classifiedCandidates.filter(item => item.kind === 'script_display_expression_candidate' && item.id && item.evidenceHash);
   await bindGodotCsvExpressions(expressionCandidates, displaySites, inventory, units, contextFiles, documents, signal);
@@ -1017,7 +1030,19 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   }
   for (const candidate of exactCandidates) {
     const file = resourcePath(candidate.file ?? candidate.locator?.file ?? candidate.context?.file);
-    const context = contextFiles.find(item => item.file === file && (candidate.sourceIndex === undefined || item.sourceIndex === candidate.sourceIndex));
+    let context = contextFiles.find(item => item.file === file && (candidate.sourceIndex === undefined || item.sourceIndex === candidate.sourceIndex));
+    if (previouslyLocated.has(candidate) && (!context || (context.hash ?? await hashOf(context.target, context.info)) !== candidate.sourceHash)) {
+      context = undefined;
+      for (const entry of contextFiles) if (entry.file === file && (entry.hash ?? await hashOf(entry.target, entry.info)) === candidate.sourceHash) {
+        context = entry;
+        break;
+      }
+      if (!context) {
+        delete candidate.sourceIndex;
+        delete candidate.sourceHash;
+        delete candidate.evidenceHash;
+      }
+    }
     if (!context) continue;
     const sourceIndex = context.sourceIndex, sourceHash = context.hash ?? await hashOf(context.target, context.info);
     Object.assign(candidate, { sourceIndex, sourceHash, evidenceHash: coverageDigest([COVERAGE_DECISION_VERSION, sourceIndex, sourceHash, displayCandidatePosition(candidate), candidate.source]) });
@@ -1149,7 +1174,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   // applied; expression reviews preserve the display site without requiring a redundant adapter.
   const triggers = [...(!unitCount ? ['zero-text'] : []), ...(unresolved.length || dynamicCandidates.length ? ['suspected-omission'] : []), ...(summary.unresolvedExpressions ? ['unresolved-display-expressions'] : []), ...(summary.unreviewedClusters ? ['unknown-text-clusters'] : []), ...(nativeReviewIssues.length ? ['native-schema-review'] : []), ...(extractionIssues.length || structuralRecoveryWarnings ? ['partial-extraction'] : [])];
   return {
-    format: 'pinhao-extraction-coverage-1', reviewDiagnosticsVersion: REVIEW_DIAGNOSTICS_VERSION, resourceRoutingVersion: RESOURCE_ROUTING_VERSION, scannedAt: new Date().toISOString(), resources, summary, unitCount,
+    format: 'pinhao-extraction-coverage-1', engine, reviewDiagnosticsVersion: REVIEW_DIAGNOSTICS_VERSION, resourceRoutingVersion: RESOURCE_ROUTING_VERSION, scannedAt: new Date().toISOString(), resources, summary, unitCount,
     reviewItems, issues, extractionIssues, nativeReviewIssues, presentationItems, informationalItems, dynamicCandidates: remainingCandidates, classifiedCandidates, displaySites, unknownClusters, sourceContextHash, coverageDecisions: [...coverageDecisions.values()], resolvedCandidates: [...exactMatches.values()], nonTextReviewItems, structuralRecoveryWarnings,
     imageCandidates: inventory.images ?? [], sampledResources: sampled + sampledUnknown, sampledUnknownResources: sampledUnknown, truncated,
     scanCache: { status: index.status, files: index.size },

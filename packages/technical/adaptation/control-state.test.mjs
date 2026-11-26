@@ -71,6 +71,29 @@ test('a host-ready locator is material once per stable item and epoch, not once 
   assert.equal(state.materialSerial, 2); assert.equal(state.acceptedSerial, 0);
 });
 
+test('a generic recovery escalates probe loops once per material milestone within the original deadline', () => {
+  const limits = { materialReviewSteps: 2, explorationReviewSteps: 2, recoverySteps: 4 };
+  const decide = state => decideContinuation(state, { limits });
+  const probe = state => step(reduceControl(state, { type: 'observation_recorded', observation: { tool: 'run_workspace' } }));
+  let state = step(step(migrateControl()));
+  const generic = decide(state);
+  assert.equal(generic.reasonCode, 'NO_MATERIAL_REVIEW');
+  state = reduceControl(state, { type: 'control_reviewed', ...generic });
+  const original = state.watch.recovery;
+  state = probe(state);
+  assert.equal(decide(state).reasonCode, 'RECOVERY_WINDOW');
+  state = probe(state);
+  const escalation = decide(state);
+  assert.equal(escalation.reasonCode, 'REPEATED_EXPLORATION');
+  state = reduceControl(state, { type: 'control_reviewed', ...escalation });
+  state = migrateControl(JSON.parse(JSON.stringify(state)));
+  assert.deepEqual(state.watch.recovery, JSON.parse(JSON.stringify(original)));
+  assert.equal(decide(probe(state)).reasonCode, 'RECOVERY_WINDOW');
+  assert.equal(decide(probe(probe(state))).reasonCode, 'STALLED');
+  state = step(reduceControl(state, { type: 'candidate_written', itemId: 'caption' }));
+  assert.equal(decide(probe(probe(state))).reasonCode, 'REPEATED_EXPLORATION');
+});
+
 test('candidate IDs are content hashes, not UUIDs, and code variants do not mint new item milestones', () => {
   const id = code => `candidate-${createHash('sha256').update(JSON.stringify({ manifest: { id: 'neutral' }, code })).digest('hex').slice(0, 40)}`;
   assert.equal(id('same'), id('same')); assert.notEqual(id('same'), id('same // comment'));

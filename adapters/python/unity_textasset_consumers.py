@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from unity_managed_tool import run_json
+
 VERSION = 'pinhao-unity-tail-reader-v1'
 
 
@@ -289,11 +291,7 @@ def inspect_report(report):
 def inspect(assembly, executable):
     assembly = Path(assembly)
     before = hashlib.sha256(assembly.read_bytes()).hexdigest()
-    result = subprocess.run([str(executable), str(assembly)], capture_output=True, encoding='utf-8-sig',
-                            timeout=90, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-    if result.returncode:
-        raise ValueError('TextAsset reader inspection failed: ' + result.stderr[-500:])
-    report = json.loads(result.stdout)
+    report = run_json(executable, [assembly])
     if report.get('schema') != 'pinhao-unity-textasset-il-v1' or report.get('assemblySha256') != before:
         raise ValueError('TextAsset reader evidence source mismatch')
     if hashlib.sha256(assembly.read_bytes()).hexdigest() != before:

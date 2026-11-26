@@ -16,6 +16,7 @@ import { removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
 import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
+import { resourcePrefilterReason } from '../technical/resource-routing.mjs';
 import { findCheckpointFile } from '../technical/adaptation/checkpoint-files.mjs';
 import { createCoverageBatcher } from '../technical/coverage-batcher.mjs';
 import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from '../technical/adaptation/paths.mjs';
@@ -332,8 +333,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const scanResources = coverageScanner ?? (async args => {
     const adapter = await getLab();
     const saved = await adapter.listCoverageDecisions?.({ projectId: args.projectId }) ?? [];
-    const workspace = availableProject(args.projectId).workspaceDir;
-    return (await import('../technical/coverage.mjs')).scanCoverage({ ...args,
+    const { workspaceDir: workspace, engine } = availableProject(args.projectId);
+    // Scans enrich candidates with coordinates in their own read view. Keep the extractor's inventory reusable.
+    const inventory = { ...args.inventory, dynamicCandidates: args.inventory?.dynamicCandidates?.map(item => ({ ...item })) };
+    return (await import('../technical/coverage.mjs')).scanCoverage({ ...args, engine, inventory,
       readZipJsonMembers: input => nativeTools.readZipJsonMembers({ ...input, workDir: path.join(workspace, 'archive-discovery') }),
       scanCacheFile: args.scanCache === false ? undefined : path.join(workspace, 'coverage-index.json'),
       decisions: [...saved, ...(args.decisions ?? [])] });
@@ -2390,7 +2393,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
         const scopeRequests = [...(request.scopeRequests ?? []), ...(request.jobs ?? []).filter(job => job.files?.length > 1)];
         const requested = coverageSettled(coverage) && !adapterAttemptPending(coverage) ? [] : planAdaptationJobs(coverage, { partition: Boolean(project.prepared || project.nativePrepared), scopeRequests });
         if (scopeRequests.length || requested.some(job => !job.files)) return requested;
-        return [...new Map([...(requiredProject(projectId).adaptationRequest.jobs ?? []).filter(job => job.files), ...requested].map(job => [job.id, job])).values()];
+        const previous = (request.jobs ?? []).filter(job => job.files && !job.files.some(file => resourcePrefilterReason(file, project.engine)));
+        return [...new Map([...previous, ...requested].map(job => [job.id, job])).values()];
       };
       let jobs = jobsFor(initialCoverage);
       let previousJobs = previousRequest.jobs ?? [];
@@ -2766,7 +2770,8 @@ units = retainTaskUnits(task, current.filter(unit => unit.status === (task.role 
     onProgress?.({ ...layout, stage: '无改动回写验证' });
     const current = requiredProject(id);
     await workerCall('roundtrip', { projectId: id, workspaceDir: extractedWorkbench }, signal);
-    const coverage = await scanResources({ projectId: id, rootDir: path.resolve(project.gameDir, resourceRoot), decisions: current.coverageDecisions ?? [], sourceRoots: [...(imageReadRoot !== path.resolve(project.gameDir, resourceRoot) ? [imageReadRoot] : []), ...technicalSourceRoots], inventory: { ...extraction, nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'), reviewItems: layout.inventory.reviewItems, images: extraction.images ?? [] }, units, signal });
+    const [rootDir, ...sourceRoots] = technicalReadRoots({ ...project, ...layout });
+    const coverage = await scanResources({ projectId: id, rootDir, sourceRoots, decisions: current.coverageDecisions ?? [], inventory: { ...extraction, nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'), reviewItems: layout.inventory.reviewItems, images: extraction.images ?? [] }, units, signal });
     await writeFile(path.join(extractedWorkbench, 'extraction-coverage.json'), JSON.stringify(coverage, null, 2));
     return { layout, coverage, units, extractedScripts };
   }

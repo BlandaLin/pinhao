@@ -19,7 +19,8 @@ async function fixture(t, mode) {
       await writeFile(path.join(input.workspaceDir, 'manifest.json'), JSON.stringify({ engine: 'MZ', units: { 'native:1': { controls: {} } } }));
       view = mode === 'outside' ? path.join(root, 'outside') : path.join(path.dirname(input.workspaceDir), 'managed-text');
       if (mode !== 'missing') await mkdir(view, { recursive: true });
-      await writeFile(path.join(input.workspaceDir, 'technical/product-source.json'), JSON.stringify({ additionalSourceRoots: [view] }));
+      const sources = mode === 'unpacked' ? { nativeSource: view } : { additionalSourceRoots: [view] };
+      await writeFile(path.join(input.workspaceDir, 'technical/product-source.json'), JSON.stringify(sources));
       return { workspaceDir: input.workspaceDir, sourceFingerprint: 'managed-source', units: [
         { id: 'native:1', kind: 'message', source: 'A complete source.', tokens: [], context: { file: 'native.json' } },
       ] };
@@ -45,6 +46,14 @@ test('native additional text roots join coverage without replacing the image roo
   assert.ok(project.total === 1, project.lastError);
   assert.equal(f.scan().rootDir, f.gameDir);
   assert.deepEqual(f.scan().sourceRoots, [f.view()]);
+});
+
+test('initial coverage numbers an unpacked native view before the distribution, as resource tools do', async t => {
+  const f = await fixture(t, 'unpacked');
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  assert.equal(project.total, 1, project.lastError);
+  assert.equal(f.scan().rootDir, f.view());
+  assert.deepEqual(f.scan().sourceRoots, [f.gameDir]);
 });
 
 test('native additional source roots outside the managed project are rejected', async t => {

@@ -1,6 +1,6 @@
 import path from 'node:path';
 
-export const RESOURCE_ROUTING_VERSION = 'pinhao-resource-routing-1';
+export const RESOURCE_ROUTING_VERSION = 'pinhao-resource-routing-2';
 
 // Routing selects an investigation tool, never whether a string is player-facing.
 const extensions = {
@@ -27,6 +27,13 @@ export function isUnityRuntimeConfig(file) {
   const name = parts.at(-1).toLowerCase();
   if (!unityRuntimeConfigNames.has(name)) return false;
   return parts.some(part => /_data$/i.test(part));
+}
+
+export function resourcePrefilterReason(file, engine) {
+  const relative = String(file ?? '').replaceAll('\\', '/').replace(/^res:\/\/|^\.\//, '');
+  if (/(?:^|\/)[^/]*_BurstDebugInformation_DoNotShip\//i.test(relative)) return 'unity-burst-debug';
+  if (/^addons\//i.test(relative) && (/^godot$/i.test(engine) || !engine && /\.gd[ce]?$/i.test(relative))) return 'godot-addon';
+  if (isUnityRuntimeConfig(relative)) return 'unity-runtime-config';
 }
 
 export function resourceRoute(file) {

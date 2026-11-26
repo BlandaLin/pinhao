@@ -40,7 +40,7 @@ async function nativePlugin(server, sessionId = 'local-transport') {
     await apply({ tools: { register: value => tools.set(value.name, value) },
       llm: { listProviders: () => [{ id: 'pinhao-relay' }], resolveCallConfig: async value => value },
       on(name, handler) { const set = handlers.get(name) ?? new Set(); set.add(handler); handlers.set(name, set); return () => set.delete(handler); },
-      effect(fn) { const dispose = fn(); if (dispose) disposers.push(dispose); }, systemPrompt: { section() {} },
+      effect(fn) { const dispose = fn(); if (dispose) disposers.push(dispose); }, systemPrompt: { section() {}, context() {} },
       provide() {}, loader: { entries: () => [] }, pluginPackages: {} });
   } finally {
     for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }

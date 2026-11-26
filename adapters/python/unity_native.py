@@ -16,7 +16,6 @@ import posixpath
 import re
 import shutil
 import struct
-import subprocess
 import sys
 import tempfile
 
@@ -27,6 +26,7 @@ import asset_overlay
 import adapter_overlay
 import private_paths
 import unity_semantics
+from unity_managed_tool import run_json
 import unity_localization
 import unity_textasset_policy
 import unity_textasset_review
@@ -277,13 +277,8 @@ def generated_nodes(obj, script, game, carrier, schema_context=None):
         executable = next((path for path in candidates if path.is_file()), None)
         if executable is None:
             raise ValueError('Prepare the fixed Mono Unity schema tools')
-        result = subprocess.run([str(executable), str(files[0].parent), *script_id, obj.assets_file.unity_version],
-                                capture_output=True, encoding='utf-8-sig', timeout=90,
-                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
-        if result.returncode:
-            raise ValueError('Unity Mono schema recovery failed: ' + result.stderr[-400:])
-        children = json.loads(result.stdout)
-        if not isinstance(children, list) or len(children) > 100000:
+        children = run_json(executable, [files[0].parent, *script_id, obj.assets_file.unity_version], expected_type=list)
+        if len(children) > 100000:
             raise ValueError('Unity Mono schema result exceeds its node limit')
         base = get_typetree_node(114, obj.version)
         flat = [{name: getattr(node, name, None) or 0 for name in

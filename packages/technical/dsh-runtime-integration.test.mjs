@@ -639,6 +639,25 @@ test('actual SDK delivers no-material review and retains it after explicit cance
   assert.equal((state.acceptedBatches ?? []).length, 0);
 });
 
+test('actual SDK sends the escalated host review on the first model request after the threshold tool call', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const local = await provider(t, async (_body, index) => index <= 2
+    ? tool('write_workspace_file', { file: `probe-${index}.py`, content: 'print(1)' }, `probe-${index}`)
+    : { content: 'The saved evidence is insufficient.' });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 3, name: 'in-turn-review' });
+  await runDshAdaptation({ ...f.options, controlLimits: { materialReviewSteps: 1, explorationReviewSteps: 2 } });
+  assert.equal(local.requests.length, 3);
+  const [first, second, third] = local.requests.map(request => request.messages);
+  assert.match(JSON.stringify(first.at(-1).content), /Host review: NO_MATERIAL_REVIEW/);
+  assert.doesNotMatch(JSON.stringify(second), /REPEATED_EXPLORATION/);
+  assert.equal(third.at(-2).tool_call_id, 'probe-2');
+  const notice = third.at(-1);
+  assert.equal(notice.role, 'user');
+  assert.match(notice.content, /Host review: REPEATED_EXPLORATION/);
+  for (const name of ['write_text_adapter', 'write_literal_adapter', 'write_python_adapter', 'validate_adapter', 'manage_native_review']) {
+    assert.ok(notice.content.includes(name), name);
+  }
+});
+
 test('F04: actual SDK survives a 400 context overflow, persists compaction and retries the same session', { ...runtimeCheck, timeout: 180000 }, async t => {
   let reads = 0, overflow = false, summaries = 0, compacted, resumedTool = false;
   const local = await provider(t, async body => {

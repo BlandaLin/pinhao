@@ -107,9 +107,14 @@ export function reduceControl(raw, event) {
   } else if (event.type === 'control_reviewed') {
     watch.lastReviewStep = state.logicalSteps;
     watch.lastNudgeByCause[event.causeKey ?? event.reasonCode ?? 'NO_MATERIAL_REVIEW'] = event.receiptId ?? event.recoveryAllowanceId;
-    const failure = state.failuresByCause[event.causeKey];
-    watch.recovery = { id: event.recoveryAllowanceId, startedAtStep: state.logicalSteps, materialSerial: state.materialSerial,
-      causeKey: event.causeKey, failureOccurrences: failure?.occurrences, attemptSignature: failure?.lastAttemptSignature };
+    const explorationReview = event.reasonCode === 'REPEATED_EXPLORATION';
+    if (explorationReview) watch.explorationReviewSerial = state.materialSerial;
+    // Escalating a generic review changes the guidance within its original allowance.
+    if (!explorationReview || !watch.recovery) {
+      const failure = state.failuresByCause[event.causeKey];
+      watch.recovery = { id: event.recoveryAllowanceId, startedAtStep: state.logicalSteps, materialSerial: state.materialSerial,
+        causeKey: event.causeKey, failureOccurrences: failure?.occurrences, attemptSignature: failure?.lastAttemptSignature };
+    }
   } else if (event.type === 'step_completed') {
     state.logicalSteps++;
     watch.stepsSinceMaterial = Math.max(0, state.logicalSteps - watch.materialAtStep);
@@ -137,6 +142,16 @@ export function decideContinuation(raw, { budget, limits = {}, pendingOperations
   const pending = Object.values(pendingOperations);
   if (pending.some(operation => operation.status === 'pending-reconciliation')) return result('pause', 'PENDING_RECONCILIATION');
   if (pending.length) return result('wait', 'OPERATION_PENDING');
+  if (!watch.recovery) {
+    const repeated = Object.entries(state.failuresByCause).find(([key, failure]) => !failure.resolvedByReceiptId && !failure.transient
+      && failure.occurrences >= policy.sameFailureThreshold && !watch.lastNudgeByCause[key]);
+    if (repeated) return result('replan', 'REPEATED_FAILURE', { causeKey: repeated[0],
+      recoveryAllowanceId: `recovery-${digest([repeated[0], repeated[1].occurrences]).slice(0, 24)}` });
+  }
+  if (!watch.recovery?.causeKey && watch.explorationSteps >= policy.explorationReviewSteps && watch.explorationReviewSerial !== state.materialSerial) {
+    return result('replan', 'REPEATED_EXPLORATION', { explorationSteps: watch.explorationSteps,
+      recoveryAllowanceId: `recovery-${digest([state.logicalSteps, 'REPEATED_EXPLORATION']).slice(0, 24)}` });
+  }
   if (watch.recovery) {
     if (state.logicalSteps - watch.recovery.startedAtStep < policy.recoverySteps) return result('continue', 'RECOVERY_WINDOW');
     const failure = state.failuresByCause[watch.recovery.causeKey];
@@ -145,12 +160,6 @@ export function decideContinuation(raw, { budget, limits = {}, pendingOperations
     if (state.materialSerial > watch.recovery.materialSerial && watch.stepsSinceMaterial < policy.materialReviewSteps) return result('continue', 'MATERIAL_PROGRESS_WITHOUT_ACCEPTED');
     return result('pause', 'STALLED');
   }
-  const repeated = Object.entries(state.failuresByCause).find(([key, failure]) => !failure.resolvedByReceiptId && !failure.transient
-    && failure.occurrences >= policy.sameFailureThreshold && !watch.lastNudgeByCause[key]);
-  if (repeated) return result('replan', 'REPEATED_FAILURE', { causeKey: repeated[0],
-    recoveryAllowanceId: `recovery-${digest([repeated[0], repeated[1].occurrences]).slice(0, 24)}` });
-  if (watch.explorationSteps >= policy.explorationReviewSteps) return result('replan', 'REPEATED_EXPLORATION', {
-    explorationSteps: watch.explorationSteps, recoveryAllowanceId: `recovery-${digest([state.logicalSteps, 'REPEATED_EXPLORATION']).slice(0, 24)}` });
   const reason = watch.stepsSinceMaterial >= policy.materialReviewSteps ? 'NO_MATERIAL_REVIEW'
     : watch.stepsSinceAcceptedOrResolved >= policy.acceptedReviewSteps ? 'NO_ACCEPTED_REVIEW' : null;
   return reason ? result('replan', reason, { recoveryAllowanceId: `recovery-${digest([state.logicalSteps, reason]).slice(0, 24)}` }) : result('continue', 'WITHIN_LIMITS');

@@ -41,7 +41,8 @@ export async function apply(ctx) {
   let sharedFacts = (await request('/status')).lessons ?? '';
   let strategy = '', recoverTruncation = false;
   ctx.systemPrompt.section({ name: 'pinhao-shared-facts', order: 100, text: () => sharedFacts, interpolate: false });
-  ctx.systemPrompt.section({ name: 'pinhao-host-review', order: 101, text: () => strategy, interpolate: false });
+  // DSH assembles system sections before pre-step, then refreshes required runtime context before sending.
+  ctx.systemPrompt.context({ name: 'pinhao-host-review', order: 101, text: () => strategy, interpolate: false, required: true });
   ctx.on('session/event', (session, event) => {
     if (session.id === sessionId && event.type === 'turn/end' && event.data?.reason?.kind === 'max-tokens') recoverTruncation = true;
   });

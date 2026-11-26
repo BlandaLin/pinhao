@@ -20,6 +20,8 @@ class UnitySchema
 
     static int Main(string[] args)
     {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         try
         {
             Console.OutputEncoding = new System.Text.UTF8Encoding(false);

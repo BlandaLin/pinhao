@@ -1418,6 +1418,9 @@ class UnityDisplay
     }
     static int Main(string[] args)
     {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+        Console.OutputEncoding = new UTF8Encoding(false);
         if (args == null || args.Length == 0) return UsageError("Managed tool command is missing.");
         string command = args[0];
         if (command == "--help" || command == "-h" || command == "help")
@@ -1444,7 +1447,6 @@ class UnityDisplay
         if (command == "patch" && !File.Exists(args[2])) return UsageError("Patch plan file does not exist: " + args[2]);
         try
         {
-            Console.OutputEncoding = new UTF8Encoding(false);
             if (command == "inject-font-fallback")
             {
                 Console.WriteLine(Json.Serialize(InjectFontFallback(args)));

@@ -5,7 +5,7 @@ import { accumulateVerifiedExtractions } from './adaptation/verified-batches.mjs
 import { summarizeReviewDiagnostics } from './review-diagnostics.mjs';
 import { adaptationUnitLocationKey } from '../core/adaptation-results.mjs';
 import { distillLessons, mergeLessons, lessonsForSource } from './lessons.mjs';
-import { isUnityRuntimeConfig, resourceRouteSummary } from './resource-routing.mjs';
+import { resourcePrefilterReason, resourceRouteSummary } from './resource-routing.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { readAcceptedBatch } from '../core/accepted-batches.mjs';
 
@@ -18,6 +18,14 @@ const adapterRequiredFiles = coverage => new Set((coverage?.classifiedCandidates
   .filter(item => item?.classification === 'adapter_required').map(fileOf).filter(validFile));
 
 const JOB_HTTP_CAP_REACHED = 'JOB_HTTP_CAP_REACHED';
+const JOB_HTTP_BUDGET_QUEUED = 'JOB_HTTP_BUDGET_QUEUED';
+const MIN_VIABLE_JOB_HTTP = 6;
+function fundedJobCount(snapshot, jobs) {
+  const remaining = snapshot?.remainingHttpAttempts;
+  if (snapshot?.canReserveHttp === false || remaining === 0) return 0;
+  if (!Number.isSafeInteger(remaining) || remaining < 0) return jobs;
+  return Math.min(jobs, Math.max(1, Math.floor(remaining / MIN_VIABLE_JOB_HTTP)));
+}
 const httpCapReached = error => {
   for (let current = error, depth = 0; current && depth < 8; current = current.cause, depth++) {
     if (current.code === JOB_HTTP_CAP_REACHED) return true;
@@ -49,13 +57,6 @@ const jobHttpCap = (owner, max) => {
       return typeof value === 'function' ? value.bind(target) : value;
     },
   });
-};
-
-/** Floor division keeps the remainder as retry headroom instead of letting one job spend it all. */
-const fairJobHttpLimit = (snapshot, jobs) => {
-  const remaining = snapshot?.remainingHttpAttempts;
-  return snapshot?.canReserveHttp !== false && Number.isSafeInteger(remaining) && remaining > 0 && Number.isSafeInteger(jobs) && jobs > 1
-    ? Math.max(1, Math.floor(remaining / jobs)) : null;
 };
 
 // Direct display text is more likely to finish with a usable adapter than open-ended exploration.
@@ -90,16 +91,16 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
       || unknown.some(item => !validFile(fileOf(item)))
       || coverage?.nativeReviewIssues?.some(item => !validFile(fileOf(item)))) return [{ id: 'coordinator', files: null }];
   const files = new Set();
-  let runtimeConfigOnly = false;
+  const prefiltered = file => resourcePrefilterReason(file, coverage?.engine);
+  let hasPrefiltered = false;
   const add = value => {
     const file = fileOf(value);
     if (!validFile(file)) return;
-    // Runtime bootstrap/service metadata stays visible in coverage but never consumes a model slot.
-    if (isUnityRuntimeConfig(file)) { runtimeConfigOnly = true; return; }
+    if (prefiltered(file)) { hasPrefiltered = true; return; }
     files.add(file);
   };
   for (const item of coverage?.resources ?? []) {
-    if (isUnityRuntimeConfig(fileOf(item))) runtimeConfigOnly = true;
+    if (prefiltered(fileOf(item))) hasPrefiltered = true;
     if (item.kind === 'display-text-candidate') add(item);
   }
   for (const item of coverage?.dynamicCandidates ?? []) add(item);
@@ -107,11 +108,11 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
   for (const item of unknown) add(item);
   for (const item of coverage?.nativeReviewIssues ?? []) add(item);
   for (const item of coverage?.extractionIssues ?? []) add(item);
-  if (!files.size) return runtimeConfigOnly ? [] : [{ id: 'coordinator', files: null }];
+  if (!files.size) return hasPrefiltered ? [] : [{ id: 'coordinator', files: null }];
   // Real display candidates, business scripts and suspected omissions keep their existing priority.
   const groups = [...files].sort().map(file => new Set([file]));
   for (const request of scopeRequests) {
-    const requested = Array.isArray(request.files) ? request.files.filter(file => !isUnityRuntimeConfig(file)) : [];
+    const requested = Array.isArray(request.files) ? request.files.filter(file => !prefiltered(file)) : [];
     if (!requested.length || requested.some(file => !validFile(file))) continue;
     const merged = new Set(requested);
     for (let index = groups.length - 1; index >= 0; index--) if ([...groups[index]].some(file => merged.has(file))) {
@@ -126,7 +127,7 @@ export function planAdaptationJobs(coverage, { partition = false, scopeRequests 
 export function scopeAdaptationCoverage(coverage, files) {
   if (!files) return coverage ? { ...coverage, summary: { ...coverage.summary, ...prefilteredSummary(coverage) } } : coverage;
   const owned = new Set(files);
-  const keep = item => owned.has(fileOf(item)) && !isUnityRuntimeConfig(fileOf(item));
+  const keep = item => owned.has(fileOf(item)) && !resourcePrefilterReason(fileOf(item), coverage?.engine);
   const resources = (coverage?.resources ?? []).filter(keep);
   const dynamicCandidates = (coverage?.dynamicCandidates ?? []).filter(keep);
   const extractionIssues = (coverage?.extractionIssues ?? []).filter(keep);
@@ -238,11 +239,22 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   if (runnable.length > 1 && runnable.every(({ job }) => job.files)) runnable.sort((left, right) => jobPriority(left.jobCoverage) - jobPriority(right.jobCoverage));
   const budgetOwner = args.requestContext && typeof args.requestContext === 'object' ? args.requestContext.owner : undefined;
   let budgetSnapshot;
-  if (budgetOwner && runnable.length > 1 && typeof budgetOwner.snapshot === 'function'
+  if (budgetOwner && runnable.length && typeof budgetOwner.snapshot === 'function'
       && (typeof budgetOwner.reserve === 'function' || typeof budgetOwner.reserveHttp === 'function')) {
     try { budgetSnapshot = budgetOwner.snapshot(); } catch { budgetSnapshot = undefined; }
   }
-  const perJobMaxHttp = fairJobHttpLimit(budgetSnapshot, runnable.length);
+  const remaining = budgetSnapshot?.remainingHttpAttempts;
+  const fundedCount = fundedJobCount(budgetSnapshot, runnable.length);
+  // On continuation, give waiting resources their first window before retrying a previously served job.
+  if (fundedCount < runnable.length && runnable.every(({ job }) => job.files)) {
+    const outcomes = args.project?.adaptationRequest?.outcomes ?? {};
+    runnable.sort((a, b) => Number(Object.hasOwn(outcomes, a.job.id)) - Number(Object.hasOwn(outcomes, b.job.id)));
+  }
+  const deferred = runnable.splice(fundedCount);
+  for (const { job } of deferred) states.set(job.id, { ...states.get(job.id),
+    reason: '本轮 HTTP 预算已分配，资源保留在队列中等待下一轮', stopReasonCode: JOB_HTTP_BUDGET_QUEUED,
+    continuation: { action: 'continue', reasonCode: JOB_HTTP_BUDGET_QUEUED }, continuationNeeded: true, retryable: true });
+  const perJobMaxHttp = fundedCount > 0 && Number.isSafeInteger(remaining) ? Math.floor(remaining / fundedCount) : null;
   const workers = Array.from({ length: Math.min(width, runnable.length) }, async (_, worker) => {
     try {
     while (cursor < runnable.length && !hostError && !(results.size > reused.length && shouldYield())) {
@@ -264,9 +276,9 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
       const { job, jobCoverage } = runnable[cursor++];
       // Only queued admissions stop here; already-running independent jobs keep their original signal.
       if (cursor >= runnable.length) admissionController.abort(new Error('本轮资源任务已全部派发'));
-      await report(job, { status: 'running', phase: 'starting' });
+      await report(job, { status: 'running', phase: 'starting', ...(perJobMaxHttp ? { jobHttpCap: perJobMaxHttp } : {}) });
       const jobRequestContext = args.requestContext ? { ...args.requestContext, jobId: job.id,
-        ...(perJobMaxHttp ? { owner: jobHttpCap(budgetOwner, perJobMaxHttp) } : {}) } : undefined;
+        ...(perJobMaxHttp && fundedCount > 1 ? { owner: jobHttpCap(budgetOwner, perJobMaxHttp) } : {}) } : undefined;
       let result;
       try {
         result = await run({ ...args, getLessons: () => sharedLessons,
@@ -355,8 +367,10 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   const failure = hostError ?? settled.find(item => item.status === 'rejected')?.reason;
   if (failure) { await onProgress(snapshot(hostError ? 'needs-review' : 'cancelled')); throw failure; }
   const yielded = cursor < runnable.length;
-  const ordered = jobs.map(job => results.get(job.id) ?? { status: 'queued', reason: '已在安全边界交还名额，尚未领取的任务保留',
-    continuation: { action: 'continue', reasonCode: 'OWNER_FAIR_YIELD' }, retryable: true });
+  for (const { job } of runnable.slice(cursor)) states.set(job.id, { ...states.get(job.id),
+    reason: '已在安全边界交还名额，尚未领取的任务保留',
+    continuation: { action: 'continue', reasonCode: 'OWNER_FAIR_YIELD' }, retryable: true, continuationNeeded: true });
+  const ordered = jobs.map(job => results.get(job.id) ?? states.get(job.id));
   const extractions = ordered.filter(item => item?.status === 'verified').flatMap(item => item.extractions ?? (item.extraction ? [item.extraction] : []));
   const partialExtractions = ordered.filter(item => item?.status !== 'verified').flatMap(item => item?.partialExtractions ?? []);
   const units = mergeAdaptationUnits(extractions);
@@ -384,6 +398,7 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
   const outcome = { ...first, yielded, ...(native ? { nativeExtraction: native.nativeExtraction, nativeProbe: native.nativeProbe, kind: 'native' } : {}), ...snapshot(complete ? 'verified' : 'needs-review'), extractions, partialExtractions, units, coverage, lessons: sharedLessons,
     continuation: complete ? { action: 'complete', reasonCode: 'ALL_RESOURCES_RESOLVED' }
       : yielded ? { action: 'continue', reasonCode: 'OWNER_FAIR_YIELD' }
+      : deferred.length ? { action: 'continue', reasonCode: JOB_HTTP_BUDGET_QUEUED }
       : pending.find(item => ['continue', 'replan', 'wait'].includes(item?.continuation?.action))?.continuation
         ?? pending.find(item => item?.continuation)?.continuation ?? { action: 'pause', reasonCode: 'NO_HOST_CONTINUATION_DECISION' },
     scopeRequests: ordered.map(item => item?.state?.scopeRequest).filter(Boolean),

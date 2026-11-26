@@ -495,7 +495,7 @@ function neutralOwner(remaining) {
 }
 
 test('one runaway resource stops at its fair HTTP share while sibling resources still finish', async () => {
-  const owner = neutralOwner(10), called = [];
+  const owner = neutralOwner(19), called = [];
   let cap;
   const result = await runAdaptationPool({ jobs: planAdaptationJobs(coverage, { partition: true }), concurrency: 3, coverage,
     workspaceDir: '/neutral/budget', requestContext: { projectId: 'neutral-project', adaptationRequestId: 'neutral-request', owner },
@@ -512,7 +512,7 @@ test('one runaway resource stops at its fair HTTP share while sibling resources 
   });
   assert.equal(cap?.code, 'JOB_HTTP_CAP_REACHED');
   assert.equal(cap.hostFailure, undefined);
-  assert.equal(owner.remaining, 7, 'the runaway job spent only its floor share and left retry headroom');
+  assert.equal(owner.remaining, 13, 'the runaway job spent only its floor share and left retry headroom');
   assert.deepEqual([...called].sort(), [...files].sort(), 'the capped job never cancels sibling dispatch');
   const runaway = result.jobs.find(job => job.files[0] === files[0]);
   const siblings = result.jobs.filter(job => job.files[0] !== files[0]);
@@ -523,6 +523,48 @@ test('one runaway resource stops at its fair HTTP share while sibling resources 
   assert.equal(result.status, 'needs-review');
   assert.equal(result.retryable, true);
   assert.deepEqual(result.continuation, { action: 'continue', reasonCode: 'JOB_HTTP_CAP_REACHED' });
+});
+
+test('a limited window funds high-signal jobs and continues the waiting queue with the remaining HTTP', async () => {
+  const direct = Array.from({ length: 6 }, (_, i) => `story/text-${i}.json`);
+  const unknown = Array.from({ length: 12 }, (_, i) => `data/unknown-${i}.txt`);
+  const mixed = { resources: direct.map(file => ({ file, kind: 'display-text-candidate' })),
+    unknownClusters: unknown.map(file => ({ file, status: 'unknown', proseLike: true })) };
+  const jobs = planAdaptationJobs(mixed, { partition: true });
+  const owner = neutralOwner(40), outcomes = {}, started = [];
+  const runWindow = reservations => runAdaptationPool({ jobs, coverage: mixed, concurrency: 2,
+    workspaceDir: '/neutral/viable', project: { adaptationRequest: { outcomes } }, requestContext: { owner },
+    run: async ({ assignment, requestContext }) => {
+      started.push(assignment.files[0]);
+      for (let i = 0; i < reservations; i++) requestContext.owner.reserve();
+      return { status: 'needs-review', retryable: false };
+    },
+    onResult: async (job, result) => { outcomes[job.id] = { status: result.status }; },
+  });
+  const first = await runWindow(6);
+  assert.deepEqual(started.sort(), direct);
+  assert.equal(owner.remaining, 4);
+  assert.equal(first.processedJobs, 6);
+  assert.ok(first.jobs.filter(job => job.status !== 'queued').every(job => job.jobHttpCap === 6));
+  const waiting = first.jobs.filter(job => job.status === 'queued');
+  assert.equal(waiting.length, 12);
+  assert.ok(waiting.every(job => job.stopReasonCode === 'JOB_HTTP_BUDGET_QUEUED'));
+  assert.deepEqual(first.continuation, { action: 'continue', reasonCode: 'JOB_HTTP_BUDGET_QUEUED' });
+  assert.equal(first.yielded, false);
+  assert.equal(first.retryable, true);
+  assert.equal(first.continuationNeeded, true);
+
+  started.length = 0;
+  const next = await runWindow(4);
+  assert.equal(next.processedJobs, 1);
+  assert.deepEqual(started, [waiting[0].files[0]]);
+  assert.equal(next.jobs.find(job => job.status !== 'queued').jobHttpCap, 4);
+  assert.equal(owner.remaining, 0);
+  started.length = 0;
+  const exhausted = await runWindow(0);
+  assert.deepEqual(started, []);
+  assert.equal(exhausted.processedJobs, 0);
+  assert.ok(exhausted.jobs.every(job => job.status === 'queued'));
 });
 
 test('a single runnable resource keeps the entire remaining HTTP budget', async () => {

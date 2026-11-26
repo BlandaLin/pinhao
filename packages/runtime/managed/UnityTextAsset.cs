@@ -76,6 +76,8 @@ class UnityTextAsset
     }
     static int Main(string[] args)
     {
+        AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
+        AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
         try {
             Console.OutputEncoding = new System.Text.UTF8Encoding(false);
             if (args.Length != 1) throw new ArgumentException("Expected one source managed assembly");

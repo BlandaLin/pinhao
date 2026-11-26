@@ -9,6 +9,7 @@ import os from 'node:os';
 import { scanCoverage, resolveNativeLocations } from './coverage.mjs';
 import { planAdaptationJobs, scopeAdaptationCoverage } from './adaptation-pool.mjs';
 import { displayCandidateIdentity } from './coverage-decisions.mjs';
+import { readSourceSlice } from './adaptation/paths.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const quoted = (file, text, literal, source, last = false) => {
@@ -674,6 +675,59 @@ test('Unity runtime bootstrap JSON is technical metadata while ordinary game JSO
   };
   assert.deepEqual(planAdaptationJobs(runtimeOnly, { partition: true }), []);
   assert.deepEqual(planAdaptationJobs({ resources: runtimeOnly.resources, summary: {}, needsAdaptation: true }, { partition: true }), []);
+});
+
+test('a recovered Godot candidate follows its file when the read root order changes', async t => {
+  const { root } = await fixture(t);
+  const original = path.join(root, 'distribution'), unpacked = path.join(root, 'unpacked');
+  const file = 'scripts/scene.gd', line = 'var caption = "The ferry is here."';
+  await mkdir(original);
+  await writeFile(path.join(original, 'game.pck'), 'fixture pack');
+  await mkdir(path.join(unpacked, 'scripts'), { recursive: true });
+  await writeFile(path.join(unpacked, file), line);
+  const raw = quoted(file, line, '"The ferry is here."', 'The ferry is here.');
+  const inventory = { dynamicCandidates: [raw], unitCount: 1 };
+  const first = await scanCoverage({ rootDir: original, sourceRoots: [unpacked], inventory });
+  assert.equal(first.dynamicCandidates[0].sourceIndex, 1);
+  // Replay a saved inventory from the old scanner, including the former root index and digest.
+  const old = structuredClone(first.dynamicCandidates[0]);
+  const verifyRead = async () => {
+    const second = await scanCoverage({ rootDir: unpacked, sourceRoots: [original],
+      inventory: { ...inventory, dynamicCandidates: [structuredClone(old)] } });
+    const candidate = second.dynamicCandidates.find(item => item.source === raw.source);
+    const read = await readSourceSlice(unpacked, file, { sourceRoots: [original], sourceIndex: candidate.sourceIndex });
+    assert.equal(read.sourceIndex, 0);
+    assert.equal(read.content, line);
+  };
+  await verifyRead();
+  await mkdir(path.join(original, 'scripts'));
+  await writeFile(path.join(original, file), 'var another = "Unrelated"');
+  await verifyRead();
+});
+
+test('build debug files and Godot plugin resources are recorded without crowding out game content', async t => {
+  const { root, known } = await fixture(t);
+  const plugin = 'addons/dialogue_manager/editor.gd', debug = 'Game_BurstDebugInformation_DoNotShip/Data/Plugins/build.txt';
+  const files = [plugin, debug, 'balloon/balloon.gd', 'scripts/main.gd', 'dialogue/chapter.dialogue', 'Game_Data/Managed/Assembly-CSharp.dll'];
+  for (const file of files) {
+    await mkdir(path.dirname(path.join(root, file)), { recursive: true });
+    await writeFile(path.join(root, file), 'label.text = "A neutral line."');
+  }
+  const scan = engine => scanCoverage({ engine, rootDir: root, units: [known], inventory: {
+    dynamicCandidates: files.map(file => ({ file, source: 'A neutral line.', classification: 'display_unresolved' })),
+    reviewItems: [plugin, debug].map(file => ({ file, kind: 'unsupported_source_statement' })),
+  } });
+  const godot = await scan('Godot');
+  assert.deepEqual(godot.informationalItems.filter(row => row.prefiltered).map(row => row.file).sort(), [plugin, debug].sort());
+  for (const file of [plugin, debug]) {
+    assert.equal(godot.resources.find(row => row.file === file).kind, 'technical-metadata');
+    assert.ok(!godot.dynamicCandidates.some(row => row.file === file));
+    assert.ok(!godot.extractionIssues.some(row => row.file === file));
+  }
+  assert.deepEqual(planAdaptationJobs(godot, { partition: true }).flatMap(job => job.files).sort(), files.slice(2).sort());
+  const unity = await scan('Unity');
+  assert.ok(!planAdaptationJobs(unity, { partition: true }).some(job => job.files.includes(debug)));
+  assert.ok(unity.dynamicCandidates.some(row => row.file === plugin), 'other engines can use their own addons folder');
 });
 
 test('negative ZIP signatures reuse stable file identities, without digesting files or caching failed reads', async t => {
