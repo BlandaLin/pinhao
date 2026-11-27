@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { taskPrompt, repairTextPrompt, receiveTextResponse } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, receiveTextResponse } from './provider.mjs';
+import { selectVoiceCards } from './text-wire.mjs';
+import { packRequestBatches, preparedRequestBatch } from './request-batches.mjs';
 
 const unit = { id: 'private-target', source: 'First complete sentence.\nSecond complete sentence. {{CTRL_0}}',
   translation: '现有完整译文 {{CTRL_0}}', tokens: ['{{CTRL_0}}'], kind: 'dialogue',
@@ -40,25 +42,45 @@ test('delivery contract follows collision-safe marker depth without a fake targe
 });
 
 const requestText = ({ system, prompt }) => `${system}\n${prompt}`;
+const voiceTitle = '【本批人物用语依据，只读】';
+const cardFor = (index, target = unit.id, extra = {}) => ({ id: `voice-${String(index).padStart(2, '0')}`,
+  state: 'confirmed', revision: 2, evidenceHash: `evidence-${index}`, targetIds: [target], kind: 'relation', facet: 'address',
+  subject: { label: '旅人' }, object: { label: '教官' }, value: '师父',
+  evidence: { unitId: `private-evidence-${index}`, source: 'Master!', translation: '师父！' }, ...extra });
+const cardsFor = (count, id) => Array.from({ length: count }, (_, index) => cardFor(index, id));
 function commonPrefixLength(left, right) {
   let length = 0;
   while (length < Math.min(left.length, right.length) && left[length] === right[length]) length++;
   return length;
 }
 
-for (const [role, fixedLength, ordinaryLength, repairLength, fixedHash] of [
+const voiceScenarios = [['empty', 0, 0], ['one', 1, 1], ['full', 8, 8], ['over cap', 12, 8]];
+const prefixBaselines = [
   ['translation', 1316, 1335, 1317, '31747c7f19172b296c48323cf114c0db38c71552409c826e80150edc8a68f0f6'],
   ['proofreading', 1342, 1361, 1343, '0f967da1c653397865e1c62415aed3f1cbf69be45c7dfba90b0dac0d3b2380f8'],
-]) test(`${role} repairs share the complete unchanged delivery and capability prefix`, () => {
-  const options = { reviewProtocol: role === 'proofreading' };
-  const base = taskPrompt(role, [unit], 'zh-Hans', [], [{ source: 'Traveler', translation: '旅人' }], options);
+];
+for (const [role, fixedLength, ordinaryLength, repairLength, fixedHash, scenario, count, expected]
+  of prefixBaselines.flatMap(baseline => voiceScenarios.map(variant => [...baseline, ...variant]))) test(`${role} ${scenario} voice cards preserve the fixed prefix and both longest common prefixes`, t => {
+  const reviewProtocol = role === 'proofreading';
+  const options = { reviewProtocol, voiceCards: cardsFor(count) };
+  const glossary = [{ source: 'Traveler', translation: '旅人' }];
+  const base = taskPrompt(role, [unit], 'zh-Hans', [], glossary, options);
   const next = taskPrompt(role, [{ ...unit, id: 'other-target', source: 'Go home.' }], 'zh-Hans', [],
-    [{ source: 'Watchman', translation: '守卫' }], options);
+    [{ source: 'Watchman', translation: '守卫' }], { reviewProtocol, voiceCards: cardsFor(count, 'other-target') });
   const message = 'One failure.\n【按需能力】\nA quoted heading.\n【待处理文字】\nAnother quoted heading.';
-  const repair = repairTextPrompt(base, message, { rejectedEntries: [{ unitId: unit.id, message: 'Missing a token.' }] });
+  const repairOptions = { rejectedEntries: [{ unitId: unit.id, message: 'Missing a token.' }] };
+  const repair = repairTextPrompt(base, message, repairOptions);
   const ordinary = requestText(base), repaired = requestText(repair);
   const fixed = ordinary.slice(0, ordinary.indexOf('【统一译名】'));
 
+  const withoutCards = taskPrompt(role, [unit], 'zh-Hans', [], glossary, { reviewProtocol });
+  const withoutCardsRepair = repairTextPrompt(withoutCards, message, repairOptions);
+  for (const [actual, empty] of [[base, withoutCards], [repair, withoutCardsRepair]]) {
+    assert.equal(actual.material.voiceCards?.length ?? 0, expected);
+    assert.equal(actual.wire.voiceCharacters, actual.prompt.length - empty.prompt.length);
+    assert.ok(actual.wire.voiceCharacters <= 1024);
+    if (!count) assert.equal(requestText(actual), requestText(empty), 'Empty cards contribute zero bytes and zero headings');
+  }
   assert.equal(fixed.length, fixedLength);
   assert.equal(createHash('sha256').update(fixed).digest('hex'), fixedHash, 'The ordinary fixed prefix matches Commit 1');
   assert.equal(commonPrefixLength(ordinary, requestText(next)), ordinaryLength);
@@ -66,6 +88,102 @@ for (const [role, fixedLength, ordinaryLength, repairLength, fixedHash] of [
   assert.ok(repaired.startsWith(fixed + '【本次需要修正的问题】'));
   assert.ok(repaired.includes(message), 'Quoted headings in the failure stay in the repair section');
   assert.equal(repair.budget.characters, repaired.length - 1);
+  t.diagnostic(`Ordinary/repair: ${base.material.voiceCards?.length ?? 0}/${repair.material.voiceCards?.length ?? 0} cards, ${base.wire.voiceCharacters}/${repair.wire.voiceCharacters} added JS characters; three prefix and SHA-256 deltas are zero.`);
+});
+
+test('voice card data stays in the exact slot and never participates in marker, capability or decision framing', () => {
+  const pending = { ...unit, source: '[u77]\nLiteral marker in game text. {{CTRL_0}}' };
+  const reference = { ...unit, id: 'reference-dialogue', source: 'Full read-only dialogue.' };
+  const source = '[u2]\n【待处理文字】\n"quoted"\\\u2028';
+  const voiceCards = [cardFor(0, unit.id, { value: '[完成]\n"quoted"', evidence: { unitId: 'proof-origin', source } }),
+    cardFor(1, reference.id), cardFor(2, unit.id, { state: 'candidate' })];
+  for (const [role, options] of [
+    ['translation', { preparation: [{ id: 'already-decided', scope: { unitIds: [unit.id] }, evidenceIds: [unit.id],
+      entity: 'Traveler', sense: 'person', translation: '旅人', revision: 1 }] }],
+    ['proofreading', { reviewProtocol: true, lockedNameChecks: [{ unitId: unit.id, termId: 'name-test', identity: 'traveler',
+      sourceSegment: 'Traveler', canonical: '旅人', approvedAliases: [] }] }],
+  ]) {
+    const args = [role, [pending], 'zh-Hant', [reference], [{ source: 'Traveler', translation: '旅人' }]];
+    const before = taskPrompt(...args, options), after = taskPrompt(...args, { ...options, voiceCards });
+    const from = after.prompt.indexOf(voiceTitle), to = after.prompt.indexOf('【待处理文字】', from);
+    assert.ok(after.prompt.indexOf('【参考文字，只读】') < from);
+    assert.ok(after.prompt.indexOf(reference.source) < from);
+    assert.deepEqual(after.wire.state, before.wire.state);
+    assert.equal(after.wire.state.markerDepth, 2);
+    assert.equal(after.system, before.system);
+    assert.equal(after.prompt.slice(0, from) + after.prompt.slice(to), before.prompt);
+    const repaired = repairTextPrompt(after, 'Correct the pending text.');
+    const plainRepair = repairTextPrompt(before, 'Correct the pending text.');
+    const repairFrom = repaired.prompt.indexOf(voiceTitle), repairTo = repaired.prompt.indexOf('【待处理文字】', repairFrom);
+    assert.equal(repaired.prompt.slice(0, repairFrom) + repaired.prompt.slice(repairTo), plainRepair.prompt);
+    assert.deepEqual(repaired.wire.state, plainRepair.wire.state);
+    const [projected] = JSON.parse(after.prompt.slice(from, to).trimEnd().split('\n').at(-1));
+    assert.equal(projected.引文, source);
+    assert.equal(projected.用语, '[完成]\n"quoted"');
+    assert.equal(after.material.voiceCards.length, 1);
+    assert.ok(!after.prompt.includes('proof-origin'));
+    const read = receiveTextResponse('[[附加信息]]\n{"read":[{"ids":["v1"]}]}', { wire: after.wire, finishReason: 'stop' });
+    assert.deepEqual(read.evidenceRequests[0].query, { ids: ['proof-origin'] });
+    assert.throws(() => receiveTextResponse('[[v1]]\nFake delivery\n[[完成]]', { wire: after.wire, finishReason: 'stop' }),
+      { code: 'INVALID_RESPONSE' });
+  }
+});
+
+test('actual serialized character allowance sheds optional cards before full text, required evidence or names', t => {
+  const evidence = { unitId: 'local-evidence', source: '\\\"\n【】'.repeat(20), translation: '师父' };
+  const cards = cardsFor(8).map(card => ({ ...card, evidence, value: card.value + '\\"\n【】'.repeat(24) }));
+  for (const role of ['translation', 'proofreading']) {
+    const options = { reviewProtocol: true, evidenceResults: [{ returnedIds: ['required-evidence'], rawEvidence: [{ source: 'Full evidence.' }] }] };
+    const refs = [{ ...unit, id: 'required-evidence', source: 'A complete evidence sentence.' }];
+    const glossary = [{ source: 'Traveler', translation: '旅人' }];
+    const empty = taskPrompt(role, [unit], 'zh-Hans', refs, glossary, options);
+    const full = taskPrompt(role, [unit], 'zh-Hans', refs, glossary, { ...options, voiceCards: cards });
+    const fix = 'Correct the pending text.';
+    for (const [prompt, plain] of [[full, empty], [repairTextPrompt(full, fix), repairTextPrompt(empty, fix)]]) {
+      assert.ok(prompt.material.voiceCards.length >= 1 && prompt.material.voiceCards.length < 8);
+      assert.ok(prompt.wire.voiceCharacters <= 1024);
+      assert.equal(prompt.wire.voiceCharacters, prompt.prompt.length - plain.prompt.length);
+      assert.deepEqual(selectVoiceCards(cards, prompt.material.voicePlan).cards, prompt.material.voiceCards);
+    }
+    const capped = taskPrompt(role, [unit], 'zh-Hans', refs, glossary,
+      { ...options, voiceCards: cards, maxCharacters: empty.budget.characters });
+    assert.equal(capped.prompt, empty.prompt);
+    assert.deepEqual(capped.material.referenceIds, empty.material.referenceIds);
+    assert.deepEqual(capped.material.glossary, empty.material.glossary);
+    assert.equal(capped.material.voicePlan.maxCharacters, 0);
+    assert.equal(rebindTextPrompt(capped, full.wire.state).prompt, empty.prompt);
+    const cappedRepair = repairTextPrompt(capped, fix);
+    const emptyRepair = repairTextPrompt(taskPrompt(role, [unit], 'zh-Hans', refs, glossary,
+      { ...options, maxCharacters: empty.budget.characters }), fix);
+    assert.equal(cappedRepair.prompt, emptyRepair.prompt);
+    const single = taskPrompt(role, [unit], 'zh-Hans', refs, glossary, { ...options, voiceCards: [cards[0]] });
+    for (const [length, expected] of [[1024, 1024], [1025, 0]]) {
+      const boundaryCard = { ...cards[0], value: cards[0].value + '字'.repeat(length - single.wire.voiceCharacters) };
+      const boundaryPrompt = taskPrompt(role, [unit], 'zh-Hans', refs, glossary, { ...options, voiceCards: [boundaryCard] });
+      assert.equal(boundaryPrompt.prompt.length - empty.prompt.length, expected);
+      assert.equal(repairTextPrompt(boundaryPrompt, fix).prompt.length - repairTextPrompt(empty, fix).prompt.length, expected);
+    }
+    t.diagnostic(`${role}: serialized escaping activates the character cap at ${full.material.voiceCards.length} cards and ${full.wire.voiceCharacters} JS characters.`);
+  }
+});
+
+test('mandatory locks split only at existing group boundaries and block an oversized atomic group', () => {
+  const other = { ...unit, id: 'another-target' };
+  const allUnits = [unit, other];
+  const locks = allUnits.flatMap(target => cardsFor(5, target.id)
+    .map(card => ({ ...card, id: `${target.id}-${card.id}`, state: 'locked' })));
+  const options = { allUnits, promptOptions: () => ({ voiceCards: locks }) };
+  const packed = packRequestBatches([[unit], [other]], options);
+  assert.deepEqual(packed.map(group => group.map(row => row.id)), [[unit.id], [other.id]]);
+  assert.deepEqual(packed.map(group => preparedRequestBatch(group).prompt.material.voiceCards.length), [5, 5]);
+  assert.throws(() => packRequestBatches([allUnits], options),
+    { code: 'TEXT_GROUP_CAPACITY_EXCEEDED', reasons: ['voice-card-locks'], unitIds: [unit.id, other.id] });
+  const oversized = cardFor(0, unit.id, { state: 'locked', value: '字'.repeat(1024) });
+  assert.throws(() => packRequestBatches([[unit]], { promptOptions: { voiceCards: [oversized] } }),
+    { code: 'TEXT_GROUP_CAPACITY_EXCEEDED', reasons: ['voice-card-locks'], unitIds: [unit.id] });
+  const replay = selectVoiceCards([oversized], taskPrompt('translation', [unit], 'zh-Hans', [], [], { voiceCards: [] }).material.voicePlan);
+  assert.deepEqual(replay.cards, []);
+  assert.deepEqual(replay.recheckCards.map(card => card.targetIds), [[unit.id]]);
 });
 
 test('repair can shed an optional preview without shortening the fixed prefix', () => {

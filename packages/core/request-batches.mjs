@@ -1,4 +1,4 @@
-import { taskPrompt, REQUEST_BATCH_LIMITS } from './provider.mjs';
+import { taskPrompt, REQUEST_BATCH_LIMITS, voiceCardCapacityError } from './provider.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { sourceBoundary } from '../exchange/source-context.mjs';
 import { textRequestLimits, textRequestEstimate, textGroupCapacityError, textOutputShape } from './text-capacity.mjs';
@@ -168,7 +168,8 @@ export function* iterateRequestBatches(groups, {
     const prompt = taskPrompt(role, units, targetLanguage, references, glossary, fittedOptions);
     const estimate = limits ? textRequestEstimate(prompt, units, limits, { role }) : undefined;
     return { prompt, references, glossary, promptOptions: fittedOptions, estimate,
-      overLimit: units.length > maxUnits || (estimate ? estimate.overLimit : requestPromptCharacters(prompt) > maxCharacters) };
+      overLimit: prompt.wire.voiceLockedOverflow || units.length > maxUnits
+        || (estimate ? estimate.overLimit : requestPromptCharacters(prompt) > maxCharacters) };
   };
   const outputBase = textOutputShape([], role).framing;
   const outputBudget = limits ? limits.maxOutputTokens - Math.max(256, Math.ceil(limits.maxOutputTokens / 4)) : Infinity;
@@ -200,6 +201,7 @@ export function* iterateRequestBatches(groups, {
       end = start + Math.max(1, width - remove);
       batch = groups.slice(start, end).flat(); prepared = prepare(batch);
     }
+    if (prepared.prompt.wire.voiceLockedOverflow) throw voiceCardCapacityError(batch.map(unit => unit.id));
     if (limits && prepared.estimate.overLimit) throw textGroupCapacityError(batch, prepared.estimate, limits);
     cursor = end;
     preparedBatches.set(batch, prepared);

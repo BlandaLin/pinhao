@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { sha256 } from '../exchange/index.mjs';
 import { createDependencySnapshot, dependencyHash, dependenciesFresh, createReadReceipt, createQueryReceipt,
   createSemanticState, createSemanticContext, publishSemanticDecisions, freshSemanticPreparation, retainDependencySnapshot,
-  provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
+  createVoiceBinding, voiceBindingFresh, provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
 
 const row = (id, patch = {}) => ({ id, source: 'Rose', sourceHash: `source-${id}`, translation: 'Rose', notes: '',
   context: { file: 'scene.json', speaker: id }, tokens: [], revision: 0, status: 'pending', ...patch });
@@ -22,6 +22,46 @@ test('dependency snapshots survive JSON persistence and preserve unrelated work'
   assert.equal(dependenciesFresh(restored, { units: [units[0], row('item', { source: 'changed' })] }), true);
   assert.equal(dependenciesFresh(restored, { units, promptVersion: 'v2' }), false);
   assert.equal(dependenciesFresh(restored, { units, targetLanguage: 'en' }), false);
+});
+
+test('empty voice selections retain legacy hashes and detect newly applicable cards', () => {
+  const units = base(), targetIds = ['actor', 'item'];
+  const plan = { targetRefs: [['actor', 'u1'], ['item', 'u2']], maxCharacters: 1024 };
+  const legacy = createDependencySnapshot({ units }), empty = createDependencySnapshot({ units, voiceBinding: createVoiceBinding(targetIds, [], plan) });
+  assert.equal(dependencyHash(empty), dependencyHash(legacy));
+  const card = { id: 'voice-1', revision: 1, evidenceHash: 'evidence-1', targetIds: ['actor'] };
+  assert.equal(dependenciesFresh(empty, { units, selectVoice: (ids, actualPlan) => {
+    assert.deepEqual(ids, targetIds);
+    assert.deepEqual(actualPlan, plan);
+    return [card];
+  } }), false);
+  const retained = retainDependencySnapshot(empty, ['item']);
+  assert.equal(dependencyHash(retained), dependencyHash(retainDependencySnapshot(legacy, ['item'])));
+  assert.equal(dependenciesFresh(retained, { units, selectVoice: () => [card] }), true);
+});
+
+test('ordinary receipts replay the recorded batch and invalidate only targets of selected changed cards', () => {
+  const units = base(), targetIds = ['actor', 'item'];
+  const plan = { targetRefs: [['actor', 'u1'], ['item', 'u2']], maxCharacters: 700 };
+  const cards = [{ id: 'actor-voice', revision: 1, evidenceHash: 'source-1', targetIds: ['actor'], value: 'display only' },
+    { id: 'item-voice', revision: 2, evidenceHash: 'source-0', targetIds: ['item'] }];
+  const snapshot = JSON.parse(JSON.stringify(createDependencySnapshot({ units, voiceBinding: createVoiceBinding(targetIds, cards, plan) })));
+  assert.deepEqual(snapshot.voice.cards, cards.map(({ id, revision, evidenceHash, targetIds }) => ({ id, revision, evidenceHash, targetIds })));
+  assert.equal(dependenciesFresh(snapshot, { units, selectVoice: () => cards }), true);
+  assert.equal(dependenciesFresh(snapshot, { units }), false);
+  for (const patch of [{ revision: 2 }, { evidenceHash: 'another-evidence' }, { targetIds: ['item'] }]) {
+    const changed = [{ ...cards[0], ...patch }, cards[1]];
+    assert.equal(dependenciesFresh(snapshot, { units, selectVoice: () => changed }), false);
+  }
+  const affected = { ...cards[0], revision: 2 };
+  const item = retainDependencySnapshot(snapshot, ['item']);
+  assert.equal(dependenciesFresh(item, { units, selectVoice: (ids, actualPlan) => {
+    assert.deepEqual(ids, targetIds, 'capacity and ordering are recalculated for the original batch');
+    assert.deepEqual(actualPlan, plan);
+    return [affected, cards[1]];
+  } }), true);
+  assert.equal(voiceBindingFresh(snapshot.voice, () => [affected, cards[1]], ['actor']), false);
+  assert.equal(voiceBindingFresh(snapshot.voice, () => [affected, cards[1]], ['item']), true);
 });
 
 for (const patch of [{ context: { speaker: 'changed' } }, { controls: { '{{C}}': '\\N[2]' } },

@@ -4,7 +4,8 @@ import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary,
-  currentReviewCoverage, isReviewCovered } from './review-round.mjs';
+  currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion } from './review-round.mjs';
+import { createVoiceBinding, voiceBindingFresh } from './semantic-state.mjs';
 import { REQUEST_BATCH_LIMITS } from './provider.mjs';
 import { glossaryHash, scanTerminology } from './glossary.mjs';
 
@@ -19,6 +20,33 @@ function task(round, scope, stage, tasks = [], edits = [], patch = {}) {
     reviewScopeId: scope.id, reviewScopeVersion: reviewScopeVersion(round, scope, tasks, stage), unitIds: scope.unitIds,
     candidateRecords: edits, reviewChangedIds: edits.map(record => record.id), status: 'succeeded', ...patch };
 }
+
+test('review page scope versions bind paid cards without charging again for unrelated pages', () => {
+  const round = roundFor([unit('a', 1), unit('b', 1)]), [scope] = reviewScopes(round, 'scene');
+  const version = reviewScopeVersion(round, scope, [], 'scene');
+  const plan = { targetRefs: [['a', 'u1'], ['b', 'u2']], maxCharacters: 1024 };
+  const a = { id: 'a-card', revision: 1, evidenceHash: 'proof-a', targetIds: ['a'] };
+  const b = { id: 'b-card', revision: 3, evidenceHash: 'proof-b', targetIds: ['b'] };
+  const empty = createVoiceBinding(['a', 'b'], [], plan);
+  const paid = JSON.parse(JSON.stringify(createVoiceBinding(['a', 'b'], [a, b], plan)));
+  assert.equal(reviewVoiceScopeVersion(version, empty), version);
+  assert.notEqual(reviewVoiceScopeVersion(version, paid), version);
+  assert.equal(reviewScopeVersion(round, scope, [], 'scene', undefined, paid), reviewVoiceScopeVersion(version, paid));
+  const revise = { ...a, revision: 2 };
+  const current = (ids, actualPlan) => {
+    assert.deepEqual(ids, scope.unitIds);
+    assert.deepEqual(actualPlan, plan);
+    return [revise, b];
+  };
+  const requeuedUnits = scope.unitIds.filter(id => !voiceBindingFresh(paid, current, [id]));
+  assert.deepEqual(requeuedUnits, ['a']);
+  assert.equal(requeuedUnits.filter(id => id === 'b').length, 0);
+  assert.notEqual(reviewVoiceScopeVersion(version, createVoiceBinding(['a', 'b'], [revise, b], plan)), reviewVoiceScopeVersion(version, paid));
+  const currentB = () => [b];
+  const unaffected = createVoiceBinding(['b'], [b], { targetRefs: [['b', 'u1']], maxCharacters: 1024 });
+  assert.equal(voiceBindingFresh(unaffected, currentB), true);
+  assert.equal(reviewVoiceScopeVersion(version, unaffected), reviewVoiceScopeVersion(version, createVoiceBinding(['b'], currentB())));
+});
 
 test('review progress counts saved target text once and rejects old rounds, stale scopes and read-only context', () => {
   const round = roundFor(separateBatches()), scopes = reviewScopes(round, 'scene');

@@ -338,14 +338,20 @@ export function compactEvidenceHistory(replies) {
 }
 
 function fitToBudget(payload, systemLength, maxCharacters, wireState) {
-  const fits = value => systemLength + createTextWire(value, wireState).prompt.length <= maxCharacters;
+  const measure = value => {
+    const wire = createTextWire(value, wireState);
+    const base = systemLength + wire.prompt.length - (wire.voiceCharacters ?? 0);
+    return { base, fits: base + (wire.voiceLockedCharacters ?? 0) <= maxCharacters };
+  };
+  const fitted = (value, { base }) => value.voiceCards ? { ...value, voiceCardLimit: maxCharacters - base } : value;
   let current = payload;
   // Keep the current tool result complete. Older pages remain addressable by their exact
   // query and cursor; the task journal and semantic receipts retain the full evidence.
   if (payload.evidenceResults?.length > 2) current = { ...current,
     evidenceHistory: [...(payload.evidenceHistory ?? []), ...compactEvidenceHistory(payload.evidenceResults.slice(0, -2))],
     evidenceResults: payload.evidenceResults.slice(-2) };
-  if (fits(current)) return current;
+  const full = measure(current);
+  if (full.fits) return fitted(current, full);
   const references = current.referenceOnly;
   const requestedIds = new Set((payload.evidenceResults ?? []).slice(-2).flatMap(reply => reply.returnedIds ?? []));
   const groupOf = row => row.context?.syncGroup ?? row.id;
@@ -356,16 +362,27 @@ function fitToBudget(payload, systemLength, maxCharacters, wireState) {
     return { ...current, referenceOnly: references.filter(row => kept.has(groupOf(row))) };
   };
   const required = withPreview(0);
-  if (!fits(required)) return required;
+  const minimum = measure(required);
+  if (!minimum.fits) return fitted(required, minimum);
   let low = 0, high = optionalGroups.length;
+  let best = required, bestSize = minimum;
   while (low < high) {
     const count = Math.ceil((low + high) / 2);
-    if (fits(withPreview(count))) low = count;
+    const preview = withPreview(count), size = measure(preview);
+    if (size.fits) { low = count; best = preview; bestSize = size; }
     else high = count - 1;
   }
-  return withPreview(low);
+  return fitted(best, bestSize);
 }
 export const preparationPromptProjection = decisions => decisions.map(({ id, entity, sense, scope, translation, evidenceIds, revision }) => ({ id, entity, sense, scope, translation, evidenceIds, revision }));
+const voiceMaterial = wire => ({ ...(wire.voicePlan ? { voicePlan: wire.voicePlan } : {}),
+  ...(wire.voiceCards?.length ? { voiceCards: wire.voiceCards } : {}) });
+
+export function voiceCardCapacityError(unitIds) {
+  return Object.assign(new Error('一个完整文字或同步显示组需要的人物锁定用语超出单批容量，尚未发送。请核对该组的人物用语。'), {
+    code: 'TEXT_GROUP_CAPACITY_EXCEEDED', category: 'model_capacity', unitIds, reasons: ['voice-card-locks'],
+  });
+}
 
 const promptRow = (role, u) => {
   let roles = promptRows.get(u);
@@ -421,6 +438,7 @@ export function taskPrompt(role, units, targetLanguage, referenceUnits = [], glo
   const payload = { task: role, ...(differential ? { responseProtocol: REVIEW_PROTOCOL } : {}),
     glossary: glossaryPromptRows(glossary),
     referenceOnly: referenceUnits.map(row), units: units.map(row), capabilities, ...(preparation.length ? { preparation } : {}),
+    ...(options.voiceCards ? { voiceCards: options.voiceCards } : {}),
     ...(terminologyHints.length ? { terminologyHints } : {}),
     ...(options.terminologyCandidates?.length ? { terminologyCandidates: options.terminologyCandidates } : {}),
     ...(options.evidenceResults?.length ? { evidenceResults: options.evidenceResults } : {}),
@@ -436,7 +454,7 @@ export function taskPrompt(role, units, targetLanguage, referenceUnits = [], glo
     prompt: wire.prompt, budget: { purpose: 'optional-preview', limit: budget, characters: system.length + wire.prompt.length,
       overLimit: Number.isFinite(budget) && system.length + wire.prompt.length > budget },
     material: { unitIds: units.map(unit => unit.id), referenceIds: fitted.referenceOnly?.map(item => item.id) ?? referenceUnits.map(unit => unit.id),
-      glossary: glossaryPromptProjection(glossary), preparation }, ...(differential ? { responseProtocol: REVIEW_PROTOCOL } : {}) };
+      glossary: glossaryPromptProjection(glossary), preparation, ...voiceMaterial(wire) }, ...(differential ? { responseProtocol: REVIEW_PROTOCOL } : {}) };
 }
 
 function createRepairWire(payload, state) {
@@ -462,7 +480,8 @@ export function rebindTextPrompt(prompt, state) {
   const limit = prompt.budget.limit;
   const fitted = Number.isFinite(limit) ? fitToBudget(prompt.wire.payload, prompt.system.length, limit, state) : prompt.wire.payload;
   const wire = createRepairWire(fitted, state);
-  return { ...prompt, wire, prompt: wire.prompt, material: { ...prompt.material, referenceIds: fitted.referenceOnly.map(unit => unit.id) },
+  const { voicePlan, voiceCards, ...material } = prompt.material ?? {};
+  return { ...prompt, wire, prompt: wire.prompt, material: { ...material, referenceIds: fitted.referenceOnly.map(unit => unit.id), ...voiceMaterial(wire) },
     budget: { purpose: 'optional-preview', limit, characters: prompt.system.length + wire.prompt.length, overLimit: Number.isFinite(limit) && prompt.system.length + wire.prompt.length > limit } };
 }
 
@@ -485,6 +504,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   textRequestBudget: budget, reserveSend, onDispatched, maxResponseBytes = 32 * 1024 * 1024, timeout = { firstChunkMs: 120000, chunkMs: 120000, totalMs: 600000 } }) {
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) throw new Error('Invalid response byte bound');
   if (budget && !reserveSend) throw textBudgetStop('missing-reservation');
+  if (wire?.voiceLockedOverflow) throw voiceCardCapacityError(wire.targetIds);
   assertTextRequestCapacity({ connection, system, prompt, unitIds: wire?.targetIds });
   const capacity = textRequestLimits(connection);
   const hardLimit = budget?.maxTokens !== undefined || budget?.maxCost !== undefined;

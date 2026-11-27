@@ -7,8 +7,8 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling } from './provider.mjs';
-import { createTextWire } from './text-wire.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError } from './provider.mjs';
+import { createTextWire, selectVoiceCards } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 import { bindWolfRejections } from './wolf-export.mjs';
@@ -35,14 +35,15 @@ import { reconcileCandidates } from './result-acceptance.mjs';
 import { providerFailure, createRequestCooldown, isTransientRequestFailure } from './request-recovery.mjs';
 import { estimateProgress, progressLine, translationTaskCredit } from './progress.mjs';
 import { buildCompletionReport, completionReportText } from './completion-report.mjs';
-import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, createReadReceipt, provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches } from './semantic-state.mjs';
+import { createDependencySnapshot, dependencyHash, dependenciesFresh, retainDependencySnapshot, createSemanticState, createSemanticContext, freshSemanticPreparation, publishSemanticDecisions, createReadReceipt, provenButtonEquivalence, buttonReuseInput, buttonReuseInputMatches, createVoiceBinding, voiceBindingFresh } from './semantic-state.mjs';
+import { changeVoiceMemory, readVoiceMemory, recordVoiceCandidates, refreshVoiceMemory, voiceEvidenceFresh, voiceMemoryChoices } from './voice-memory.mjs';
 import { findMissingClueFiles } from './missing-clues.mjs';
 import { isAutomationProtected, materializePartialReviewResponse } from './review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { prepareEvidencePages, projectEvidenceReplies } from './semantic-tools.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
-  isReviewCovered } from './review-round.mjs';
+  isReviewCovered, reviewVoiceScopeVersion } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
@@ -171,6 +172,50 @@ const asError = (error) => {
 function withoutSourceContext(context) {
   const { sourceContext, native_source_context, ...legacy } = context ?? {};
   return legacy;
+}
+
+const rpgVoiceActorToken = /^\\N\[([1-9]\d*)\]$/i;
+
+async function nativeVoiceActors(workbenchDir, manifest) {
+  const files = Object.keys(manifest.files ?? {}).filter(file => /(?:^|\/)Actors\.json$/.test(file));
+  if (files.length !== 1) return new Map();
+  const [actorFile] = files, actorHash = manifest.files[actorFile].sha256;
+  const bytes = await checkedAdapterPath(path.join(workbenchDir, 'baseline'), actorFile).then(file => readFile(file)).catch(() => undefined);
+  if (!bytes) return new Map();
+  if (sha256(bytes) !== actorHash) return new Map();
+  const rows = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
+  if (!Array.isArray(rows)) return new Map();
+  const counts = new Map();
+  for (const row of rows) if (Number.isSafeInteger(row?.id)) counts.set(row.id, (counts.get(row.id) ?? 0) + 1);
+  return new Map(rows.flatMap((row, actorId) => actorId > 0 && row?.id === actorId && counts.get(actorId) === 1
+    && typeof row.name === 'string' && row.name.trim()
+    ? [[actorId, { actorId, actorFile, actorHash, label: row.name }]] : []));
+}
+
+function nativeVoiceSourceContext(row, manifest, actors) {
+  if (row.kind !== 'dialogue' || row.contexts?.length !== 1) return undefined;
+  const context = row.contexts[0];
+  const { speaker } = context;
+  if (context.speaker_basis !== 'explicit-name-field' || typeof speaker !== 'string' || !speaker.trim()
+      || !context.storyBlockRef || !Array.isArray(context.branch_path)) return undefined;
+  const actor = rpgVoiceActorToken.exec(speaker);
+  const authority = actor && actors.get(Number(actor[1]));
+  if (!authority && (actor || /[\\\u0000-\u001f]/u.test(speaker))) return undefined;
+  const { file, targets } = row;
+  const origin = { engine: 'rpgmaker', carrier: file, member: file, objectKey: context.storyBlockRef };
+  const locator = { file, command: context.command, targets };
+  const position = { basis: 'rpgmaker-event-command', locator };
+  const identity = authority ? { namespace: 'rpgmaker.actor', key: String(authority.actorId), label: authority.label, scope: 'project' }
+    : { namespace: 'rpgmaker.explicit-speaker', key: speaker, label: speaker, scope: 'block' };
+  const speakerProof = { basis: authority ? 'rpgmaker-actor-library' : 'rpgmaker-explicit-speaker',
+    locator: { ...locator, slot: 'speaker', ...(authority ? { actorId: authority.actorId, actorFile: authority.actorFile, actorHash: authority.actorHash } : {}) } };
+  const branchPath = context.branch_path;
+  return buildNativeSourceContext({ origin, blockKey: context.storyBlockRef, recordKey: row.id,
+    speaker: identity,
+    ...(branchPath.length ? { branchPath } : {}), facts: { origin: position, blockKey: position, recordKey: position,
+      ...(branchPath.length ? { branchPath: position } : {}),
+      speaker: speakerProof } },
+  manifest.files?.[file]?.sha256);
 }
 
 function extractedUnit(projectId, raw, recordContexts) {
@@ -692,6 +737,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const nativeUnits = manifest?.units ?? {};
+    const rpgVoice = admitSourceContext && ['MV', 'MZ'].includes(engine) && manifest?.engine === engine && manifest.backend === 'json';
+    const actors = rpgVoice && Object.values(nativeUnits).some(row => row.kind === 'dialogue' && rpgVoiceActorToken.test(row.contexts?.[0]?.speaker))
+      ? await nativeVoiceActors(workbenchDir, manifest) : new Map();
     const contextEngine = admitSourceContext && manifest?.engine === engine && ['Godot', 'Unity'].includes(engine) ? engine.toLowerCase() : undefined;
     let sourceFiles = {};
     if (contextEngine && Object.values(nativeUnits).some(unit => unit.contexts?.[0]?.native_source_context)) {
@@ -736,8 +784,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const resourceHash = carrier && (Object.hasOwn(sourceFiles, carrier) ? sourceFiles[carrier]
         : carrier === nativeUnit.file ? manifest?.files?.[carrier]?.sha256 : undefined);
       const sourceContext = descriptor && descriptor.origin?.engine === contextEngine ? buildNativeSourceContext(descriptor, resourceHash) : undefined;
+      const voiceSourceContext = rpgVoice && nativeUnit?.id === (unit.legacyId ?? unit.id)
+        && nativeUnit.source === unit.source && nativeUnit.kind === unit.kind && nativeUnit.file === unit.context?.file
+        ? nativeVoiceSourceContext(nativeUnit, manifest, actors) : undefined;
       const reading = unit.context?.reading;
-      return { ...unit, ...(verifiedButton ? { nativeButtonProof: proof } : {}),
+      return { ...unit, ...(verifiedButton ? { nativeButtonProof: proof } : {}), ...(voiceSourceContext ? { voiceSourceContext } : {}),
         context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}),
           ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}), ...(sourceContext ? { sourceContext,
             reading: [...(reading == null ? [] : Array.isArray(reading) ? reading : [reading]), { sourceContext }] } : {}) } };
@@ -770,6 +821,111 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (deferCatalog) emit();
   })();
   if (!deferCatalog) await catalogReady;
+
+  const voiceLanguage = project => project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage;
+  const voiceContext = unit => unit?.voiceSourceContext ?? unit?.context?.sourceContext;
+  const voiceResourceReads = new Map();
+  async function voiceFileMatches(root, resource, expected) {
+    try {
+      const file = await checkedAdapterPath(root, resource);
+      const before = await stat(file, { bigint: true });
+      const stamp = info => `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+      const version = stamp(before), previous = voiceResourceReads.get(file);
+      if (previous?.version === version && previous.expected === expected) return previous.fresh;
+      const fresh = (async () => {
+        const digest = createHash('sha256');
+        for await (const chunk of createReadStream(file)) digest.update(chunk);
+        return digest.digest('hex') === expected && version === stamp(await stat(file, { bigint: true }));
+      })().catch(() => false);
+      voiceResourceReads.set(file, { version, expected, fresh });
+      return fresh;
+    } catch { return false; }
+  }
+
+  async function voiceSourceFresh(project, unit, { openRecord = false } = {}) {
+    const context = voiceContext(unit), origin = confirmedSourceFact(context, 'origin');
+    if (!origin) return false;
+    const { carrier, engine } = context.origin;
+    const roots = technicalReadRoots(project);
+    const record = origin.basis === 'host-record-resource';
+    const digest = engine === 'ZIP' && record ? origin.locator.carrierHash : origin.resourceHash;
+    const resourceMatches = async (resource, hash) => {
+      for (const root of roots) if (await voiceFileMatches(root, resource, hash)) return true;
+      return false;
+    };
+    if (!await resourceMatches(carrier, digest)) return false;
+    if (record && openRecord && !await readRecordEvidence(project, unit)) return false;
+    const authority = confirmedSourceFact(context, 'speaker');
+    return authority?.basis !== 'rpgmaker-actor-library'
+      || resourceMatches(authority.locator.actorFile, authority.locator.actorHash);
+  }
+
+  async function verifyVoiceUnits(project, unitIds, options) {
+    const { unitById } = textSnapshot(project.id).context;
+    const resources = new Map();
+    const entries = await Promise.all([...new Set(unitIds)].map(async id => {
+      const unit = unitById(id), context = voiceContext(unit), actor = context?.facts?.speaker?.locator;
+      const key = options?.openRecord ? id : sha256([context?.origin?.carrier, context?.facts?.origin?.resourceHash,
+        context?.facts?.origin?.locator?.carrierHash, actor?.actorFile, actor?.actorHash]);
+      if (!resources.has(key)) resources.set(key, voiceSourceFresh(project, unit, options));
+      return [id, { unit, fresh: await resources.get(key) }];
+    }));
+    return new Map(entries);
+  }
+
+  async function refreshProjectVoice(projectId, targetLanguage, { includeCandidates = false } = {}) {
+    const project = requiredProject(projectId);
+    if (!project.voiceMemory) return;
+    targetLanguage ??= voiceLanguage(project);
+    const { cards } = readVoiceMemory(project, targetLanguage);
+    if (!cards.length) return;
+    const unitIds = cards.filter(card => ['confirmed', 'locked'].includes(card.state) || includeCandidates && card.state === 'candidate')
+      .flatMap(card => card.evidence.map(evidence => evidence.unitId));
+    const checked = unitIds.length ? await verifyVoiceUnits(project, unitIds) : new Map();
+    if (closed || cleaning.has(projectId)) return;
+    store.transaction(projectId, () => {
+      const current = requiredProject(projectId);
+      const voiceMemory = refreshVoiceMemory(current, { targetLanguage, unitById: textSnapshot(projectId).context.unitById,
+        verifyEvidence: unit => {
+          const result = checked.get(unit.id);
+          return !result || result.fresh || sha256(voiceContext(unit)) !== sha256(voiceContext(result.unit));
+        } });
+      if (voiceMemory !== current.voiceMemory) updateProject(projectId, { voiceMemory });
+    });
+  }
+
+  function acceptVoiceCandidates(projectId, committed, targetLanguage) {
+    if (!committed.length) return;
+    const project = requiredProject(projectId);
+    const voiceMemory = recordVoiceCandidates(project, committed, { unitById: textSnapshot(projectId).context.unitById, targetLanguage });
+    if (voiceMemory !== project.voiceMemory) updateProject(projectId, { voiceMemory });
+  }
+
+  function voicePromptOptions(project, targets, targetLanguage = voiceLanguage(project)) {
+    // Including an empty plan lets a staged receipt detect a newly applicable card.
+    if (!targets.some(unit => confirmedSourceFact(voiceContext(unit), 'speaker'))) return {};
+    return { voiceCards: voiceMemoryChoices(project, targets, { unitById: textSnapshot(project.id).context.unitById, targetLanguage }) };
+  }
+
+  function voiceSelector(projectId, targetLanguage) {
+    return (ids, plan) => {
+      const project = requiredProject(projectId);
+      if (!project.voiceMemory) return [];
+      const { unitById } = textSnapshot(projectId).context;
+      const targets = ids.map(unitById).filter(Boolean);
+      return selectVoiceCards(voiceMemoryChoices(project, targets, { unitById, targetLanguage }),
+        plan ?? { targetRefs: ids.map((id, index) => [id, `u${index + 1}`]) }).recheckCards;
+    };
+  }
+
+  const promptVoiceBinding = (prompt, targets) => prompt.material?.voicePlan
+    && createVoiceBinding(targets.map(unit => unit.id), prompt.material.voiceCards, prompt.material.voicePlan);
+
+  function voiceRetrySize(error, targets) {
+    if (!error.voicePageCapacity || targets.length <= 1) return;
+    const groups = groupUnits(targets).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
+    if (groups.length > 1) return groups.slice(0, Math.ceil(groups.length / 2)).flat().length;
+  }
 
   function queue(project, index, role, units, kind, allUnits, predecessor, buttonReservations) {
     const projectId = project.id;
@@ -841,11 +997,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const snapshot = textSnapshot(project.id);
     references ??= collectRequestReferences(allUnits, groupUnits(units), snapshot.units === allUnits ? snapshot.references : undefined);
     const preparation = freshSemanticPreparation(project.semanticPreparation, { units: allUnits, context: snapshot.context });
-    const material = taskPrompt(kind ?? 'translation', units, project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage,
-      references, relevantGlossary(project.nameGlossary, units), { preparation }).material;
+    const prompt = taskPrompt(kind ?? 'translation', units, voiceLanguage(project),
+      references, relevantGlossary(project.nameGlossary, units), { preparation, ...voicePromptOptions(project, units) });
     return createDependencySnapshot({ units, referenceUnits: references, glossary: project.nameGlossary,
-      preparation, modelMaterial: material, promptVersion: PROMPT_VERSION,
-      targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage });
+      preparation, modelMaterial: prompt.material, promptVersion: PROMPT_VERSION,
+      voiceBinding: promptVoiceBinding(prompt, units), targetLanguage: voiceLanguage(project) });
   }
   function taskDependenciesFresh(task) {
     if (task.reviewRoundId) return !['stale', 'cancelled'].includes(store.one('tasks', task.id)?.status);
@@ -857,7 +1013,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     return dependenciesFresh(snapshot, { units, context, glossary: project.nameGlossary,
       candidateRecords: task.candidateRecords,
       preparation: freshSemanticPreparation(project.semanticPreparation, { units, context }), promptVersion: PROMPT_VERSION,
-      targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage });
+      selectVoice: voiceSelector(task.projectId, task.targetLanguage), targetLanguage: voiceLanguage(project) });
   }
   // Paid output is unusable only when the batch's own targets, a query answer or the shared material
   // moved on; plain reference reads change whenever a parallel batch commits.
@@ -866,7 +1022,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const project = requiredProject(task.projectId);
     const { units, context } = textSnapshot(task.projectId);
     const eligible = task.input.filter(input => { const current = context.unitById(input.id); return current?.revision === input.revision && current.sourceHash === input.sourceHash; }).map(input => input.id);
-    const retained = retainDependencySnapshot(task.dependencies, eligible);
+    // Each surviving candidate has its own sent-page voice receipt. The latest page never
+    // decides whether a candidate from a different page can commit.
+    const { voice, ...retained } = retainDependencySnapshot(task.dependencies, eligible);
     const targets = new Set(eligible);
     const receipts = retained.receipts.filter(receipt => !committing && receipt.kind === 'query' || targets.has(receipt.id));
     const ids = new Set(receipts.filter(receipt => receipt.kind !== 'query').map(receipt => receipt.id));
@@ -875,22 +1033,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       preparation: freshSemanticPreparation(project.semanticPreparation, { units, context }), promptVersion: PROMPT_VERSION,
       targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage, candidateRecords: task.candidateRecords });
   }
-  function retainFreshCandidates(task, units, candidates, { changedScope = false } = {}) {
+  function retainFreshCandidates(task, units, candidates, { changedScope = false, voiceOnly = false } = {}) {
     const context = createSemanticContext(units);
+    const selectVoice = voiceSelector(task.projectId, task.targetLanguage), voiceFresh = new Map();
     for (const [id, record] of candidates) {
       const unit = context.unitById(id);
       if (!unit || isAutomationProtected(unit)) { candidates.delete(id); continue; }
       const binding = task.candidateReadBindings?.[record.requestId];
       if (!binding) { if (changedScope) candidates.delete(id); continue; }
       const expected = binding.targets.find(target => target.id === id);
-      if (!expected || expected.sourceHash !== unit.sourceHash || expected.revision !== unit.revision
-          || !binding.evidence.every(context.receiptFresh)) candidates.delete(id);
+      const voice = binding.voiceBinding ?? createVoiceBinding(binding.targets.map(target => target.id));
+      if (!voiceFresh.has(record.requestId)) voiceFresh.set(record.requestId, selectVoice(voice.targetIds, voice.plan));
+      if (!voiceOnly && (!expected || expected.sourceHash !== unit.sourceHash || expected.revision !== unit.revision
+          || !binding.evidence.every(context.receiptFresh))
+          || !voiceBindingFresh(voice, () => voiceFresh.get(record.requestId), [id])) candidates.delete(id);
     }
   }
 
   function evidencePage(requests, task, pending, allUnits, requestContext, connection, accepted, readingNotes) {
     const base = taskPrompt(requestContext.role, pending, task.targetLanguage, [], requestContext.glossary,
-      { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: [], evidenceHistory: compactEvidenceHistory(task.evidenceReplies ?? []), readingNotes });
+      { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage),
+        wireState: task.textWireState, evidenceResults: [], evidenceHistory: compactEvidenceHistory(task.evidenceReplies ?? []), readingNotes });
     const options = { story: requestContext.story ?? projectStory(task.projectId, allUnits),
       maxCharacters: Math.max(1000, textRequestLimits(connection).maxCharacters - requestPromptCharacters(base) - 500),
       checkpoint: task.readingCheckpoint, readMaterialHashes: task.readMaterialHashes, excludeUnitIds: accepted };
@@ -1028,6 +1191,36 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     return new Set([...issueUnitIds(issues), ...samplingTerminologyRiskIds(sampled, glossary)]);
   }
 
+  function pruneReviewVoice(projectId, round, tasks) {
+    if (!requiredProject(projectId).voiceMemory) return;
+    const stages = ['scene', 'consistency', 'resolve'];
+    const current = stages.slice(0, stages.indexOf(round.stage) + 1).flatMap(stage => currentReviewTasks(round, tasks, stage));
+    let rewind;
+    for (const task of current.filter(task => ['succeeded', 'skipped', 'paused', 'queued'].includes(task.status) && task.candidateReadBindings)) {
+      const candidates = new Map(verifiedCandidates(task).map(record => [record.id, record]));
+      const count = candidates.size;
+      retainFreshCandidates(task, round.units, candidates, { voiceOnly: true });
+      if (candidates.size === count) continue;
+      rewind ??= task.reviewStage;
+      const reviewedUnitIds = (task.reviewedUnitIds ?? []).filter(id => candidates.has(id));
+      const reviewIssues = (task.reviewIssues ?? []).filter(issue => candidates.has(issue.unitId));
+      Object.assign(task, { status: 'paused', candidateRecords: [...candidates.values()], reviewedUnitIds,
+        reviewIssues, reviewChangedIds: task.reviewChangedIds?.filter(id => candidates.has(id)),
+        reviewCandidate: { ...task.reviewCandidate, reviewedIds: reviewedUnitIds, issues: reviewIssues },
+        finishedAt: undefined, windowAttempts: 0, transportWindowAttempts: 0 });
+      store.putTask(projectId, task);
+    }
+    return rewind;
+  }
+
+  async function rewindReviewVoice(projectId, round, tasks, stage) {
+    if (!stage || stage === round.stage) return round;
+    for (const task of tasks.filter(task => task.reviewStage !== stage && task.status === 'queued')) {
+      task.status = 'paused'; store.putTask(projectId, task);
+    }
+    return persistRound(projectId, { ...round, stage });
+  }
+
   async function planReview(projectId, round) {
     const project = requiredProject(projectId), runId = project.runConfig.runId;
     if (!round.scopeTransport) round = await persistRound(projectId,
@@ -1055,6 +1248,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
     roundChecks.set(projectId, check);
     let tasks = store.tasks(projectId, { reviewRoundId: round.id });
+    const rewind = pruneReviewVoice(projectId, round, tasks);
+    if (rewind && rewind !== round.stage) round = await rewindReviewVoice(projectId, round, tasks, rewind);
     for (const stage of ['scene', 'consistency']) {
       if (stage === 'consistency' && round.stage === 'scene' && !tasks.some(task => task.reviewStage === stage)) continue;
       const valid = new Set(currentReviewTasks(round, tasks, stage).map(task => task.id));
@@ -1168,13 +1363,17 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const decisions = decisionsById.get(id) ?? [];
       decisions.push(terminologyReviewStamp(entry)); decisionsById.set(id, decisions);
     }
+    let finalRewind;
     const committed = store.transaction(projectId, () => {
+      finalRewind = pruneReviewVoice(projectId, round, tasks);
+      if (finalRewind) return false;
       const entries = outcome.units.map(proposal => [proposal, store.unit(projectId, proposal.id)]);
       if (entries.some(([proposal, unit]) => {
         const original = baseline.get(proposal.id);
         return !unit || unit.revision !== original.revision || unit.sourceHash !== original.sourceHash
           || isAutomationProtected(unit) !== isAutomationProtected(original);
       })) return false;
+      const voiceUnits = [];
       for (const [proposal, unit] of entries) {
         if (isAutomationProtected(unit)) continue;
         const coverage = outcome.coverage?.[unit.id];
@@ -1194,7 +1393,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           const finalStamp = lockedNameReviewStamp({ ...unit, translation }, check);
           stamps.set(finalStamp, { stamp: finalStamp, ...receipt });
         }
-        commitUnit(projectId, unit, { translation, notes,
+        const next = commitUnit(projectId, unit, { translation, notes,
           reviewCoverage: coverage && { ...coverage, revision },
           ...(stamps.size ? { lockedNameReviews: [...stamps.values()] } : {}),
           ...(!skipped && !open ? { terminologyNormalization: undefined, terminologyReview: {
@@ -1204,10 +1403,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             : { roundId: round.id, reviewedAt: now(),
             reviewId: `round-${round.id}-${round.revision}`, status: open ? 'needs_evidence' : 'proofread',
             issues, sourceRevision: unit.revision } }, unit.revision);
+        if (!skipped && !open) voiceUnits.push(next);
       }
+      acceptVoiceCandidates(projectId, voiceUnits, voiceLanguage(requiredProject(projectId)));
       return true;
     });
-    if (!committed) { wake(); return; }
+    if (!committed) {
+      if (finalRewind) await rewindReviewVoice(projectId, round, tasks, finalRewind);
+      wake(); return;
+    }
     const resolvedIds = reviewed.filter(unit => !skippedIds.has(unit.id)
       && !issuesById.get(unit.id)?.some(issue => issue.resolution === 'open')).map(unit => unit.id);
     resolveIssues(projectId, ['review-evidence', 'text-question'], resolvedIds);
@@ -1224,7 +1428,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   }
   async function planProject(projectId) {
     if (closing || textPausePending(projectId)) return;
+    if (requiredProject(projectId).voiceMemory) await refreshProjectVoice(projectId);
     let project = requiredProject(projectId);
+    if (closing || project.status !== 'running' || textPausePending(projectId)) return;
     const inScope = createRunScope(project.runConfig?.scopeUnitIds);
     const tasks = store.tasks(projectId, { statuses: ['paused', 'queued', 'running'] }).filter(task => {
       if (!['glossary', 'glossary-repair'].includes(task.kind)) return true;
@@ -1308,6 +1514,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         allUnits: units, referenceSelector: textSnapshot(projectId).references, glossaryForUnits: batch => relevantGlossary(glossary, batch),
         story: projectStory(projectId, units),
         promptOptions: batch => ({ reviewProtocol: role === 'proofreading', preparation,
+          ...voicePromptOptions(requiredProject(projectId), batch),
           terminologyCandidates: incrementalTerminologyCandidates(units, batch, glossary, project.runConfig?.targetLanguage ?? settings.targetLanguage) }) })) {
         if (!current()) { wake(); return; }
         enqueue(role, group, kind);
@@ -1510,8 +1717,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   async function requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits = pending, semanticReceipts = [], requestContext }) {
     const lockedNameChecks = requestContext?.promptOptions?.reviewScope?.lockedNameChecks ?? [];
     const readOnlyUnitIds = requestContext?.readOnlyUnitIds;
+    let voiceBinding;
+    const selectVoice = voiceSelector(task.projectId, task.targetLanguage);
     const assertTargetsFresh = () => {
       requestContext?.assertFresh?.();
+      if (!voiceBindingFresh(voiceBinding, selectVoice)) {
+        throw Object.assign(new Error('本批人物用语依据已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
+      }
       if (pending.some(unit => {
         const current = store.unit(task.projectId, unit.id);
         return !current || isAutomationProtected(current) || current.revision !== unit.revision || current.sourceHash !== unit.sourceHash;
@@ -1559,7 +1771,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       store.putTask(task.projectId, task); onTask(task);
       if (!staged) prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
-        { ...requestContext.promptOptions, evidenceResults: [], evidenceHistory: [], readingNotes: undefined });
+        { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage),
+          evidenceResults: [], evidenceHistory: [], readingNotes: undefined });
     }
     const previousReplies = task.evidenceReplies ?? [];
     if (staged) {
@@ -1567,12 +1780,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const references = [...new Map([...staged.units, ...requestContext.references.filter(unit => !alreadyRead.has(unit.id))].filter(unit => !accepted.has(unit.id)
         && !pending.some(target => target.id === unit.id)).map(unit => [unit.id, unit])).values()];
       const visible = [...staged.answers, ...(staged.localReceipts ?? []).slice(0, Math.max(0, 2 - staged.answers.length))];
-      const promptOptions = { ...requestContext.promptOptions, wireState: task.textWireState, evidenceResults: projectEvidenceReplies(visible, accepted),
+      const promptOptions = { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage),
+        wireState: task.textWireState, evidenceResults: projectEvidenceReplies(visible, accepted),
         evidenceHistory: compactEvidenceHistory(previousReplies), readingNotes };
       prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, references, requestContext.glossary, promptOptions);
     } else if (!outdatedHistory && prompt.wire?.payload.readingNotes && !readingNotes) {
       prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
-        { ...requestContext.promptOptions, readingNotes });
+        { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage), readingNotes });
     }
     prompt = rebindTextPrompt(prompt, task.textWireState);
     const nativeRepair = task.nativeRepair?.unitIds.some(id => pending.some(unit => unit.id === id)) ? task.nativeRepair.message : undefined;
@@ -1582,9 +1796,16 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       missingIds: pending.map(unit => unit.id), code: feedback.code,
       rejectedEntries: (task.requestHistory?.at(-1)?.rejectedEntries ?? []).filter(entry => pending.some(unit => unit.id === entry.unitId)),
     });
+    if (prompt.wire?.voiceLockedOverflow) throw Object.assign(voiceCardCapacityError(pending.map(unit => unit.id)), { voicePageCapacity: true });
+    voiceBinding = promptVoiceBinding(prompt, pending);
+    if (!task.reviewRoundId && task.dependencies && voiceBinding) {
+      const dependencies = { ...task.dependencies, voice: voiceBinding };
+      task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) };
+      onTask(task);
+    }
     const recoveryBinding = { taskId: task.id, projectId: task.projectId, role: task.role,
       targets: pending.map(({ id, sourceHash, revision }) => ({ id, sourceHash, revision })), wire: prompt.wire?.state,
-      dependencyHash: task.dependencyHash, reviewScopeVersion: task.reviewScopeVersion,
+      dependencyHash: task.dependencyHash, reviewScopeVersion: task.reviewRoundId ? reviewVoiceScopeVersion(task.reviewScopeVersion, voiceBinding) : task.reviewScopeVersion,
       targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model, reasoning: connection.reasoning },
       system: sha256(prompt.system), prompt: sha256(prompt.prompt) };
     const logicalStepId = task.logicalStepId ?? task.id;
@@ -1662,9 +1883,16 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       ...(Object.hasOwn(record ?? {}, 'notes') ? { notes: modelNotes(pending.find(unit => unit.id === record.id), record.notes) } : {}) })) : records;
     let response;
     const beforeIds = new Set(candidates.keys());
+    const discardStaleVoice = () => {
+      if (!voiceBinding) return;
+      const current = selectVoice(voiceBinding.targetIds, voiceBinding.plan);
+      for (const unit of pending) if (!voiceBindingFresh(voiceBinding, () => current, [unit.id])) candidates.delete(unit.id);
+    };
     const candidateBindings = () => pending.some(unit => candidates.get(unit.id)?.requestId === request.id) ? {
       candidateReadBindings: { ...task.candidateReadBindings, [request.id]: {
         targets: recoveryBinding.targets, evidence: staged?.receipts ?? task.evidenceReadReceipts ?? [],
+        ...(voiceBinding ? { voiceBinding } : {}),
+        ...(voiceBinding?.cards.length && task.reviewRoundId ? { reviewScopeVersion: recoveryBinding.reviewScopeVersion } : {}),
       } },
     } : {};
     const admitTerminal = records => {
@@ -1702,6 +1930,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         await artifact.observe({ type: 'cooldown' });
         await cooldown.wait(connectionKey(connection), queueSignal);
         queueSignal.throwIfAborted();
+        if (voiceBinding?.cards.length) await refreshProjectVoice(task.projectId, task.targetLanguage);
         // Nothing is bought for stale material: the last gate before the transport call re-checks it
         // and hands the batch back for a replan instead of paying for output that cannot be used.
         if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('共享术语、查询结果或目标文字在发送前已更新，本批已重新规划'), { code: 'PRESEND_STALE' });
@@ -1713,7 +1942,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           throw Object.assign(new Error('补查材料在发送前已更新，正在重新读取相关页'), { code: 'PRESEND_STALE' });
         }
         task = refreshButtonReservations(task, pending);
-        const capacity = assertTextRequestCapacity({ connection, system: prompt.system, prompt: prompt.prompt, unitIds: pending.map(unit => unit.id) });
+        let capacity;
+        try { capacity = assertTextRequestCapacity({ connection, system: prompt.system, prompt: prompt.prompt, unitIds: pending.map(unit => unit.id) }); }
+        catch (error) { if (voiceBinding?.cards.length) error.voicePageCapacity = true; throw error; }
         request.capacity = { estimatedInputTokens: capacity.estimatedInputTokens, contextWindow: capacity.contextWindow,
           maxOutputTokens: capacity.maxOutputTokens, capacitySource: capacity.capacitySource, overLimit: false };
         save({});
@@ -1738,8 +1969,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       // A paid response keeps its accounting even when the host rejects its text afterwards.
       Object.assign(request, providerFailure(response));
+      if (voiceBinding?.cards.length) await refreshProjectVoice(task.projectId, task.targetLanguage);
       task = { ...task, ...deliverStaged() };
       if (response?.evidenceRequests?.length && requestContext) {
+        if (!voiceBindingFresh(voiceBinding, selectVoice)) {
+          observeLedger({ locallyResolved: true });
+          throw Object.assign(new Error('补查请求所用的人物用语依据已更新'), { code: 'PRESEND_STALE' });
+        }
         // A request for more evidence is provisional; earlier independent candidates stay saved.
         for (const unit of pending) candidates.delete(unit.id);
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now(), evidenceQuery: true });
@@ -1797,8 +2033,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         admitTerminal(response?.records);
         bindNameReviews(review);
+        discardStaleVoice();
+        request.newValidIds = request.newValidIds?.filter(id => candidates.has(id));
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now() });
-        const semanticCandidate = response.semanticDecisions?.length ? { requestId: request.id,
+        const semanticCandidate = response.semanticDecisions?.length && voiceBindingFresh(voiceBinding, selectVoice) ? { requestId: request.id,
           decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
           inputRevisions: pending.map(unit => ({ id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash })) } : undefined;
         store.transaction(task.projectId, () => {
@@ -1821,6 +2059,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         admitTerminal(error.completedRecords);
         bindNameReviews(undefined, false);
       }
+      discardStaleVoice();
       const info = asError(error);
       const capacityFailure = textCapacityFailure(error);
       const invalidated = new Set((error.invalidatedIds ?? []).filter(id => pending.some(unit => unit.id === id)));
@@ -1841,6 +2080,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           rejectedEntries.set(id, { unitId: id, message: entry.message });
         checkpoint.append(partial.records.map(({ id, translation, notes }) => ({ id, translation, notes })));
         bindNameReviews(partial);
+        discardStaleVoice();
         const saved = new Set([...(task.reviewedUnitIds ?? []), ...partial.reviewedIds].filter(id => candidates.has(id)));
         save({ reviewedUnitIds: [...saved], reviewCandidate: partial,
           reviewIssues: [...(task.reviewIssues ?? []), ...partial.issues], candidateRecords: [...candidates.values()], ...candidateBindings() });
@@ -1953,6 +2193,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const optionsForUnits = batch => {
           const reason = [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；');
           return { reviewProtocol: true, maxCharacters: limits.maxCharacters,
+            ...voicePromptOptions(requiredProject(projectId), batch, task.targetLanguage),
             reviewScope: { id: scope.id, stage, version: task.reviewScopeVersion, title: scope.title,
               readCount: scope.readIds.length, ...(reason ? { reason } : {}),
               alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))),
@@ -1986,6 +2227,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       } catch (error) {
         if (store.one('tasks', task.id)?.status === 'stale') return;
         if (error.code === 'PRESEND_STALE') { store.putTask(projectId, { ...task, status: 'stale' }); return; }
+        const retrySize = voiceRetrySize(error, requestedUnits);
+        if (retrySize !== undefined) {
+          task = { ...task, retryMaxUnits: retrySize, windowAttempts: attempt };
+          store.putTask(projectId, task); continue;
+        }
         for (const id of task.reviewedUnitIds ?? []) if (candidates.has(id)) reviewedUnitIds.add(id);
         for (const id of candidates.keys()) if (!reviewedUnitIds.has(id)) candidates.delete(id);
         task = { ...task, error: errorMessage(error), candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds],
@@ -2099,6 +2345,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       };
       let current = currentCandidates();
       if (!current) return;
+      if (requiredProject(projectId).voiceMemory) {
+        await refreshProjectVoice(projectId, task.targetLanguage);
+        current = currentCandidates();
+        if (!current) return;
+      }
       let sampleValidation;
       const project = requiredProject(projectId);
       if (current.accepted.length && task.role === 'translation' && !project.sampleValidation) {
@@ -2141,6 +2392,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           throw failure;
         }
         if (signal.aborted) throw new Error('小样验证已暂停');
+        if (requiredProject(projectId).voiceMemory) await refreshProjectVoice(projectId, task.targetLanguage);
         sampleValidation = { path: sample.buildDir ?? sampleDir, unitIds: accepted.map((u) => u.id), productionInput: sampleInput, inputHash: sha256([...candidates.values()]), validatedAt: now(), nativeStructure: 'passed', runtime: 'pending' };
         current = currentCandidates();
         if (!current) return;
@@ -2150,6 +2402,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const buttonProofs = task.buttonReuse && buttonOptions(requiredProject(projectId));
         const owners = buttonProofs && translationOwners(projectId, buttonProofs.targetLanguage);
         const committed = new Map();
+        const voiceUnits = [];
         for (const unit of accepted) {
           if (isAutomationProtected(store.unit(projectId, unit.id))) continue;
           const record = candidates.get(unit.id);
@@ -2169,6 +2422,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
               status: task.reviewCandidate.states.find(state => state.id === unit.id)?.status ?? 'proofread',
               issues: task.reviewCandidate.issues.filter(issue => issue.unitId === unit.id || issue.unitIds?.includes(unit.id)) } } : {}) }, unit.revision, { semanticIntent: Boolean(sourceResult) });
           committed.set(unit.id, next.revision);
+          voiceUnits.push(next);
           if (reservation?.targets.length) {
             if (sourceResult) {
               const revision = store.revision(projectId, unit.id, sourceResult.revision);
@@ -2178,6 +2432,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             }
           }
         }
+        acceptVoiceCandidates(projectId, voiceUnits, task.targetLanguage);
         if (task.reviewCandidate) resolveIssues(projectId, ['review-evidence'], accepted.map(unit => unit.id));
         if (task.reviewCandidate) for (const issue of task.reviewCandidate.issues) {
           const ids = issue.unitIds ?? [issue.unitId ?? issue.id].filter(Boolean);
@@ -2246,6 +2501,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const referencesForPending = groups => selectReferences(groups).filter(unit => !accepted.has(unit.id));
         const sharedGlossary = relevantGlossary(requiredProject(projectId).nameGlossary, units);
         const optionsForUnits = batch => ({ reviewProtocol: task.role === 'proofreading', maxCharacters: limits.maxCharacters,
+          ...voicePromptOptions(requiredProject(projectId), batch, task.targetLanguage),
           story: storyMaterialEntrypoints(projectStory(projectId), batch.map(unit => unit.id)),
           preparation: freshSemanticPreparation(requiredProject(projectId).semanticPreparation, textSnapshot(projectId)),
           terminologyCandidates: incrementalTerminologyCandidates(textSnapshot(projectId).units, batch, requiredProject(projectId).nameGlossary, task.targetLanguage),
@@ -2269,7 +2525,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const dependencies = task.requestHistory?.at(-1)?.status === 'receiving' && taskDependenciesFresh(task) ? task.dependencies
           : createDependencySnapshot({ units, referenceUnits: context, candidateRecords: [...candidates.values()], glossary: requiredProject(projectId).nameGlossary,
           receipts: task.pendingEvidencePage?.receipts ?? task.evidenceReadReceipts ?? [],
-          preparation: promptOptions.preparation, modelMaterial: prompt.material, promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
+          preparation: promptOptions.preparation, modelMaterial: prompt.material, voiceBinding: promptVoiceBinding(prompt, pending),
+          promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
         task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) }; store.putTask(projectId, task);
         requestedUnits = pending;
         const invalid = pending.length ? await requestRecords({ task, pending, candidates, validate: validateRecord, connection,
@@ -2289,6 +2546,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return;
       } catch (error) {
         if (signal.aborted || closed || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused', error: '任务已暂停' }); return; }
+        const retrySize = voiceRetrySize(error, requestedUnits);
+        if (retrySize !== undefined) {
+          task = { ...task, retryMaxUnits: retrySize, windowAttempts: attempt };
+          store.putTask(projectId, task); continue;
+        }
         if (error.code === 'PRESEND_STALE' && attempt + 1 < textWindowLimit) {
           // Nothing was sent: replan this batch against the state that changed and try again.
           retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
@@ -3529,7 +3791,68 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     addIssue, resolveIssues, now, emit, wake,
   });
 
+  async function readRecordEvidence(project, unit) {
+    const sourceContext = unit?.context?.sourceContext;
+    const origin = confirmedSourceFact(sourceContext, 'origin');
+    if (origin?.basis !== 'host-record-resource' || !confirmedSourceFact(sourceContext, 'recordLocator')) return undefined;
+    const { carrier, member, engine } = sourceContext.origin;
+    const { carrierHash } = origin.locator;
+    for (const gameDir of technicalReadRoots(project)) {
+      let bytes;
+      try {
+        bytes = engine === 'ZIP' ? (await nativeTools.readVerifiedArchiveMembers({
+          gameDir, workDir: path.join(project.workspaceDir, 'record-evidence'),
+          sourceView: { container: { file: carrier, format: 'zip' }, archiveHash: carrierHash }, files: [member],
+        })).get(member) : await readFile(await checkedAdapterPath(gameDir, member));
+      } catch { continue; }
+      if (!bytes || sha256(bytes) !== origin.resourceHash) continue;
+      const reader = createRecordSourceReader({ bytes, file: member, carrier, carrierHash, engine, projectId: project.id });
+      const evidence = reader?.readEvidence(sourceContext);
+      if (evidence !== undefined) return evidence;
+    }
+  }
+
   const api = {
+    async readVoiceMemory({ projectId, targetLanguage }) {
+      const project = availableProject(projectId);
+      targetLanguage ??= voiceLanguage(project);
+      await refreshProjectVoice(projectId, targetLanguage, { includeCandidates: true });
+      return clone(readVoiceMemory(requiredProject(projectId), targetLanguage));
+    },
+    async readVoiceEvidence({ projectId, targetLanguage, cardId, evidenceIndex = 0 }) {
+      const project = availableProject(projectId);
+      targetLanguage ??= voiceLanguage(project);
+      const card = readVoiceMemory(project, targetLanguage).cards.find(item => item.id === cardId);
+      const evidence = card?.evidence[evidenceIndex];
+      if (!evidence) return undefined;
+      const unit = store.unit(projectId, evidence.unitId);
+      const fresh = await voiceSourceFresh(project, unit, { openRecord: true });
+      const current = requiredProject(projectId);
+      const unchanged = readVoiceMemory(current, targetLanguage).cards.find(item => item.id === cardId)?.revision === card.revision;
+      return { evidence: clone(evidence), fresh: fresh && unchanged && voiceEvidenceFresh(current,
+        { cardId, evidenceIndex, targetLanguage }, { unitById: id => store.unit(projectId, id) }) };
+    },
+    async changeVoiceMemory({ projectId, targetLanguage, expectedRevision, action, cardId, claim }) {
+      const project = availableProject(projectId);
+      targetLanguage ??= voiceLanguage(project);
+      const partition = readVoiceMemory(project, targetLanguage);
+      const prior = partition.cards.find(card => card.id === cardId);
+      const evidence = action === 'revoke' ? [] : claim?.bindings ?? claim?.evidence ?? prior?.evidence ?? [];
+      const unitIds = Array.isArray(evidence) ? evidence.flatMap(item => typeof item?.unitId === 'string' ? [item.unitId] : []) : [];
+      const checked = await verifyVoiceUnits(project, unitIds, { openRecord: true });
+      const result = store.transaction(projectId, () => {
+        const current = availableProject(projectId);
+        const voiceMemory = changeVoiceMemory(current, { targetLanguage, expectedRevision, action, cardId, claim, actor: 'human:local' },
+          { unitById: textSnapshot(projectId).context.unitById, verifyEvidence: unit => {
+            const result = checked.get(unit.id);
+            return result?.fresh && unit.revision === result.unit.revision && unit.sourceHash === result.unit.sourceHash
+              && sha256(voiceContext(unit)) === sha256(voiceContext(result.unit));
+          } });
+        return clone(readVoiceMemory(updateProject(projectId, { voiceMemory }), targetLanguage));
+      });
+      wake();
+      return result;
+    },
     async setAssistEnabled({ projectId, enabled }) {
       requiredProject(projectId);
       if (typeof enabled !== 'boolean') throw new Error('请选择开启或关闭实时辅助');
@@ -3588,25 +3911,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       return { ...head(requiredProject(projectId)), ...store.diagnosticStats(projectId) };
     },
     async readRecordEvidence({ projectId, unitId }) {
-      const project = availableProject(projectId);
-      const sourceContext = store.unit(projectId, unitId)?.context?.sourceContext;
-      const origin = confirmedSourceFact(sourceContext, 'origin');
-      if (origin?.basis !== 'host-record-resource' || !confirmedSourceFact(sourceContext, 'recordLocator')) return undefined;
-      const { carrier, member, engine } = sourceContext.origin;
-      const { carrierHash } = origin.locator;
-      for (const gameDir of technicalReadRoots(project)) {
-        let bytes;
-        try {
-          bytes = engine === 'ZIP' ? (await nativeTools.readVerifiedArchiveMembers({
-            gameDir, workDir: path.join(project.workspaceDir, 'record-evidence'),
-            sourceView: { container: { file: carrier, format: 'zip' }, archiveHash: carrierHash }, files: [member],
-          })).get(member) : await readFile(await checkedAdapterPath(gameDir, member));
-        } catch { continue; }
-        if (!bytes || sha256(bytes) !== origin.resourceHash) continue;
-        const reader = createRecordSourceReader({ bytes, file: member, carrier, carrierHash, engine, projectId });
-        const evidence = reader?.readEvidence(sourceContext);
-        if (evidence !== undefined) return evidence;
-      }
+      return readRecordEvidence(availableProject(projectId), store.unit(projectId, unitId));
     },
     async listText({ projectId, offset = 0, limit = 100, search = '', filter = '', reviewRoundId, unitId }) {
       const project = availableProject(projectId);
@@ -4053,14 +4358,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       while ((active.size || building.size || preparing.size || operations.size) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       await Promise.allSettled([...planning.values()]);
       closed = true;
-      projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear();
+      projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear(); voiceResourceReads.clear();
       progressSnapshots.clear();
       reviewWrites.clear();
       nativeTools.release();
       store.close();
     },
   };
-  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection', 'saveText', 'readRecordEvidence']) {
+  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection', 'saveText', 'readRecordEvidence',
+    'readVoiceMemory', 'readVoiceEvidence', 'changeVoiceMemory']) {
     const execute = api[method];
     api[method] = async (input) => {
       if (cleaning.has(input.projectId)) throw new Error('项目正在清理，请稍后操作');
@@ -4082,6 +4388,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   }
   for (const project of projects()) {
     await backfillTextEvidence(project);
+    if (!project.unavailable && project.voiceMemory) await refreshProjectVoice(project.id, undefined, { includeCandidates: true });
     if (!project.unavailable && (await readProjectLcfMode(project)).lcfWorkbenchError) continue;
     if (!project.unavailable) await reopenWolfResources(project);
     if (!project.unavailable) await logStorage.reconcile(project.id);

@@ -408,15 +408,21 @@ export function reviewView(round, tasks, stage = round.stage, normalize = true) 
   return { units: [...view.values()], alternatives };
 }
 
-export function reviewScopeVersion(round, scope, tasks, stage, byId) {
+/** Version each actual paid page against its frozen review range and selected card receipts. */
+export function reviewVoiceScopeVersion(baseVersion, voiceBinding) {
+  return voiceBinding?.cards?.length ? sha256([baseVersion, 'voice-memory-1', voiceBinding.cards]) : baseVersion;
+}
+
+export function reviewScopeVersion(round, scope, tasks, stage, byId, voiceBinding) {
   byId ??= new Map(reviewView(round, tasks, stage).units.map(unit => [unit.id, unit]));
   const ids = [...new Set([...scope.unitIds, ...scope.readIds])], material = ids.map(id => byId.get(id)).filter(Boolean);
-  return sha256([scope.id, stage, scope.alternatives ?? null,
+  const baseVersion = sha256([scope.id, stage, scope.alternatives ?? null,
     ids.map(id => byId.has(id) ? [id, identityVersion(byId.get(id))] : [id, 'missing']),
     glossaryPromptProjection(relevantGlossary(round.glossary, material)),
     ...(scope.lockedNameChecks?.length ? [scope.lockedNameChecks.map(({ stamp, sourceSegment, canonical, approvedAliases }) =>
       [stamp, sourceSegment, canonical, approvedAliases])] : []),
     ...(scope.protectedTargetIds?.length ? [scope.protectedTargetIds] : [])]);
+  return reviewVoiceScopeVersion(baseVersion, voiceBinding);
 }
 
 export function currentReviewTasks(round, tasks, stage) {

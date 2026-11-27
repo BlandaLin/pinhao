@@ -1,5 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { makeWorker } from '../../apps/desktop/electron/host.mjs';
+import { createService, defaultSettings } from './service.mjs';
 import { taskPrompt, parseModelResponse, compactEvidenceHistory, REVIEW_PROTOCOL } from './provider.mjs';
 import { packRequestBatches, requestPromptCharacters } from './request-batches.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
@@ -127,4 +133,90 @@ test('plain text preserves literal quotes while malformed optional information c
   assert.throws(() => parseModelResponse(raw, { finishReason: 'length', responseProtocol: TEXT_WIRE_VERSION }), { code: 'MODEL_OUTPUT_TRUNCATED' });
   assert.throws(() => parseModelResponse(raw, { finishReason: 'stop', responseProtocol: REVIEW_PROTOCOL }), { code: 'INVALID_RESPONSE' });
   assert.throws(() => parseModelResponse('{"text":[["u1","unfinished', { finishReason: 'stop', responseProtocol: TEXT_WIRE_VERSION }), { code: 'INVALID_RESPONSE' });
+});
+
+test('native cross-chapter voice cards cause no unrelated repurchase and only the affected review target is resent', async t => {
+  const root = await mkdtemp(path.join(process.env.PINHAO_WO7C_TMP ?? tmpdir(), 'voice-runtime-'));
+  const gameDir = path.join(root, 'original'), dataDir = path.join(root, 'workbench');
+  const [oldA, oldB, targetA, targetB] = ['First bell, captain.', 'First bell, watchman.', 'Second bell, captain.', 'Second bell, watchman.'];
+  const map = lines => ({ events: [null, { x: 0, y: 0, pages: [{ list: [...lines.flatMap((source, index) => [
+    { code: 101, indent: 0, parameters: ['', 0, 0, 2, '\\N[' + (index + 1) + ']'] }, { code: 401, indent: 0, parameters: [source] },
+  ]), { code: 0, indent: 0, parameters: [] }] }] }] });
+  let service, projectId, guideCard, watchCard;
+  t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
+  await Promise.all([mkdir(path.join(gameDir, 'data'), { recursive: true }), mkdir(path.join(gameDir, 'js'), { recursive: true })]);
+  const originalFiles = { 'js/rmmz_core.js': "var Utils = { RPGMAKER_VERSION: '1.0' };\n", 'js/plugins.js': 'var $plugins = [];\n',
+    'Game.exe': 'Synthetic launcher, never executed', 'data/System.json': JSON.stringify({ gameTitle: 'Neutral Bell' }),
+    'data/Actors.json': JSON.stringify([null, { id: 1, name: 'Guide' }, { id: 2, name: 'Guide' }]),
+    'data/Map001.json': JSON.stringify(map([oldA, oldB])), 'data/Map002.json': JSON.stringify(map([targetA, targetB])) };
+  await Promise.all(Object.entries(originalFiles).map(([file, content]) => writeFile(path.join(gameDir, file), content)));
+  const makeNativeWorker = () => makeWorker({ pythonPath: process.env.PINHAO_PYTHON ?? 'python', workerPath: path.resolve('adapters/python/worker.py'),
+    toolkitPath: path.resolve('kits/workbench-tutorial/toolkit') });
+  const translationCalls = [], reviewCalls = [];
+  const targetLanguage = 'zh-Hans';
+  const receipt = () => service.readVoiceMemory({ projectId, targetLanguage });
+  const mutate = async (action, input) => service.changeVoiceMemory({ projectId, targetLanguage,
+    expectedRevision: (await receipt()).revision, action, ...input });
+  const open = () => createService({ dataDir, worker: makeNativeWorker(), scriptTools: null,
+    secrets: { encrypt: value => 'fixture:' + value, decrypt: value => value.slice(8) },
+    provider: async ({ role, material, wire }) => {
+      const units = wire.payload.units, cards = material.voiceCards?.map(card => card.id) ?? [];
+      if (role === 'translation') {
+        translationCalls.push({ units: units.map(unit => unit.source), cards });
+        if (translationCalls.length === 1) await mutate('revoke', { cardId: watchCard });
+        return { records: units.map(unit => ({ id: unit.id, translation: '请等第二声钟。' })) };
+      }
+      reviewCalls.push({ units: units.map(unit => unit.source), cards });
+      const changedDuringReview = reviewCalls.length === 1;
+      if (changedDuringReview) await mutate('revoke', { cardId: guideCard });
+      const edits = units.map(unit => ({ id: unit.id, translation: unit.source === targetA
+        ? (changedDuringReview ? '过期校对。' : '有效校对。') : '南侧校对。' }));
+      return { review: { protocol: REVIEW_PROTOCOL, reviewedIds: units.map(unit => unit.id), edits,
+        issues: edits.map(({ id }) => ({ unitId: id, kind: 'correction', resolution: 'fixed', message: '合成校对。' })) } };
+    } });
+  const waitFor = async statuses => {
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      const project = await service.getProject({ projectId });
+      if (statuses.includes(project.status)) return project;
+      await delay(15);
+    }
+    assert.fail('Project did not reach ' + statuses.join('/') + ': ' + JSON.stringify(await service.getProject({ projectId })));
+  };
+  service = await open();
+  const settings = defaultSettings(); settings.concurrency = 1; settings.connection.model = 'local-voice-fixture';
+  settings.connection.apiKey = 'fixture'; await service.saveSettings(settings);
+  ({ id: projectId } = await service.beginProject({ gameDir }));
+  const prepared = await waitFor(['ready', 'failed', 'paused']);
+  assert.equal(prepared.status, 'ready', prepared.lastError);
+  assert.equal((await receipt()).cards.length, 0);
+  const { units } = await service.listText({ projectId });
+  const idBySource = new Map(units.map(unit => [unit.source, unit.id]));
+  assert.ok([oldA, oldB, targetA, targetB].every(source => idBySource.has(source)));
+  for (const unit of units.filter(unit => unit.source !== targetA)) await service.saveText({ projectId, unitId: unit.id,
+    expectedRevision: unit.revision, translation: unit.source === targetB ? '南侧初译。' : unit.source,
+    action: unit.source === targetB ? 'save' : 'confirm' });
+  for (const [source, value] of [[oldA, '礼貌'], [oldB, '直接']]) {
+    const unitId = idBySource.get(source);
+    await mutate('create', { claim: { kind: 'voice', facet: 'register', value, scope: { type: 'project' }, evidence: [{ unitId, start: 0, end: source.length }] } });
+    const id = (await receipt()).cards.find(card => card.value === value).id;
+    await mutate('lock', { cardId: id });
+    if (source === oldA) guideCard = id;
+    else watchCard = id;
+  }
+  await service.close(); service = await open();
+  assert.equal((await receipt()).cards.filter(card => card.state === 'locked').length, 2);
+  await service.startProject({ projectId, mode: 'translation' });
+  const translated = await waitFor(['completed', 'failed', 'paused']);
+  assert.equal(translated.status, 'completed', translated.lastError);
+  assert.deepEqual(translationCalls, [{ units: [targetA], cards: [guideCard] }]);
+  assert.equal((await service.completionReport({ projectId })).textUsage.total.httpAttempts, 1);
+  await service.startProject({ projectId, mode: 'proofreading' });
+  const reviewed = await waitFor(['completed', 'failed', 'paused']);
+  assert.equal(reviewed.status, 'completed', reviewed.lastError);
+  assert.deepEqual(reviewCalls, [{ units: [targetA, targetB], cards: [guideCard] }, { units: [targetA], cards: [] }]);
+  assert.equal((await service.completionReport({ projectId })).textUsage.total.httpAttempts, 3);
+  const final = (await service.listText({ projectId })).units;
+  assert.deepEqual(final.filter(unit => [targetA, targetB].includes(unit.source)).map(unit => unit.translation), ['有效校对。', '南侧校对。']);
+  for (const [file, content] of Object.entries(originalFiles)) assert.equal(await readFile(path.join(gameDir, file), 'utf8'), content);
 });

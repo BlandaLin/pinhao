@@ -169,7 +169,27 @@ export function buttonReuseInputMatches(unit, input) {
     && digest(buttonReuseInput(unit)) === digest(input));
 }
 
-export function createDependencySnapshot({ units = [], referenceUnits = [], glossary, preparation, receipts = [], promptVersion, targetLanguage, modelMaterial, candidateRecords = [] }) {
+function voiceCardsForTargets(cards, ids) {
+  const eligible = new Set(ids);
+  return cards.flatMap(({ id, revision, evidenceHash, targetIds }) => {
+    const applicable = targetIds.filter(id => eligible.has(id));
+    return applicable.length ? [{ id, revision, evidenceHash, targetIds: applicable }] : [];
+  });
+}
+
+export function createVoiceBinding(targetIds, cards = [], plan) {
+  return { targetIds: [...targetIds], cards: voiceCardsForTargets(cards, targetIds), ...(plan === undefined ? {} : { plan: clone(plan) }) };
+}
+
+/** Replay selection against the original batch and compare only the owned targets. */
+export function voiceBindingFresh(binding, selectVoice, eligibleIds = binding?.targetIds ?? []) {
+  if (!binding || !eligibleIds.length) return true;
+  const recorded = voiceCardsForTargets(binding.cards, eligibleIds);
+  const current = selectVoice?.(binding.targetIds, binding.plan) ?? [];
+  return digest(recorded) === digest(voiceCardsForTargets(current, eligibleIds));
+}
+
+export function createDependencySnapshot({ units = [], referenceUnits = [], glossary, preparation, receipts = [], promptVersion, targetLanguage, modelMaterial, candidateRecords = [], voiceBinding }) {
   const ids = new Set([...units, ...referenceUnits].map(unit => unit.id));
   const candidateById = new Map(candidateRecords.map(candidate => [candidate.id, candidate]));
   const reads = [...units.map(unit => ({ ...createReadReceipt(unit), purpose: 'target' })), ...referenceUnits.map(unit => {
@@ -183,10 +203,16 @@ export function createDependencySnapshot({ units = [], referenceUnits = [], glos
   return { version: SEMANTIC_VERSION, promptVersion, targetLanguage, targetIds: units.map(unit => unit.id), glossaryUnitIds: [...ids], receipts: unique,
     glossaryHash: modelMaterial ? digest(modelMaterial.glossary ?? []) : scopedGlossaryHash(glossary, [...units, ...referenceUnits]),
     ...(modelMaterial ? { glossarySelection: (modelMaterial.glossary ?? []).map(glossaryKey) } : {}),
+    ...(voiceBinding ? { voice: voiceBinding } : {}),
     decisions: (modelMaterial?.preparation ?? (preparation?.decisions ?? []).filter(decision => applies(decision, ids))).map(decision => decisionStamp(decision)) };
 }
 
-export const dependencyHash = snapshot => digest(snapshot);
+export function dependencyHash(snapshot) {
+  if (!snapshot?.voice) return digest(snapshot);
+  // Replay coordinates help reselect the cards. Only the material sent to the model affects its hash.
+  const { voice, ...base } = snapshot;
+  return digest(voice.cards.length ? { ...base, voice: voice.cards } : base);
+}
 
 /** Drop only targets rejected by CAS; explicit evidence and reference reads stay bound. */
 export function retainDependencySnapshot(snapshot, eligibleIds, initialTargetIds = snapshot?.targetIds ?? []) {
@@ -194,15 +220,18 @@ export function retainDependencySnapshot(snapshot, eligibleIds, initialTargetIds
   const eligible = new Set(eligibleIds), initial = new Set(initialTargetIds), next = clone(snapshot);
   next.receipts = next.receipts.filter(receipt => !(receipt.kind === 'unit' && (receipt.purpose === 'target' || (!receipt.purpose && initial.has(receipt.id))) && !eligible.has(receipt.id)));
   next.targetIds = snapshot.targetIds.filter(id => eligible.has(id));
+  if (next.voice) next.voice.cards = voiceCardsForTargets(next.voice.cards, next.targetIds);
   const ids = new Set(next.receipts.filter(receipt => receipt.kind === 'unit' || receipt.kind === 'candidate').map(receipt => receipt.id));
   next.decisions = next.decisions.filter(stamp => !stamp.unitIds || stamp.unitIds.some(id => ids.has(id)));
   return next;
 }
 
-export function dependenciesFresh(snapshot, { units = [], context, glossary, preparation, promptVersion, targetLanguage, candidateRecords = [] } = {}) {
+export function dependenciesFresh(snapshot, { units = [], context, glossary, preparation, promptVersion, targetLanguage, candidateRecords = [], selectVoice } = {}) {
   if (!snapshot || snapshot.version !== SEMANTIC_VERSION) return false;
   if (promptVersion !== undefined && snapshot.promptVersion !== promptVersion) return false;
   if (targetLanguage !== undefined && snapshot.targetLanguage !== targetLanguage) return false;
+  if ((snapshot.voice || selectVoice)
+    && !voiceBindingFresh(snapshot.voice ?? createVoiceBinding(snapshot.targetIds), selectVoice, snapshot.targetIds)) return false;
   const current = semanticContext(units, context);
   const scopedIds = new Set(snapshot.glossaryUnitIds);
   const byGlossaryKey = snapshot.glossarySelection ? new Map((glossary?.entries ?? glossary ?? []).map(entry => [glossaryKey(entry), entry])) : undefined;
