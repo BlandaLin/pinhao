@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, stat, readFile, writeFile, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, stat, readFile, writeFile, realpath, rename } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { sha256 } from '../exchange/index.mjs';
 import { independentRoot } from '../technical/adaptation/paths.mjs';
@@ -8,11 +9,25 @@ import { applySupplementalText } from './adaptive-worker.mjs';
 import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { retainBuildArtifacts } from './build-repair.mjs';
 import { buildCompletionReport } from './completion-report.mjs';
+import { createFontCoverageCache } from './font-coverage-cache.mjs';
 import { glossaryConflicts, scanTerminology } from './glossary.mjs';
 import { lcfFamily, lcfFields } from './lcf-version.mjs';
 import { outputManifest, verifyOutput } from './output-manifest.mjs';
 import { createProductDirectory, releaseProductDirectory } from './project-layout.mjs';
 import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
+
+async function checkUnityOutputParent(output) {
+  for (let directory = path.dirname(output); ; directory = path.dirname(directory)) {
+    try {
+      if (path.relative(directory, await realpath(directory))) {
+        throw Object.assign(new Error('Unity 成品目录不能经过链接或目录联接'), { code: 'SYMLINK' });
+      }
+      return;
+    } catch (error) {
+      if (error.code !== 'ENOENT' || directory === path.dirname(directory)) throw error;
+    }
+  }
+}
 
 export function createServiceBuild({
   store, getSettings, getNativeRevision, requiredProject, availableProject, updateProject, readProjectLcfMode,
@@ -21,6 +36,7 @@ export function createServiceBuild({
   validateTextTranslation, assistanceProjection, storageFailure, storageFailureMessage,
   addIssue, resolveIssues, errorMessage, now, emit,
 }) {
+  const fontCoverage = createFontCoverageCache({ store, workerCall });
   const discardArtifact = async (projectId, directory, owner) => {
     try {
       const result = await removeArtifact(directory, owner);
@@ -58,6 +74,7 @@ export function createServiceBuild({
 
   return {
     discardArtifact,
+    fontCoverage,
     async buildProject({ projectId, outputDir, outputParent, rgssArchiveMode, signal }) {
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后生成成品');
       availableProject(projectId);
@@ -92,7 +109,9 @@ export function createServiceBuild({
         if (project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError);
         if (!project.workbenchDir || project.prepared === false) throw new Error('请继续准备项目，完成文本提取与原样回写检查后生成成品');
         if (project.roundtripError) throw new Error(`原样回写检查待通过：${project.roundtripError}`);
+        const unitVersion = store.unitVersion(projectId);
         const units = store.units(projectId);
+        const coverageVersion = store.unitVersion(projectId) === unitVersion ? unitVersion : undefined;
         const generation = project.publication?.generation ?? 0;
         const digestInputs = rows => sha256(rows.map(unit => [unit.id, unit.revision, unit.sourceHash, unit.translation,
           ...(project.wolfNative ? [unit.wolfExportDecision ?? null] : [])]));
@@ -104,6 +123,7 @@ export function createServiceBuild({
         }
         const publishBuild = async (proofs, action) => {
           const adapter = await getLab();
+          signal.throwIfAborted();
           try {
             if (!adapter.withBuildPublication) return action(proofs);
             return (await adapter.withBuildPublication({ builds: proofs, projectId, signal,
@@ -134,7 +154,10 @@ export function createServiceBuild({
           detail: coveragePending ? `${describeRemainingCoverage(project.coverage)}。尚未处理的内容保留原文，可继续补漏` : '已记录资源覆盖与文字定位' };
         const textStage = termConflicts.length || unconfirmed ? `成品已生成 · ${termConflicts.length} 条文字、${unconfirmed} 项术语待核对` : skipped ? `成品已生成 · ${skipped} 条待重试，保留已有文字` : '成品已生成';
         const completedStage = coveragePending ? `${textStage} · 剩余资源保留原文` : textStage;
-        const fontHash = getSettings().fontPath ? sha256(await readFile(getSettings().fontPath)) : null;
+        const selectedFont = getSettings().fontPath || undefined;
+        const fontBytes = selectedFont ? await readFile(selectedFont) : undefined;
+        const fontHash = fontBytes ? sha256(fontBytes) : null;
+        if (!selectedFont) fontCoverage.delete(projectId);
         const adapterBindings = [];
         for (const name of ['pinhao-composite-adapter.json', 'pinhao-adapter-binding.json']) {
           try { adapterBindings.push([name, sha256(await readFile(path.join(project.workbenchDir, name)))]); }
@@ -175,13 +198,21 @@ export function createServiceBuild({
         const relative = path.relative(project.gameDir, output);
         if (relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))) throw new Error('成品目录需要位于原版目录之外');
         updateProject(projectId, { stage: '校验与构建' });
-        let completed = false, outputCollision = false, phase = 'build', buildResult, staging, publishedDirectory = false;
+        const unity = project.engine === 'Unity';
+        let completed = false, outputCollision = false, phase = 'build', buildResult, staging, fontDirectory, publishedDirectory = false;
         try {
+        let fontSnapshotPath;
+        if (selectedFont) {
+          fontDirectory = await mkdtemp(path.join(tmpdir(), 'pinhao-build-font-'));
+          fontSnapshotPath = path.join(fontDirectory, path.basename(selectedFont));
+          await writeFile(fontSnapshotPath, fontBytes, { flag: 'wx', signal });
+        }
+        const fontInput = { fontPath: selectedFont, ...(fontSnapshotPath ? { fontSnapshotPath } : {}) };
         const translations = units.filter((u) => !u.legacyId.startsWith('script:') && !u.legacyId.startsWith('image:')).map((u) => ({
           id: u.legacyId, legacyId: u.legacyId, translation: wolfDecisions.has(u.id) ? u.source : u.translation, notes: u.notes,
           ...(wolfDecisions.has(u.id) ? { wolfExportDecision: wolfDecisions.get(u.id) } : {}) }));
         const data = await workerCall('build', { projectId, workspaceDir: project.workbenchDir, outputDir: buildDir, translations,
-          ...(project.wolfNative ? { gameDir: project.gameDir } : {}), fontPath: getSettings().fontPath || undefined }, signal);
+          ...(project.wolfNative ? { gameDir: project.gameDir } : {}), ...fontInput }, signal);
         buildResult = data;
         const packImages = ['KiriKiri/KAG', 'Godot', 'SMILE GAME BUILDER', 'RPG Developer Bakin', 'Pixel Game Maker MV'].includes(project.engine);
         let imageOverlay = {};
@@ -190,7 +221,7 @@ export function createServiceBuild({
             const imageAdapter = await loadImages();
             if (imageAdapter) {
               const directory = path.join(buildDir, 'pinhao-image-overlay');
-              const redraw = await imageAdapter.stageImageText({ sourceDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), outputDir: directory, binding: project.imageBinding, translations: units.filter(unit => unit.legacyId.startsWith('image:')).map(unit => ({ id: unit.legacyId, translation: unit.translation })), fontPath: getSettings().fontPath,
+              const redraw = await imageAdapter.stageImageText({ sourceDir: project.imageReadRoot ?? path.resolve(project.gameDir, project.resourceRoot ?? '.'), outputDir: directory, binding: project.imageBinding, translations: units.filter(unit => unit.legacyId.startsWith('image:')).map(unit => ({ id: unit.legacyId, translation: unit.translation })), fontPath: fontSnapshotPath,
                 materialize: project.workbenchDir ? files => materializeSource({ gameDir: project.gameDir, workspaceDir: project.workbenchDir, files, signal }) : undefined });
               imageOverlay = { assetOverlayDir: directory, assetOverlayFiles: redraw.files };
               for (const issue of redraw.issues ?? []) addIssue(projectId, 'image-redraw', `${issue.file ? `${issue.file}：` : ''}${issue.message}`, units.find(unit => unit.legacyId === issue.unitId)?.id);
@@ -202,14 +233,25 @@ export function createServiceBuild({
           staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-rgss-${id}`));
         }
         if (project.wolfNative) staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-wolf-${id}`));
+        if (unity) {
+          await checkUnityOutputParent(output);
+          staging = await independentRoot(project.gameDir, path.join(path.dirname(output), `.pinhao-unity-${id}`));
+        }
         const assemblyDir = staging ? path.join(staging, 'game') : output;
         const assembly = await workerCall('assemble', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, adapterBuilds: data.adapterBuilds, deferSupplementalText: true,
           ...(project.engine === 'VX Ace' ? { rgssArchiveMode: delivery ?? 'loose', deferRgssFinalize: true } : {}),
-          outputDir: assemblyDir, fontPath: getSettings().fontPath || undefined, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
+          ...(unity && process.env.PINHAO_DISABLE_UNITY_PRECOPY === '1' ? { skipUnityPrecopy: false } : {}),
+          outputDir: assemblyDir, ...fontInput, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
         if (signal?.aborted) throw new Error('构建已暂停');
         let resultPath = assembly.outputDir ?? assemblyDir;
         if (project.wolfNative && path.resolve(resultPath) !== assemblyDir) throw wolfFailure('WOLF_DELIVERY_INVALID', '原生组装返回了其他成品路径');
+        if (unity && path.resolve(resultPath) !== assemblyDir) throw new Error('Unity 原生组装返回了其他成品路径');
         if (delivery === 'original' && (!assembly.rgssFinalizePending || path.resolve(resultPath) !== assemblyDir)) throw new Error('缺少 RGSS3A 暂存包的组装记录');
+        if (fontSnapshotPath && project.engine === lcfFamily && assembly.launchArgs?.[2] === '--font1') {
+          // The desktop runner uses the original path for its font and license.
+          const runnerFont = path.join(resultPath, 'Font', `PinhaoChinese${path.extname(selectedFont).toLowerCase()}`);
+          if (sha256(await readFile(runnerFont)) !== fontHash) throw new Error('字体在组装期间发生变化，请重新生成');
+        }
         phase = 'supplemental-text';
         const scriptAdapter = await loadScripts();
         if (scriptAdapter && project.scriptBinding) await scriptAdapter.applyDisplayText({ outputDir: resultPath, binding: project.scriptBinding, translations: units.filter((u) => u.legacyId.startsWith('script:')).map((u) => ({ id: u.legacyId, translation: u.translation })) });
@@ -219,7 +261,7 @@ export function createServiceBuild({
           try {
             const imageAdapter = await loadImages();
             if (imageAdapter) {
-              const redraw = await imageAdapter.applyImageText({ outputDir: path.resolve(resultPath, project.resourceRoot ?? '.'), binding: project.imageBinding, translations: units.filter((u) => u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, translation: u.translation })), fontPath: getSettings().fontPath });
+              const redraw = await imageAdapter.applyImageText({ outputDir: path.resolve(resultPath, project.resourceRoot ?? '.'), binding: project.imageBinding, translations: units.filter((u) => u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, translation: u.translation })), fontPath: fontSnapshotPath });
               const conflict = assembly.rgssFinalizePending && redraw.issues?.find(issue => issue.code === 'IMAGE_BASELINE_CHANGED');
               if (conflict) throw Object.assign(new Error(`图片与其他改动写入同一成员：${conflict.file}。请协调后重试或选择松散交付。`), { code: 'RGSS_ARCHIVE_IMAGE_CONFLICT' });
               for (const issue of redraw.issues ?? []) addIssue(projectId, 'image-redraw', `${issue.file ? `${issue.file}：` : ''}${issue.message}`, units.find((unit) => unit.legacyId === issue.unitId)?.id);
@@ -259,9 +301,9 @@ export function createServiceBuild({
         if (assembly.checks) checks.push(...assembly.checks);
         for (const check of assembly.pendingChecks ?? []) checks.push({ name: check.kind, status: 'pending', detail: check.message });
         for (const warning of assembly.warnings ?? []) checks.push({ name: '引擎适配提醒', status: 'warning', detail: warning });
-        if (getSettings().fontPath) {
+        if (fontSnapshotPath) {
           try {
-            const coverage = await workerCall('fontCoverage', { projectId, fontPath: getSettings().fontPath, texts: units.map(unit => unit.translation) }, signal);
+            const coverage = await fontCoverage.inspect({ projectId, units, version: coverageVersion, fontPath: fontSnapshotPath, fontHash, signal });
             checks.push({ name: '所选字体字形覆盖', status: coverage.status === 'passed' ? 'passed' : 'pending',
               detail: coverage.missing?.length ? `${coverage.missing.length} 个字符待核对，请试运行查看字体回退显示` : '已检查当前译文字形；实际界面随试运行核对' });
           } catch (error) { if (signal?.aborted) throw error; checks.push({ name: '所选字体字形覆盖', status: 'pending', detail: '请试运行核对当前字体显示' }); }
@@ -281,15 +323,17 @@ export function createServiceBuild({
         if (staging) {
           if (project.wolfNative) {
             await workerCall('wolfVerifyDelivery', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir,
-              buildDir: data.buildDir ?? buildDir, outputDir: resultPath, fontPath: getSettings().fontPath || undefined }, signal);
+              buildDir: data.buildDir ?? buildDir, outputDir: resultPath, ...fontInput }, signal);
             if (!currentInputs()) throw wolfFailure('WOLF_EXPORT_STALE', '生成期间文字或导出决定已更新，请重新生成。');
-          } else await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
+          } else if (delivery === 'original') await workerCall('verifyRgssSource', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir }, signal);
           if (runtimeVerifier && !(await verifyOutput(resultPath, finalManifest)).valid) throw Object.assign(
-            new Error('运行检查期间暂存成品发生变化，请重新生成。'), { code: 'RGSS_ARCHIVE_STAGING' });
+            new Error('运行检查期间暂存成品发生变化，请重新生成。'), { code: unity ? 'UNITY_STAGING_CHANGED' : 'RGSS_ARCHIVE_STAGING' });
+          if (unity) await checkUnityOutputParent(output);
           try {
             await lstat(output);
             throw Object.assign(new Error('成品目录已存在'), { code: 'OUTPUT_EXISTS' });
           } catch (error) { if (error.code !== 'ENOENT') throw error; }
+          signal.throwIfAborted();
           await rename(resultPath, output);
           publishedDirectory = true;
           if (launchPath) launchPath = path.join(output, path.relative(resultPath, launchPath));
@@ -391,6 +435,7 @@ export function createServiceBuild({
           }
           throw error;
         } finally {
+          if (fontDirectory) await discardArtifact(projectId, fontDirectory, path.dirname(fontDirectory));
           await discardArtifact(projectId, path.dirname(buildDir), path.join(project.workspaceDir, 'builds'));
           if (staging) await discardArtifact(projectId, staging, path.dirname(staging));
           if (!completed && !outputCollision && (publishedDirectory || outputOwner && !staging && !project.wolfNative)) await discardArtifact(projectId, output, outputOwner ?? path.dirname(output));

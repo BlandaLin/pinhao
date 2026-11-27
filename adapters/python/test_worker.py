@@ -79,6 +79,213 @@ def snapshot(root):
     return {rel: path.read_bytes() for rel, path in worker.files_in(root)}
 
 
+class UnityReplacementTests(unittest.TestCase):
+    native = 'Fixture_Data/resources.assets'
+    assembly = 'Fixture_Data/Managed/Assembly-CSharp.dll'
+    streaming = 'Fixture_Data/StreamingAssets/table.tsv'
+    launcher = 'Fixture.exe'
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.game, self.work, self.built = (self.root / name for name in ('game', 'work', 'built'))
+        self.built.mkdir()
+
+    def fixture(self, scale=1, replacements=True):
+        sizes = {self.native: 4, self.assembly: 2, self.streaming: 1, self.launcher: 1}
+        for index, (rel, size) in enumerate(sizes.items(), 1):
+            source = self.game / rel
+            source.parent.mkdir(parents=True, exist_ok=True)
+            source.write_bytes(bytes([index]) * size * scale)
+            if replacements and rel != self.launcher:
+                target = self.built / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(bytes([index + 16]) * size * scale)
+        original_hashes = self.hashes(self.game)
+        source = {rel: original_hashes[rel] for rel in (self.native, self.assembly, self.streaming)}
+        manifest = self.work / 'manifest.json'
+        worker.json_write(manifest, {'engine': 'Unity', 'schema': 'rpgmaker-ai-work-v1', 'backend': 'json',
+                                     'files': {}, 'units': {}, 'sheets': {}})
+        (self.work / 'technical').mkdir()
+        (self.work / 'technical/manifest.sha256').write_text(worker.digest_file(manifest), encoding='ascii')
+        metadata = {'sourceFiles': source if replacements else {self.assembly: source[self.assembly]},
+                    'sourceFingerprint': 'synthetic-unity', 'fonts': [], 'issues': [], 'dataRoots': ['Fixture_Data'],
+                    'nativeFilesSha256': {self.native: source[self.native]} if replacements else {},
+                    'assemblyFilesSha256': {self.assembly: source[self.assembly]},
+                    'streamingFilesSha256': {self.streaming: source[self.streaming]} if replacements else {}}
+        report = {'manifest_sha256': worker.digest_file(manifest), 'files_sha256': self.hashes(self.built),
+                  'displayFiles': [self.assembly] if replacements else []}
+        self.write_proofs(metadata, report)
+        return metadata, report
+
+    def write_proofs(self, metadata, report):
+        worker.json_write(self.work / 'technical/product-source.json', metadata)
+        worker.json_write(self.built / 'build-report.json', report)
+
+    def hashes(self, root):
+        return {rel: worker.digest_file(file) for rel, file in worker.files_in(root)}
+
+    def assemble(self, name='output', **args):
+        return worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(self.work),
+                                'buildDir': str(self.built), 'outputDir': str(self.root / name), **args})
+
+    def test_complete_replacements_write_15_to_8_mib_with_identical_product_and_original(self):
+        mib = 1024 * 1024
+        metadata, report = self.fixture(scale=mib)
+        metadata['streamingFilesSha256'][self.native] = metadata['nativeFilesSha256'][self.native]
+        report['displayFiles'].append(self.assembly)
+        self.write_proofs(metadata, report)
+        originals = self.hashes(self.game)
+        copyfile = worker.shutil.copyfile
+        writes = []
+        for name, precopy in [('baseline', False), ('optimized', True)]:
+            written = []
+
+            def measure(source, target):
+                written.append(Path(source).stat().st_size)
+                return copyfile(source, target)
+
+            with mock.patch.object(worker.shutil, 'copyfile', side_effect=measure), \
+                    mock.patch.object(worker, 'copy_tree', wraps=worker.copy_tree) as plan, \
+                    mock.patch.object(worker, 'require_copy_space', wraps=worker.require_copy_space) as space, \
+                    mock.patch.object(worker.os, 'link') as link:
+                self.assemble(name, skipUnityPrecopy=precopy, hardLink=True)
+            writes.append(sum(written))
+            expected = {self.native, self.assembly, self.streaming} if precopy else set()
+            self.assertEqual(set(plan.call_args.kwargs['replacement_files']), expected)
+            self.assertEqual(plan.call_args.kwargs['reserve_bytes'], 7 * mib)
+            self.assertEqual(space.call_args.args[1], (8 if precopy else 15) * mib)
+            link.assert_not_called()
+        self.assertEqual(writes, [15 * mib, 8 * mib])
+        self.assertEqual(writes[0] - writes[1], sum((self.game / rel).stat().st_size for rel in expected))
+        self.assertEqual(self.hashes(self.root / 'baseline'), self.hashes(self.root / 'optimized'))
+        self.assertEqual(self.hashes(self.game), originals)
+        for rel, file in worker.files_in(self.root / 'optimized'):
+            self.assertEqual(file.stat().st_nlink, 1, rel)
+
+    def test_partial_adapter_overlay_and_failed_font_injection_skip_zero_originals(self):
+        self.fixture(replacements=False)
+        rel = 'Fixture_Data/localized.txt'
+        original = self.game / rel
+        original.write_text('speaker: First line', encoding='utf-8')
+        overlay = self.root / 'overlay'
+        edited = overlay / rel
+        edited.parent.mkdir(parents=True)
+        edited.write_text('speaker: 第一句', encoding='utf-8')
+        font = self.root / 'chosen.ttf'
+        font_fixture(font)
+        originals = self.hashes(self.game)
+
+        def failed_injection(arguments):
+            arguments[2].write_bytes(b'incomplete injected assembly')
+            raise ValueError('synthetic failure after partial write')
+
+        with mock.patch.object(worker, 'copy_tree', wraps=worker.copy_tree) as plan, \
+                mock.patch.object(worker.unity_native.unity_semantics, 'run', side_effect=failed_injection):
+            result = self.assemble(fontPath=str(font), adapterOverlayDir=str(overlay), adapterOverlayFiles=[
+                {'file': rel, 'sourceHash': originals[rel], 'sha256': worker.digest_file(edited)}])
+        self.assertFalse(plan.call_args.kwargs['replacement_files'])
+        self.assertEqual(plan.call_args.kwargs['reserve_bytes'], 0)
+        self.assertEqual(result['skipped'], 0)
+        self.assertEqual((self.root / 'output' / rel).read_bytes(), edited.read_bytes())
+        self.assertEqual(worker.digest_file(self.root / 'output' / self.assembly), originals[self.assembly])
+        self.assertEqual(self.hashes(self.game), originals)
+        self.assertFalse(list(self.root.rglob('.pinhao-font-*')))
+
+    def test_runtime_font_delivers_pinned_full_font_and_original_sibling_license(self):
+        self.fixture(replacements=False)
+        original = self.root / 'chosen.ttf'
+        original.write_bytes(b'original font replaced after snapshot')
+        license = self.root / 'chosen-OFL.txt'
+        license.write_bytes(b'complete synthetic font license')
+        font = self.root / 'snapshot' / 'font.ttf'
+        font.parent.mkdir()
+        font_fixture(font)
+
+        def verified_injection(arguments):
+            arguments[2].write_bytes(b'Verified injected assembly')
+            return {'originalBusinessIlUnchanged': True, 'typeCount': 1, 'runtimeInitializeModule': 'Fixture',
+                    'runtimeInitialize': [{'hasAttribute': True}], 'outputSha256': worker.digest_file(arguments[2])}
+
+        with mock.patch.object(worker.unity_native.unity_semantics, 'run', side_effect=verified_injection):
+            result = self.assemble(fontPath=str(original), fontSnapshotPath=str(font))
+        report = result['font']
+        self.assertEqual(report['mode'], 'runtime-single-external')
+        self.assertEqual((self.root / 'output' / report['file']).read_bytes(), font.read_bytes())
+        self.assertEqual((self.root / 'output' / report['license']).read_bytes(), license.read_bytes())
+        self.assertEqual(report['sha256'], worker.digest_file(font))
+
+    def test_failure_and_cancel_remove_only_current_staging(self):
+        self.fixture()
+        original = self.hashes(self.game)
+        sibling = self.root / '.pinhao-unity-other-build'
+        sibling.mkdir()
+        survivor = sibling / 'data'
+        survivor.write_bytes(b'keep')
+        copyfile = worker.shutil.copyfile
+        for failure in (OSError('injected partial copy failure'), KeyboardInterrupt(), None):
+            with self.subTest(failure=type(failure).__name__):
+                def fail_copy(source, target):
+                    if Path(source).is_relative_to(worker.filesystem_path(self.built)):
+                        Path(target).write_bytes(b'incomplete replacement')
+                        if failure:
+                            raise failure
+                        return target
+                    return copyfile(source, target)
+
+                with mock.patch.object(worker.shutil, 'copyfile', side_effect=fail_copy), \
+                        self.assertRaises(type(failure) if failure else worker.WorkerError) as raised:
+                    self.assemble()
+                if failure is None:
+                    self.assertEqual(raised.exception.code, 'BUILD_CHANGED')
+                self.assertFalse((self.root / 'output').exists())
+                self.assertEqual(list(self.root.glob('.pinhao-unity-*')), [sibling])
+                self.assertEqual(survivor.read_bytes(), b'keep')
+                self.assertEqual(self.hashes(self.game), original)
+
+    def test_unverified_replacements_are_rejected_before_copy(self):
+        metadata, report = self.fixture()
+        cases = (
+            ({**metadata, 'sourceFiles': {}}, report, 'WRONG_BUILD'),
+            (metadata, {**report, 'displayFiles': [self.launcher]}, 'WRONG_BUILD'),
+            (metadata, {**report, 'files_sha256': {}}, 'WRONG_BUILD'),
+            (metadata, {**report, 'files_sha256': {**report['files_sha256'], self.native: '0' * 64}}, 'BUILD_CHANGED'),
+        )
+        for source, build, code in cases:
+            with self.subTest(source=source, build=build), mock.patch.object(worker, 'copy_tree') as copy_tree:
+                self.write_proofs(source, build)
+                with self.assertRaises(worker.WorkerError) as raised:
+                    self.assemble()
+                self.assertEqual(raised.exception.code, code)
+                copy_tree.assert_not_called()
+                self.assertFalse((self.root / 'output').exists())
+        self.write_proofs(metadata, report)
+        path = self.built / self.streaming
+        path.unlink()
+        path.mkdir()
+        with self.assertRaises(worker.WorkerError) as raised:
+            self.assemble()
+        self.assertEqual(raised.exception.code, 'BUILD_CHANGED')
+
+    def test_original_tree_still_checks_links_and_case_collisions(self):
+        self.fixture()
+        unrelated = self.game / 'unrelated.txt'
+        unrelated.write_text('unrelated game content', encoding='utf-8')
+        linked = worker.linked
+        with mock.patch.object(worker, 'linked', side_effect=lambda file: file == worker.filesystem_path(unrelated) or linked(file)), \
+                self.assertRaises(worker.WorkerError) as raised:
+            self.assemble()
+        self.assertEqual(raised.exception.code, 'SYMLINK')
+        self.assertFalse((self.root / 'output').exists())
+        with mock.patch.object(worker.os, 'walk', return_value=[
+            (worker.filesystem_path(self.game), [], ['unrelated.txt', 'Unrelated.txt'])
+        ]), self.assertRaises(worker.WorkerError) as raised:
+            self.assemble()
+        self.assertEqual(raised.exception.code, 'PATH_COLLISION')
+        self.assertFalse((self.root / 'output').exists())
+
+
 class NativeWorkerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

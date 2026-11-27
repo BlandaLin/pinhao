@@ -224,7 +224,15 @@ class Font:
         return self.glyph_index(code) != 0
 
     def coverage(self, texts):
-        required = sorted({ord(char) for text in texts for char in text if not char.isspace() and ord(char) >= 32})
+        return self._coverage({ord(char) for text in texts for char in text})
+
+    def coverage_code_points(self, codes):
+        if not isinstance(codes, list) or any(type(code) is not int or not 0 <= code <= 0x10FFFF for code in codes):
+            raise ValueError('Expected a list of Unicode code points')
+        return self._coverage(set(codes))
+
+    def _coverage(self, codes):
+        required = sorted(code for code in codes if code >= 32 and not chr(code).isspace())
         missing = [code for code in required if not self.contains(code)]
         return {'status': 'passed' if not missing else 'missing_glyphs', 'required': len(required),
                 'covered': len(required) - len(missing), 'missing': [f'U+{code:04X}' for code in missing],

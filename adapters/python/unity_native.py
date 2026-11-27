@@ -1354,7 +1354,7 @@ def copy_runtime_font(output, data_root, font, args):
     filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
     shutil.copyfile(filesystem_path(font), filesystem_path(target))
     license_relative = None
-    license = font_license_source(font, args.get('fontLicensePath'))
+    license = font_license_source(args.get('fontPath') or font, args.get('fontLicensePath'))
     if license is not None:
         license_relative = data_root + '/PinHaoFont/' + license.name
         shutil.copyfile(filesystem_path(license), filesystem_path(destination(output, license_relative)))
@@ -1416,15 +1416,52 @@ def register_runtime_initialize_loads(data_root):
             'entries': len(entries), 'added': added}
 
 
-def inject_font_fallback(target):
-    report = unity_semantics.run(['inject-font-fallback', target['path'], target['path'], target['path'].parent])
-    if report.get('originalBusinessIlUnchanged') is not True or report.get('typeCount') != 1:
-        raise ValueError('Unity 中文回退注入未保持原始业务方法 IL')
-    entries = report.get('runtimeInitialize') or []
-    if not report.get('runtimeInitializeModule') or not entries or any(entry.get('hasAttribute') is not True for entry in entries):
-        raise ValueError('Unity 中文回退注入未写入 RuntimeInitializeOnLoadMethod 特性')
-    report['runtimeInitializeRegistry'] = register_runtime_initialize_loads(target['path'].parent.parent)
-    return report
+def inject_font_fallback(target, helpers):
+    assembly = target['path']
+    with tempfile.TemporaryDirectory(prefix='.pinhao-font-', dir=filesystem_path(assembly.parent)) as folder:
+        patched = assembly.parent / Path(folder).name / assembly.name
+        try:
+            report = unity_semantics.run(['inject-font-fallback', assembly, patched, assembly.parent])
+            if report.get('originalBusinessIlUnchanged') is not True or report.get('typeCount') != 1:
+                raise ValueError('Unity 中文回退注入未保持原始业务方法 IL')
+            entries = report.get('runtimeInitialize') or []
+            if not report.get('runtimeInitializeModule') or not entries or any(entry.get('hasAttribute') is not True for entry in entries):
+                raise ValueError('Unity 中文回退注入未写入 RuntimeInitializeOnLoadMethod 特性')
+            if helpers.digest_file(patched) != report.get('outputSha256'):
+                raise ValueError('Unity 中文回退注入程序集回读不一致')
+        except Exception as error:
+            return {'status': 'failed', 'detail': str(error)[:300]}
+        report['runtimeInitializeRegistry'] = register_runtime_initialize_loads(assembly.parent.parent)
+        filesystem_path(patched).replace(filesystem_path(assembly))
+        return report
+
+
+def assembly_replacements(game, built, metadata, report, helpers):
+    assemblies = metadata.get('assemblyFilesSha256', {})
+    display = report.get('displayFiles', [])
+    if not isinstance(display, list) or any(not isinstance(rel, str) or rel not in assemblies for rel in display):
+        raise helpers.WorkerError('WRONG_BUILD', 'Display output does not belong to the source managed assemblies')
+    build_hashes = report['files_sha256']
+    replacements, seen = {}, set()
+    for group in (metadata['nativeFilesSha256'], {rel: assemblies[rel] for rel in display},
+                  metadata.get('streamingFilesSha256', {})):
+        for rel, digest in group.items():
+            if rel not in build_hashes or metadata['sourceFiles'].get(rel) != digest or helpers.safe_member(rel) != rel:
+                raise helpers.WorkerError('WRONG_BUILD', 'Unity replacement does not belong to the verified source and build: ' + rel)
+            if rel in replacements:
+                continue
+            if rel.casefold() in seen:
+                raise helpers.WorkerError('PATH_COLLISION', 'Unity replacements collide on Windows: ' + rel)
+            seen.add(rel.casefold())
+            original = helpers.clean_path(destination(game, rel))
+            if not filesystem_path(original).is_file() or original.resolve().relative_to(game).as_posix() != rel:
+                raise helpers.WorkerError('SOURCE_CHANGED', 'Unity replacement source is not a regular file at: ' + rel)
+            replacements[rel] = helpers.clean_path(destination(built, rel))
+    for rel, digest in build_hashes.items():
+        path = replacements.get(rel) or helpers.clean_path(destination(built, rel))
+        if not filesystem_path(path).is_file() or helpers.digest_file(path) != digest:
+            raise helpers.WorkerError('BUILD_CHANGED', 'Unity build changed; rebuild this revision: ' + rel)
+    return replacements
 
 
 def assemble(args, helpers):
@@ -1437,26 +1474,40 @@ def assemble(args, helpers):
     report = core.read(built / 'build-report.json')
     if report['manifest_sha256'] != helpers.digest_file(work / 'manifest.json'):
         raise helpers.WorkerError('WRONG_BUILD', 'Choose the Unity build from this workbench revision')
-    for rel, digest in report['files_sha256'].items():
-        if helpers.digest_file(destination(built, rel)) != digest:
-            raise helpers.WorkerError('BUILD_CHANGED', 'Unity build changed; rebuild this revision: ' + rel)
+    replacements = assembly_replacements(game, built, metadata, report, helpers)
+    filesystem_path(output.parent).mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.pinhao-unity-', dir=filesystem_path(output.parent)) as folder:
+        staging = output.parent / Path(folder).name / 'game'
+        inventory = assemble_staged(args, helpers, game, built, staging, metadata, report, replacements)
+        helpers.fresh(output, (game, work, built))
+        try:
+            filesystem_path(staging).rename(filesystem_path(output))
+        except FileExistsError as error:
+            raise helpers.WorkerError('OUTPUT_EXISTS', 'Choose a new output directory') from error
+    launchers = inventory['launchers']
+    return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
+            'launchPath': str(output / launchers[0]) if launchers else None}
+
+
+def assemble_staged(args, helpers, game, built, output, metadata, report, replacements):
     inventory = {'engine': ENGINE, 'copied': 0, 'excluded': [], 'warnings': [], 'runtimeVerified': False,
                  'sourceFingerprint': metadata['sourceFingerprint'],
                  'nativeFiles': len(metadata['nativeFilesSha256']) + len(metadata.get('streamingFilesSha256', {}))}
-    output.mkdir(parents=True)
-    helpers.copy_tree(game, output, inventory)
-    for rel in metadata['nativeFilesSha256']:
-        target = destination(output, rel)
-        shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(target))
-    for rel in report.get('displayFiles', []):
-        if rel not in metadata.get('assemblyFilesSha256', {}):
-            raise helpers.WorkerError('WRONG_BUILD', 'Display output does not belong to the source managed assemblies')
-        shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(destination(output, rel)))
+    reserve_bytes = sum(filesystem_path(source).stat().st_size for source in replacements.values())
+    helpers.copy_tree(game, output, inventory, hardlink=False, reserve_bytes=reserve_bytes,
+                      replacement_files=replacements if args.get('skipUnityPrecopy', True) else ())
+    # The delivery report counts source paths represented in the product, independent of how they were copied.
+    inventory['copied'] += inventory['skipped']
+    inventory['skipped'] = 0
+    for rel, source in replacements.items():
+        target = filesystem_path(destination(output, rel))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(filesystem_path(source), target)
+        if helpers.digest_file(target) != report['files_sha256'][rel]:
+            raise helpers.WorkerError('BUILD_CHANGED', 'Unity build changed during assembly: ' + rel)
     if report.get('displayValidation'):
         inventory['displayValidation'] = report['displayValidation']
-    for rel in metadata.get('streamingFilesSha256', {}):
-        shutil.copyfile(filesystem_path(destination(built, rel)), filesystem_path(destination(output, rel)))
-    font = helpers.path_arg(args, 'fontPath') if args.get('fontPath') else None
+    font = helpers.path_arg(args, 'fontSnapshotPath', 'fontPath') if args.get('fontPath') else None
     if font:
         family = helpers.font_family(font)
         font_bytes = filesystem_path(font).read_bytes()
@@ -1470,12 +1521,10 @@ def assemble(args, helpers):
         if mono:
             if len(mono) > 1:
                 inventory['warnings'].append('Unity 检测到多个 Data 目录，中文回退仅注入第一个 Managed/Assembly-CSharp.dll')
-            try:
-                injection = inject_font_fallback(mono[0])
-                font_runtime = True
-            except Exception as error:
-                inventory['warnings'].append('Unity 中文回退注入失败，改用单份静态字体兜底：' + str(error)[:300])
-                injection = {'status': 'failed', 'detail': str(error)[:300]}
+            injection = inject_font_fallback(mono[0], helpers)
+            font_runtime = injection.get('status') != 'failed'
+            if not font_runtime:
+                inventory['warnings'].append('Unity 中文回退注入失败，改用单份静态字体兜底：' + injection['detail'])
         if font_runtime:
             font_relative, license_relative = copy_runtime_font(output, mono[0]['root'], font, args)
             skipped_font_objects = [item['object'] for item in metadata['fonts']]
@@ -1509,10 +1558,8 @@ def assemble(args, helpers):
     inventory['warnings'].extend(sorted({item['kind'] for item in metadata['issues']}))
     launchers = [rel for rel, _ in helpers.files_in(output) if rel.lower().endswith('.exe') and '/' not in rel
                  and not any(word in rel.lower() for word in ('crash', 'unity', 'install', 'setup'))]
-    launch = launchers[0] if launchers else None
     inventory.update(status='assembled_structurally_checked', launchers=launchers)
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
-        (output / '使用说明-拼好汉化.txt').write_text('本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n启动原游戏程序即可游玩，汉化文字已回写 Unity 原生资源。\n感谢原作者与参与制作的同好，祝游玩愉快。\n', encoding='utf-8')
-    return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
-            'launchPath': str(output / launch) if launch else None}
+        filesystem_path(output / '使用说明-拼好汉化.txt').write_text('本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n启动原游戏程序即可游玩，汉化文字已回写 Unity 原生资源。\n感谢原作者与参与制作的同好，祝游玩愉快。\n', encoding='utf-8')
+    return inventory

@@ -461,7 +461,7 @@ def build(args):
             exe = wolf_native.executable(ROOT)
             if not exe:
                 raise WorkerError('CODEC_MISSING', 'WolfTL native codec is required')
-            font = path_arg(args, 'fontPath') if args.get('fontPath') else None
+            font = path_arg(args, 'fontSnapshotPath', 'fontPath') if args.get('fontPath') else None
             game = path_arg(args, 'gameDir') if args.get('gameDir') else None
             return wolf_native.build(work, editable, output, exe, sys.modules[__name__], font, game,
                                      args.get('translations', args.get('units')))
@@ -627,8 +627,18 @@ def font_family(path):
 
 def font_coverage(args):
     font = path_arg(args, 'fontPath')
-    parsed = font_inspection.Font(font)
-    return {'family': parsed.family(), 'sha256': digest_file(font), **parsed.coverage(args.get('texts', []))}
+    face = args.get('faceIndex', 0)
+    if type(face) is not int or face != 0:
+        raise WorkerError('FONT_FORMAT', 'Choose face 0 of a TTF or OTF font')
+    raw = filesystem_path(font).read_bytes()
+    sha256 = hashlib.sha256(raw).hexdigest()
+    if 'expectedSha256' in args and args['expectedSha256'] != sha256:
+        raise WorkerError('FONT_CHANGED', 'Selected font bytes changed before glyph inspection')
+    parsed = font_inspection.Font(raw)
+    family = parsed.family()
+    coverage = (parsed.coverage_code_points(args['codePoints']) if 'codePoints' in args
+                else parsed.coverage(args.get('texts', [])))
+    return {'family': family, 'sha256': sha256, **coverage}
 
 
 def name_mappings(work, build_dir, manifest=None, documents=None):
@@ -888,10 +898,12 @@ def assemble(args):
     built = clean_path(path_arg(args, 'buildDir'))
     output = fresh(path_arg(args, 'outputDir', 'outDir'), (game, work, built))
     manifest, _ = native.load_work(work)
-    if manifest['engine'] == 'Godot':
-        return godot_native.assemble(args, sys.modules[__name__])
     if manifest['engine'] == unity_native.ENGINE:
         return unity_native.assemble(args, sys.modules[__name__])
+    if args.get('fontSnapshotPath') and args.get('fontPath'):
+        args = {**args, 'fontPath': args['fontSnapshotPath']}
+    if manifest['engine'] == 'Godot':
+        return godot_native.assemble(args, sys.modules[__name__])
     if manifest['engine'] in yukar_native.ENGINES:
         return yukar_native.assemble(args, sys.modules[__name__])
     metadata = native.read(work / 'technical' / 'product-source.json')
@@ -1206,7 +1218,7 @@ def wolf_evidence(args):
 def wolf_verify_delivery(args):
     work = clean_path(path_arg(args, 'workspaceDir', 'workDir'))
     game = clean_path(path_arg(args, 'gameDir')) if args.get('gameDir') else None
-    font = clean_path(path_arg(args, 'fontPath')) if args.get('fontPath') else None
+    font = clean_path(path_arg(args, 'fontSnapshotPath', 'fontPath')) if args.get('fontPath') else None
     return wolf_native.verify_delivery(work, clean_path(path_arg(args, 'buildDir')), clean_path(path_arg(args, 'outputDir')),
                                        wolf_native.executable(ROOT), sys.modules[__name__], game, font)
 
@@ -1242,7 +1254,7 @@ def main():
         if not isinstance(args, dict):
             raise WorkerError('INVALID_ARGUMENT', 'Request must be an object')
         result = COMMANDS[sys.argv[1]](args)
-        print(json.dumps({'ok': True, 'result': result}, ensure_ascii=False, allow_nan=False))
+        print(json.dumps({'ok': True, 'result': result}, ensure_ascii=sys.argv[1] == 'fontCoverage', allow_nan=False))
         return 0
     except Exception as error:
         code = getattr(error, 'code', None) or (errno.errorcode.get(error.errno) if isinstance(error, OSError) else None) or 'NATIVE_WORKER_ERROR'

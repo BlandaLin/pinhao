@@ -3798,8 +3798,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       } finally { preparing.delete(id); settled(); }
   }
 
-  const { discardArtifact, buildProject, cleanupProject, exportRelease, recordRuntimeObservation } = createServiceBuild({
-    store: { units: store.units, all: store.all, one: store.one, put: store.put, transaction: store.transaction, removeBuild: store.removeBuild },
+  const { discardArtifact, buildProject, cleanupProject, exportRelease, recordRuntimeObservation, fontCoverage } = createServiceBuild({
+    store: { units: store.units, unit: store.unit, unitVersion: store.unitVersion, unitChangesSince: store.unitChangesSince,
+      all: store.all, one: store.one, put: store.put, transaction: store.transaction, removeBuild: store.removeBuild },
     getSettings: () => settings, getNativeRevision: () => nativeRevision,
     requiredProject, availableProject, updateProject, readProjectLcfMode, building, buildControllers, cleaning,
     isPreparing: id => preparing.has(id), hasActiveJobs: projectId => [...active.values()].some(job => job.projectId === projectId),
@@ -4404,6 +4405,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // Close the project database before filesystem cleanup; removing an index entry alone keeps its data.
         store.removeProject(projectId);
         progressSnapshots.delete(projectId);
+        fontCoverage.delete(projectId);
         if (removeWorkspace && !containsOutput) {
           const result = await removeArtifact(project.workspaceDir, path.dirname(project.workspaceDir), { protectSaves: true });
           if (!result.removed) retained.add(project.workspaceDir);
@@ -4470,6 +4472,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       closed = true;
       projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear(); voiceResourceReads.clear();
       progressSnapshots.clear();
+      fontCoverage.clear();
       reviewWrites.clear();
       nativeTools.release();
       store.close();

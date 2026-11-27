@@ -4,14 +4,22 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { mkdtemp, mkdir, writeFile, readFile, readdir, cp, rm, link, symlink, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { makeWorker } from '../../apps/desktop/electron/host.mjs';
+import { sha256 } from '../exchange/index.mjs';
+import { createFontCoverageCache } from './font-coverage-cache.mjs';
 import { createService } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { removeArtifact } from './artifacts.mjs';
 
 const root = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local/artifact-tests');
 await mkdir(root, { recursive: true });
-async function fixture(t) {
+async function fixture(t, {
+  extractedUnits = [{ id: 'one', kind: 'message', source: 'neutral line', tokens: [] }],
+  engine = 'MV', desktop = false, fontCoverage, beforeAssemble,
+} = {}) {
   const directory = await mkdtemp(path.join(root, 'artifact-'));
   const gameDir = path.join(directory, 'original');
   const dataDir = path.join(directory, 'data');
@@ -19,13 +27,15 @@ async function fixture(t) {
   await writeFile(path.join(gameDir, 'original.txt'), 'untouched');
   const calls = [];
   let failAssembly = false, failZip = false;
-  const worker = async (command, args) => {
+  const worker = async (command, args, options) => {
     calls.push({ command, args });
-    if (command === 'probe') return { engine: 'MV' };
-    if (command === 'extract') { await mkdir(args.workspaceDir, { recursive: true }); return { units: [{ id: 'one', kind: 'message', source: 'neutral line', tokens: [] }], workspaceDir: args.workspaceDir }; }
+    if (command === 'probe') return { engine };
+    if (command === 'extract') { await mkdir(args.workspaceDir, { recursive: true }); return { units: extractedUnits, workspaceDir: args.workspaceDir }; }
     if (command === 'roundtrip' || command === 'validate') return {};
+    if (command === 'fontCoverage' && fontCoverage) return fontCoverage(args, options);
     if (command === 'build') { await mkdir(args.outputDir, { recursive: true }); await writeFile(path.join(args.outputDir, 'overlay.txt'), 'native data'); return { buildDir: args.outputDir }; }
     if (command === 'assemble') {
+      if (beforeAssemble) await beforeAssemble(args);
       await mkdir(args.outputDir, { recursive: true }); await writeFile(path.join(args.outputDir, 'Game.exe'), 'neutral fixture');
       if (failAssembly) throw new Error('assembly fixture failed');
       return { outputDir: args.outputDir, launchPath: path.join(args.outputDir, 'Game.exe') };
@@ -34,15 +44,52 @@ async function fixture(t) {
     if (command === 'unzip') { await cp(args.filePath, args.outputDir, { recursive: true }); return {}; }
     throw new Error(`Unexpected command: ${command}`);
   };
-  const service = await createService({ dataDir, worker, scriptTools: null });
+  const openService = () => createService({ dataDir, worker, scriptTools: null });
+  let service = await openService();
   t.after(async () => { await service.close(); await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }); });
-  const project = await service.createProject({ gameDir });
+  let project = desktop ? await service.beginProject({ gameDir }) : await service.createProject({ gameDir });
+  if (desktop) {
+    const deadline = Date.now() + 30000;
+    while (project.status === 'preparing' && Date.now() < deadline) {
+      await delay(15);
+      project = await service.getProject({ projectId: project.id });
+    }
+    assert.equal(project.status, 'ready', project.lastError);
+  }
   const unit = (await service.listText({ projectId: project.id })).units[0];
-  return { directory, dataDir, gameDir, service, project, unit, calls, failAssembly: () => { failAssembly = true; }, failZip: () => { failZip = true; } };
+  return { directory, dataDir, gameDir, get service() { return service; }, project, unit, calls,
+    async reopen() { await service.close(); service = await openService(); },
+    failAssembly: () => { failAssembly = true; }, failZip: () => { failZip = true; } };
 }
 async function edit(f, translation, notes = '') {
   const unit = (await f.service.listText({ projectId: f.project.id })).units[0];
   return f.service.saveText({ projectId: f.project.id, unitId: unit.id, translation, notes, expectedRevision: unit.revision });
+}
+
+function enableIncrementalCoverage(t) {
+  const toggle = 'PINHAO_DISABLE_INCREMENTAL_FONT_COVERAGE';
+  const previous = process.env[toggle];
+  delete process.env[toggle];
+  t.after(() => { if (previous === undefined) delete process.env[toggle]; else process.env[toggle] = previous; });
+  return toggle;
+}
+
+async function fontWorker(t) {
+  const bundledPython = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? process.env.PINHAO_TEST_PYTHON ?? await stat(bundledPython).then(() => bundledPython,
+    () => process.platform === 'win32' ? 'python' : 'python3');
+  const workerPath = path.resolve('adapters/python/worker.py');
+  const codec = makeWorker({ pythonPath, workerPath, toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), timeoutMs: 30000 });
+  t.after(() => codec.closeExecution());
+  const python = [
+    'import sys',
+    'from pathlib import Path',
+    'sys.path.insert(0, sys.argv[1])',
+    'from test_worker import font_fixture',
+    'font_fixture(Path(sys.argv[2]))',
+  ].join('\n');
+  const createFont = fontPath => promisify(execFile)(pythonPath, ['-B', '-c', python, path.dirname(workerPath), fontPath], { windowsHide: true });
+  return { codec, createFont };
 }
 
 async function digestBytesDuring(outputs, action) {
@@ -165,6 +212,159 @@ test('build cache follows writable content, not notes, revisions or the font fil
   assert.notEqual(changed.id, first.id);
   assert.equal((await f.service.getProject({ projectId: f.project.id })).builds.length, 1);
   await assert.rejects(stat(first.path), { code: 'ENOENT' });
+});
+
+test('font coverage on 4,096 committed translations queries 257 → 1 glyphs and repeats 0 queries', async t => {
+  const { codec, createFont } = await fontWorker(t);
+  const toggle = enableIncrementalCoverage(t);
+  const startingCodePoint = 0x4E00, lastCodePoint = 0x4EFF, rocket = 0x1F680;
+  const translation = Array.from({ length: 256 }, (_, i) => String.fromCodePoint(startingCodePoint + i)).join('');
+  const withRocket = translation + String.fromCodePoint(rocket);
+  const extractedUnits = Array.from({ length: 4096 }, (_, i) => ({ id: `coverage-${i}`, kind: 'message', source: 'neutral line', translation, tokens: [] }));
+  const queries = [];
+  let failCheck = false, replaceDuringAssembly;
+  const f = await fixture(t, { extractedUnits, desktop: true,
+    beforeAssemble: args => replaceDuringAssembly?.(args),
+    async fontCoverage(args, options) {
+      if (failCheck) throw new Error('font verification fixture failed');
+      const result = await codec('fontCoverage', args, options);
+      queries.push({ args, result });
+      return result;
+    },
+  });
+  assert.equal(f.project.total, extractedUnits.length);
+  const fontPath = path.join(f.directory, 'coverage.ttf');
+  await createFont(fontPath);
+  const originalFont = await readFile(fontPath);
+  // Narrow the fixture's format-12 cmap group while keeping the path and family.
+  const changedFont = Buffer.from(originalFont);
+  const cmapRecord = changedFont.indexOf('cmap');
+  assert.notEqual(cmapRecord, -1);
+  changedFont.writeUInt32BE(lastCodePoint - 1, changedFont.readUInt32BE(cmapRecord + 8) + 32);
+  await f.service.saveSettings({ ...(await f.service.snapshot()).settings, fontPath });
+  const build = async name => {
+    const result = await f.service.buildProject({ projectId: f.project.id, outputDir: path.join(f.directory, name) });
+    const check = result.checks.find(({ name }) => name === '所选字体字形覆盖');
+    assert.ok(check);
+    return check;
+  };
+  replaceDuringAssembly = async args => {
+    assert.equal(args.fontPath, fontPath);
+    await writeFile(fontPath, changedFont);
+    assert.deepEqual(await readFile(args.fontSnapshotPath), originalFont);
+  };
+  const initial = await build('coverage-initial');
+  replaceDuringAssembly = undefined;
+  assert.equal(initial.status, 'passed');
+  assert.equal(queries.at(-1).result.required, 256);
+  assert.equal(queries.at(-1).result.sha256, sha256(originalFont));
+  await assert.rejects(stat(queries.at(-1).args.fontPath), { code: 'ENOENT' });
+  await writeFile(fontPath, originalFont);
+
+  await edit(f, withRocket);
+  const incremental = await build('coverage-incremental');
+  assert.equal(incremental.status, 'pending');
+  assert.deepEqual(queries.at(-1).args.codePoints, [rocket]);
+  assert.equal(queries.at(-1).result.required, 1);
+  assert.deepEqual(queries.at(-1).result.missing, ['U+1F680']);
+  assert.equal(queries.length, 2);
+  assert.deepEqual(await build('coverage-repeat'), incremental);
+  assert.equal(queries.length, 2);
+
+  await edit(f, translation.slice(0, 2));
+  assert.deepEqual(await build('coverage-delete'), initial);
+  assert.equal(queries.length, 2);
+  await edit(f, withRocket);
+  assert.deepEqual(await build('coverage-return'), incremental);
+  assert.equal(queries.length, 2);
+
+  process.env[toggle] = '1';
+  try { assert.deepEqual(await build('coverage-cold'), incremental); }
+  finally { delete process.env[toggle]; }
+  assert.equal(queries.length, 3);
+  assert.equal(queries.at(-1).args.texts.length, 4096);
+  assert.equal(queries.at(-1).result.required, 257);
+  assert.deepEqual(queries.at(-1).result.missing, ['U+1F680']);
+
+  await writeFile(fontPath, changedFont);
+  failCheck = true;
+  assert.deepEqual(await build('coverage-check-failed'), { name: '所选字体字形覆盖', status: 'pending', detail: '请试运行核对当前字体显示' });
+  failCheck = false;
+  const changed = await build('coverage-font-change');
+  assert.equal(changed.status, 'pending');
+  assert.notDeepEqual(changed, incremental);
+  const full = queries.at(-1).result;
+  assert.equal(full.required, 257);
+  assert.equal(full.sha256, sha256(changedFont));
+  assert.deepEqual(full.missing, ['U+4EFF', 'U+1F680']);
+  assert.equal(queries.length, 4);
+  assert.deepEqual(await codec('fontCoverage', { fontPath, texts: [withRocket] }), full);
+
+  const external = createStore(f.dataDir);
+  try {
+    const unit = external.unit(f.project.id, f.unit.id);
+    external.putUnit(f.project.id, { ...unit, translation: translation + String.fromCodePoint(lastCodePoint + 1), revision: unit.revision + 1 });
+  } finally { external.close(); }
+  assert.deepEqual(await build('coverage-external-write'), changed);
+  const afterExternalWrite = queries.at(-1).result;
+  assert.equal(afterExternalWrite.required, 257);
+  assert.deepEqual(afterExternalWrite.missing, ['U+4EFF', 'U+4F00']);
+  assert.equal(queries.length, 5);
+
+  await f.reopen();
+  assert.deepEqual(await build('coverage-after-restart'), changed);
+  assert.equal(queries.length, 6);
+  assert.deepEqual(queries.at(-1).result, afterExternalWrite);
+});
+
+test('font coverage preserves Python Unicode filtering and discards deleted references and project snapshots', async t => {
+  const { codec, createFont } = await fontWorker(t);
+  enableIncrementalCoverage(t);
+  const { directory } = await plainArtifact(t);
+  const fontPath = path.join(directory, 'coverage.ttf');
+  await createFont(fontPath);
+  const fontHash = sha256(await readFile(fontPath));
+  const rocket = '\u{1F680}';
+  const filtered = '\0\r\n\u001C\u007F\u0085\u00A0\u200B\u2028\u3000\uFEFF';
+  const a = { id: 'a', translation: `AB${rocket}${filtered}` };
+  const b = { id: 'b', translation: `BB${rocket}` };
+  let version = 1, units = [a, b], changes;
+  const queries = [];
+  const cache = createFontCoverageCache({ store: {
+    unitVersion: () => version,
+    unitChangesSince: () => changes,
+    unit: (_, id) => units.find(unit => unit.id === id),
+  }, async workerCall(command, args) {
+    queries.push(args.codePoints);
+    assert.equal(args.faceIndex, 0);
+    return codec(command, args);
+  } });
+  const inspect = () => cache.inspect({ projectId: 'unicode', units, version, fontPath, fontHash });
+  const cold = () => codec('fontCoverage', { fontPath, texts: units.map(unit => unit.translation) });
+
+  const original = await inspect();
+  assert.deepEqual(original, await cold());
+  assert.deepEqual(queries, [[0x41, 0x42, 0x7F, 0x200B, 0xFEFF, 0x1F680]]);
+  assert.deepEqual(original.missing, ['U+1F680']);
+  units = [b]; changes = [a.id]; version++;
+  const oneReference = await inspect();
+  assert.deepEqual(oneReference, await cold());
+  assert.deepEqual(oneReference.missing, original.missing);
+  assert.equal(oneReference.required, 2);
+  units = [{ ...b, translation: '' }]; changes = [b.id]; version++;
+  const noReferences = await inspect();
+  assert.deepEqual(noReferences, await cold());
+  assert.equal(noReferences.required, 0);
+  assert.equal(queries.length, 1);
+
+  units = [b]; version++;
+  assert.deepEqual(await inspect(), oneReference);
+  assert.equal(queries.length, 1);
+  for (const release of [() => cache.delete('unicode'), () => cache.clear()]) {
+    release();
+    assert.deepEqual(await inspect(), oneReference);
+  }
+  assert.deepEqual(queries.slice(1), [[0x42, 0x1F680], [0x42, 0x1F680]]);
 });
 
 test('successful builds prune old managed outputs and manual cleanup releases remaining known overlays', async (t) => {
@@ -303,6 +503,44 @@ test('failed automatic assembly discards its partial output and overlay but pres
   assert.deepEqual((await readdir(f.directory)).filter(name => name.includes('-汉化版')), [path.basename(first.path)]);
   assert.deepEqual(await readdir(path.join(f.project.workspaceDir, 'builds')), []);
   assert.equal((await f.service.getProject({ projectId: f.project.id })).builds.length, 1);
+});
+
+test('interrupted Unity assembly discards only its staging even for an explicit output path', async t => {
+  let interrupt, staging;
+  const f = await fixture(t, { engine: 'Unity', desktop: true, async beforeAssemble(args) {
+    if (!interrupt) return;
+    staging = path.dirname(args.outputDir);
+    const residue = path.join(staging, '.pinhao-unity-abandoned', 'game');
+    await mkdir(residue, { recursive: true });
+    await writeFile(path.join(residue, 'partial.bin'), 'interrupted worker data');
+    interrupt();
+  } });
+  const previousOutput = path.join(f.directory, 'previous-output');
+  const first = await f.service.buildProject({ projectId: f.project.id, outputDir: previousOutput });
+  const unrelated = path.join(f.directory, '.pinhao-unity-unrelated');
+  await mkdir(unrelated);
+  await writeFile(path.join(unrelated, 'keep.txt'), 'separate attempt');
+  for (const mode of ['failure', 'cancellation']) {
+    const controller = new AbortController();
+    const error = new Error(`Unity assembly ${mode} fixture`);
+    interrupt = () => { if (mode === 'cancellation') controller.abort(error); else throw error; };
+    const outputDir = path.join(f.directory, `explicit-${mode}`);
+    await assert.rejects(f.service.buildProject({ projectId: f.project.id, outputDir, signal: controller.signal }), { message: error.message });
+    assert.match(path.basename(staging), /^\.pinhao-unity-/);
+    await assert.rejects(stat(staging), { code: 'ENOENT' });
+    await assert.rejects(stat(outputDir), { code: 'ENOENT' });
+    assert.equal(await readFile(first.launchPath, 'utf8'), 'neutral fixture');
+    assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'untouched');
+    assert.equal(await readFile(path.join(unrelated, 'keep.txt'), 'utf8'), 'separate attempt');
+  }
+  const parent = path.join(f.directory, 'outside');
+  const junction = path.join(f.directory, 'linked-output');
+  await mkdir(path.join(parent, 'nested'), { recursive: true });
+  await symlink(parent, junction, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(f.service.buildProject({ projectId: f.project.id, outputDir: path.join(junction, 'nested', 'game') }), { code: 'SYMLINK' });
+  assert.deepEqual(await readdir(path.join(parent, 'nested')), []);
+  assert.deepEqual(await readdir(path.join(f.project.workspaceDir, 'builds')), []);
+  assert.deepEqual((await f.service.getProject({ projectId: f.project.id })).builds.map(({ id }) => id), [first.id]);
 });
 
 test('cleanup waits for preparation and running projects', async (t) => {
