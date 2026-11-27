@@ -28,7 +28,7 @@ import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } fro
 import { lcfFamily, checkLcfEngine, lcfFields, explicitLcfEngine, matchesLcfMode, frozenLcfMode, hasLcfSupplements } from './lcf-version.mjs';
 import { nativeWorkerError, isNativeDependencyFailure, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
 import { createTaskIndex } from './task-index.mjs';
-import { packRequestBatches, iterateRequestBatches, preparedRequestBatch, collectRequestReferences, createRequestReferenceSelector, requestPromptCharacters, REQUEST_BATCH_LIMITS } from './request-batches.mjs';
+import { packRequestBatches, iterateRequestBatches, preparedRequestBatch, collectRequestReferences, createRequestReferenceSelector, createReviewQuestionReader, requestPromptCharacters, REQUEST_BATCH_LIMITS } from './request-batches.mjs';
 import { createRecordCheckpoint } from './request-checkpoint.mjs';
 import { reconcileCandidates } from './result-acceptance.mjs';
 import { providerFailure, createRequestCooldown, isTransientRequestFailure } from './request-recovery.mjs';
@@ -256,10 +256,30 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const enforceTechnicalLimits = Object.values(technicalLimits).some(value => value !== null);
   const adaptationWindowLimit = technicalLimits.maxWindows;
   await mkdir(dataDir, { recursive: true });
-  const store = createStore(dataDir);
+  const workspaceStore = createStore(dataDir);
+  // Local writes are synchronous. unitVersion also invalidates views after an external database commit.
+  const reviewWrites = new Map();
+  let reviewWriteVersion = 0;
+  const trackReviewWrite = (projectId, material) => {
+    let writes = reviewWrites.get(projectId);
+    if (!writes) { writes = new Map(); reviewWrites.set(projectId, writes); }
+    writes.set(material, ++reviewWriteVersion);
+  };
+  const store = { ...workspaceStore,
+    put(table, value, projectId) {
+      const result = workspaceStore.put(table, value, projectId);
+      if (table === 'issues' && projectId) trackReviewWrite(projectId, 'issues');
+      return result;
+    },
+    putTask(projectId, task) {
+      const result = workspaceStore.putTask(projectId, task);
+      if (task.reviewRoundId && task.reviewStage) trackReviewWrite(projectId, task.reviewStage);
+      return result;
+    } };
   const diagnostics = await stat(path.join(dataDir, 'diagnostics.on')).then(info => info.isFile(), () => false);
   const projectSnapshots = new Map(), textSnapshots = new Map();
   const storyCache = new Map(), roundCache = new Map(), roundChecks = new Map(), lockedNameScans = new Map(), planning = new Map();
+  const reviewViews = new WeakMap();
   const textSnapshot = id => {
     const version = store.unitVersion(id);
     let snapshot = textSnapshots.get(id);
@@ -1128,9 +1148,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   async function loadRound(projectId) {
     const pointer = requiredProject(projectId).textRound;
     if (!pointer) return undefined;
-    if (roundCache.get(projectId)?.path === pointer.path) return roundCache.get(projectId).round;
+    const cached = roundCache.get(projectId);
+    if (cached?.path === pointer.path && cached.round.stage === pointer.phase) return cached.round;
     const round = JSON.parse(await readFile(pointer.path, 'utf8'));
     if (round.projectId !== projectId || round.id !== pointer.id) throw new Error('校对轮次与项目不匹配，请保留工作目录并检查轮次材料');
+    const latest = requiredProject(projectId).textRound;
+    if (latest?.path !== pointer.path || latest.phase !== pointer.phase) return loadRound(projectId);
+    const loaded = roundCache.get(projectId);
+    if (loaded?.path === pointer.path && loaded.round.stage === pointer.phase) return loaded.round;
     round.stage = pointer.phase;
     roundCache.set(projectId, { path: pointer.path, round }); return round;
   }
@@ -1203,7 +1228,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const refreshed = previousCheck?.id === check.id && previousCheck.version === check.version && previousCheck.glossaryHash === check.glossaryHash
       && previousCheck.issues === check.issues && previousCheck.basis === check.basis
       ? { round, changedIds: [] } : refreshReviewRound(round, current, undefined, glossary, { reviewIssueUnitIds: issueIds, buttonOptions: options });
-    roundChecks.set(projectId, check);
     if (refreshed.round !== round) {
       round = refreshed.round;
       const affected = new Set(refreshed.changedIds);
@@ -1214,6 +1238,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       await persistRound(projectId, round);
     }
+    roundChecks.set(projectId, check);
     let tasks = store.tasks(projectId, { reviewRoundId: round.id });
     for (const stage of ['scene', 'consistency']) {
       if (stage === 'consistency' && round.stage === 'scene' && !tasks.some(task => task.reviewStage === stage)) continue;
@@ -1671,6 +1696,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const lockedNameChecks = requestContext?.promptOptions?.reviewScope?.lockedNameChecks ?? [];
     const readOnlyUnitIds = requestContext?.readOnlyUnitIds;
     const assertTargetsFresh = () => {
+      requestContext?.assertFresh?.();
       if (pending.some(unit => {
         const current = store.unit(task.projectId, unit.id);
         return !current || isAutomationProtected(current) || current.revision !== unit.revision || current.sourceHash !== unit.sourceHash;
@@ -1863,7 +1889,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         queueSignal.throwIfAborted();
         // Nothing is bought for stale material: the last gate before the transport call re-checks it
         // and hands the batch back for a replan instead of paying for output that cannot be used.
-        // Review scopes carry their own version and read fresh text per page, so they keep their path.
         if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('共享术语、查询结果或目标文字在发送前已更新，本批已重新规划'), { code: 'PRESEND_STALE' });
         assertTargetsFresh();
         if (!task.reviewRoundId && task.input.some(input => { const current = store.unit(task.projectId, input.id); return current && (current.revision !== input.revision || current.sourceHash !== input.sourceHash); })) {
@@ -2028,15 +2053,39 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (localStop) throw localStop;
     return requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits, semanticReceipts, requestContext });
   }
+  function reviewCandidateVersion(projectId, stage) {
+    // Only earlier stages overlay translations. This stage's accepted targets are filtered per page.
+    if (stage === 'scene') return 0;
+    const writes = reviewWrites.get(projectId), scene = writes?.get('scene') ?? 0;
+    return stage === 'consistency' ? scene : Math.max(scene, writes?.get('consistency') ?? 0);
+  }
+
   async function executeReviewTask(initial, signal) {
     const projectId = initial.projectId;
     let task = { ...initial, status: 'running' };
     const round = await loadRound(projectId);
     if (!round || round.id !== task.reviewRoundId || round.stage !== task.reviewStage) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
+    const { stage, story } = round;
+    const unitVersion = store.unitVersion(projectId), candidateVersion = reviewCandidateVersion(projectId, stage);
+    const viewIsCurrent = () => {
+      const pointer = requiredProject(projectId).textRound, checked = roundChecks.get(projectId), cached = roundCache.get(projectId);
+      return pointer?.id === round.id && pointer.phase === stage && cached?.path === pointer.path && cached.round === round
+        && checked?.id === round.id && checked.version === unitVersion && store.unitVersion(projectId) === unitVersion
+        && reviewCandidateVersion(projectId, stage) === candidateVersion;
+    };
+    if (!viewIsCurrent()) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
     const tasks = store.tasks(projectId, { reviewRoundId: round.id });
-    const scope = (task.reviewStage === 'resolve' ? reviewResolutionScopes(round, tasks) : reviewScopes(round, task.reviewStage, tasks)).find(item => item.id === task.reviewScopeId);
-    if (!scope || reviewScopeVersion(round, scope, tasks, task.reviewStage) !== task.reviewScopeVersion) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
-    const view = reviewView(round, tasks, task.reviewStage), byId = new Map(view.units.map(unit => [unit.id, unit]));
+    const scope = (stage === 'resolve' ? reviewResolutionScopes(round, tasks) : reviewScopes(round, stage, tasks)).find(item => item.id === task.reviewScopeId);
+    if (!scope) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
+    let snapshot = reviewViews.get(round);
+    if (snapshot?.stage !== stage || snapshot.unitVersion !== unitVersion || snapshot.candidateVersion !== candidateVersion) {
+      const view = reviewView(round, tasks, stage);
+      snapshot = { stage, unitVersion, candidateVersion, view, byId: new Map(view.units.map(unit => [unit.id, unit])),
+        get selectReferences() { return this.selector ??= createRequestReferenceSelector(view.units, { story }); } };
+      reviewViews.set(round, snapshot);
+    }
+    const { view, byId } = snapshot;
+    if (reviewScopeVersion(round, scope, tasks, stage, byId) !== task.reviewScopeVersion) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
     const reviewTerms = task.reviewStage === 'scene' ? round.glossary : reviewGlossary(round, tasks);
     const scopeUnits = task.unitIds.map(id => byId.get(id)).filter(Boolean), targets = new Set(task.unitIds);
     const linkedGroups = new Set(scopeUnits.map(unit => unit.context?.syncGroup).filter(Boolean));
@@ -2073,32 +2122,39 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // against a 14,000 budget, which timed out the first wave and stalled the whole round.
         const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
+        const issueVersion = reviewWrites.get(projectId)?.get('issues');
+        const assertFresh = () => {
+          if (!viewIsCurrent() || reviewWrites.get(projectId)?.get('issues') !== issueVersion) {
+            throw Object.assign(new Error('校对参考或历史疑点在发送前已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
+          }
+        };
+        assertFresh();
         const referencesForUnits = batch => {
           const ids = new Set(batch.map(unit => unit.id));
-          return [...new Map([...collectRequestReferences(view.units, [batch]), ...references].map(unit => [unit.id, unit])).values()]
+          return [...new Map([...snapshot.selectReferences([batch]), ...references].map(unit => [unit.id, unit])).values()]
             .filter(unit => !ids.has(unit.id) && !accepted.has(unit.id));
         };
-        const priorQuestions = batch => [...new Set(batch.flatMap(unit => [
-          ...(unit.review?.status === 'needs_evidence' ? (unit.review.issues ?? []).map(issue => issue.message) : []),
-          ...store.all('issues', projectId).filter(issue => !issue.resolvedAt && issue.unitId === unit.id && ['review-evidence', 'text-question'].includes(issue.category)).map(issue => issue.message),
-        ]).filter(Boolean))];
-        const optionsForUnits = batch => ({ reviewProtocol: true, maxCharacters: limits.maxCharacters,
-          reviewScope: { id: scope.id, stage: task.reviewStage, version: task.reviewScopeVersion, title: scope.title,
-            readCount: scope.readIds.length, ...((scope.reason || priorQuestions(batch).length) ? { reason: [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；') } : {}),
-            alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))),
-            ...(scope.lockedNameChecks?.length ? { lockedNameChecks: scope.lockedNameChecks.filter(check => batch.some(unit => unit.id === check.unitId)) } : {}) },
-          story: storyMaterialEntrypoints(round.story, batch.map(unit => unit.id)),
-          terminologyHints: terminologyHints(reviewTerms, batch),
-          evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes });
+        const priorQuestions = createReviewQuestionReader(() => store.all('issues', projectId));
+        const optionsForUnits = batch => {
+          const reason = [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；');
+          return { reviewProtocol: true, maxCharacters: limits.maxCharacters,
+            reviewScope: { id: scope.id, stage, version: task.reviewScopeVersion, title: scope.title,
+              readCount: scope.readIds.length, ...(reason ? { reason } : {}),
+              alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))),
+              ...(scope.lockedNameChecks?.length ? { lockedNameChecks: scope.lockedNameChecks.filter(check => batch.some(unit => unit.id === check.unitId)) } : {}) },
+            story: storyMaterialEntrypoints(story, batch.map(unit => unit.id)),
+            terminologyHints: terminologyHints(reviewTerms, batch),
+            evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes };
+        };
         const units = packRequestBatches(groups, { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
-          connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
+          story, connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
           promptOptions: optionsForUnits, maxBatches: 1 })[0] ?? [];
         if (!units.length) { saveReviewPage(true); return; }
         const { prompt, promptOptions, glossary, references: pageReferences } = preparedRequestBatch(units);
         requestedUnits = units;
         const invalid = await requestRecords({ task, pending: units, candidates, validate, connection, prompt, signal, allUnits: view.units,
-          requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story: round.story, readOnlyUnitIds },
+          requestContext: { role: 'proofreading', references: pageReferences, glossary, promptOptions, story, readOnlyUnitIds, assertFresh },
           onTask: next => { task = next; } });
         if (signal.aborted || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
         retainFreshCandidates(task, currentEvidenceUnits(task, view.units), candidates);
@@ -4060,6 +4116,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         } else retained.add(project.workspaceDir);
         projectSnapshots.delete(projectId); textSnapshots.delete(projectId);
         storyCache.delete(projectId); roundCache.delete(projectId); roundChecks.delete(projectId); lockedNameScans.delete(projectId);
+        reviewWrites.delete(projectId);
         refusals.delete(projectId); emit();
         return { deleted: true, retainedPaths: [...retained] };
       } finally { cleaning.delete(projectId); }
@@ -4678,6 +4735,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       await Promise.allSettled([...planning.values()]);
       closed = true;
       projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear();
+      reviewWrites.clear();
       nativeTools.release();
       store.close();
     },

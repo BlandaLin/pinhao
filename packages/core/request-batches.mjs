@@ -114,6 +114,26 @@ export function collectRequestReferences(allUnits, groups, selector = createRequ
   return selector(groups);
 }
 
+/** Share one issue read across all candidate fits for a single review page. */
+export function createReviewQuestionReader(readIssues) {
+  let questionsByUnit;
+  return units => {
+    if (!questionsByUnit) {
+      questionsByUnit = new Map();
+      for (const issue of readIssues()) {
+        if (issue.resolvedAt || !['review-evidence', 'text-question'].includes(issue.category)) continue;
+        const messages = questionsByUnit.get(issue.unitId) ?? [];
+        messages.push(issue.message);
+        questionsByUnit.set(issue.unitId, messages);
+      }
+    }
+    return [...new Set(units.flatMap(unit => [
+      ...(unit.review?.status === 'needs_evidence' ? (unit.review.issues ?? []).map(issue => issue.message) : []),
+      ...(questionsByUnit.get(unit.id) ?? []),
+    ]).filter(Boolean))];
+  };
+}
+
 const preparedBatches = new WeakMap();
 export const preparedRequestBatch = batch => preparedBatches.get(batch);
 

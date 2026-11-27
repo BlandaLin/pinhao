@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, writeFile, cp, rm, readdir } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { StatementSync } from 'node:sqlite';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { sha256 } from '../exchange/index.mjs';
@@ -215,7 +216,7 @@ test('an incomplete streamed review cannot be promoted to a saved review when it
 });
 
 test('a failed later review page retains paid earlier pages and pauses without falsely stamping drafts as reviewed', async t => {
-  const reviewPages = [], units = rows(20, 20);
+  const reviewPages = [], referencePages = [], units = rows(20, 20);
   for (const unit of units) unit.source += ' A complete neutral scene context.'.repeat(20);
   let badId;
   const f = await fixture(t, { units, concurrency: 1, strict: true, provider: async ({ role, wire }) => {
@@ -224,6 +225,7 @@ test('a failed later review page retains paid earlier pages and pauses without f
     assert.equal(payload.reviewScope.stage, 'scene');
     const bad = payload.units.find(unit => unit.source.startsWith('Neutral line 19.'));
     reviewPages.push(payload.units.map(unit => unit.id));
+    referencePages.push(payload.referenceOnly.map(unit => unit.id));
     if (bad) badId = bad.id;
     return review(payload, [{ id: bad?.id ?? payload.units[0].id, translation: bad ? '错误新增 {{invented}}' : '已验证的首屏校订' }]);
   } });
@@ -234,9 +236,11 @@ test('a failed later review page retains paid earlier pages and pauses without f
     return current.status === 'paused' && current;
   }, 'Review page exhaustion did not settle');
   const badPage = reviewPages.findIndex(ids => ids.includes(badId));
-  assert.ok(badPage > 0, 'A capacity-limited page succeeds before the later failed page');
+  assert.ok(badPage > 0, `A capacity-limited page succeeds before the later failed page. Last error: ${completed.lastError}`);
   assert.ok(reviewPages.slice(badPage + 1).length >= 1);
   assert.ok(reviewPages.slice(badPage + 1).every(ids => ids.length === 1 && ids[0] === badId), 'Independent good receipts from the failed page are not bought again');
+  const acceptedEarlier = new Set(reviewPages.slice(0, badPage).flat());
+  assert.ok(referencePages.slice(badPage).every(ids => ids.every(id => !acceptedEarlier.has(id))), 'Accepted pages are excluded from later reference lists in the same scene');
   const final = (await f.service.listText({ projectId: project.id })).units;
   assert.equal(final.filter(unit => unit.status === 'translated').length, 20);
   assert.ok(final.every(unit => unit.translation.startsWith('初译 ') && unit.review === undefined), 'D2 stays provisional while the scope is paused');
@@ -708,6 +712,95 @@ test('model edits bind captured revisions while candidates stay provisional and 
   assert.equal(archive.sceneReview.committed, true);
   assert.equal(archive.total, 3);
   assert.equal((await f.service.listText({ projectId: project.id, filter: 'proofread' })).total, 3);
+});
+
+test('review prompts refresh accepted reference text and historical questions after stage and manual changes', async t => {
+  const consistency = [], scenes = [], issueReadsPerPage = [];
+  const firstConsistency = Promise.withResolvers(), retryConsistency = Promise.withResolvers();
+  t.after(() => { firstConsistency.resolve(); retryConsistency.resolve(); });
+  let issueReads = 0;
+  const sqliteAll = StatementSync.prototype.all;
+  t.mock.method(StatementSync.prototype, 'all', function (...args) {
+    // Count the full issue reads in page assembly, separate from project planning and result display.
+    if (this.sourceSQL === 'SELECT body FROM issues WHERE project_id=? ORDER BY rowid'
+        && new Error().stack.includes('optionsForUnits')) issueReads++;
+    return sqliteAll.apply(this, args);
+  });
+  const f = await fixture(t, { units: rows(3, 3), concurrency: 1, provider: async ({ role, wire }) => {
+    const { payload } = wire;
+    if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `初稿 ${unit.source}` })) };
+    issueReadsPerPage.push(issueReads);
+    issueReads = 0;
+    if (payload.reviewScope.stage === 'consistency') {
+      const attempt = consistency.push(payload);
+      if (attempt === 1) {
+        await firstConsistency.promise;
+        return review({ units: [] });
+      }
+      if (attempt === 2) await retryConsistency.promise;
+      return review(payload);
+    }
+    scenes.push(payload);
+    const question = payload.units.find(unit => unit.source === 'Neutral line 2.');
+    const reference = payload.units.find(unit => unit.source === 'Neutral line 0.' && unit.currentTranslation.startsWith('初稿'));
+    const result = review(payload, reference ? [{ id: reference.id, translation: '已接纳的场景参考' }] : []);
+    if (question) result.review.issues.push({ unitId: question.id, kind: 'needs_evidence', resolution: 'open', message: '本轮待核对的疑点' });
+    return result;
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const waitCompleted = () => until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    if (current.status === 'paused') throw new Error(current.lastError);
+    return current.status === 'completed';
+  }, 'The project did not complete');
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await waitCompleted();
+  const [reference, , subject] = (await f.service.listText({ projectId: project.id })).units;
+  const persisted = createStore(path.join(f.root, 'data'));
+  f.beforeCleanup.push(() => persisted.close());
+  const historical = { id: 'previous-question', unitId: subject.id, category: 'text-question', message: '前次留下的疑点' };
+  const duplicate = { ...historical, id: 'previous-question-duplicate', category: 'review-evidence' };
+  persisted.put('issues', historical, project.id);
+  persisted.put('issues', duplicate, project.id);
+  persisted.put('issues', { ...historical, id: 'unrelated-category', category: 'local-skip', message: '不属于校对疑点' }, project.id);
+
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    if (current.status === 'paused') throw new Error(current.lastError);
+    return consistency.length;
+  }, 'The first consistency request did not start');
+  const referenceText = payload => payload.referenceOnly.find(unit => unit.id === reference.id)?.currentTranslation;
+  assert.equal(scenes[0].units.find(unit => unit.id === reference.id).currentTranslation, reference.translation);
+  assert.equal(scenes[0].reviewScope.reason, historical.message);
+  assert.equal(referenceText(consistency[0]), '已接纳的场景参考');
+  assert.equal(consistency[0].reviewScope.reason, `本轮待核对的疑点；${historical.message}`);
+
+  const acceptedScene = persisted.tasks(project.id).find(task => task.reviewStage === 'scene' && task.status === 'succeeded');
+  const replacementText = '更新后的已接纳场景参考';
+  persisted.putTask(project.id, { ...acceptedScene, candidateRecords: acceptedScene.candidateRecords.map(record => record.id === reference.id
+    ? { ...record, translation: replacementText } : record) });
+  const resolvedAt = new Date().toISOString();
+  persisted.put('issues', { ...historical, resolvedAt }, project.id);
+  persisted.put('issues', { ...duplicate, resolvedAt }, project.id);
+  const replacement = { ...historical, id: 'new-question', message: '修订后仍需核对的疑点' };
+  persisted.put('issues', replacement, project.id);
+  firstConsistency.resolve();
+  await until(() => consistency.length === 2, 'The consistency retry did not start');
+  assert.equal(referenceText(consistency[1]), replacementText);
+  assert.equal(consistency[1].reviewScope.reason, `本轮待核对的疑点；${replacement.message}`);
+
+  const manual = await f.service.saveText({ projectId: project.id, unitId: reference.id,
+    expectedRevision: reference.revision, translation: '手工更新后的参考' });
+  await f.service.saveText({ projectId: project.id, unitId: subject.id,
+    expectedRevision: subject.revision, translation: '手工更新后的核对目标' });
+  retryConsistency.resolve();
+  await waitCompleted();
+  assert.equal(manual.revision, reference.revision + 1);
+  assert.equal(consistency.length, 3);
+  assert.equal(referenceText(consistency.at(-1)), manual.translation);
+  assert.equal(consistency.at(-1).reviewScope.reason, `本轮待核对的疑点；${replacement.message}`);
+  assert.deepEqual(issueReadsPerPage, Array(scenes.length + consistency.length).fill(1));
 });
 
 for (const invalid of ['unknown', 'duplicate']) test(`model revision binding still rejects ${invalid} edit IDs`, async t => {

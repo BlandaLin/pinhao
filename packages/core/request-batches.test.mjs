@@ -2,11 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { taskPrompt } from './provider.mjs';
 import { decodeTextResponse } from './text-wire.mjs';
-import { buildStoryContext } from '../exchange/story.mjs';
+import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { textRequestEstimate, textRequestLimits } from './text-capacity.mjs';
 import {
   collectRequestReferences,
   createRequestReferenceSelector,
+  createReviewQuestionReader,
   iterateRequestBatches,
   packRequestBatches,
   preparedRequestBatch,
@@ -425,4 +426,116 @@ test('large capacity prepares messages per batch rather than per added target wi
     assert.equal(textRequestEstimate(prepared.prompt, batch, textRequestLimits(connection)).overLimit, false);
     assert.deepEqual(prepared.prompt.wire.payload.units.map(unit => unit.id), batch.map(unit => unit.id));
   }
+});
+
+test('review question readers keep target order and observe fresh issues on the next page', () => {
+  const first = makeUnit(1, { review: { status: 'needs_evidence', issues: [{ message: 'unit history' }, { message: 'shared' }] } });
+  const second = makeUnit(2, { review: { status: 'proofread', issues: [{ message: 'closed unit history' }] } });
+  let issues = [
+    { unitId: second.id, category: 'text-question', message: 'second issue' },
+    { unitId: first.id, category: 'review-evidence', message: 'shared' },
+    { unitId: first.id, category: 'text-question', message: 'first issue' },
+    { unitId: first.id, category: 'review-evidence', message: '' },
+    { unitId: first.id, category: 'text-question', message: 'resolved issue', resolvedAt: '2026-01-01' },
+    { unitId: second.id, category: 'terminology', message: 'unrelated issue category' },
+  ];
+  let reads = 0;
+  const read = () => { reads++; return issues; };
+  const page = createReviewQuestionReader(read);
+  assert.equal(reads, 0);
+  assert.deepEqual(page([first, second]), ['unit history', 'shared', 'first issue', 'second issue']);
+  assert.deepEqual(page([second]), ['second issue']);
+  assert.equal(reads, 1);
+  issues = [{ unitId: second.id, category: 'text-question', message: 'latest issue' }];
+  assert.deepEqual(createReviewQuestionReader(read)([second]), ['latest issue']);
+  assert.equal(reads, 2);
+});
+
+test('ten review pages retain the same references and messages with one index for 10,000 lines across 100 scenes', t => {
+  const allUnits = Array.from({ length: 10_000 }, (_, index) => makeUnit(index, {
+    source: `Watch gate ${index}.`, translation: `看守城门${index}。`, revision: 1,
+    context: { file: 'Scenes.json', event: Math.floor(index / 100) + 1,
+      branch_path: index % 10 === 8 ? ['else'] : ['then'],
+      ...([9, 9_999].includes(index) ? { syncGroup: 'linked-reference' } : {}) },
+  }));
+  const story = buildStoryContext(allUnits), { scope, title } = story.scenes[0];
+  assert.equal(story.scenes.length, 100);
+  allUnits[9] = { ...allUnits[9], translation: '采用当前校对视图的译文。' };
+  const groups = allUnits.slice(0, 100).filter((_, index) => index % 10 < 8).map(unit => [unit]);
+  const byId = new Map(allUnits.map(unit => [unit.id, unit])), targets = new Set(groups.flat().map(unit => unit.id));
+  const scopeReferences = scope.unitIds.filter(id => !targets.has(id)).slice(0, 32).map(id => byId.get(id));
+  const issueBodies = Array.from({ length: 240 }, (_, index) => JSON.stringify({
+    unitId: allUnits[index].id, message: `历史疑点 ${index}`, category: index % 2 ? 'review-evidence' : 'text-question',
+  }));
+
+  // This unit is outside every supplied scope. The graph reads its kind and only the selector reads its sync group.
+  let graphBuilds, selectorBuilds;
+  Object.defineProperties(allUnits.at(-2), {
+    kind: { get() { graphBuilds++; return 'message'; } },
+    syncGroup: { get() { selectorBuilds++; return undefined; } },
+  });
+
+  function run(reuse) {
+    graphBuilds = 0;
+    selectorBuilds = 0;
+    const started = performance.now();
+    const selector = reuse ? createRequestReferenceSelector(allUnits, { story }) : undefined;
+    const setupMs = performance.now() - started;
+    let referenceMs = 0, issueMs = 0;
+    const accepted = new Set(), pages = [], issueReads = [], nearestIds = [];
+    for (let offset = 0; offset < groups.length; offset += 8) {
+      let reads = 0;
+      const readIssues = () => { reads++; return issueBodies.map(body => JSON.parse(body)); };
+      // The baseline uses the review page's former per-target full issue reads and fallback selectors.
+      const questions = reuse ? createReviewQuestionReader(readIssues) : batch => [...new Set(batch.flatMap(unit => [
+        ...(unit.review?.status === 'needs_evidence' ? (unit.review.issues ?? []).map(issue => issue.message) : []),
+        ...readIssues().filter(issue => !issue.resolvedAt && issue.unitId === unit.id
+          && ['review-evidence', 'text-question'].includes(issue.category)).map(issue => issue.message),
+      ]).filter(Boolean))];
+      const [batch] = packRequestBatches(groups.slice(offset), {
+        role: 'proofreading', allUnits, maxUnits: 8, maxBatches: 1, ...(reuse ? { story } : {}),
+        referenceSelector: logical => {
+          const start = performance.now();
+          const nearest = collectRequestReferences(allUnits, logical, selector);
+          const pending = new Set(logical.flat().map(unit => unit.id));
+          const references = [...new Map([...nearest, ...scopeReferences].map(unit => [unit.id, unit])).values()]
+            .filter(unit => !pending.has(unit.id) && !accepted.has(unit.id));
+          referenceMs += performance.now() - start;
+          nearestIds.push(nearest.map(unit => unit.id));
+          return references;
+        },
+        promptOptions: units => {
+          const start = performance.now();
+          const prior = questions(units);
+          const reason = prior.length ? (reuse ? prior : questions(units)).join('；') : undefined;
+          issueMs += performance.now() - start;
+          return { reviewProtocol: true, story: storyMaterialEntrypoints(story, units.map(unit => unit.id)),
+            reviewScope: { id: scope.id, stage: 'scene', version: scope.version, title, readCount: scope.unitIds.length,
+              ...(reason ? { reason } : {}), alternatives: {} } };
+        },
+      });
+      const { references, prompt } = preparedRequestBatch(batch);
+      pages.push({ targets: batch.map(unit => unit.id), references: references.map(unit => unit.id), prompt });
+      issueReads.push(reads);
+      for (const unit of batch) accepted.add(unit.id);
+    }
+    return { pages, graphBuilds, selectorBuilds, issueReads, nearestIds, setupMs, referenceMs, issueMs, totalMs: performance.now() - started };
+  }
+
+  const after = run(true), before = run(false);
+  assert.equal(after.pages.length, 10);
+  assert.deepEqual(after.pages, before.pages);
+  assert.deepEqual(after.nearestIds, before.nearestIds);
+  assert.deepEqual(after.pages.flatMap(page => page.targets), groups.flat().map(unit => unit.id));
+  assert.deepEqual([before.graphBuilds, after.graphBuilds], [20, 0]);
+  assert.deepEqual([before.selectorBuilds, after.selectorBuilds], [10, 1]);
+  assert.deepEqual(before.issueReads, Array(10).fill(16));
+  assert.deepEqual(after.issueReads, Array(10).fill(1));
+  const firstPage = after.pages[0];
+  assert.ok(firstPage.references.includes('unit-9999'), 'The distant linked peer travels with the scene reference');
+  assert.ok(!after.nearestIds[0].includes('unit-8'), 'The other branch is excluded from nearby references');
+  assert.equal(firstPage.prompt.wire.payload.referenceOnly.find(unit => unit.id === 'unit-9').currentTranslation, allUnits[9].translation);
+  const ms = value => value.toFixed(2);
+  t.diagnostic(`10 pages with identical target IDs, ordered references and prompts. Reference selection ${ms(before.referenceMs)} → ${ms(after.referenceMs)} ms (${ms(after.setupMs)} ms one-time selector setup).`);
+  t.diagnostic(`Issue collection ${ms(before.issueMs)} → ${ms(after.issueMs)} ms, total preparation ${ms(before.totalMs)} → ${ms(after.totalMs)} ms. Graph builds 20 → 0, selector builds 10 → 1, full issue reads 16 → 1 per page.`);
 });

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,11 +27,42 @@ test('accepted producer receipt survives a lost callback, database reopen and lo
   ledger.commit(record.id, () => { db.put('projects', { id: 'project-a', publication: 1 }); return { generation: 1, addedUnits: 1 }; });
   db.close();
   db = createStore(root); ledger = connect();
+  assert.equal(ledger.findExtraction(extraction).id, record.id);
   ledger.enqueue(record);
   const result = ledger.commit(record.id, () => { throw new Error('must not publish twice'); });
   assert.equal(result.reused, true);
   assert.deepEqual(ledger.summary(), { accepted: 1, integrated: 1, pendingIntegration: 0, stale: 0 });
   assert.equal(db.one('projects', 'project-a').publication, 1);
+});
+
+test('receipt lookup serializes an extraction once across 100 misses and matches the original digest', () => {
+  const extraction = {
+    workspaceDir: 'writer',
+    units: [{ source: 'Hello', locator: { pointer: '/text', file: 'scene.json' }, id: 'a' }],
+    binding: { recipeId: 'recipe-a', omitted: undefined },
+  };
+  let serializations = 0;
+  Object.defineProperty(extraction, 'toJSON', { value() { serializations++; return this; } });
+  const legacyBytes = '{"binding":{"recipeId":"recipe-a"},"units":[{"id":"a","locator":{"file":"scene.json","pointer":"/text"},"source":"Hello"}],"workspaceDir":"writer"}';
+  const legacyHash = createHash('sha256').update(legacyBytes).digest('hex');
+  const receipts = Array.from({ length: 100 }, (_, index) => ({
+    payload: { adaptationRequestId: 'request-a', extractionHash: index.toString(16).padStart(64, '0') },
+  }));
+  const ledger = createAcceptanceLedger({ store: { all: () => receipts }, projectId: 'project-a', adaptationRequestId: 'request-a' });
+  assert.equal(ledger.findExtraction(extraction), undefined);
+  assert.equal(serializations, 1);
+
+  serializations = 0;
+  const legacyReceipt = { payload: { adaptationRequestId: 'request-a', extractionHash: legacyHash }, status: 'integrated' };
+  receipts.unshift({ payload: { ...legacyReceipt.payload, adaptationRequestId: 'request-b' } });
+  receipts.push(legacyReceipt);
+  assert.equal(ledger.findExtraction(extraction), legacyReceipt);
+  assert.equal(serializations, 1);
+
+  serializations = 0;
+  receipts.length = 1;
+  assert.equal(ledger.findExtraction(extraction), undefined);
+  assert.equal(serializations, 0);
 });
 
 test('stale receipts stay auditable without blocking pending delivery and can be locally revalidated', async t => {

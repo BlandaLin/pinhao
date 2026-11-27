@@ -76,7 +76,13 @@ export function createAcceptanceLedger({ store, projectId, adaptationRequestId }
       return previous ?? row(record.id);
     },
     pending() { return store.all('acceptance_receipts', projectId).filter(item => item.payload.adaptationRequestId === adaptationRequestId && item.status === 'pending'); },
-    findExtraction(extraction) { return store.all('acceptance_receipts', projectId).find(item => item.payload.adaptationRequestId === adaptationRequestId && item.payload.extractionHash === hash(extraction)); },
+    findExtraction(extraction) {
+      const receipts = store.all('acceptance_receipts', projectId);
+      const sameRequest = item => item.payload.adaptationRequestId === adaptationRequestId;
+      if (!receipts.some(sameRequest)) return undefined;
+      const extractionHash = hash(extraction);
+      return receipts.find(item => sameRequest(item) && item.payload.extractionHash === extractionHash);
+    },
     commit(id, publish) {
       return store.transaction(projectId, () => {
         const previous = row(id);
