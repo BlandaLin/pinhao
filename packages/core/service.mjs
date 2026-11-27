@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, mkdir, stat, readFile, writeFile, readdir, realpath, rename } from 'node:fs/promises';
+import { lstat, mkdir, stat, readFile, writeFile, realpath, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { createStore } from './workspace-store.mjs';
 import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-budget.mjs';
@@ -16,7 +16,7 @@ import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints
   lockedNameMismatches, lockedNameReviewStamp, samplingTerminologyRiskIds } from './glossary.mjs';
 import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
-import { createAdaptiveWorker, createAdaptationSource, registerSupplement, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
+import { createAdaptiveWorker, createAdaptationSource, prepareSupplement, readSupplementManifest, applySupplementalText } from './adaptive-worker.mjs';
 import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
 import { resourcePrefilterReason } from '../technical/resource-routing.mjs';
 import { findCheckpointFile } from '../technical/adaptation/checkpoint-files.mjs';
@@ -28,7 +28,7 @@ import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } fro
 import { lcfFamily, checkLcfEngine, lcfFields, explicitLcfEngine, matchesLcfMode, frozenLcfMode, hasLcfSupplements } from './lcf-version.mjs';
 import { nativeWorkerError, isNativeDependencyFailure, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
 import { createTaskIndex } from './task-index.mjs';
-import { packRequestBatches, iterateRequestBatches, preparedRequestBatch, collectRequestReferences, createRequestReferenceSelector, createReviewQuestionReader, requestPromptCharacters, REQUEST_BATCH_LIMITS } from './request-batches.mjs';
+import { packRequestBatches, iterateRequestBatches, preparedRequestBatch, collectRequestReferences, createRequestReferenceSelector, createReviewQuestionReader, requestPromptCharacters } from './request-batches.mjs';
 import { createRecordCheckpoint } from './request-checkpoint.mjs';
 import { reconcileCandidates } from './result-acceptance.mjs';
 import { providerFailure, createRequestCooldown, isTransientRequestFailure } from './request-recovery.mjs';
@@ -574,7 +574,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const line = progressLine(progress), skipped = progress?.phases?.skipped ?? 0;
     return skipped ? `${line} · 其中 ${skipped} 条已跳过` : line;
   };
-  const progressFor = (id, tasks, { summaryOnly = false } = {}) => {
+  const progressFor = (id, tasks) => {
     const project = requiredProject(id);
     const estimated = estimateProgress(progressUnits(id), tasks, { taskStats: store.taskStats(id),
       phase: project.textRound?.phase, projectStatus: project.status, runMode: project.runConfig?.mode,
@@ -606,7 +606,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
   const detail = (id, { summaryOnly = false } = {}) => {
     const project = requiredProject(id);
-    const capability = project.inventory?.capabilities;
     const { total: issueCount, ...issueSummary } = store.issueSummary(id);
     const builds = (summaryOnly ? store.buildSummaries(id) : store.all('builds', id)).map(build => build.assistance
       ? { ...build, assistance: assistanceProjection(project, build.assistance) } : build);
@@ -614,7 +613,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const taskRecords = summaryOnly ? undefined : store.all('tasks', id);
     const taskView = summaryOnly ? store.taskSummaries(id) : undefined;
     const laneCounts = store.taskStats(id).lanes;
-    const progress = progressFor(id, taskView?.tasks ?? taskRecords, { summaryOnly });
+    const progress = progressFor(id, taskView?.tasks ?? taskRecords);
     const assistance = assistanceProjection(project, builds.at(-1)?.assistance);
     const adaptation = project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext !== adaptationRetryContext(project)
       ? { ...project.adaptationProgress, blocked: false, retryable: true, retryContextChanged: true } : project.adaptationProgress;
@@ -4077,6 +4076,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         });
         // Close the project database before filesystem cleanup; removing an index entry alone keeps its data.
         store.removeProject(projectId);
+        progressSnapshots.delete(projectId);
         if (removeWorkspace && !containsOutput) {
           const result = await removeArtifact(project.workspaceDir, path.dirname(project.workspaceDir), { protectSaves: true });
           if (!result.removed) retained.add(project.workspaceDir);
@@ -4717,6 +4717,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       await Promise.allSettled([...planning.values()]);
       closed = true;
       projectSnapshots.clear(); textSnapshots.clear(); storyCache.clear(); roundCache.clear(); roundChecks.clear(); lockedNameScans.clear();
+      progressSnapshots.clear();
       reviewWrites.clear();
       nativeTools.release();
       store.close();

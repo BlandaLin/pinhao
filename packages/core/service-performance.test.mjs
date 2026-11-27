@@ -57,6 +57,7 @@ async function fixture(t, options = {}) {
     }
     options.seed?.(seed);
   });
+  options.seedProjects?.(seed);
   seed.close();
   let modelCalls = 0;
   const service = await createService({ dataDir, worker: async command => {
@@ -200,6 +201,58 @@ test('compact summaries and host context retain full history on disk without loa
     assert.equal(inspect.one('tasks', 'history:0').candidateRecords[0].translation, 'Retained neutral candidate.');
     assert.deepEqual(inspect.one('builds', 'build:0').outputManifest, manifest);
   } finally { inspect.close(); }
+});
+
+test('progress snapshot lifetime follows project deletion and service close', async t => {
+  const projectId = 'neutral-project', otherId = 'other-project';
+  const reads = traceReads(t);
+  const { service } = await fixture(t, { seedProjects(store) {
+    const project = store.one('projects', projectId);
+    const workspaceDir = path.join(path.dirname(project.workspaceDir), 'other-workspace');
+    store.put('projects', { ...project, id: otherId, workspaceDir, workbenchDir: workspaceDir });
+    store.transaction(otherId, () => {
+      for (let index = 0; index < 1500; index++) store.putUnit(otherId, unit(index, index === 0 ? 'translated' : 'pending'), index);
+    });
+  } });
+
+  // Observe the instance's private cache during warm-up without exposing a service API.
+  let snapshots;
+  const set = Map.prototype.set;
+  const observer = t.mock.method(Map.prototype, 'set', function (id, value) {
+    if (id === projectId && Array.isArray(value?.units) && value.positions instanceof Map) snapshots = this;
+    return set.call(this, id, value);
+  });
+  const detail = id => service.getProject({ projectId: id, summaryOnly: true });
+  try {
+    assert.equal((await detail(projectId)).progress.total, 1500);
+    assert.equal((await detail(otherId)).progress.total, 1500);
+  } finally { observer.mock.restore(); }
+
+  assert.ok(snapshots);
+  const sizes = id => [snapshots.get(id)?.units.length ?? 0, snapshots.get(id)?.positions.size ?? 0];
+  assert.deepEqual(sizes(projectId), [1500, 1500]);
+  assert.deepEqual(sizes(otherId), [1500, 1500]);
+
+  await t.test('deletion releases 1500 statuses and positions and keeps the other project hot', async subtest => {
+    const otherSnapshot = snapshots.get(otherId);
+    assert.equal((await service.deleteProject({ projectId })).deleted, true);
+    assert.deepEqual(sizes(projectId), [0, 0]);
+    assert.equal(snapshots.has(projectId), false);
+    reads.clear();
+    assert.equal((await detail(otherId)).progress.done, 1);
+    assert.equal(snapshots.get(otherId), otherSnapshot);
+    const coldReads = reads.count(/^all:SELECT id,CASE WHEN [\s\S]* AS status FROM units WHERE project_id=\? ORDER BY position$/);
+    assert.equal(coldReads, 0);
+    subtest.diagnostic(`Deleted project statuses/positions: ${sizes(projectId).join('/')}; active project full progress reads: ${coldReads}`);
+  });
+
+  await t.test('close releases all remaining progress snapshots', async subtest => {
+    assert.deepEqual(sizes(otherId), [1500, 1500]);
+    await service.close();
+    assert.equal(snapshots.size, 0);
+    assert.deepEqual(sizes(otherId), [0, 0]);
+    subtest.diagnostic(`Closed service snapshots: ${snapshots.size}; statuses/positions: ${sizes(otherId).join('/')}`);
+  });
 });
 
 for (const mode of ['translation', 'proofreading']) test(`${mode} fills transport concurrency across singleton scenes and resumes without duplicate tasks`, async t => {
