@@ -70,7 +70,7 @@ For supported resources and limits, see [native engine routes](docs/product/NATI
 
 Translation requests carry complete text units and available scene, character, and terminology references. Requests and replies use short-marked plain-text blocks; engineering locations stay on your computer. Scene proofreading follows the first translation pass; the final terminology check handles actual disagreements. There is no separate full-glossary preparation pass before translation.
 
-Search source text and translations, filter by status, jump to a page, and inspect context. **Reviewed** means the scene review has been saved. **Proofreading complete** means the final checks and submission have finished. Complete, validated results survive interrupted replies and pauses. Unfinished text is not marked reviewed; resumed work requests what remains.
+Search source text and translations, filter by status, jump to a page, and inspect context. **Scene Reviewed** counts text with saved scene reviews. **Proofread** counts text that has passed final checks and been committed. Validated results survive interruptions and pauses, and resumed work requests only what remains.
 
 After three consecutive format attempts without progress, partially successful tasks retain valid work and park remaining items for explicit retry; other tasks continue by default. Entirely ineffective delivery, global blockers, or strict-pause settings still pause work while sent requests drain and save.
 

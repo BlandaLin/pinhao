@@ -4,6 +4,11 @@ import { mkdirSync } from 'node:fs';
 import { translationTaskCredit } from './progress.mjs';
 import { emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting, textSendStopReason } from './usage.mjs';
 import { summarizeReviewCoverage } from './completion-report.mjs';
+import { isAutomationProtected } from './review-contract.mjs';
+import { mergeReviewPage } from './review-round.mjs';
+
+const sceneReceiptFields = ['input', 'reviewReadIds', 'reviewPageReceipts', 'legacyReviewedUnitIds',
+  'promptVersion', 'targetLanguage', 'candidateReadBindings'];
 
 // 这些表达式文本必须与 units_projection 索引定义逐字一致，SQLite 才能把它们当作索引列求值
 // （表达式索引按 SQL 文本匹配），从而把状态筛选、计数和轻量投影变成只读索引的覆盖扫描。
@@ -504,10 +509,13 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       const projection = sceneResultsOnly ? `json_object('id',id,'projectId',project_id,'status',json_extract(body,'$.status'),
         'reviewRoundId',json_extract(body,'$.reviewRoundId'),'reviewStage',json_extract(body,'$.reviewStage'),
         'reviewScopeId',json_extract(body,'$.reviewScopeId'),'reviewScopeVersion',json_extract(body,'$.reviewScopeVersion'),
-        'unitIds',json_extract(body,'$.unitIds'),'candidateRecords',json_extract(body,'$.candidateRecords'),
-        'reviewedUnitIds',json_extract(body,'$.reviewedUnitIds'),
-        'reviewCandidate',json_object('reviewedIds',json_extract(body,'$.reviewCandidate.reviewedIds'))) AS body` : 'body';
-      return parse(prepare(`SELECT ${projection} FROM tasks${reviewRoundId ? ' INDEXED BY tasks_project_review_round' : statuses ? ' INDEXED BY tasks_status_project' : ''}${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY rowid${projectId ? '' : ' DESC'}`).all(...args));
+         'unitIds',json_extract(body,'$.unitIds'),'candidateRecords',json_extract(body,'$.candidateRecords'),
+         'reviewedUnitIds',json_extract(body,'$.reviewedUnitIds'),
+         'reviewCandidate',json_object('reviewedIds',json_extract(body,'$.reviewCandidate.reviewedIds')),
+         ${sceneReceiptFields.map(field => `'${field}',json_extract(body,'$.${field}')`).join(',')}) AS body` : 'body';
+      const tasks = parse(prepare(`SELECT ${projection} FROM tasks${reviewRoundId ? ' INDEXED BY tasks_project_review_round' : statuses ? ' INDEXED BY tasks_status_project' : ''}${clauses.length ? ` WHERE ${clauses.join(' AND ')}` : ''} ORDER BY rowid${projectId ? '' : ' DESC'}`).all(...args));
+      if (sceneResultsOnly) for (const task of tasks) for (const field of sceneReceiptFields) if (task[field] === null) delete task[field];
+      return tasks;
     },
     taskByFingerprint: (projectId, fingerprint) => {
       const row = prepare('SELECT body FROM tasks WHERE project_id=? AND fingerprint=?').get(projectId, fingerprint);
@@ -628,6 +636,27 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         }
       }
       return result;
+    },
+    putReviewPage(projectId, task, receipt) {
+      const write = () => {
+        const previous = this.one('tasks', task.id);
+        const pointer = this.one('projects', projectId)?.textRound;
+        if (!previous || previous.projectId !== projectId || previous.reviewRoundId !== receipt.roundId
+          || previous.reviewScopeVersion !== receipt.scopeVersion) {
+          throw Object.assign(new Error('校对页所属范围已更新'), { code: 'PRESEND_STALE' });
+        }
+        const merged = mergeReviewPage(previous, task, receipt);
+        if (merged === previous) return previous;
+        if (['stale', 'cancelled'].includes(previous.status) || pointer?.id !== receipt.roundId || pointer.phase !== previous.reviewStage)
+          throw Object.assign(new Error('校对页所属范围已更新'), { code: 'PRESEND_STALE' });
+        if (receipt.targets.some(({ id, sourceHash, revision }) => {
+          const unit = this.unit(projectId, id);
+          return !unit || unit.sourceHash !== sourceHash || unit.revision !== revision || isAutomationProtected(unit);
+        })) throw Object.assign(new Error('校对页目标已更新'), { code: 'PRESEND_STALE' });
+        this.putTask(projectId, merged);
+        return merged;
+      };
+      return transactionChanges ? write() : this.transaction(write);
     },
     transaction: (fn) => {
       db.exec('BEGIN IMMEDIATE'); transactionChanges = new Set();

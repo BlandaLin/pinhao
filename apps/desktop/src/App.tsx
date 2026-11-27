@@ -60,6 +60,7 @@ import {
   completionFrom,
   readProgress,
   requestCompletionReport,
+  sceneReviewProgressLabel,
   type CompletionInfo,
 } from "./status";
 import SettingsPage from "./Settings";
@@ -843,9 +844,8 @@ export default function App() {
                   <h2>{tr("分阶段制作")}</h2>
                   <span className="muted">
                     {tr("待翻译")} {(project.pending || 0).toLocaleString(uiLocale)} {tr("· 已翻译")} {(project.translated || 0).toLocaleString(uiLocale)} ·
-                    {reviewing && progress?.review?.total !== null
-                      ? tr`本阶段已审阅 ${(progress?.review?.reviewed || 0).toLocaleString(uiLocale)} 条`
-                      : tr`已校对 ${(project.reviewCoverage?.reviewed ?? project.proofread ?? 0).toLocaleString(uiLocale)}`}
+                    {progress?.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
+                    {tr`终审完成 ${(project.proofread ?? 0).toLocaleString(uiLocale)}`}
                   </span>
                 </div>
                 <NameCheckSummary project={project} />

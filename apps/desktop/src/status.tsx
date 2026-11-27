@@ -61,6 +61,7 @@ export type ProgressInfo = {
   phaseLabel: string;
   runtime: RuntimeInfo | null;
   review?: { stage: string; total: number | null; reviewed: number; skipped: number };
+  sceneProgress?: { total: number; reviewed: number };
   reviewCoverage?: ReviewCoverageSummary;
 };
 
@@ -69,7 +70,7 @@ const reviewLabels: Record<string, string> = {
   consistency: tr("译名与疑点复核"),
   resolve: tr("修改分歧核对"),
   commit: tr("保存校对结果"),
-  committed: tr("校对已完成"),
+  committed: tr("本轮终审完成"),
 };
 
 export type CompletionVerdict =
@@ -209,8 +210,12 @@ export function readProgress(
   const round = record(record(project)?.reviewRound);
   const reviewStage = text(round?.stage);
   const review = record(round?.progress);
+  const scene = record(round?.sceneProgress) ?? (reviewStage === "scene" ? review : null);
+  const sceneTotal = optionalCount(scene?.total);
   const isReview = Object.hasOwn(reviewLabels, reviewStage) &&
     (reviewStage !== "committed" || Boolean(round?.committedAt));
+  const unfinishedReview = isReview && reviewStage !== "committed";
+  const productionFinished = source.finished === true;
   return {
     total,
     counted: optionalCount(source.counted) ?? total,
@@ -230,15 +235,16 @@ export function readProgress(
     phases: {
       pending: count(phases?.pending),
       translated: count(phases?.translated),
-      proofread: count(phases?.proofread),
+      proofread: count(project?.proofread ?? phases?.proofread),
       skipped: count(phases?.skipped),
     },
     blockers: strings(source.blockers).map(uiMessage),
-    paused: source.paused === true,
-    finished: source.finished === true,
+    paused: source.paused === true || (productionFinished && unfinishedReview),
+    finished: productionFinished && !unfinishedReview,
     phaseLabel: uiMessage(text(source.phaseLabel)),
     runtime: readRuntime(project),
     reviewCoverage: normalizeReviewCoverage(project?.reviewCoverage),
+    ...(isReview && sceneTotal !== null && { sceneProgress: { total: sceneTotal, reviewed: count(scene?.reviewed) } }),
     ...(isReview && { review: {
       stage: reviewStage,
       total: optionalCount(review?.total),
@@ -388,6 +394,10 @@ function formatClock(etaAt: string | null): string {
     : time.toLocaleTimeString(uiLocale, { hour: "2-digit", minute: "2-digit" });
 }
 
+export function sceneReviewProgressLabel({ total, reviewed }: NonNullable<ProgressInfo["sceneProgress"]>) {
+  return tr`场景已审 ${reviewed.toLocaleString(uiLocale)} / ${total.toLocaleString(uiLocale)} 条`;
+}
+
 /**
  * 进度条。数据来自 detail()，随现有刷新节奏更新，不额外计时。
  * 文字工作台用 compact 收紧密度，信息项与总览页一致。
@@ -405,6 +415,7 @@ export function ProgressPanel({
   const covered = progress.remaining <= 0;
   const finished = progress.finished;
   const review = finished ? undefined : progress.review;
+  const sceneInHeading = review?.stage === "scene" && progress.sceneProgress;
   const runtime = progress.runtime;
   const idle = !finished && !progress.paused && !review && runtime &&
     runtime.active === 0 && runtime.running === 0 && runtime.queued === 0;
@@ -444,7 +455,8 @@ export function ProgressPanel({
     <div className={`status-progress ${compact ? "compact" : ""}`} role="status">
       <div className="status-progress-line">
         <strong>
-          {review ? measurableReview && review.total !== null
+          {sceneInHeading ? sceneReviewProgressLabel(sceneInHeading)
+            : review ? measurableReview && review.total !== null
             ? tr`已审阅 ${review.reviewed.toLocaleString()} / ${review.total.toLocaleString()} 条`
             : reviewLabels[review.stage]
             : tr`已有译文 ${progress.done.toLocaleString()} / ${progress.counted.toLocaleString()}`}
@@ -470,8 +482,12 @@ export function ProgressPanel({
       </p>}
       {!idle && !review && !covered && progress.phaseLabel && <p className="status-progress-meta">{progress.phaseLabel}</p>}
       {concurrency && <p className="status-progress-meta">{concurrency}</p>}
+      {(review || progress.sceneProgress) && <p className="status-progress-meta">
+        {!sceneInHeading && progress.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
+        {tr`终审完成 ${progress.phases.proofread.toLocaleString(uiLocale)}`}
+      </p>}
       <p className="status-progress-note">{review
-        ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存，收尾后更新译文。")
+        ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存。通过终审的译文会更新到工作台。")
         : tr("统计范围：已提取文字。")}</p>
       <ReviewCoverageStatus coverage={progress.reviewCoverage} />
       {review && review.stage !== "committed" && onViewSceneReview && <Button

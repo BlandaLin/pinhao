@@ -274,6 +274,7 @@ export function createStore(dataDir) {
     },
     addRevision: (id, unit) => writable(id).addRevision(id, unit),
     putTask(id, task) { remember('tasks', id, task); return writable(id).putTask(id, task); },
+    putReviewPage(id, task, receipt) { return writable(id).putReviewPage(id, task, receipt); },
     reserveTextSend: (id, intent) => writable(id).reserveTextSend(id, intent),
     observeTextRequest: (id, patch) => writable(id).observeTextRequest(id, patch),
     backfillTextRequests: (id, history) => writable(id).backfillTextRequests(id, history),

@@ -257,13 +257,14 @@ export async function runOnboardingChecks() {
       const detail = project("running");
       detail.workspaceExecution = { granted: true, mode: "current-user" };
       detail.reviewRound = { id: "review-1", stage: "consistency", total: 40, candidates: 3,
-        progress: { total: 8, reviewed: 4, skipped: 1 } };
+        progress: { total: 8, reviewed: 4, skipped: 1 }, sceneProgress: { total: 10, reviewed: 10, skipped: 0 } };
       await mount({ project: detail });
       assert(button("撤销脚本执行授权").disabled, "Active script execution must be paused before revocation");
       const status = document.querySelector(".overview-hero .status-progress");
       assert(status?.textContent?.includes("译名与疑点复核"), "Only targeted remaining review work should be named here");
       assert(status.textContent.includes("已审阅 4 / 8 条") && status.textContent.includes("50.0%"), "Consistency must use its own unique text scope, not forty round targets or three tasks");
-      assert(status.textContent.includes("收尾后更新译文") && status.textContent.includes("本阶段跳过 1 条"), "Saved candidates and skipped text must be explicit");
+      assert(status.textContent.includes("场景已审 10 / 10 条 · 终审完成 4"), "Scene and finalized counts must remain distinct during consistency checks");
+      assert(status.textContent.includes("通过终审的译文会更新到工作台") && status.textContent.includes("本阶段跳过 1 条"), "Saved candidates and skipped text must be explicit");
     }],
     ["bursty task updates refresh the completed state with bounded workspace reads", async () => {
       localStorage.setItem(welcomeKey, "seen");
@@ -335,19 +336,22 @@ export async function runOnboardingChecks() {
       const progress = document.querySelector('.overview-hero [role="progressbar"]');
       assert(progress?.getAttribute("aria-valuenow") === "40" && progress.getAttribute("aria-valuemax") === "100", "Saved scene review must be visible in the hero even while formal proofread remains zero");
       assert(document.querySelectorAll('[role="progressbar"]').length === 1, "The overview must not repeat the same bar below the fold");
-      assert(document.querySelector(".status-progress-line")?.textContent?.includes("已审阅 4 / 10 条"), "Review progress must count saved text, not initial translation");
+      assert(document.querySelector(".status-progress-line")?.textContent?.includes("场景已审 4 / 10 条"), "Review progress must count saved text, not initial translation");
+      assert(document.querySelector(".overview-hero .status-progress")?.textContent?.includes("终审完成 0"), "Scene review must show the separately finalized count");
       assert(document.querySelector(".status-progress-meta")?.textContent?.includes("场景校对"), "Full text coverage must retain the unfinished review phase");
-      assert(document.querySelector(".status-progress-note")?.textContent?.includes("收尾后更新译文"), "Scene review must explain that formal translations update after final checks");
+      assert(document.querySelector(".status-progress-note")?.textContent?.includes("通过终审的译文会更新到工作台"), "Scene review must explain that formal translations update after final checks");
       assert(button("暂停制作"), "Running project should retain its pause action");
     }],
     ["review pause and resume retain saved progress while commit stays a separate stage", async () => {
       localStorage.setItem(welcomeKey, "seen");
-      for (const status of ["paused", "running"] as const) {
+      for (const status of ["paused", "completed", "running"] as const) {
         const detail = project(status);
         detail.reviewRound = { id: "review-resume", stage: "scene", progress: { total: 10, reviewed: 4, skipped: 0 } };
         await mount({ project: detail });
         assert(document.querySelector('.overview-hero [role="progressbar"]')?.getAttribute("aria-valuenow") === "40", "Pause or resume reset saved review progress");
-        assert(document.querySelector(".status-progress-meta")?.textContent?.includes(status === "paused" ? "校对已暂停" : "场景校对"), "The current review state is missing");
+        assert(document.querySelector(".status-progress-meta")?.textContent?.includes(status === "running" ? "场景校对" : "校对已暂停"), "The current review state is missing");
+        const counts = document.querySelector(".overview-hero .status-progress")?.textContent;
+        assert(counts?.includes("场景已审 4 / 10 条") && counts.includes(`终审完成 ${detail.proofread}`), "Pause and resume must retain both progress counts");
       }
       for (const stage of ["commit", "committed"]) {
         const detail = project("running");
@@ -355,7 +359,7 @@ export async function runOnboardingChecks() {
           progress: { total: 10, reviewed: 10, skipped: 0 } };
         await mount({ project: detail });
         const progress = document.querySelector(".overview-hero .status-progress");
-        assert(progress?.textContent?.includes(stage === "commit" ? "保存校对结果" : "校对已完成"), "Review finalization must have a distinct readable stage");
+        assert(progress?.textContent?.includes(stage === "commit" ? "保存校对结果" : "本轮终审完成"), "Review finalization must have a distinct readable stage");
         assert(!progress.querySelector('[role="progressbar"]') && !progress.textContent.includes("本轮制作完成"), "Review finalization must not masquerade as whole-production 100%");
       }
     }],
@@ -379,6 +383,7 @@ export async function runOnboardingChecks() {
       detail.pending = 8;
       detail.progress = { ...detail.progress, done: 2, remaining: 8, percent: 20,
         phases: { pending: 8, translated: 2, proofread: 0, skipped: 0 }, phaseLabel: "正在翻译" };
+      detail.reviewCoverage = { reviewed: 1, representative: 0, exempt: 0, needs_evidence: 0, human: 0 };
       detail.tasks = [{
         id: "receiving-task", role: "translation", status: "running", attempts: 1,
         unitIds: Array.from({ length: 8 }, (_, index) => `reply-unit-${index}`),
@@ -393,7 +398,7 @@ export async function runOnboardingChecks() {
       assert(progress?.getAttribute("aria-valuenow") === "20" && progress.getAttribute("aria-valuemax") === "100", "Only two of ten accepted translations count toward coverage, not three saved reply checkpoints");
       assert(document.querySelector(".status-progress-line")?.textContent?.includes("已有译文 2 / 10"), "The accepted count must remain distinct from the saved batch reply count");
       const phase = [...document.querySelectorAll(".panel h2")].find(item => item.textContent === "分阶段制作")?.closest("section");
-      assert(phase?.textContent?.includes("已翻译 2") && phase.textContent.includes("已校对 0"), "Checkpoint replies must not change translation or proofreading totals");
+      assert(phase?.textContent?.includes("已翻译 2") && phase.textContent.includes("终审完成 0"), "Finalized totals must use the proofread status, independent of checkpoints and coverage");
     }],
     ["paused replies retain checkpoint progress alongside the task error", async () => {
       localStorage.setItem(welcomeKey, "seen");

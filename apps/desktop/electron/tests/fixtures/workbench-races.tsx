@@ -736,7 +736,7 @@ export async function runEditorChecks() {
         await until(() => saveInputs.length === 1);
         if (saveInputs[0].action !== 'save' || saveInputs[0].translation !== 'A') throw new Error('Notes-only save must not imply confirmation');
         await finish();
-        if (!notice.includes('译文与备注已保存') || notice.includes('已校对') || notice.includes('校对已完成')) throw new Error('Saving notice must not claim proofreading');
+        if (!notice.includes('译文与备注已保存') || notice.includes('已校对') || notice.includes('终审完成')) throw new Error('Saving notice must not claim proofreading');
         click('确认此条已核对');
         await until(() => saveInputs.length === 2);
         if (saveInputs[1].action !== 'confirm') throw new Error('Human approval needs an explicit action');
@@ -748,8 +748,12 @@ export async function runEditorChecks() {
       "saved scene reviews reuse read-only translation and notes without a second suggestions editor",
       async () => {
         await mountReview();
-        if (document.querySelector('option[value="proofread"]')?.textContent !== "校对已完成")
-          throw new Error("The final-review filter must name completion rather than saved scene work");
+        if (document.querySelector('option[value="reviewed"]')?.textContent !== "场景已审" ||
+          document.querySelector('option[value="proofread"]')?.textContent !== "终审完成")
+          throw new Error("The filters must distinguish saved scenes from finalized translations");
+        const progress = document.querySelector(".status-progress")?.textContent;
+        if (!progress?.includes("场景已审 2 / 2 条") || !progress.includes("终审完成 0"))
+          throw new Error("The workbench must show both the saved scene count and the finalized count");
         const fields = document.querySelectorAll<HTMLTextAreaElement>(".unit-editor textarea");
         if (fields.length !== 2 || !fields[0].readOnly || !fields[1].readOnly || fields[1].value !== "Saved review note")
           throw new Error("The existing translation and notes must show saved reviews read-only");

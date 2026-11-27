@@ -162,7 +162,8 @@ export interface ProjectDetail extends ProjectSummary {
   nativeDependencyFailure?: { code: string; message: string; diagnostic?: NativeDiagnostic; attemptId?: string };
   workspaceExecution?: { granted: boolean; mode: 'current-user'; grantedAt?: string };
   reviewRound?: { id: string; stage: string; status?: string; total?: number; reviewed?: number; candidates?: number; scopes?: number; completedScopes?: number; unresolved?: number;
-    progress?: { total: number; reviewed: number; skipped: number }; committedAt?: string };
+    progress?: { total: number; reviewed: number; skipped: number };
+    sceneProgress?: { total: number; reviewed: number; skipped: number }; committedAt?: string };
   adaptationPending?: boolean;
   adaptationAvailable?: boolean;
   adaptationDeferred?: boolean;

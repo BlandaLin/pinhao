@@ -66,6 +66,10 @@
   "已保存新的适配成果": "New adaptation results saved",
   "已完成": "Completed",
   "已审阅 {0} / {1} 条": "Reviewed {0} / {1} entries",
+  "场景已审": "Scene Reviewed",
+  "场景已审 {0} / {1} 条": "Scene Reviewed {0} / {1} entries",
+  "终审完成": "Proofread",
+  "终审完成 {0}": "Proofread {0}",
   "已就绪": "Ready",
   "已接入 {0} 条文字": "{0} text entries integrated",
   "已接入工作台 {0} 批": "{0} batches integrated into the workbench",
@@ -108,6 +112,7 @@
   "未译（成品里会显示原文）": "Untranslated (original text appears in the build)",
   "本次内容超出了模型可处理的长度。请在“设置”中选择能处理更长文本的模型，再继续任务。": "This request exceeds the model's capacity. Choose a model with a larger context in Settings, then continue.",
   "本轮制作完成": "Production round complete",
+  "本轮终审完成": "Final review complete",
   "本轮已完成": "Round complete",
   "本阶段跳过 ": "Skipped in this stage: ",
   "查看场景审阅结果": "View scene reviews",
@@ -186,6 +191,6 @@
   "已保存本次游玩检查记录。": "Play-check record saved for this build.",
   " 类，详见完整清单。": " more categories; see the full checklist.",
   "无额外记录。": "No additional records.",
-  "审阅结果自动保存，收尾后更新译文。": "Reviews are saved automatically; translations update after final checks.",
+  "审阅结果自动保存。通过终审的译文会更新到工作台。": "Reviews are saved automatically. Proofread translations are updated in the workbench.",
   "校对结果已保存。": "Proofreading results saved."
 }

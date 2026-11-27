@@ -73,7 +73,8 @@ const reviewProject = (stage, progress, paused = false) => ({
 test('review progress counts saved stage text rather than initial translations or candidate task count', () => {
   const progress = view.readProgress(reviewProject('scene', { total: 20, reviewed: 6, skipped: 2 }));
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress }));
-  assert.match(html, /场景校对/); assert.match(html, /已审阅 6 \/ 20 条/);
+  assert.match(html, /场景校对/); assert.match(html, /场景已审 6 \/ 20 条/);
+  assert.match(html, /终审完成 0/);
   assert.match(html, /30\.0%/); assert.match(html, /aria-valuenow="30"/);
   assert.match(html, /本阶段跳过 2 条/);
   assert.match(html, /队列 15/);
@@ -81,10 +82,14 @@ test('review progress counts saved stage text rather than initial translations o
 });
 
 test('paused review keeps its saved percentage and consistency has its own text scope', () => {
+  const project = reviewProject('consistency', { total: 8, reviewed: 4, skipped: 0 }, true);
+  project.reviewRound.sceneProgress = { total: 20, reviewed: 20, skipped: 0 };
+  project.proofread = 3;
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, {
-    progress: view.readProgress(reviewProject('consistency', { total: 8, reviewed: 4, skipped: 0 }, true)),
+    progress: view.readProgress(project),
   }));
   assert.match(html, /译名与疑点复核/); assert.match(html, /已审阅 4 \/ 8 条/);
+  assert.match(html, /场景已审 20 \/ 20 条 · 终审完成 3/);
   assert.match(html, /50\.0%/); assert.match(html, /已暂停/);
   assert.doesNotMatch(html, /本轮制作完成|初翻已暂停/);
 });
@@ -94,7 +99,7 @@ test('the workbench can open saved scene results without changing the review sta
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress, onViewSceneReview() {} }));
   assert.match(html, /查看场景审阅结果/);
   assert.match(html, /场景校对中/);
-  assert.match(html, /收尾后更新译文/);
+  assert.match(html, /通过终审的译文会更新到工作台/);
   assert.doesNotMatch(html, /修改建议|接受建议|拒绝建议/);
   const completed = renderToStaticMarkup(createElement(view.ProgressPanel, {
     progress: view.readProgress(reviewProject('committed', undefined)), onViewSceneReview() {},
@@ -107,7 +112,7 @@ test('review conflict scope, commit and completion stay separate from whole-prod
     progress: view.readProgress(reviewProject('resolve', { total: 4, reviewed: 1, skipped: 0 })),
   }));
   assert.match(resolution, /修改分歧核对/); assert.match(resolution, /25\.0%/);
-  for (const [stage, label] of [['commit', '保存校对结果'], ['committed', '校对已完成']]) {
+  for (const [stage, label] of [['commit', '保存校对结果'], ['committed', '本轮终审完成']]) {
     const html = renderToStaticMarkup(createElement(view.ProgressPanel, {
       progress: view.readProgress(reviewProject(stage, { total: 20, reviewed: 20, skipped: 0 })),
     }));
@@ -121,7 +126,7 @@ test('a review stage without its text projection never borrows the initial-trans
     progress: view.readProgress(reviewProject('scene', undefined)),
   }));
   assert.match(html, /场景校对/); assert.match(html, /正在读取校对进度/);
-  assert.doesNotMatch(html, /100\.0%|已审阅 0 \/|aria-valuenow/);
+  assert.doesNotMatch(html, /100\.0%|场景已审 0 \/|aria-valuenow/);
 });
 
 test('a translation-only committed round does not claim proofreading was completed', () => {
@@ -129,7 +134,7 @@ test('a translation-only committed round does not claim proofreading was complet
   delete project.reviewRound.committedAt;
   const html = renderToStaticMarkup(createElement(view.ProgressPanel, { progress: view.readProgress(project) }));
   assert.match(html, /已有译文 20 \/ 20/);
-  assert.doesNotMatch(html, /校对已完成|校对结果已保存/);
+  assert.doesNotMatch(html, /本轮终审完成|校对结果已保存/);
 });
 
 test('name checks describe locally collected translation results, not an entry requirement', () => {

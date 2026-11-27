@@ -47,6 +47,21 @@ for (const language of ['zh', 'en']) {
     assert.match(html, language === 'zh' ? /审阅结果自动保存/ : /Reviews are saved automatically/);
     assert.doesNotMatch(html, /审阅已保存|Reviews saved;/);
   });
+  test(`${language}: a reopened review shows saved scene and finalized totals even after a completed build`, () => {
+    for (const finished of [false, true]) {
+      const sceneProgress = { total: 2022, reviewed: 1840, skipped: 0 };
+      const progress = views[language].readProgress({ proofread: 3,
+        progress: { ...idle, total: 2024, counted: 2022, done: 2022, remaining: 0, percent: 100, paused: !finished, finished },
+        reviewRound: { stage: 'scene', progress: sceneProgress, ...(finished && { sceneProgress }) },
+      });
+      const html = render(progress);
+      assert.match(html, language === 'zh' ? /场景已审 1,840 \/ 2,022 条/ : /Scene Reviewed 1,840 \/ 2,022 entries/);
+      assert.match(html, language === 'zh' ? /终审完成 3/ : /Proofread 3/);
+      assert.match(html, language === 'zh' ? /校对已暂停/ : /Proofreading paused/);
+      assert.match(html, /aria-valuenow="91"/);
+      assert.doesNotMatch(html, /本轮制作完成|Production round complete/);
+    }
+  });
   test(`${language}: saved proofreading does not promise a build while paused`, () => {
     const html = render({ ...idle, paused: true, done: 12, remaining: 0,
       review: { stage: 'committed', total: 12, reviewed: 12, skipped: 0 } });

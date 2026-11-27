@@ -62,7 +62,7 @@ const kindNames: Record<string, string> = {
 const statusNames = {
   pending: tr("待翻译"),
   translated: tr("已翻译"),
-  proofread: tr("校对已完成"),
+  proofread: tr("终审完成"),
   skipped: tr("待重试"),
 };
 
@@ -533,8 +533,8 @@ export default function Workbench({
           <option value="all">{tr("全部文字")}</option>
           <option value="pending">{tr("待翻译")}</option>
           <option value="translated">{tr("已翻译")}</option>
-          <option value="reviewed">{tr("场景审阅结果（已保存）")}</option>
-          <option value="proofread">{tr("校对已完成")}</option>
+          <option value="reviewed">{tr("场景已审")}</option>
+          <option value="proofread">{tr("终审完成")}</option>
           <option value="needs_evidence">{tr("待核对疑点")}</option>
           <option value="skipped">{tr("待重试")}</option>
           <option value="changed">{tr("已修改")}</option>
@@ -542,10 +542,8 @@ export default function Workbench({
         <span className="muted">{result.total.toLocaleString(uiLocale)} {tr("条")}</span>
       </div>
       {viewingReview && <p className="workbench-view-note" role="status">
-        <strong>{tr("场景审阅结果（已保存）")}</strong>{" · "}
-        {result.sceneReview?.committed
-          ? tr("这里是场景审阅记录。最终译文见“校对已完成”。")
-          : tr("场景审阅记录只读，收尾检查后更新当前译文。")}
+        <strong>{tr("场景已审")}</strong>{" · "}
+        {tr("场景审阅记录只读。通过终审的译文见“终审完成”。")}
         <Button variant="ghost" onClick={() => changeFilter("all")}>{tr("返回全部文字")}</Button>
       </p>}
       {project.total === 0 ? (
@@ -579,7 +577,7 @@ export default function Workbench({
                         unit.status === "pending" ? "muted" : "accent-text"
                       }
                     >
-                      {viewingReview ? tr("场景已审阅 · 已保存") : reviewCoverageLabel(unit) || statusNames[unit.status]}
+                      {viewingReview ? tr("场景已审") : reviewCoverageLabel(unit) || statusNames[unit.status]}
                     </small>
                   </div>
                   <strong>
@@ -594,7 +592,7 @@ export default function Workbench({
                 {loading ? tr("正在检索文字…")
                   : filter === "proofread" && project.proofread === 0 && unfinishedReview ? <>
                     <strong>{tr("本轮校对尚未完成")}</strong>
-                    <p>{tr("可先查看场景审阅记录；收尾检查后更新校对状态。")}</p>
+                    <p>{tr("可先查看已保存的场景审阅记录。")}</p>
                     <Button onClick={viewSceneResults}>{tr("查看场景审阅结果")}</Button>
                   </> : viewingReview && result.sceneReview?.state === "changed" ? <>
                     <strong>{tr("已开始新一轮校对")}</strong>
