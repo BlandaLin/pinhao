@@ -48,6 +48,9 @@ import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.m
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
+import { groupUnits, createRunScope, truncatedBatchLimit, retainTaskUnits } from './unit-grouping.mjs';
+
+export { groupUnits, createRunScope };
 
 const now = () => new Date().toISOString();
 const roles = ['technical', 'translation', 'proofreading'];
@@ -162,43 +165,6 @@ const asError = (error) => {
   return { status, code, global: isTransientRequestFailure(error) || [401, 402, 403].includes(status) || status >= 500 || unavailable };
 };
 
-function sceneKey(unit) {
-  const context = unit.context ?? {};
-  return JSON.stringify([context.file ?? context.map ?? '', context.event ?? '', context.page ?? '', context.scene ?? '']);
-}
-
-export function groupUnits(units) {
-  const groups = new Map();
-  for (const unit of units) {
-    const c = unit.context ?? {};
-    const key = c.syncGroup ? `sync:${c.syncGroup}` : c.file || c.map || c.event !== undefined || c.scene !== undefined || c.page !== undefined
-      ? `scene:${sceneKey(unit)}` : `unit:${unit.id}`;
-    const group = groups.get(key) ?? []; group.push(unit); groups.set(key, group);
-  }
-  return [...groups.values()];
-}
-
-function truncatedBatchLimit(task, requestedUnits, candidates) {
-  const remaining = requestedUnits.filter(unit => !candidates.has(unit.id));
-  if (!remaining.length) return;
-  const groups = groupUnits(remaining).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
-  // Retrying the same indivisible group cannot reduce the output required.
-  if (groups.length === 1 && remaining.length === requestedUnits.length) return;
-  return Math.max(1, Math.floor(Math.min(task.retryMaxUnits ?? requestedUnits.length, requestedUnits.length) / 2));
-}
-
-function retainTaskUnits(task, eligible, allUnits, indexes = {}) {
-  const current = indexes.current ?? new Map(allUnits.map(unit => [unit.id, unit]));
-  const available = indexes.available ?? new Map(eligible.map(unit => [unit.id, unit]));
-  const matches = input => {
-    if (indexes.reserved?.has(input.id)) return false;
-    const unit = available.get(input.id);
-    return unit && unit.revision === input.revision && unit.sourceHash === input.sourceHash;
-  };
-  const changedGroups = new Set(task.input.filter(input => !matches(input)).map(input => current.get(input.id)?.context?.syncGroup).filter(Boolean));
-  return task.input.filter(matches).map(input => available.get(input.id)).filter(unit => !changedGroups.has(unit.context?.syncGroup));
-}
-
 function extractedUnit(projectId, raw) {
   const legacyId = raw.legacyId ?? raw.id;
   if (typeof legacyId !== 'string' || typeof raw.source !== 'string') throw new Error('适配器需要稳定 ID 与有效源文');
@@ -241,11 +207,6 @@ function normalizeMissingClues(input) {
     clues.add(clue);
   }
   return [...clues];
-}
-
-export function createRunScope(scopeUnitIds) {
-  const ids = scopeUnitIds ? new Set(scopeUnitIds) : undefined;
-  return unit => !ids || ids.has(unit.id);
 }
 
 /** Persistent domain service. Filesystem and model transports are injected by the desktop host. */
