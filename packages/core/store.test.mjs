@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
+import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from './store.mjs';
@@ -14,6 +16,142 @@ async function fixture(t) {
 }
 
 const unit = (id, status = 'pending', changed = false) => ({ id, source: `Neutral scene ${id}.`, translation: changed ? `Translated scene ${id}.` : `Neutral scene ${id}.`, notes: '', status, revision: 0, sourceHash: `hash-${id}` });
+
+const autoSceneTask = (id, fields = {}) => ({ id, fingerprint: id, projectId: 'project', logicalStepId: id,
+  reviewRoundId: 'round', reviewStage: 'scene', role: 'proofreading', kind: 'review-scene', status: 'running', textBudgetVersion: 1, ...fields });
+const sceneSend = (task, requestId, targetUnitIds) => ({ requestId, taskId: task.id, logicalStepId: task.logicalStepId,
+  stage: task.reviewStage, role: task.role, targetUnitIds, index: 1 });
+const settleSceneSend = (store, requestId, failed = false) => store.observeTextRequest('project', { requestId, transportRequests: 1,
+  artifactFinalized: true, transportCompleted: true, status: failed ? 'failed' : 'received',
+  ...(failed ? { errorCategory: 'response_structure' } : {}) });
+
+test('two SQLite writers can reserve only one remaining auto scene first send', { timeout: 15000 }, async t => {
+  const directory = await fixture(t), store = createStore(directory), workers = [];
+  const gate = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
+  const source = new URL(`data:text/javascript,${encodeURIComponent(`
+    import { parentPort, workerData } from 'node:worker_threads';
+    import { createStore } from ${JSON.stringify(import.meta.resolve('./store.mjs'))};
+    const store = createStore(workerData.directory), gate = new Int32Array(workerData.gate);
+    try {
+      parentPort.postMessage('ready');
+      if (Atomics.wait(gate, 0, 0, 8000) === 'timed-out') throw new Error('Reservation start timed out');
+      Atomics.add(gate, 1, 1);
+      parentPort.postMessage(store.reserveTextSend('project', workerData.intent));
+    } finally { store.close(); }
+  `)}`);
+  try {
+    const parent = autoSceneTask('parent', { unitIds: ['warmup', 'a', 'b'] });
+    store.put('projects', { id: 'project' });
+    store.putTask('project', parent);
+    store.freezeTextSendBudget('project', parent, () => 2);
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'warmup', ['warmup'])), { ok: true });
+    settleSceneSend(store, 'warmup');
+    const children = ['a', 'b'].map(id => autoSceneTask(id, { parentLogicalStepId: parent.logicalStepId, unitIds: [id] }));
+    for (const child of children) store.putTask('project', child);
+    for (const child of children) workers.push(new Worker(source, { workerData: { directory, gate: gate.buffer,
+      intent: sceneSend(child, `send-${child.id}`, child.unitIds) } }));
+    assert.deepEqual(await Promise.all(workers.map(async worker => (await once(worker, 'message'))[0])), ['ready', 'ready']);
+    const results = Promise.all(workers.map(async worker => (await once(worker, 'message'))[0]));
+    const releaseWriter = async () => {
+      store.db.exec('BEGIN IMMEDIATE');
+      try {
+        Atomics.store(gate, 0, 1);
+        Atomics.notify(gate, 0);
+        for (let attempts = 0; Atomics.load(gate, 1) < workers.length && attempts < 200; attempts++) await delay(2);
+        assert.equal(Atomics.load(gate, 1), workers.length);
+        await delay(20);
+      } finally { store.db.exec('COMMIT'); }
+    };
+    const [admissions] = await Promise.all([results, releaseWriter()]);
+    assert.equal(admissions.filter(result => result.ok).length, 1);
+    assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: 'text-first-send-limit' });
+    assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+  } finally {
+    await Promise.all(workers.map(worker => worker.terminate()));
+    store.close();
+  }
+});
+
+test('reopening an unreceipted auto scene send blocks duplicate targets and keeps the original parent allowance', async t => {
+  const directory = await fixture(t);
+  const parent = autoSceneTask('parent', { unitIds: ['a', 'b', 'c'] });
+  const firstChild = autoSceneTask('first-page-old', { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
+  const original = createStore(directory);
+  try {
+    original.put('projects', { id: 'project' });
+    original.putTask('project', parent);
+    original.putTask('project', firstChild);
+    original.freezeTextSendBudget('project', parent, () => 2);
+    const intent = sceneSend(firstChild, 'no-receipt', ['a']);
+    assert.deepEqual(original.reserveTextSend('project', intent), { ok: true });
+    original.observeTextRequest('project', { ...intent, dispatched: true });
+  } finally { original.close(); }
+
+  const reopened = createStore(directory);
+  try {
+    const replacementParent = { ...parent, id: 'parent-new', fingerprint: 'parent-new' };
+    reopened.putTask('project', replacementParent);
+    reopened.freezeTextSendBudget('project', replacementParent, () => assert.fail('A replacement task cannot replan its parent allowance'));
+    assert.deepEqual(reopened.textRequestAwaiting('project', parent.logicalStepId).map(row => row.requestId), ['no-receipt']);
+    const replacementPage = autoSceneTask('first-page-new', { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
+    const nextPage = autoSceneTask('next-page', { parentLogicalStepId: parent.logicalStepId, unitIds: ['b'] });
+    for (const child of [replacementPage, nextPage]) reopened.putTask('project', child);
+    assert.deepEqual(reopened.reserveTextSend('project', sceneSend(replacementPage, 'overlap', ['a'])),
+      { ok: false, reason: 'text-target-awaiting' });
+    assert.deepEqual(reopened.reserveTextSend('project', sceneSend(nextPage, 'next-page', ['b'])), { ok: true });
+    assert.deepEqual(reopened.reserveTextSend('project', sceneSend(replacementParent, 'extra-page', ['c'])),
+      { ok: false, reason: 'text-first-send-limit' });
+    assert.equal(reopened.textRequestUsage('project').total.httpAttempts, 1);
+    assert.equal(reopened.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+  } finally { reopened.close(); }
+});
+
+test('auto scene structure failures exhaust retries while untouched first-send capacity stays available', async t => {
+  const store = createStore(await fixture(t));
+  try {
+    const parent = autoSceneTask('parent', { unitIds: ['a', 'b'] });
+    store.put('projects', { id: 'project' });
+    store.putTask('project', parent);
+    store.freezeTextSendBudget('project', parent, () => 2);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const page = autoSceneTask(`retry-task-${attempt}`, { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
+      const request = sceneSend(page, `attempt-${attempt}`, ['a']);
+      store.putTask('project', page);
+      const admission = store.reserveTextSend('project', request);
+      if (attempt === 3) assert.deepEqual(admission, { ok: false, reason: 'text-retry-limit' });
+      else {
+        assert.deepEqual(admission, { ok: true });
+        settleSceneSend(store, request.requestId, true);
+      }
+    }
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'fresh-page', ['b'])), { ok: true });
+    assert.equal(store.textRequestUsage('project').total.httpAttempts, 3);
+    assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+  } finally { store.close(); }
+});
+
+for (const [scope, cap] of [['round', 256], ['project', 2048]]) {
+  test(`auto scene reservations include other tasks in the ${scope} send cap`, async t => {
+    const store = createStore(await fixture(t));
+    try {
+      const parent = autoSceneTask('parent', { unitIds: ['a', 'b'] });
+      const other = autoSceneTask('historical-task', { reviewRoundId: scope === 'round' ? parent.reviewRoundId : 'older-round' });
+      store.put('projects', { id: 'project' });
+      store.putTask('project', parent);
+      store.putTask('project', other);
+      store.freezeTextSendBudget('project', parent, () => 2);
+      store.backfillTextRequests('project', { entries: Array.from({ length: cap - 1 }, (_, index) => ({
+        ...sceneSend(other, `historical-${index}`, [`unrelated-${index}`]), projectId: 'project', reviewRoundId: other.reviewRoundId,
+        status: 'received', artifactFinalized: true, sends: { 1: { dispatched: true } },
+      })) });
+      assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'last-slot', ['a'])), { ok: true });
+      assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'over-cap', ['b'])),
+        { ok: false, reason: `text-${scope}-send-limit` });
+      const { httpAttempts, uncertainDispatchAttempts } = store.textRequestUsage('project').total;
+      assert.equal(httpAttempts + uncertainDispatchAttempts, cap);
+    } finally { store.close(); }
+  });
+}
 
 test('legacy issue history upgrades in place and keeps strict four-field deduplication, order and filters', async t => {
   const directory = await fixture(t), dbPath = path.join(directory, 'pinhao.sqlite');

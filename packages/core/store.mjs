@@ -2,7 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { translationTaskCredit } from './progress.mjs';
-import { emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting, textSendStopReason } from './usage.mjs';
+import { createTextSendPlan, emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting,
+  textSendPlanAdmission, textSendScopeStopReason, textSendStopReason, validTextSendPlan } from './usage.mjs';
 import { summarizeReviewCoverage } from './completion-report.mjs';
 import { isAutomationProtected } from './review-contract.mjs';
 import { mergeReviewPage } from './review-round.mjs';
@@ -133,7 +134,7 @@ function diagnosticStats(rows) {
 
 export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProjectId } = {}) {
   mkdirSync(dataDir, { recursive: true });
-  const db = new DatabaseSync(path.join(dataDir, fileName));
+  const db = new DatabaseSync(path.join(dataDir, fileName), { timeout: 5000 });
   try {
   // Registered work must prove its identity before schema setup can alter an existing file.
   if (expectedProjectId !== undefined) {
@@ -178,6 +179,11 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       PRIMARY KEY(project_id, request_id)
     );
     CREATE INDEX IF NOT EXISTS text_request_ledger_logical ON text_request_ledger(project_id, logical_id);
+    CREATE INDEX IF NOT EXISTS text_request_ledger_parent ON text_request_ledger(project_id,json_extract(body,'$.parentLogicalStepId'));
+    CREATE TABLE IF NOT EXISTS text_send_budgets (
+      project_id TEXT NOT NULL, logical_id TEXT NOT NULL, body TEXT NOT NULL,
+      PRIMARY KEY(project_id, logical_id)
+    );
   `);
   // Cold extraction facts have one owner in the same database; progress never rewrites them.
   if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_resources'").get()) {
@@ -387,7 +393,16 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
   };
   const textRequestRows = (projectId, logicalStepId) => logicalStepId === undefined
     ? parse(prepare('SELECT body FROM text_request_ledger WHERE project_id=? ORDER BY rowid').all(projectId))
-    : parse(prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND logical_id=? ORDER BY rowid').all(projectId, logicalStepId));
+    : parse(prepare(`SELECT body FROM text_request_ledger WHERE project_id=?
+      AND (logical_id=? OR json_extract(body,'$.parentLogicalStepId')=?) ORDER BY rowid`).all(projectId, logicalStepId, logicalStepId));
+  const textTaskBinding = (projectId, taskId) => taskId ? prepare(`SELECT
+    json_extract(body,'$.logicalStepId') AS logicalStepId, json_extract(body,'$.parentLogicalStepId') AS parentLogicalStepId,
+    json_extract(body,'$.reviewRoundId') AS reviewRoundId, json_extract(body,'$.textBudgetVersion') AS textBudgetVersion
+    FROM tasks WHERE project_id=? AND id=?`).get(projectId, taskId) : undefined;
+  const loadTextSendPlan = (projectId, logicalId) => {
+    const row = prepare('SELECT body FROM text_send_budgets WHERE project_id=? AND logical_id=?').get(projectId, logicalId);
+    return row && JSON.parse(row.body);
+  };
   const loadTextRequest = (projectId, requestId) => {
     const row = prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND request_id=?').get(projectId, requestId);
     return row && JSON.parse(row.body);
@@ -398,8 +413,6 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       WHERE project_id=? AND request_id<>?
         AND COALESCE(json_extract(body,'$.stage'),json_extract(body,'$.role'))=?
         AND json_extract(body,'$.locallyResolved') IS NOT 1
-        AND (json_extract(body,'$.status') IS NULL OR json_extract(body,'$.status') IN ('failed','cancelled')
-          OR json_extract(body,'$.artifactFinalized')=0)
         AND EXISTS (SELECT 1 FROM json_each(ledger.body,'$.targetUnitIds') owned
           JOIN json_each(?) requested ON owned.value=requested.value)`).all(projectId, requestId, stage ?? role, JSON.stringify(targetUnitIds));
     return parse(rows).some(textRequestAwaiting);
@@ -407,9 +420,14 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
   const writeTextRequest = (projectId, entry) => prepare(`INSERT INTO text_request_ledger(project_id,request_id,logical_id,body)
     VALUES(?,?,?,?) ON CONFLICT(project_id,request_id) DO UPDATE SET logical_id=excluded.logical_id,body=excluded.body
     WHERE body<>excluded.body`).run(projectId, entry.requestId, entry.logicalStepId ?? null, JSON.stringify(entry));
-  const observeTextRequest = (projectId, patch) => {
+  const observeTextRequest = (projectId, patch, binding) => {
     const prior = loadTextRequest(projectId, patch.requestId);
-    const entry = mergeTextRequest(prior, { ...patch, projectId, logicalStepId: prior?.logicalStepId ?? patch.logicalStepId });
+    const task = binding ?? textTaskBinding(projectId, patch.taskId ?? prior?.taskId);
+    const entry = mergeTextRequest(prior, { ...patch, projectId, taskId: prior?.taskId ?? patch.taskId,
+      logicalStepId: prior?.logicalStepId ?? patch.logicalStepId ?? task?.logicalStepId,
+      parentLogicalStepId: prior?.parentLogicalStepId ?? task?.parentLogicalStepId ?? patch.parentLogicalStepId,
+      reviewRoundId: prior?.reviewRoundId ?? task?.reviewRoundId ?? patch.reviewRoundId,
+      role: prior?.role ?? patch.role, stage: prior?.stage ?? patch.stage, targetUnitIds: prior?.targetUnitIds ?? patch.targetUnitIds });
     writeTextRequest(projectId, entry);
     return entry;
   };
@@ -423,16 +441,47 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     },
     putCarryoverDecision: (projectId, decision) => prepare('INSERT INTO version_carryover_decisions(project_id,unit_id,id,body) VALUES(?,?,?,?)')
       .run(projectId, decision.unitId, decision.id, JSON.stringify(decision)),
+    freezeTextSendBudget(projectId, { id }, countPages, maxEvidenceContinuations) {
+      const { logicalStepId, parentLogicalStepId, reviewRoundId, textBudgetVersion } = textTaskBinding(projectId, id);
+      const owner = parentLogicalStepId ?? logicalStepId;
+      const saved = loadTextSendPlan(projectId, owner);
+      if (saved || parentLogicalStepId) return saved;
+      const plan = createTextSendPlan(textBudgetVersion, reviewRoundId, countPages(), maxEvidenceContinuations);
+      return projectWrite(() => {
+        prepare('INSERT OR IGNORE INTO text_send_budgets(project_id,logical_id,body) VALUES(?,?,?)').run(projectId, owner, JSON.stringify(plan));
+        return loadTextSendPlan(projectId, owner);
+      });
+    },
     reserveTextSend(projectId, { budget, reservation, ...intent }) {
       return projectWrite(() => {
-        const { requestId, logicalStepId } = intent;
-        const rows = textRequestRows(projectId, logicalStepId);
+        const { requestId, logicalStepId, taskId } = intent;
         const prior = loadTextRequest(projectId, requestId);
-        const reason = prior?.logicalStepId && prior.logicalStepId !== logicalStepId ? 'text-request-binding-mismatch'
-          : overlappingTextSend(projectId, intent) ? 'text-target-awaiting'
-            : textSendStopReason(rows, prior, { ...intent, budget, reservation });
+        const task = textTaskBinding(projectId, taskId);
+        const owner = task?.parentLogicalStepId ?? logicalStepId;
+        if ([prior?.logicalStepId, task?.logicalStepId].some(id => id && id !== logicalStepId)
+            || prior?.taskId && prior.taskId !== taskId
+            || prior?.logicalStepId && (prior.parentLogicalStepId ?? prior.logicalStepId) !== owner
+            || prior?.reviewRoundId && prior.reviewRoundId !== task?.reviewRoundId) return { ok: false, reason: 'text-request-binding-mismatch' };
+        const plan = loadTextSendPlan(projectId, owner);
+        if (plan ? !validTextSendPlan(plan, task?.reviewRoundId) : task?.parentLogicalStepId || task?.textBudgetVersion) {
+          return { ok: false, reason: 'text-request-binding-mismatch' };
+        }
+        const rows = textRequestRows(projectId, owner);
+        const limits = plan ? { ...budget, maxActualSends: budget?.maxActualSends ?? Number.MAX_SAFE_INTEGER } : budget;
+        const targets = new Set(intent.targetUnitIds);
+        const reason = overlappingTextSend(projectId, intent) || rows.some(entry => entry.requestId !== requestId
+          && (!entry.targetUnitIds?.length || !targets.size || entry.targetUnitIds.some(id => targets.has(id)))
+          && textRequestAwaiting(entry)) ? 'text-target-awaiting'
+          : textSendStopReason(rows, prior, { ...intent, budget: limits, reservation })
+            ?? (prior && textRequestAwaiting(prior) ? 'text-target-awaiting' : undefined);
         if (reason) return { ok: false, reason };
-        observeTextRequest(projectId, { ...intent, reservation, intent: true });
+        if (plan || budget?.autoVersion || prepare('SELECT 1 FROM text_send_budgets WHERE project_id=? LIMIT 1').get(projectId)) {
+          const stop = textSendScopeStopReason(textRequestRows(projectId), task?.reviewRoundId);
+          if (stop) return { ok: false, reason: stop };
+        }
+        const { reason: planStop, budgetCharge } = plan ? textSendPlanAdmission(rows, plan, intent) : {};
+        if (planStop) return { ok: false, reason: planStop };
+        observeTextRequest(projectId, { ...intent, budgetCharge, reservation, intent: true }, task);
         return { ok: true };
       });
     },
@@ -446,9 +495,9 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
           // proves whether that index got a reservation. Artifact-only recovery stays pending.
           const sends = existing ? Object.fromEntries(Object.entries(entry.sends ?? {})
             .filter(([index, send]) => !send.journalOnly || existing.sends?.[index])) : entry.sends;
-          const task = !entry.logicalStepId && entry.taskId ? prepare('SELECT body FROM tasks WHERE project_id=? AND id=?').get(projectId, entry.taskId) : undefined;
-          const logicalStepId = entry.logicalStepId ?? (task ? JSON.parse(task.body).logicalStepId ?? entry.taskId : undefined);
-          observeTextRequest(projectId, { ...entry, logicalStepId, sends });
+          const task = textTaskBinding(projectId, entry.taskId);
+          const logicalStepId = entry.logicalStepId ?? (task ? task.logicalStepId ?? entry.taskId : undefined);
+          observeTextRequest(projectId, { ...entry, logicalStepId, sends }, task);
         }
       });
       textEvidenceQuality.set(projectId, { ...emptyTextEvidenceQuality(), ...quality });
@@ -471,7 +520,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     removeProject: (projectId) => {
       syncExternal();
       for (const table of ['units', 'revisions', 'tasks', 'issues', 'builds', 'imports', 'acceptance_receipts']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
-      if (fileName === 'pinhao.sqlite') for (const table of ['text_request_ledger', 'version_carryover_decisions']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
+      if (fileName === 'pinhao.sqlite') for (const table of ['text_request_ledger', 'text_send_budgets', 'version_carryover_decisions']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
       textEvidenceQuality.delete(projectId);
       prepare('DELETE FROM projects WHERE id=?').run(projectId);
       countCache.delete(projectId);

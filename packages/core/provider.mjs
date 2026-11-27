@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequestCooldown, providerCapacityFailure } from './request-recovery.mjs';
-import { recordUsage } from './usage.mjs';
+import { recordUsage, TEXT_SEND_BUDGET_VERSION } from './usage.mjs';
 import { applyModelReasoning } from './model-reasoning.mjs';
 import { createTextWire, decodeTextResponse, TEXT_WIRE_VERSION } from './text-wire.mjs';
 import { parseTextBlocks } from './text-blocks.mjs';
@@ -34,19 +34,50 @@ const optionalSetting = value => value == null || value === '' ? undefined : val
 const microUnits = 1_000_000;
 const moneyAmount = value => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER / microUnits;
 
-export function normalizeTextRequestBudget(value = {}) {
-  const maxActualSends = optionalSetting(value?.maxActualSends) ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends;
+export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
+  const explicitSends = optionalSetting(value?.maxActualSends);
+  const autoVersion = optionalSetting(value?.autoVersion) ?? (auto && explicitSends === undefined ? TEXT_SEND_BUDGET_VERSION : undefined);
+  if (autoVersion !== undefined && autoVersion !== TEXT_SEND_BUDGET_VERSION) throw new Error('文字任务自动预算版本不受支持。');
+  const sendLimit = autoVersion && explicitSends === undefined ? { autoVersion }
+    : { maxActualSends: explicitSends ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends };
   const maxEvidenceContinuations = optionalSetting(value?.maxEvidenceContinuations) ?? DEFAULT_TEXT_REQUEST_BUDGET.maxEvidenceContinuations;
   const maxTokens = optionalSetting(value?.maxTokens), maxCost = optionalSetting(value?.maxCost);
   const currency = currencyCode(value?.currency);
-  if (![maxActualSends, maxEvidenceContinuations, maxTokens ?? 0].every(countLimit)) {
+  if (![explicitSends ?? 0, maxEvidenceContinuations, maxTokens ?? 0].every(countLimit)) {
     throw new Error('文字任务的发送、补查续询和 token 上限须为非负整数。');
   }
   if (maxCost !== undefined && (!moneyAmount(maxCost) || !/^[A-Z]{3}$/.test(currency))) {
     throw new Error('硬金额上限需要非负金额和三位币种代码。');
   }
-  return { maxActualSends, maxEvidenceContinuations, ...(maxTokens !== undefined ? { maxTokens } : {}),
+  return { ...sendLimit, maxEvidenceContinuations, ...(maxTokens !== undefined ? { maxTokens } : {}),
     ...(maxCost !== undefined ? { maxCost, currency } : {}) };
+}
+
+export function runTextRequestBudget(configured, saved) {
+  if (configured.autoVersion && !saved?.autoVersion && saved?.maxActualSends !== undefined) {
+    return normalizeTextRequestBudget({ ...configured, maxActualSends: saved.maxActualSends });
+  }
+  return { ...configured, ...(saved?.autoVersion ? { autoVersion: saved.autoVersion } : {}) };
+}
+
+/** Count the pages produced by the same capacity and prompt path used for a successful send. */
+export function countPlannedTextPages(remaining, accepted, nextPage) {
+  const added = new Set();
+  let pages = 0;
+  try {
+    while (remaining.length) {
+      const page = nextPage(remaining);
+      const ids = new Set(page.map(unit => unit.id));
+      const next = remaining.filter(unit => !ids.has(unit.id));
+      if (next.length === remaining.length) throw new Error('文字预算规划未取得下一页。');
+      pages++;
+      for (const id of ids) if (!accepted.has(id)) { added.add(id); accepted.add(id); }
+      remaining = next;
+    }
+    return pages;
+  } finally {
+    for (const id of added) accepted.delete(id);
+  }
 }
 
 /** Persist only provider guarantees the user has checked for this exact endpoint and model. */
@@ -78,6 +109,10 @@ export function normalizeVerifiedBilling(connection) {
 export function textBudgetStop(stopReason) {
   const message = {
     'text-send-limit': '文字任务已达到实际发送次数上限，已保存进度。',
+    'text-first-send-limit': '文字场景已用完开跑时规划的首发额度，已保存进度。',
+    'text-retry-limit': '文字场景已用完重试额度，已保存进度。',
+    'text-round-send-limit': '文字校对轮次已达到发送次数上限，已保存进度。',
+    'text-project-send-limit': '工程已达到文字自动预算的发送次数上限，已保存进度。',
     'text-evidence-limit': '文字任务已达到补查续询次数上限，已保存进度。',
     'text-token-limit': '剩余 token 额度不足以预占本次请求，已保存进度。',
     'text-cost-limit': '剩余金额不足以预占本次请求，已保存进度。',

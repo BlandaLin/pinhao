@@ -383,7 +383,7 @@ test('21 text artifacts rebuild the live ledger and its old database migration a
     for (let index = 1; index <= transportRequests; index++) {
       assert.deepEqual(store.reserveTextSend(projectId, { ...binding, index }), { ok: true });
       await artifact.observe({ type: 'send', index, dispatched: true });
-      if (i < 20) await artifact.observe({ type: 'headers', index });
+      if (i < 20) await artifact.observe({ type: 'headers', index, statusCode: i === 1 && index === 1 ? 400 : 200 });
     }
     if (i === 20) continue;
     if (i === 0) {

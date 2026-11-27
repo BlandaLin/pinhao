@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, countPlannedTextPages, runTextRequestBudget } from './provider.mjs';
 import { createTextWire, selectVoiceCards } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
@@ -94,7 +94,7 @@ const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
   || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
 const windowStopMessage = remaining => `技术适配测试预算已用完，剩余 ${remaining} 项资源未解决。请明确追加测试预算后继续。`;
 const menuReviewPercent = value => Number.isInteger(value) && value >= 1 && value <= 100 ? value : 0;
-export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget() });
+export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget({}, { auto: true }) });
 const capabilityFallback = [
   ['mv', 'RPG Maker MV', true], ['mz', 'RPG Maker MZ', true], ['vxace', 'RPG Maker VX Ace', true],
   ['vx', 'RPG Maker VX', true], ['xp', 'RPG Maker XP', true], ['rpg2000', 'RPG Maker 2000/2003', false], ['wolf', 'WOLF RPG Editor', false],
@@ -318,7 +318,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
   let settings = store.one('settings', 'global') ?? { id: 'global', ...defaultSettings(defaultTargetLanguage), fontPath: defaultFontPath };
   if (!settings.targetLanguage?.trim()) settings.targetLanguage = defaultTargetLanguage;
-  settings.textRequestBudget = normalizeTextRequestBudget(settings.textRequestBudget);
+  settings.textRequestBudget = normalizeTextRequestBudget(settings.textRequestBudget, { auto: true });
   settings.lowRiskMenuReviewPercent = menuReviewPercent(settings.lowRiskMenuReviewPercent);
   configureRequestSlots(settings.concurrency);
   let closed = false;
@@ -1344,12 +1344,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           reviewIssues: issues, reviewCandidate: { issues },
           reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
       }
+      const { textRequestBudget, targetLanguage } = requiredProject(projectId).runConfig;
       const task = { readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected),
         id, logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
+        parentLogicalStepId: prior?.parentLogicalStepId,
+        textBudgetVersion: prior ? prior.textBudgetVersion : round.stage === 'scene' && textRequestBudget?.maxActualSends === undefined ? textRequestBudget?.autoVersion : undefined,
         reviewRoundId: round.id, reviewStage: round.stage, reviewScopeId: scope.id, reviewScopeVersion: version,
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
-        status: carried?.reviewedUnitIds.length === scope.unitIds.length ? 'succeeded' : 'queued', connection: clone(selected), targetLanguage: requiredProject(projectId).runConfig.targetLanguage,
+        status: carried?.reviewedUnitIds.length === scope.unitIds.length ? 'succeeded' : 'queued', connection: clone(selected), targetLanguage,
         attempts: existing?.attempts ?? 0, ...(existing?.status === 'stale' ? { windowAttempts: 0, transportWindowAttempts: 0, error: undefined } : {}), createdAt: existing?.createdAt ?? now() };
       store.putTask(projectId, task); tasks.push(task); capacity--; if (task.status === 'succeeded') { wake(); continue; }
       dispatchQueued(projectId);
@@ -1852,7 +1855,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         && last.artifact?.directory === path.join(requestsDirectory, last.id) && taskDependenciesFresh(task)) {
       replay = await readUnfinishedTextArtifact({ directory: last.artifact.directory, expectedRequestHash: bindingHash });
     }
-    const awaiting = store.textRequestAwaiting(task.projectId, logicalStepId).filter(record => !record.targetUnitIds?.length
+    const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId).filter(record => !record.targetUnitIds?.length
       || pending.some(unit => record.targetUnitIds.includes(unit.id)));
     if (awaiting.some(record => !replay || record.requestId !== last.id)) {
       throw textStopError('TEXT_REQUEST_AWAITING', '上次发送缺少可核对的回执，已保留账目与未完成目标。', 'unconfirmed-send');
@@ -2206,7 +2209,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       let requestedUnits = [];
       try {
         const remaining = scopeUnits.filter(unit => !candidates.has(unit.id));
-        const groups = groupUnits(remaining).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
+        const groupsFor = units => groupUnits(units).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
         // Estimate and send with the identical options. Estimating with a thin option set let the
         // real request carry reviewer scope, story material and notes on top — 90,948 characters
         // against a 14,000 budget, which timed out the first wave and stalled the whole round.
@@ -2237,10 +2240,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             terminologyHints: terminologyHints(reviewTerms, batch),
             evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes };
         };
-        const units = packRequestBatches(groups, { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
+        const nextPage = units => packRequestBatches(groupsFor(units), { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
           story, connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
           promptOptions: optionsForUnits, maxBatches: 1 })[0] ?? [];
+        if (remaining.length && task.textBudgetVersion) store.freezeTextSendBudget(projectId, task,
+          () => countPlannedTextPages(remaining, accepted, nextPage), requiredProject(projectId).runConfig.textRequestBudget?.maxEvidenceContinuations);
+        const units = nextPage(remaining);
         if (!units.length) { saveReviewPage(true); return; }
         const { prompt, promptOptions, glossary, references: pageReferences } = preparedRequestBatch(units);
         requestedUnits = units;
@@ -4080,7 +4086,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (percent !== 0 && menuReviewPercent(percent) !== percent) throw new Error('低风险菜单抽审比例须为 1 到 100 的整数，关闭时为 0');
       const next = { id: 'global', ...defaultSettings(defaultTargetLanguage), concurrency: input.concurrency,
         lowRiskMenuReviewPercent: percent,
-        textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget) };
+        textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget, { auto: true }) };
       const persistConnection = async (incoming, previous) => {
         const result = { baseUrl: String(incoming?.baseUrl ?? '').trim(), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
         const url = new URL(result.baseUrl);
@@ -4365,7 +4371,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           textRound: resuming ? project.textRound : undefined,
           nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
-            textRequestBudget: clone(settings.textRequestBudget), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
+            textRequestBudget: runTextRequestBudget(settings.textRequestBudget, resuming ? project.runConfig?.textRequestBudget : undefined), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
       await plan(projectId); wake(); return detail(projectId);
