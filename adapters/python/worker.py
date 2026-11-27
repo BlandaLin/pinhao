@@ -42,6 +42,7 @@ import archive_tools
 import native_review
 import assist_install_rgss
 import font_inspection
+from carrier_cache import CarrierCache
 import private_paths
 import native_environment
 from native_attempt import filesystem_path
@@ -455,7 +456,8 @@ def build(args):
         if manifest['engine'] in (unity_native.ENGINE, *yukar_native.ENGINES, 'WOLF', 'RPG Maker 2000/2003'):
             snapshot.clear()
         if manifest['engine'] == unity_native.ENGINE:
-            return unity_native.build(work, editable, output, sys.modules[__name__])
+            cache_args = {'carrier_cache': args['carrierCache']} if args.get('carrierCache') else {}
+            return unity_native.build(work, editable, output, sys.modules[__name__], **cache_args)
         if manifest['engine'] in yukar_native.ENGINES:
             return yukar_native.build(work, editable, output, sys.modules[__name__])
         if manifest['engine'] == 'WOLF':
@@ -471,8 +473,11 @@ def build(args):
             if not exe:
                 raise WorkerError('CODEC_MISSING', 'liblcf native codec is required')
             return lcf_native.build(work, editable, output, exe, sys.modules[__name__])
+        cache = CarrierCache(args['carrierCache'], 'mv') if args.get('carrierCache') and manifest['engine'] in ('MV', 'MZ') else None
         report = native.build(work, editable, output, validated=validated,
-                              snapshot=snapshot, verify_output=True)
+                              snapshot=snapshot, verify_output=True, carrier_cache=cache)
+        if cache:
+            report = {**report, 'carrierCacheReceipts': cache.receipts}
     return {**report, 'buildDir': str(output), 'outputDir': str(output), 'runtimeVerified': False}
 
 
@@ -955,7 +960,7 @@ def assemble(args):
     if manifest['engine'] == "Ren'Py" and not mixed_renpy:
         omitted.extend(str(Path(metadata['root']) / file).replace('\\', '/') + 'c' for file in manifest['files'] if file.endswith('.rpy'))
     keep_copies = link_exclusions(manifest, build_report, args, metadata['root'])
-    hardlink = bool(args.get('hardLink', False)) and not rgss3a
+    hardlink = bool(args.get('hardLink', False)) and not rgss3a and manifest['engine'] not in ('MV', 'MZ')
     xp3 = metadata.get('archiveFormat') == 'xp3'
     overlay = build_report['files_sha256'] if manifest['engine'] in ('WOLF', 'RPG Maker 2000/2003') else manifest['files']
     sources = {}

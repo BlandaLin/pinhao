@@ -36,12 +36,14 @@ import unity_textasset_delimited
 import unity_textasset_markup
 import unity_uitoolkit
 import unity_loose_chapters
+from carrier_cache import CarrierCache
 from native_attempt import NativeAttempt, filesystem_path
 
 ENGINE = 'Unity'
 READY = 'native_unity_asset_roundtrip'
 UNITYPY_VERSION = '1.23.0'
 TYPE_TREE_VERSION = 'pinhao-mono-schema-v1'
+CARRIER_VERSION = 'pinhao-unity-carrier-v1'
 _GENERATED_NODES = {}
 _SCHEMA_IDENTITIES = {}
 
@@ -213,8 +215,11 @@ def serialized_files(top, prefix='@'):
                 yield from serialized_files(value, name if prefix == '@' else prefix + '/' + name)
 
 
-def load_carrier(path):
-    environment = unitypy().load(filesystem_path(path).read_bytes())
+def load_carrier(path, *, expected_digest=None):
+    raw = filesystem_path(path).read_bytes()
+    if expected_digest and core.sha(raw) != expected_digest:
+        raise ValueError('Unity source carrier changed during build: ' + str(path))
+    environment = unitypy().load(raw)
     top = environment.file
     if top.__class__.__name__ not in ('SerializedFile', 'BundleFile') or getattr(top, 'signature', 'UnityFS') != 'UnityFS':
         raise ValueError('Choose serialized Unity assets or UnityFS resource bundles')
@@ -238,6 +243,17 @@ def schema_files(game, carrier, context=None):
         return []
     managed = Path(game) / root / 'Managed'
     return sorted(managed.glob('*.dll')) if managed.is_dir() else []
+
+
+def schema_executable():
+    root = Path(__file__).resolve().parents[2]
+    candidates = [Path(os.environ['PINHAO_UNITY_SCHEMA'])] if os.environ.get('PINHAO_UNITY_SCHEMA') else []
+    candidates.extend((root / 'local/dependencies/unity-schema/Pinhao.UnitySchema.exe',
+                       Path(__file__).parent.parent / 'dependencies/unity-schema/Pinhao.UnitySchema.exe'))
+    executable = next((path for path in candidates if path.is_file()), None)
+    if executable is None:
+        raise ValueError('Prepare the fixed Mono Unity schema tools')
+    return executable
 
 
 def generated_nodes(obj, script, game, carrier, schema_context=None):
@@ -271,14 +287,7 @@ def generated_nodes(obj, script, game, carrier, schema_context=None):
     script_id = (script.get('m_AssemblyName', ''), script.get('m_Namespace', ''), script.get('m_ClassName', ''))
     key = (identity, script_id)
     if key not in _GENERATED_NODES:
-        root = Path(__file__).resolve().parents[2]
-        candidates = [Path(os.environ['PINHAO_UNITY_SCHEMA'])] if os.environ.get('PINHAO_UNITY_SCHEMA') else []
-        candidates.extend((root / 'local/dependencies/unity-schema/Pinhao.UnitySchema.exe',
-                           Path(__file__).parent.parent / 'dependencies/unity-schema/Pinhao.UnitySchema.exe'))
-        executable = next((path for path in candidates if path.is_file()), None)
-        if executable is None:
-            raise ValueError('Prepare the fixed Mono Unity schema tools')
-        children = run_json(executable, [files[0].parent, *script_id, obj.assets_file.unity_version], expected_type=list)
+        children = run_json(schema_executable(), [files[0].parent, *script_id, obj.assets_file.unity_version], expected_type=list)
         if len(children) > 100000:
             raise ValueError('Unity Mono schema result exceeds its node limit')
         base = get_typetree_node(114, obj.version)
@@ -294,7 +303,7 @@ def behaviour_header(obj):
     return obj.read_typetree(get_typetree_node(114, obj.version), check_read=False)
 
 
-def typed_tree(obj, carrier, loaded, game, schema_context=None):
+def typed_tree(obj, carrier, loaded, game, schema_context=None, *, script_resolver=None):
     tree = None
     try:
         tree = obj.parse_as_dict()
@@ -314,7 +323,7 @@ def typed_tree(obj, carrier, loaded, game, schema_context=None):
             and getattr(serialized, 'script_id', None) is not None and not any(serialized.script_id) \
             and getattr(serialized, 'old_type_hash', None) is not None and not any(serialized.old_type_hash):
         raise MissingMonoScript('Null MonoScript reference and empty serialized script identity; original object bytes are retained, text contents remain unverified')
-    script = resolve_script(obj, base, carrier, loaded)
+    script = (script_resolver or resolve_script)(obj, base, carrier, loaded)
     if not script:
         raise ValueError('Unity MonoScript reference requires an unambiguous carrier/member/fileID/pathID binding')
     nodes = generated_nodes(obj, script, game, carrier, schema_context=schema_context)
@@ -337,6 +346,20 @@ def opaque_members(top, prefix='@'):
     return result
 
 
+def serialized_layout(file):
+    from UnityPy.streams.EndianBinaryWriter import EndianBinaryWriter
+    writer = EndianBinaryWriter(endian=file.header.endian)
+    for is_reference, types in ((False, file.types), (True, getattr(file, 'ref_types', None) or [])):
+        writer.write_int(len(types))
+        for item in types:
+            item.write(file, writer, is_reference)
+    for collection in (getattr(file, 'script_types', ()), file.externals):
+        writer.write_int(len(collection))
+        for item in collection:
+            item.write(file.header, writer)
+    return core.sha(writer.bytes)
+
+
 def verify_carrier(before, after, expected, nodes_map=None):
     old, new = objects(before), objects(after)
     if set(old) != set(new) or opaque_members(before) != opaque_members(after):
@@ -350,17 +373,22 @@ def verify_carrier(before, after, expected, nodes_map=None):
                 raise ValueError('Unity text readback mismatch: ' + key)
         elif original.get_raw_data() != actual.get_raw_data():
             raise ValueError('Unedited Unity object changed: ' + key)
-    for (name, left), (right_name, right) in zip(serialized_files(before), serialized_files(after)):
+    for (name, left), (right_name, right) in zip(serialized_files(before), serialized_files(after), strict=True):
         if name != right_name or left.unity_version != right.unity_version or left.target_platform != right.target_platform:
             raise ValueError('Unity serialized version or platform changed')
         if [(item.path, item.guid, item.type) for item in left.externals] != [(item.path, item.guid, item.type) for item in right.externals]:
             raise ValueError('Unity external resource references changed')
+        if (left.header.version, left.header.endian, left._enable_type_tree, serialized_layout(left)) != (
+                right.header.version, right.header.endian, right._enable_type_tree, serialized_layout(right)):
+            raise ValueError('Unity serialized types or script bindings changed')
 
 
-def save_checked(before, expected, nodes_map=None):
+def save_checked(before, expected, nodes_map=None, *, on_verified=None):
     raw = before.save(packer='original')
     _, actual = load_carrier_bytes(raw)
     verify_carrier(before, actual, expected, nodes_map)
+    if on_verified is not None:
+        on_verified(actual)
     return raw
 
 
@@ -1199,7 +1227,235 @@ def _extract(game, work, info, helpers, args, attempt):
             'capabilities': helpers.capabilities(ENGINE)}
 
 
-def build(work, editable, output, helpers):
+def source_dependency(source, metadata, relative, expected=None):
+    frozen = metadata['sourceFiles'].get(relative)
+    if not frozen or expected is not None and expected != frozen:
+        return None
+    return destination(source, relative), frozen
+
+
+def encoder_dependencies(executable, libraries):
+    # Tool installations may be reached through a dependency-directory junction.
+    result = {'encoder:' + executable.name: executable.resolve()}
+    for name in libraries:
+        result['encoder:' + name] = executable.with_name(name).resolve()
+    config = executable.with_name(executable.name + '.config')
+    if config.exists():
+        result['encoder:' + config.name] = config.resolve()
+    return result
+
+
+def physical_proof(top, readback, indexed, changed):
+    modified = {key.rsplit(':', 1)[0] for key in changed}
+    decoded = dict(serialized_files(readback))
+    for name, file in serialized_files(top):
+        if name not in modified and file.reader.bytes != decoded[name].reader.bytes:
+            return None
+    members = {name: serialized_layout(file) for name, file in serialized_files(top)}
+    opaque = {name: core.sha(raw) for name, raw in opaque_members(top).items()}
+    protected = {name: core.sha(obj.get_raw_data()) for name, obj in indexed.items() if name not in changed}
+    return {'format': 'unity-physical', 'memberNamesSha256': core.sha(core.serialized([sorted(members), sorted(opaque)])),
+            'protectedSha256': core.sha(core.serialized([members, opaque, protected])), 'updatedObjects': sorted(changed)}
+
+
+def physical_encoder(top, sources):
+    if not hasattr(top, 'dataflags'):
+        return UNITYPY_VERSION
+    switches = {top.dataflags & 0x3f, top._block_info_flags & 0x3f}
+    if switches - {0, 1, 2, 3} or any(hasattr(item, 'dataflags') for item in top.files.values()):
+        return None
+    if switches & {2, 3}:
+        from lz4.block import _block
+        sources['encoder:lz4'] = Path(_block.__file__).resolve()
+    if 1 in switches:
+        import _lzma
+        sources['encoder:lzma'] = Path(_lzma.__file__).resolve()
+    return UNITYPY_VERSION
+
+
+def build_physical(relative, target, updates, metadata, source, load, loaded, schema_context, cache):
+    _, top = load(relative)
+    indexed, expected, nodes_map = objects(top), {}, {}
+    sources = {relative: source_dependency(source, metadata, relative, metadata['nativeFilesSha256'][relative])}
+    prepared = []
+
+    def script_resolver(obj, tree, carrier, loaded):
+        pointer = tree.get('m_Script')
+        if isinstance(pointer, dict) and pointer.get('m_FileID'):
+            for name in metadata['nativeFilesSha256']:
+                load(name)
+        target = referenced_object(obj, pointer, carrier, loaded, 'MonoScript')
+        if not target:
+            return None
+        rel, script = target
+        if cache.enabled:
+            sources[rel] = source_dependency(source, metadata, rel, metadata['nativeFilesSha256'][rel])
+            for path in schema_files(source, carrier, schema_context):
+                name = path.relative_to(source).as_posix()
+                sources[name] = source_dependency(source, metadata, name, metadata.get('assemblyFilesSha256', {}).get(name))
+            try:
+                sources.update(encoder_dependencies(schema_executable(), ('AssetsTools.NET.dll', 'AssetsTools.NET.MonoCecil.dll',
+                                                                          'Mono.Cecil.dll', 'Mono.Cecil.Rocks.dll')))
+            except ValueError:
+                sources['encoder:schema'] = None
+        return script.parse_as_dict()
+
+    for _, record, translations in updates:
+        obj = indexed[record['object']]
+        if record.get('reviewSchema'):
+            from UnityPy.helpers.TypeTreeNode import TypeTreeNode
+            schema = metadata.get('nativeReviewSchemas', {}).get(record['reviewSchema'])
+            if not schema or core.sha(core.serialized(schema)) != record['reviewSchema']:
+                raise ValueError('Native review type tree identity changed')
+            nodes = TypeTreeNode.from_list(schema)
+            tree = obj.read_typetree(nodes)
+        else:
+            tree, nodes = typed_tree(obj, relative, loaded, source, schema_context=schema_context,
+                                     script_resolver=script_resolver)
+        binding = record['binding']
+        reader = binding.get('readerEvidence')
+        if reader:
+            name = reader.get('assemblyFile')
+            digest = reader.get('assemblySha256')
+            contracts = metadata.get('textAssetReaderEvidence', {}).get('contracts', [])
+            qualified = any(contract.get('displayQualified') is True and contract.get('builderQualified') is True
+                            and all(contract.get(key) == value for key, value in reader.items()) for contract in contracts)
+            sources[name] = source_dependency(source, metadata, name, digest) if qualified and digest else None
+        prepared.append((record, translations, obj, tree, nodes))
+    encoder = physical_encoder(top, sources) if cache.enabled else None
+    cache_entry = cache.entry('asset:' + relative, sources=sources if encoder and all(sources.values()) else {},
+                              inputs=[CARRIER_VERSION, encoder, TYPE_TREE_VERSION, updates])
+    if cache_entry.restore(target) is not None:
+        return
+    for record, translations, obj, tree, nodes in prepared:
+        key = record['object']
+        binding = record['binding']
+        updated = copy.deepcopy(tree)
+        if record['type'] == 'TextAsset':
+            updated['m_Script'] = render_text_asset(tree['m_Script'], binding, translations)
+        elif binding['format'] == 'unity-string-table':
+            unity_localization.apply(updated, translations)
+        else:
+            for entry, text in translations:
+                put(updated, entry['path'], text)
+        obj.save_typetree(updated, nodes)
+        expected[key] = updated
+        nodes_map[key] = nodes
+    proof = None
+
+    def prove(readback):
+        nonlocal proof
+        proof = physical_proof(top, readback, indexed, expected)
+
+    raw = save_checked(top, expected, nodes_map, on_verified=prove if cache_entry.key is not None else None)
+    filesystem_path(target).write_bytes(raw)
+    if proof:
+        cache_entry.seal(target, proof, expected_sha256=core.sha(raw))
+
+
+def streaming_proof(original, readback, binding, updates):
+    text, encoding, bom = unity_loose_chapters.decode(original)
+    marker = bytes.fromhex(bom)
+    # A legacy code page can decode multiple byte forms to one character.
+    if marker + text.encode(encoding) != original:
+        return None
+    protected = hashlib.sha256(marker)
+    source_cursor, output_cursor = 0, len(marker)
+    if not readback.startswith(marker) or (encoding, bom) != (binding['encoding'], binding['bom']):
+        raise ValueError('Unity streaming table encoding changed during build')
+    for entry, translated in sorted(updates, key=lambda item: item[0]['span'][0]):
+        start, end = entry['span']
+        gap = text[source_cursor:start].encode(encoding)
+        value = translated.encode(encoding)
+        if not readback.startswith(gap + value, output_cursor):
+            raise ValueError('Unity streaming table text or protected bytes changed during build')
+        protected.update(gap)
+        source_cursor, output_cursor = end, output_cursor + len(gap) + len(value)
+    tail = text[source_cursor:].encode(encoding)
+    if readback[output_cursor:] != tail:
+        raise ValueError('Unity streaming table protected tail changed during build')
+    protected.update(tail)
+    return {'format': 'unity-streaming-table', 'protectedSha256': protected.hexdigest(),
+            'updatedCells': [entry['path'] for entry, _ in updates]}
+
+
+def build_streaming(relative, target, edit, metadata, source, cache):
+    virtual, record, updates = edit
+    evidence = metadata.get('textAssetReaderEvidence', {})
+    readers = [item for item in evidence.get('streamingTables', [])
+               if f"{item.get('dataRoot')}/StreamingAssets/{item.get('relativePath')}".casefold() == relative.casefold()]
+    original = destination(source, relative)
+    sources = {relative: source_dependency(source, metadata, relative, metadata['streamingFilesSha256'][relative])}
+    for item in readers:
+        name = item.get('assemblyFile')
+        sources[name] = source_dependency(source, metadata, name, item.get('assemblySha256'))
+    qualified = readers and all(item.get('displayQualified') is True and item.get('assemblySha256') for item in readers)
+    cache_entry = cache.entry('streaming:' + relative, sources=sources if qualified and all(sources.values()) else {},
+                              inputs=[CARRIER_VERSION, evidence.get('schema'), readers, virtual, record, updates])
+    if cache_entry.restore(target) is not None:
+        return
+    raw = filesystem_path(original).read_bytes()
+    if core.sha(raw) != metadata['streamingFilesSha256'][relative]:
+        raise ValueError('Unity streaming table changed during build: ' + relative)
+    filesystem_path(target).write_bytes(unity_loose_chapters.write_table(raw, record, updates))
+    if cache_entry.key is not None:
+        readback = filesystem_path(target).read_bytes()
+        proof = streaming_proof(raw, readback, record['binding'], updates)
+        if proof:
+            cache_entry.seal(target, proof, expected_sha256=core.sha(readback))
+
+
+def build_display(source, output, updates, bindings, metadata, helpers, cache):
+    if not cache.enabled:
+        return unity_semantics.build(source, output, updates, helpers)
+    by_assembly = {}
+    for entry, translation in updates:
+        binding = entry.get('displayBinding')
+        if not binding or binding.get('format') != 'unity-display-site' or binding.get('version') != unity_semantics.VERSION:
+            return unity_semantics.build(source, output, updates, helpers)
+        by_assembly.setdefault(binding['assemblyFile'], []).append((entry, translation))
+    reports = []
+    for relative, edits in sorted(by_assembly.items()):
+        target = destination(output, relative)
+        evidence = bindings[relative]
+        assemblies = metadata.get('assemblyFilesSha256', {})
+        # The display reader resolves managed references beside its source assembly.
+        sources = {name: source_dependency(source, metadata, name, digest) for name, digest in assemblies.items()
+                   if posixpath.dirname(name) == posixpath.dirname(relative)}
+        try:
+            sources.update(encoder_dependencies(unity_semantics.executable(), ('Mono.Cecil.dll',)))
+        except ValueError:
+            sources = {}
+        known = (relative in assemblies and relative in sources and all(sources.values())
+                 and all(entry['displayBinding'].get('assemblySha256') == assemblies[relative] for entry, _ in edits)
+                 and all(not record.get('reviewGroup') or (decision or {}).get('disposition') == 'display'
+                         for record, decision in evidence.values()))
+        cache_entry = cache.entry('assembly:' + relative, sources=sources if known else {},
+                                  inputs=[CARRIER_VERSION, unity_semantics.VERSION, unity_semantics.CODE_VERSION, evidence, edits])
+        proof = cache_entry.restore(target)
+        if proof is not None:
+            # Keep the managed encoder's report key order in the published artifact.
+            try:
+                report = json.loads(proof.get('displayValidation', 'null'))
+            except (TypeError, ValueError):
+                report = None
+            if (isinstance(report, dict) and report.get('file') == relative
+                    and report.get('originalBusinessIlUnchanged') is True
+                    and report.get('sourceAssemblySha256') == assemblies[relative]
+                    and report.get('outputSha256') == cache.receipts[-1]['sha256']):
+                reports.append(report)
+                continue
+            cache.receipts.pop()
+        report, = unity_semantics.build(source, output, edits, helpers)
+        reports.append(report)
+        proof = {'format': 'unity-display-assembly', 'displayValidation': core.serialized(report).decode('utf-8')}
+        cache_entry.seal(target, proof,
+                         expected_sha256=report['outputSha256'])
+    return reports
+
+
+def build(work, editable, output, helpers, *, carrier_cache=None):
+    cache = CarrierCache(carrier_cache, 'unity')
     report = core.build(work, editable, output)
     core.verify(work, editable, output)
     metadata = core.read(work / 'technical/product-source.json')
@@ -1207,21 +1463,30 @@ def build(work, editable, output, helpers):
     for rel, digest in metadata['sourceFiles'].items():
         if helpers.digest_file(destination(source, rel)) != digest:
             raise helpers.WorkerError('SOURCE_CHANGED', 'Unity source snapshot changed; extract a new workbench: ' + rel)
-    changed, display_updates, loose_updates = {}, [], {}
+    changed, display_updates, display_bindings, loose_updates = {}, [], {}, {}
     for virtual, record in metadata['recordMap'].items():
         before = core.read(work / 'baseline' / virtual)['entries']
         after = core.read(output / virtual)['entries']
         updates = [(entry, translated['source']) for entry, translated in zip(before, after) if entry['source'] != translated['source']]
         if updates:
             if record['type'] == 'StreamingTable':
-                loose_updates[record['carrier']] = (record, updates)
+                loose_updates[record['carrier']] = (virtual, record, updates)
             elif record.get('reviewGroup') or record.get('binding', {}).get('format') == 'unity-display-site':
                 display_updates.extend(updates)
+                if cache.enabled:
+                    decision = metadata.get('nativeReviewDecisions', {}).get(record.get('reviewGroup'))
+                    for entry, _ in updates:
+                        relative = (entry.get('displayBinding') or {}).get('assemblyFile')
+                        display_bindings.setdefault(relative, {})[virtual] = (record, decision)
             else:
-                changed.setdefault(record['carrier'], []).append((record, updates))
-    loaded = {rel: load_carrier(destination(source, rel)) for rel in changed}
-    if changed:
-        loaded.update({rel: load_carrier(destination(source, rel)) for rel in metadata['nativeFilesSha256'] if rel not in loaded})
+                changed.setdefault(record['carrier'], []).append((virtual, record, updates))
+    loaded = {}
+
+    def load(relative):
+        if relative not in loaded:
+            loaded[relative] = load_carrier(destination(source, relative), expected_digest=metadata['nativeFilesSha256'][relative])
+        return loaded[relative]
+
     schema_context = {'dataRoots': metadata.get('dataRoots', []), 'bundleDataRoots': metadata.get('bundleDataRoots', {})}
     for rel in metadata['nativeFilesSha256']:
         original = destination(source, rel)
@@ -1230,40 +1495,15 @@ def build(work, editable, output, helpers):
         if rel not in changed:
             shutil.copyfile(filesystem_path(original), filesystem_path(target))
             continue
-        _, top = loaded[rel]
-        indexed, expected, nodes_map = objects(top), {}, {}
-        for record, updates in changed[rel]:
-            obj = indexed[record['object']]
-            if record.get('reviewSchema'):
-                from UnityPy.helpers.TypeTreeNode import TypeTreeNode
-                schema = metadata.get('nativeReviewSchemas', {}).get(record['reviewSchema'])
-                if not schema or core.sha(core.serialized(schema)) != record['reviewSchema']:
-                    raise ValueError('Native review type tree identity changed')
-                nodes = TypeTreeNode.from_list(schema)
-                tree = obj.read_typetree(nodes)
-            else:
-                tree, nodes = typed_tree(obj, rel, loaded, source, schema_context=schema_context)
-            updated = copy.deepcopy(tree)
-            if record['type'] == 'TextAsset':
-                updated['m_Script'] = render_text_asset(tree['m_Script'], record['binding'], updates)
-            elif record['binding']['format'] == 'unity-string-table':
-                unity_localization.apply(updated, updates)
-            else:
-                for entry, text in updates:
-                    put(updated, entry['path'], text)
-            obj.save_typetree(updated, nodes)
-            expected[record['object']] = updated
-            if nodes is not None:
-                nodes_map[record['object']] = nodes
-        filesystem_path(target).write_bytes(save_checked(top, expected, nodes_map))
-    display_reports = unity_semantics.build(source, output, display_updates, helpers)
+        build_physical(rel, target, changed[rel], metadata, source, load, loaded, schema_context, cache)
+    display_reports = build_display(source, output, display_updates, display_bindings, metadata, helpers, cache)
     hashes = {rel: helpers.digest_file(destination(output, rel)) for rel in metadata['nativeFilesSha256']}
     for rel in metadata.get('streamingFilesSha256', {}):
         original = filesystem_path(destination(source, rel))
         target = filesystem_path(destination(output, rel))
         target.parent.mkdir(parents=True, exist_ok=True)
         if rel in loose_updates:
-            target.write_bytes(unity_loose_chapters.write_table(original.read_bytes(), *loose_updates[rel]))
+            build_streaming(rel, destination(output, rel), loose_updates[rel], metadata, source, cache)
         else:
             shutil.copyfile(original, target)
         hashes[rel] = helpers.digest_file(target)
@@ -1273,7 +1513,8 @@ def build(work, editable, output, helpers):
                   nativeChangedFiles=len(changed) + len(loose_updates),
                   displayFiles=[item['file'] for item in display_reports], displayValidation=display_reports)
     helpers.json_write(output / 'build-report.json', report)
-    return {**report, 'engine': ENGINE, 'buildDir': str(output), 'outputDir': str(output), 'runtimeVerified': False}
+    return {**report, 'engine': ENGINE, 'buildDir': str(output), 'outputDir': str(output), 'runtimeVerified': False,
+            'carrierCacheReceipts': cache.receipts}
 
 
 def roundtrip(work, helpers):

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdtemp, mkdir, writeFile, readFile, readdir, cp, rm, link, symlink, stat, unlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, readdir, cp, rm, link, lstat, symlink, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -74,13 +74,18 @@ function enableIncrementalCoverage(t) {
   return toggle;
 }
 
-async function fontWorker(t) {
+async function nativeFixtureWorker(t) {
   const bundledPython = path.resolve('local/runtime/python/python.exe');
   const pythonPath = process.env.PINHAO_PYTHON ?? process.env.PINHAO_TEST_PYTHON ?? await stat(bundledPython).then(() => bundledPython,
     () => process.platform === 'win32' ? 'python' : 'python3');
   const workerPath = path.resolve('adapters/python/worker.py');
   const codec = makeWorker({ pythonPath, workerPath, toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), timeoutMs: 30000 });
   t.after(() => codec.closeExecution());
+  return { codec, pythonPath, workerPath };
+}
+
+async function fontWorker(t) {
+  const { codec, pythonPath, workerPath } = await nativeFixtureWorker(t);
   const python = [
     'import sys',
     'from pathlib import Path',
@@ -212,6 +217,98 @@ test('build cache follows writable content, not notes, revisions or the font fil
   assert.notEqual(changed.id, first.id);
   assert.equal((await f.service.getProject({ projectId: f.project.id })).builds.length, 1);
   await assert.rejects(stat(first.path), { code: 'ENOENT' });
+});
+
+test('MV carrier receipts survive reopening and recover from cache corruption in a new output', async t => {
+  const { codec, pythonPath, workerPath } = await nativeFixtureWorker(t);
+  const directory = await mkdtemp(path.join(root, 'carrier-'));
+  const gameDir = path.join(directory, 'original'), dataDir = path.join(directory, 'state');
+  const toggle = 'PINHAO_DISABLE_CARRIER_CACHE', previous = process.env[toggle];
+  t.after(() => { if (previous === undefined) delete process.env[toggle]; else process.env[toggle] = previous; });
+  const createGame = [
+    'import sys',
+    'from pathlib import Path',
+    'sys.path.insert(0, sys.argv[1])',
+    'from test_worker import json_game',
+    'game = Path(sys.argv[2])',
+    'json_game(game)',
+    '(game / "Game.exe").write_bytes(b"neutral launcher")',
+  ].join('\n');
+  let service;
+  t.after(async () => {
+    await service?.close();
+    await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 });
+  });
+  await promisify(execFile)(pythonPath, ['-B', '-c', createGame, path.dirname(workerPath), gameDir], { windowsHide: true });
+  const open = worker => createService({ dataDir, worker, scriptTools: null });
+  service = await open(codec);
+  let project = await service.beginProject({ gameDir });
+  const projectId = project.id;
+  for (const deadline = Date.now() + 30000; project.status === 'preparing' && Date.now() < deadline;) {
+    await delay(20);
+    project = await service.getProject({ projectId });
+  }
+  assert.equal(project.status, 'ready', project.lastError);
+  const units = (await service.listText({ projectId })).units;
+  const change = async (source, translation) => {
+    const unit = units.find(unit => unit.source === source);
+    assert.ok(unit, source);
+    const current = (await service.listText({ projectId })).units.find(row => row.id === unit.id);
+    await service.saveText({ projectId, unitId: unit.id, translation, expectedRevision: current.revision });
+  };
+  await change('Lin', '林');
+  await change('Demo', '故事');
+  await change('Inn', '客栈');
+  const build = label => service.buildProject({ projectId, outputDir: path.join(directory, label) });
+  const original = path.join(gameDir, 'data', 'Actors.json');
+  const originalBytes = await readFile(original);
+  process.env[toggle] = '1';
+  const cold = await build('cold');
+  assert.equal(cold.carrierCache, undefined);
+  delete process.env[toggle];
+  const seed = await build('seed');
+  assert.equal(seed.carrierCache.entries.length, 3);
+  assert.equal(seed.carrierCache.hits, 0);
+  assert.deepEqual(seed.outputManifest, cold.outputManifest);
+  await service.close();
+  service = await open((await nativeFixtureWorker(t)).codec);
+  const warm = await build('warm');
+  assert.equal(warm.carrierCache.hits, 3);
+  assert.equal(warm.carrierCache.rootSha256, seed.carrierCache.rootSha256);
+  assert.deepEqual(warm.outputManifest, seed.outputManifest);
+  await change('Inn', '旅店');
+  const edited = await build('edited');
+  assert.equal(edited.carrierCache.hits, 2);
+  const cacheRoot = path.join(project.workspaceDir, 'cache', 'carriers-v1');
+  const actorKey = edited.carrierCache.entries.find(row => row.carrier.endsWith('Actors.json')).key;
+  const entry = path.join(cacheRoot, `${actorKey}.carrier`);
+  await writeFile(entry, 'incomplete cache entry');
+  const recovered = await build('recovered');
+  assert.equal(recovered.carrierCache.hits, 2);
+  assert.equal(recovered.carrierCache.rootSha256, edited.carrierCache.rootSha256);
+  assert.deepEqual(recovered.outputManifest, edited.outputManifest);
+  const outputs = [cold, seed, warm, edited, recovered].map(row => path.join(row.path, 'data', 'Actors.json'));
+  for (const file of [original, entry, ...outputs]) {
+    const info = await lstat(file);
+    assert.ok(info.isFile());
+    assert.equal(info.nlink, 1);
+  }
+  await writeFile(outputs.at(-1), 'edited after publication');
+  assert.deepEqual(await readFile(original), originalBytes);
+  const untouched = await readFile(outputs[0]);
+  for (const file of outputs.slice(1, -1)) assert.deepEqual(await readFile(file), untouched);
+  const independent = await build('independent');
+  assert.equal(independent.carrierCache.hits, 3);
+  const db = createStore(dataDir);
+  try {
+    const saved = db.all('builds', projectId).at(-1);
+    assert.equal(saved.id, independent.id);
+    db.put('builds', { ...saved, carrierCache: { ...saved.carrierCache, rootSha256: '0'.repeat(64) } }, projectId);
+  } finally { db.close(); }
+  const reverified = await build('reverified');
+  assert.equal(reverified.carrierCache.hits, 0);
+  assert.equal(reverified.carrierCache.rootSha256, independent.carrierCache.rootSha256);
+  assert.deepEqual(reverified.outputManifest, edited.outputManifest);
 });
 
 test('font coverage on 4,096 committed translations queries 257 → 1 glyphs and repeats 0 queries', async t => {

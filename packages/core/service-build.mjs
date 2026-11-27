@@ -7,6 +7,7 @@ import { independentRoot } from '../technical/adaptation/paths.mjs';
 import { describeRemainingCoverage } from '../technical/review-diagnostics.mjs';
 import { applySupplementalText } from './adaptive-worker.mjs';
 import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
+import { carrierCacheManifest, carrierCacheOptions } from './build-cache.mjs';
 import { retainBuildArtifacts } from './build-repair.mjs';
 import { buildCompletionReport } from './completion-report.mjs';
 import { createFontCoverageCache } from './font-coverage-cache.mjs';
@@ -163,13 +164,16 @@ export function createServiceBuild({
           try { adapterBindings.push([name, sha256(await readFile(path.join(project.workbenchDir, name)))]); }
           catch (error) { if (error.code !== 'ENOENT') throw error; }
         }
-        const inputHash = sha256({ recipe: ['MV', 'MZ'].includes(project.engine) ? 7 : 6, nativeRevision: getNativeRevision(), adapterBindings, generation,
+        const nativeRevision = getNativeRevision();
+        const processImages = project.runConfig?.processImages ?? getSettings().processImages;
+        const inputHash = sha256({ recipe: ['MV', 'MZ'].includes(project.engine) ? 7 : 6, nativeRevision, adapterBindings, generation,
           ...(project.wolfNative ? { wolfExportDecisions: [...wolfDecisions.values()] } : {}),
           ...(delivery ? { rgssArchiveMode: delivery, rgssAssemblyVersion: 1 } : {}),
           ...(project.engine === lcfFamily ? lcfFields(project) : {}),
           compositeManifestRef: project.publication?.compositeManifestRef, workbenchDir: project.workbenchDir,
-          source: project.sourceFingerprint, units: units.map((u) => [u.legacyId, u.translation]), fontHash, assistEnabled: project.assistEnabled !== false, processImages: project.runConfig?.processImages ?? getSettings().processImages });
-        const latest = store.all('builds', projectId).at(-1);
+          source: project.sourceFingerprint, units: units.map((u) => [u.legacyId, u.translation]), fontHash, assistEnabled: project.assistEnabled !== false, processImages });
+        const builds = store.all('builds', projectId);
+        const latest = builds.at(-1);
         const requestedParent = outputParent ? await realpath(outputParent) : undefined;
         const runnable = latest?.launchPath && await stat(latest.launchPath).then((info) => info.isFile(), () => false);
         const sameLocation = !requestedParent || latest && path.dirname(path.resolve(latest.path)) === requestedParent;
@@ -191,6 +195,7 @@ export function createServiceBuild({
             return { ...reused, completion: completionFor(projectId, { units, glossary, builds: [reused] }) };
           });
         }
+        const carrierCache = carrierCacheOptions({ project, builds, adapterBindings, nativeRevision });
         const id = randomUUID();
         const buildDir = path.join(project.workspaceDir, 'builds', id, 'data');
         const output = outputDir ? path.resolve(outputDir) : await createProductDirectory(project, requestedParent);
@@ -212,11 +217,12 @@ export function createServiceBuild({
           id: u.legacyId, legacyId: u.legacyId, translation: wolfDecisions.has(u.id) ? u.source : u.translation, notes: u.notes,
           ...(wolfDecisions.has(u.id) ? { wolfExportDecision: wolfDecisions.get(u.id) } : {}) }));
         const data = await workerCall('build', { projectId, workspaceDir: project.workbenchDir, outputDir: buildDir, translations,
+          ...(carrierCache && project.engine !== 'Godot' ? { carrierCache } : {}),
           ...(project.wolfNative ? { gameDir: project.gameDir } : {}), ...fontInput }, signal);
         buildResult = data;
         const packImages = ['KiriKiri/KAG', 'Godot', 'SMILE GAME BUILDER', 'RPG Developer Bakin', 'Pixel Game Maker MV'].includes(project.engine);
         let imageOverlay = {};
-        if (packImages && project.imageBinding && (project.runConfig?.processImages ?? getSettings().processImages)) {
+        if (packImages && project.imageBinding && processImages) {
           try {
             const imageAdapter = await loadImages();
             if (imageAdapter) {
@@ -239,6 +245,7 @@ export function createServiceBuild({
         }
         const assemblyDir = staging ? path.join(staging, 'game') : output;
         const assembly = await workerCall('assemble', { projectId, gameDir: project.gameDir, workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, adapterBuilds: data.adapterBuilds, deferSupplementalText: true,
+          ...(carrierCache && project.engine === 'Godot' ? { carrierCache } : {}),
           ...(project.engine === 'VX Ace' ? { rgssArchiveMode: delivery ?? 'loose', deferRgssFinalize: true } : {}),
           ...(unity && process.env.PINHAO_DISABLE_UNITY_PRECOPY === '1' ? { skipUnityPrecopy: false } : {}),
           outputDir: assemblyDir, ...fontInput, assistEnabled: project.assistEnabled !== false, ...imageOverlay }, signal);
@@ -340,6 +347,8 @@ export function createServiceBuild({
           resultPath = output;
         }
         const assistModes = assembly.assist?.supported ? ['live'] : assembly.assist?.modes?.filter(mode => mode === 'save') ?? [];
+        const carrierManifest = carrierCacheManifest(carrierCache,
+          (project.engine === 'Godot' ? assembly : data).carrierCacheReceipts);
         const build = { id, path: resultPath, launchPath, ...(assembly.launchArgs ? { launchArgs: assembly.launchArgs } : {}),
           snapshotId: sha256([generation, project.workbenchDir, project.publication?.compositeManifestRef, unitsDigest, fontHash, ...(delivery ? [delivery] : [])]),
           integrationGeneration: generation, unitsDigest, snapshotComplete: true,
@@ -348,6 +357,7 @@ export function createServiceBuild({
           ...(assembly.assist ? { assistance: assistanceProjection(project, { supported: assistModes.length > 0, modes: assistModes, detail: assembly.assist.detail, ...(assembly.assist.status ? { status: assembly.assist.status } : {}) }) } : {}),
           createdAt: now(), changed: units.filter((u) => !wolfDecisions.has(u.id) && u.translation !== u.source).length, checks, inputHash,
           ...(outputOwner && path.resolve(resultPath) === output ? { managedOwner: outputOwner } : {}),
+          ...(carrierManifest ? { carrierCache: carrierManifest } : {}),
           outputManifest: finalManifest, runtimeVerified: runtime?.kind === 'gameplay' && runtime.status === 'passed', ...(runtime ? { runtime } : {}), ...(nameIdentity ? { nameIdentity } : {}) };
         const buildProofs = [
           ...(data.buildReceiptId ? [{ workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, buildReceiptId: data.buildReceiptId,

@@ -723,7 +723,25 @@ def patch_marshal_file(file, raw, plan, changed_units):
         raise ValueError(f'{file}: {error}') from error
 
 
-def expected_files(work, manifest, values, *, baseline_files=None):
+def encode_json_plan(file, raw, plan, event_paths):
+    document = parse_json(raw)
+    patched = copy.deepcopy(document)
+    for path, text in plan.items():
+        if path in event_paths:
+            text = replace_event_message(at(document, path), text)
+        put(patched, path, text)
+    encoded = serialized(patched)
+    reloaded = parse_json(encoded)
+    if reloaded != patched:
+        raise ValueError('Translated JSON failed readback: ' + file)
+    for path in plan:
+        put(reloaded, path, at(document, path))
+    if reloaded != document:
+        raise ValueError('Non-text structure changed: ' + file)
+    return encoded
+
+
+def expected_files(work, manifest, values, *, baseline_files=None, prepare_json=None):
     if manifest['backend'] == 'spans':
         from text_formats import build_spans
         return build_spans(work, manifest, values, baseline_files=baseline_files)
@@ -775,16 +793,8 @@ def expected_files(work, manifest, values, *, baseline_files=None):
         if not plans[file]:
             prepared[file] = raw
         elif manifest['backend'] == 'json':
-            doc = parse_json(raw)
-            patched = copy.deepcopy(doc)
-            for path, text in plans[file].items():
-                if path in event_messages[file]: text = replace_event_message(at(doc, path), text)
-                put(patched, path, text)
-            encoded = serialized(patched)
-            reloaded = parse_json(encoded)
-            for path in plans[file]: put(reloaded, path, at(doc, path))
-            if reloaded != doc: raise ValueError('Non-text structure changed: ' + file)
-            prepared[file] = encoded
+            encode = prepare_json or encode_json_plan
+            prepared[file] = encode(file, raw, plans[file], event_messages[file])
         else:
             prepared[file] = patch_marshal_file(file, raw, plans[file], marshal_units[file])
     return prepared
@@ -803,14 +813,39 @@ def link_or_write(destination_path, raw, source, *, reuse_source):
     return 'written'
 
 
-def build(work, editable, output, *, validated=None, snapshot=None, verify_output=False):
+def build(work, editable, output, *, validated=None, snapshot=None, verify_output=False, carrier_cache=None):
     # Supplied snapshots belong only to the current worker command, never a later verification.
     manifest, values, report = validated if validated is not None else validate(work, editable)
     work, output = Path(work), fresh(output, (Path(work), Path(editable)))
     baseline = (snapshot or {}).get('baseline_files') or {}
     stamps = (snapshot or {}).get('baseline_stamps') or {}
-    prepared = expected_files(work, manifest, values, baseline_files=baseline or None)
-    output.mkdir(parents=True)
+    independent_json = manifest['engine'] in ('MV', 'MZ') and manifest['backend'] == 'json'
+    cold_entries, restored = {}, set()
+    created = False
+
+    def prepare_json(file, raw, plan, event_paths):
+        nonlocal created
+        if not created:
+            output.mkdir(parents=True)
+            created = True
+        target = destination(output, file)
+        source = destination(work / 'baseline', file)
+        source_sha = manifest['files'][file]['sha256']
+        writes = [[list(path), plan[path], path in event_paths] for path in sorted(plan, key=serialized)]
+        entry = carrier_cache.entry(file, sources={file: (source, source_sha)}, inputs={
+            'engine': manifest['engine'], 'encoder': [VERSION, 'json-plan-v1'],
+            'recipe': manifest['schema'], 'members': [file], 'writes': writes,
+        })
+        if entry.restore(target) is not None:
+            restored.add(file)
+            return target.read_bytes()
+        cold_entries[file] = entry
+        return encode_json_plan(file, raw, plan, event_paths)
+
+    prepared = expected_files(work, manifest, values, baseline_files=baseline or None,
+                              prepare_json=prepare_json if carrier_cache and carrier_cache.enabled and independent_json else None)
+    if not created:
+        output.mkdir(parents=True)
     digests, counts = {}, {'files_written': 0, 'files_linked': 0, 'files_skipped': 0}
     for file, raw in prepared.items():
         known = (manifest['files'].get(file) or {}).get('sha256')
@@ -819,11 +854,14 @@ def build(work, editable, output, *, validated=None, snapshot=None, verify_outpu
         unchanged = known is not None and (baseline.get(file) is raw or sha(raw) == known)
         digests[file] = known if unchanged else sha(raw)
         path, source = destination(output, file), destination(work / 'baseline', file)
+        if file in restored:
+            counts['files_written'] += 1
+            continue
         if path.is_file() and sha(path.read_bytes()) == digests[file]:
             counts['files_skipped'] += 1
             continue
         # A baseline edited after validation must never be linked into the build.
-        reusable = unchanged and stamps.get(file) == stat_stamp(source)
+        reusable = not independent_json and unchanged and stamps.get(file) == stat_stamp(source)
         outcome = link_or_write(path, raw, source, reuse_source=reusable)
         counts['files_linked' if outcome == 'linked' else 'files_written'] += 1
     manifest_digest = snapshot['manifest_sha256'] if snapshot is not None else sha((work / 'manifest.json').read_bytes())
@@ -831,8 +869,11 @@ def build(work, editable, output, *, validated=None, snapshot=None, verify_outpu
               'status': 'built_structurally_verified_not_runtime_tested', **counts,
               'files_sha256': digests}
     write(output / 'build-report.json', report)
-    if verify_output:
+    if verify_output or cold_entries:
         verify_prepared(prepared, output)
+    for file, entry in cold_entries.items():
+        entry.seal(destination(output, file), {'members': {file: digests[file]}, 'nonTargetDifferences': 0},
+                   expected_sha256=digests[file])
     return report
 
 

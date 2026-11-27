@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import errno
 import hashlib
 import io
 import json
@@ -33,6 +34,7 @@ from godot_scene_bindings import (ATTRIBUTES, CHAPTER_CALL, HEADER_FIELDS, QUOTE
                                   translation_scenes)
 import godot_source_trace
 import godot_csv_sources
+from carrier_cache import CarrierCache
 from native_attempt import NativeAttempt
 
 READY = 'native_godot_pack_roundtrip'
@@ -2043,8 +2045,11 @@ def config_setting(text, section, key, value, first=False):
     return text[:header.end()] + body + text[finish:]
 
 
-def stage_fallback_messages(baseline, catalog):
-    original = {(r['source'], r['context'], r.get('pluralSource')): r for r in core.read(baseline)}
+def stage_fallback_messages(baseline, catalog, baseline_sha256=None):
+    raw_baseline = baseline.read_bytes()
+    if baseline_sha256 is not None and hashlib.sha256(raw_baseline).hexdigest() != baseline_sha256:
+        raise ValueError('Godot message catalog baseline changed during assembly')
+    original = {(r['source'], r['context'], r.get('pluralSource')): r for r in core.parse_json(raw_baseline)}
     raw = catalog.read_bytes()
     try:
         prepared = json.loads(raw)  # The verified adapter overlay may also be UTF-16.
@@ -2269,6 +2274,120 @@ def take_chapter_edits(game, stage, scratch, changed, main_index, metadata, mani
     return edits
 
 
+def carrier_text_plan(files, manifest):
+    # Built SHA-256 commits to all effective strings in each edited resource.
+    # Retain the verified baseline and physical spans as separate dependencies.
+    bindings = {rel: [] for rel in files}
+    for ident, unit in manifest['units'].items():
+        if unit['file'] in bindings:
+            bindings[unit['file']].append([ident, unit['targets'], unit.get('contexts', ())])
+    return {rel: [sha, manifest['files'][rel], bindings[rel]] for rel, sha in files.items()}
+
+
+def carrier_codec(exe):
+    # Cache eligibility is tied to the Windows GDRE 2.7.4 build qualified by
+    # the byte-parity fixtures and pinned by scripts/prepare-godot-tools.mjs.
+    return {
+        'gdre': (exe, 'dbcda88ded28b4c9cd0252ba5a4e9af416f91766d9067ca930876e7d4e07215a'),
+        'gdreData': (exe.with_suffix('.pck'), '150c5f4d585e88d113d71c3e479cc1cf8c56d563a03ac36dd011204558609150'),
+        'gdreManaged': (exe.with_name('GodotMonoDecompNativeAOT.dll'),
+                        '9e5325bdb219331048b3ae7a6fc7e4737e00157383095d73f141bf4ecfb2c54d'),
+    }
+
+
+def pack_preserves_members(original, original_index, members, targets):
+    source = {row['file']: row for row in original_index['entries']}
+    if (set(source) ^ set(members)) - targets:
+        return False
+    with original.open('rb') as stream:
+        return all(members[rel] == packed_sha256(stream, row) for rel, row in source.items() if rel not in targets)
+
+
+def carrier_pack_layout(index):
+    members = [(row['file'], row['offset'], row['bytes'], row['md5']) for row in index['entries']]
+    return [index['format'], index['version'], index['offset'], members]
+
+
+def copy_pack_edits(built, stage, files, helpers):
+    changed = set()
+    for rel, digest in files.items():
+        target = destination(stage, rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(destination(built, rel), target)
+        if helpers.digest_file(target) != digest:
+            raise helpers.WorkerError('BUILD_CHANGED', 'Built Godot resource changed: ' + rel)
+        Path(str(target) + '.remap').unlink(missing_ok=True)
+        changed.add('res://' + rel)
+    return changed
+
+
+def main_carrier_entry(cache, pack, exe, config, font, built, files, manifest, metadata, args, helpers):
+    # A simple Godot 4 PCK can be encoded deterministically. Adapter overlays and
+    # compiled-scene rewrites need their own complete write plan before reuse.
+    godot = metadata['godot']
+    if (not cache.enabled or not pack or godot['version'][0] != 4 or godot['format'] != 2
+            or args.get('adapterOverlayFiles') or args.get('assetOverlayFiles')):
+        return None, None
+    original_sha = metadata['sourceFiles'].get(pack.name)
+    if not original_sha:
+        return None, None
+    scenes = [godot.get('directMainScene'), *godot.get('directScenes', ())]
+    index = pack_index(pack, helpers.safe_member)
+    chapters = {rel for members in godot.get('chapterPacks', {}).values() for rel in members}
+    if (index['removed'] or any(scene and scene['editable'] in files for scene in scenes)
+            or chapters.intersection((config.name, godot['messageCatalog']))
+            or (built / config.name).is_file() and config.name not in manifest['files']):
+        return None, None
+    main_files = {rel: digest for rel, digest in files.items() if rel not in chapters}
+    sources = {**carrier_codec(exe), 'original': (pack, original_sha),
+               'configuration': (config, godot['configurationSha256']),
+               'copyPolicy': Path(__file__).with_name('private-paths.json')}
+    if font:
+        sources['font'] = font
+    for rel, digest in main_files.items():
+        # For an unchanged catalog the baseline proof is checked by the worker;
+        # the intermediate file can be a workspace hardlink.
+        if digest != manifest['files'][rel]['sha256']:
+            sources['built:' + rel] = (destination(built, rel), digest)
+    entry = cache.entry('main/' + pack.name, sources=sources, inputs={
+        'recipe': 'godot4-pack-v1', 'physicalLayout': carrier_pack_layout(index),
+        'godot': godot, 'mainFiles': carrier_text_plan(main_files, manifest),
+        'builtConfiguration': manifest['files'].get(config.name),
+        'fontSuffix': font.suffix.lower() if font else None})
+    return entry, index
+
+
+def install_chapter_packs(cache, chapter_edits, game, output, exe, metadata, manifest, cacheable, helpers):
+    # Keep tool receipts private and publish only fully read-back chapter packs.
+    with tempfile.TemporaryDirectory(prefix='.pinhao-chapters-', dir=output) as checked:
+        for archive, (changes, omitted) in chapter_edits.items():
+            original = destination(game, archive)
+            rebuilt = destination(Path(checked), archive)
+            entry = None
+            index = pack_index(original, helpers.safe_member) if cacheable else None
+            if index and index['format'] == 2 and index['version'][0] == 4:
+                files = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(changes)}
+                sources = {**carrier_codec(exe), 'original': (original, metadata['sourceFiles'][archive]),
+                           **{'built:' + rel: (destination(changes, rel), digest) for rel, digest in files.items()}}
+                entry = cache.entry('chapter/' + archive, sources=sources, inputs={
+                    'recipe': 'godot4-chapter-v1', 'repack': helpers.archive_tools.VERSION,
+                    'physicalLayout': carrier_pack_layout(index), 'files': carrier_text_plan(files, manifest),
+                    'remaps': metadata['godot'].get('chapterRemaps', {}).get(archive, {}), 'omitted': sorted(omitted)})
+            if entry is None or entry.restore(rebuilt) is None:
+                result = helpers.archive_tools.repack({'inputDir': str(changes), 'format': 'pck',
+                                                       'originalArchive': str(original),
+                                                       'outputFile': str(rebuilt)}, helpers, omit_pck_remaps=omitted)
+                if entry is not None and entry.key:
+                    members = {row['path']: row['sha256'] for row in result['members']}
+                    if (result['memberReadback'] and all(members.get(rel) == digest for rel, digest in files.items())
+                            and all(rel not in members for rel in omitted)
+                            and pack_preserves_members(original, index, members, set(files) | set(omitted))):
+                        entry.seal(rebuilt, {'members': members}, expected_sha256=result['sha256'])
+            chapter_output = destination(output, archive)
+            chapter_output.parent.mkdir(parents=True, exist_ok=True)
+            rebuilt.replace(chapter_output)
+
+
 def assemble(args, helpers):
     game = helpers.clean_path(helpers.path_arg(args, 'gameDir'))
     work = helpers.clean_path(helpers.path_arg(args, 'workspaceDir', 'workDir'))
@@ -2280,7 +2399,10 @@ def assemble(args, helpers):
     report = core.read(built / 'build-report.json')
     if report['manifest_sha256'] != helpers.digest_file(work / 'manifest.json'):
         raise helpers.WorkerError('WRONG_BUILD', 'Build belongs to another workbench revision')
-    for rel, digest in report['files_sha256'].items():
+    files = report['files_sha256']
+    if set(files) != set(manifest['files']):
+        raise helpers.WorkerError('BUILD_CHANGED', 'Built Godot file inventory differs from the manifest')
+    for rel, digest in files.items():
         if helpers.digest_file(destination(built, rel)) != digest:
             raise helpers.WorkerError('BUILD_CHANGED', 'Built Godot resource changed: ' + rel)
     source = helpers.clean_path(Path(metadata['nativeSource']))
@@ -2290,7 +2412,7 @@ def assemble(args, helpers):
     exe = executable(helpers.ROOT)
     if not exe:
         raise helpers.WorkerError('CODEC_MISSING', 'GDRETools is required for Godot resources')
-    font = helpers.path_arg(args, 'fontPath') if args.get('fontPath') else None
+    font = helpers.path_arg(args, 'fontSnapshotPath', 'fontPath') if args.get('fontPath') else None
     if font:
         helpers.font_family(font)
     inventory = {'engine': 'Godot', 'copied': 0, 'excluded': [], 'warnings': [], 'runtimeVerified': False,
@@ -2305,95 +2427,112 @@ def assemble(args, helpers):
     configured_runtime = os.environ.get('PINHAO_GODOT_RUNTIME') if not pack else None
     if not pack and (not configured_runtime or not Path(configured_runtime).is_file()):
         raise helpers.WorkerError('GODOT_RUNTIME_MISSING', 'A matching Godot runtime is required for source-only projects')
+    edits = {rel: files[rel] for rel, meta in manifest['files'].items()
+             if files[rel] != meta['sha256'] or rel == godot['messageCatalog']}
+    cache = CarrierCache(args.get('carrierCache'), 'godot')
+    entry, original_index = main_carrier_entry(cache, pack, exe, config, font, built, edits,
+                                               manifest, metadata, args, helpers)
     with tempfile.TemporaryDirectory(prefix='pinhao-godot-', dir=work.parent) as temp:
-        stage = Path(temp) / 'pack'
-        main_index = {'entries': []}
-        if pack:
-            main_index = unpack(pack, stage, helpers)
+        temp = Path(temp)
+        stage, reused = temp / 'pack', temp / 'reused-pack'
+        main_proof = entry.restore(reused) if entry is not None else None
+        if main_proof is not None:
+            chapter_members = {rel for members in godot.get('chapterPacks', {}).values() for rel in members}
+            changed = copy_pack_edits(built, stage, {rel: digest for rel, digest in edits.items()
+                                                     if rel in chapter_members}, helpers)
+            chapter_edits = take_chapter_edits(game, stage, temp / 'chapters', changed,
+                                               original_index, metadata, manifest, helpers)
+            if main_proof.get('font'):
+                inventory['font'] = {key: main_proof['font'][key] for key in ('family', 'file', 'sha256')}
+            if main_proof.get('runtime'):
+                inventory['runtime'] = main_proof['runtime']
         else:
-            stage.mkdir()
-            helpers.copy_tree(game, stage, inventory)
-        # Only edited source resources replace their compiled/remapped counterparts.
-        changed = set()
-        for rel, meta in manifest['files'].items():
-            if helpers.digest_file(built / rel) == meta['sha256'] and rel != godot['messageCatalog']:
-                continue
-            target = destination(stage, rel)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(built / rel, target)
-            Path(str(target) + '.remap').unlink(missing_ok=True)
-            changed.add('res://' + rel)
-        line_targets = {row['file'] for row in args.get('adapterOverlayFiles', ())
-                        if isinstance(row, dict) and 'allowedLineSpans' in row and isinstance(row.get('file'), str)}
-        line_sources = godot_canvas_lines.verified_sources(work, manifest, helpers, line_targets) if line_targets else {}
-        adapted = adapter_overlay.apply(stage, args, helpers, inventory, baseline_root=built,
-                                        allow_recovered_source=True, line_sources=line_sources)
-        for rel in adapted:
-            Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
-            changed.add('res://' + rel)
-        godot_direct_scene.stage_remap(stage, godot.get('directMainScene'), changed, manifest, helpers)
-        for scene in godot.get('directScenes', ()):
-            if not scene.get('binaryOverride'):
-                godot_direct_scene.stage_remap(stage, scene, changed, manifest, helpers)
-        chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
-                                           main_index, metadata, manifest, helpers)
-        godot_chapter_scene_build.stage_scene_edits(
-            game, stage, Path(temp) / 'chapters', changed, metadata, manifest, chapter_edits, helpers)
-        catalog = godot['messageCatalog']
-        fallback_locales = godot.get('fallbackLocales', ())
-        if godot['version'][0] == 4 and fallback_locales and catalog:
-            if not stage_fallback_messages(destination(work / 'baseline', catalog), destination(stage, catalog)):
-                catalog = None
-        needs_runtime = bool(catalog or font)
-        configuration_file = (stage / config.name if config.name in adapted
-                              else built / config.name if (built / config.name).is_file() else config)
-        configuration = configuration_file.read_text(encoding='utf-8-sig')
-        if godot['version'][0] == 2:
-            for key, remaps in godot.get('legacyRemaps', {}).items():
-                pairs = [value for index in range(0, len(remaps), 2) if remaps[index] not in changed
-                         for value in remaps[index:index + 2]]
-                configuration = config_setting(configuration, 'remap', key, json.dumps(pairs, ensure_ascii=False))
-        if needs_runtime:
-            support = stage / '.pinhao'
-            support.mkdir(exist_ok=True)
-            font_name = 'font' + font.suffix.lower() if font else None
-            if font:
-                shutil.copyfile(font, support / font_name)
-                inventory['font'] = {'family': helpers.font_family(font), 'file': '.pinhao/' + font_name,
-                                     'sha256': helpers.digest_file(font)}
-            (support / 'startup.gd').write_text(runtime_script(godot['version'][0], catalog, font_name,
-                                                               godot.get('hasNativeMessages', False),
-                                                               fallback_locales), encoding='utf-8')
-            configuration = config_setting(configuration, 'autoload', 'PinHaoLocalization', '"*res://.pinhao/startup.gd"', first=True)
-            inventory['runtime'] = '.pinhao/startup.gd'
-        overlays = asset_overlay.entries(args, helpers)
-        for rel, _ in overlays:
-            target = destination(stage, rel)
-            restored = source / rel
-            if restored.is_file():
-                record = next(row for row in args['assetOverlayFiles'] if row['file'] == rel)
-                if record.get('sourceHash') and helpers.digest_file(restored) != record['sourceHash']:
-                    raise helpers.WorkerError('ASSET_OVERLAY', 'Recovered Godot image baseline changed: ' + rel)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(restored, target)
-        asset_overlay.apply(stage, args, helpers, inventory)
-        for rel, png in overlays:
-            texture = '.pinhao/images/' + hashlib.sha256(rel.encode('utf-8')).hexdigest()[:20] + '.tres'
-            convert_image(exe, png, destination(stage, texture), godot['version'][0], Path(temp))
-            if godot['version'][0] == 2:
-                original = godot.get('legacyRemaps', {}).get('all', [])
-                pairs = [value for index in range(0, len(original), 2) if original[index] not in changed
-                         and original[index] not in ['res://' + name for name, _ in overlays]
-                         for value in original[index:index + 2]]
-                for name, _ in overlays:
-                    resource = '.pinhao/images/' + hashlib.sha256(name.encode('utf-8')).hexdigest()[:20] + '.tres'
-                    pairs.extend(('res://' + name, 'res://' + resource))
-                configuration = config_setting(configuration, 'remap', 'all', json.dumps(pairs, ensure_ascii=False))
+            main_index = {'entries': []}
+            if pack:
+                main_index = unpack(pack, stage, helpers)
             else:
-                Path(str(destination(stage, rel)) + '.remap').write_text('[remap]\npath=' + json.dumps('res://' + texture) + '\n', encoding='utf-8')
-        if needs_runtime or godot['version'][0] == 2 and overlays or helpers.digest_file(configuration_file) != helpers.digest_file(config):
-            (stage / config.name).write_text(configuration, encoding='utf-8')
-            (stage / ('engine.cfb' if godot['version'][0] == 2 else 'project.binary')).unlink(missing_ok=True)
+                stage.mkdir()
+                helpers.copy_tree(game, stage, inventory)
+            # Only edited source resources replace their compiled/remapped counterparts.
+            changed = copy_pack_edits(built, stage, edits, helpers)
+            touched = {name for rel in edits for name in (rel, rel + '.remap')}
+            line_targets = {row['file'] for row in args.get('adapterOverlayFiles', ())
+                            if isinstance(row, dict) and 'allowedLineSpans' in row and isinstance(row.get('file'), str)}
+            line_sources = godot_canvas_lines.verified_sources(work, manifest, helpers, line_targets) if line_targets else {}
+            adapted = adapter_overlay.apply(stage, args, helpers, inventory, baseline_root=built,
+                                            allow_recovered_source=True, line_sources=line_sources)
+            for rel in adapted:
+                Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
+                changed.add('res://' + rel)
+            godot_direct_scene.stage_remap(stage, godot.get('directMainScene'), changed, manifest, helpers)
+            for scene in godot.get('directScenes', ()):
+                if not scene.get('binaryOverride'):
+                    godot_direct_scene.stage_remap(stage, scene, changed, manifest, helpers)
+            chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
+                                               main_index, metadata, manifest, helpers)
+            godot_chapter_scene_build.stage_scene_edits(
+                game, stage, Path(temp) / 'chapters', changed, metadata, manifest, chapter_edits, helpers)
+            catalog = godot['messageCatalog']
+            fallback_locales = godot.get('fallbackLocales', ())
+            if godot['version'][0] == 4 and fallback_locales and catalog:
+                if stage_fallback_messages(destination(work / 'baseline', catalog), destination(stage, catalog),
+                                           manifest['files'][catalog]['sha256']):
+                    touched.add('.pinhao/fallback-messages.json')
+                else:
+                    catalog = None
+            needs_runtime = bool(catalog or font)
+            configuration_file = (stage / config.name if config.name in adapted
+                                  else built / config.name if (built / config.name).is_file() else config)
+            configuration = configuration_file.read_text(encoding='utf-8-sig')
+            if godot['version'][0] == 2:
+                for key, remaps in godot.get('legacyRemaps', {}).items():
+                    pairs = [value for index in range(0, len(remaps), 2) if remaps[index] not in changed
+                             for value in remaps[index:index + 2]]
+                    configuration = config_setting(configuration, 'remap', key, json.dumps(pairs, ensure_ascii=False))
+            if needs_runtime:
+                support = stage / '.pinhao'
+                support.mkdir(exist_ok=True)
+                font_name = 'font' + font.suffix.lower() if font else None
+                if font:
+                    shutil.copyfile(font, support / font_name)
+                    inventory['font'] = {'family': helpers.font_family(font), 'file': '.pinhao/' + font_name,
+                                         'sha256': helpers.digest_file(font)}
+                    touched.add(inventory['font']['file'])
+                (support / 'startup.gd').write_text(runtime_script(godot['version'][0], catalog, font_name,
+                                                                   godot.get('hasNativeMessages', False),
+                                                                   fallback_locales), encoding='utf-8')
+                configuration = config_setting(configuration, 'autoload', 'PinHaoLocalization', '"*res://.pinhao/startup.gd"', first=True)
+                inventory['runtime'] = '.pinhao/startup.gd'
+                touched.add(inventory['runtime'])
+            overlays = asset_overlay.entries(args, helpers)
+            for rel, _ in overlays:
+                target = destination(stage, rel)
+                restored = source / rel
+                if restored.is_file():
+                    record = next(row for row in args['assetOverlayFiles'] if row['file'] == rel)
+                    if record.get('sourceHash') and helpers.digest_file(restored) != record['sourceHash']:
+                        raise helpers.WorkerError('ASSET_OVERLAY', 'Recovered Godot image baseline changed: ' + rel)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(restored, target)
+            asset_overlay.apply(stage, args, helpers, inventory)
+            for rel, png in overlays:
+                texture = '.pinhao/images/' + hashlib.sha256(rel.encode('utf-8')).hexdigest()[:20] + '.tres'
+                convert_image(exe, png, destination(stage, texture), godot['version'][0], Path(temp))
+                if godot['version'][0] == 2:
+                    original = godot.get('legacyRemaps', {}).get('all', [])
+                    pairs = [value for index in range(0, len(original), 2) if original[index] not in changed
+                             and original[index] not in ['res://' + name for name, _ in overlays]
+                             for value in original[index:index + 2]]
+                    for name, _ in overlays:
+                        resource = '.pinhao/images/' + hashlib.sha256(name.encode('utf-8')).hexdigest()[:20] + '.tres'
+                        pairs.extend(('res://' + name, 'res://' + resource))
+                    configuration = config_setting(configuration, 'remap', 'all', json.dumps(pairs, ensure_ascii=False))
+                else:
+                    Path(str(destination(stage, rel)) + '.remap').write_text('[remap]\npath=' + json.dumps('res://' + texture) + '\n', encoding='utf-8')
+            if needs_runtime or godot['version'][0] == 2 and overlays or helpers.digest_file(configuration_file) != helpers.digest_file(config):
+                (stage / config.name).write_text(configuration, encoding='utf-8')
+                (stage / ('engine.cfb' if godot['version'][0] == 2 else 'project.binary')).unlink(missing_ok=True)
+                touched.update((config.name, 'project.binary'))
         output.mkdir(parents=True)
         helpers.copy_tree(game, output, inventory, omitted=metadata['archives'], replacement_files=chapter_edits)
         launchers = [rel for rel, _ in helpers.files_in(output) if '/' not in rel and rel.lower().endswith('.exe')
@@ -2411,41 +2550,51 @@ def assemble(args, helpers):
             shutil.copyfile(configured_runtime, launch)
         if launch is None:
             raise helpers.WorkerError('GODOT_RUNTIME_MISSING', 'Godot pack has no Windows game executable')
-        packed = Path(temp) / 'localized.pck' if pack and godot['embedded'] else target
-        for rel, path in helpers.files_in(stage):
-            if helpers.excluded(rel):
-                path.unlink()
-                inventory['excluded'].append(rel)
-        run(exe, ['--pck-create=' + str(stage), '--output=' + str(packed),
-                  '--pck-version=' + str(godot['format']),
-                  '--pck-engine-version=' + '.'.join(map(str, godot['version']))])
-        if pack and godot['embedded']:
-            embed_pack(pack, packed, target)
-        final_index = pack_index(target, helpers.safe_member)
-        indexed = {row['file']: row for row in final_index['entries']}
-        # Check every packaged payload against the staged bytes, including unchanged assets.
-        expected = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(stage)}
-        if set(indexed) != set(expected):
-            raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed file inventory differs')
-        with target.open('rb') as stream:
-            for rel, digest in expected.items():
-                if packed_sha256(stream, indexed[rel]) != digest:
-                    raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed payload differs: ' + rel)
+        if main_proof is not None:
+            try:
+                reused.replace(target)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                shutil.copyfile(reused, target)
+                if helpers.digest_file(target) != main_proof['sha256']:
+                    raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Copied cached Godot pack differs from verified bytes')
+            inventory['excluded'].extend(main_proof['excluded'])
+            expected = main_proof['members']
+        else:
+            packed = temp / 'localized.pck' if pack and godot['embedded'] else target
+            packed_excluded = []
+            for rel, path in helpers.files_in(stage):
+                if helpers.excluded(rel):
+                    path.unlink()
+                    packed_excluded.append(rel)
+            inventory['excluded'].extend(packed_excluded)
+            run(exe, ['--pck-create=' + str(stage), '--output=' + str(packed),
+                      '--pck-version=' + str(godot['format']),
+                      '--pck-engine-version=' + '.'.join(map(str, godot['version']))])
+            if pack and godot['embedded']:
+                embed_pack(pack, packed, target)
+            final_index = pack_index(target, helpers.safe_member)
+            indexed = {row['file']: row for row in final_index['entries']}
+            # Check every packaged payload against the staged bytes, including unchanged assets.
+            expected = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(stage)}
+            if set(indexed) != set(expected):
+                raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed file inventory differs')
+            with target.open('rb') as stream:
+                for rel, digest in expected.items():
+                    if packed_sha256(stream, indexed[rel]) != digest:
+                        raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed payload differs: ' + rel)
+            if entry is not None and entry.key and pack_preserves_members(pack, original_index, expected, touched):
+                packed_sha = helpers.digest_file(target)
+                entry.seal(target, {'members': expected, 'excluded': packed_excluded,
+                                    'font': inventory.get('font'), 'runtime': inventory.get('runtime'),
+                                    'sha256': packed_sha}, expected_sha256=packed_sha)
         if chapter_edits:
-            # Keep tool receipts private and publish only fully read-back chapter packs.
-            with tempfile.TemporaryDirectory(prefix='.pinhao-chapters-', dir=output) as checked:
-                for archive, (changes, omitted) in chapter_edits.items():
-                    rebuilt = destination(Path(checked), archive)
-                    helpers.archive_tools.repack({'inputDir': str(changes), 'format': 'pck',
-                                                  'originalArchive': str(destination(game, archive)),
-                                                  'outputFile': str(rebuilt)}, helpers, omit_pck_remaps=omitted)
-                    chapter_output = destination(output, archive)
-                    chapter_output.parent.mkdir(parents=True, exist_ok=True)
-                    rebuilt.replace(chapter_output)
+            install_chapter_packs(cache, chapter_edits, game, output, exe, metadata, manifest, entry is not None, helpers)
             inventory['localizedChapterPacks'] = sorted(chapter_edits)
     inventory.update(status='assembled_structurally_checked', launchers=[launch.name],
                      pack=target.name, packFormat=godot['format'], godotVersion=godot['version'],
-                     sourceOnly=False, packagedFiles=len(indexed))
+                     sourceOnly=False, packagedFiles=len(expected))
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
         (output / '\u4f7f\u7528\u8bf4\u660e-\u62fc\u597d\u6c49\u5316.txt').write_text(
@@ -2453,4 +2602,4 @@ def assemble(args, helpers):
             '\u5207\u52ff\u4ed8\u8d39\u8d2d\u4e70\uff1b\u5982\u5df2\u4ed8\u6b3e\uff0c\u8bf7\u8054\u7cfb\u4ea4\u6613\u5e73\u53f0\u7533\u8bf7\u9000\u6b3e\u3002\n'
             '\u542f\u52a8 ' + launch.name + ' \u5373\u53ef\u6e38\u73a9\u3002\n', encoding='utf-8')
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
-            'launchPath': str(launch)}
+            'launchPath': str(launch), 'carrierCacheReceipts': cache.receipts}
