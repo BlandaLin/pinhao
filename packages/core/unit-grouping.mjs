@@ -1,3 +1,5 @@
+import { sourceBoundary } from '../exchange/source-context.mjs';
+
 function sceneKey(unit) {
   const context = unit.context ?? {};
   return JSON.stringify([context.file ?? context.map ?? '', context.event ?? '', context.page ?? '', context.scene ?? '']);
@@ -7,7 +9,9 @@ export function groupUnits(units) {
   const groups = new Map();
   for (const unit of units) {
     const c = unit.context ?? {};
-    const key = c.syncGroup ? `sync:${c.syncGroup}` : c.file || c.map || c.event !== undefined || c.scene !== undefined || c.page !== undefined
+    const boundary = c.syncGroup ? null : sourceBoundary(unit);
+    const key = c.syncGroup ? `sync:${c.syncGroup}` : boundary ? `source:${boundary.blockKey}`
+      : c.file || c.map || c.event !== undefined || c.scene !== undefined || c.page !== undefined
       ? `scene:${sceneKey(unit)}` : `unit:${unit.id}`;
     const group = groups.get(key) ?? []; group.push(unit); groups.set(key, group);
   }

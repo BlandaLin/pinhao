@@ -25,6 +25,7 @@ import godot_canvas_text
 import godot_chapter_scene_build
 import godot_csv_chapters
 import godot_direct_scene
+import godot_dialogue_context as source_context
 import godot_gettext
 import godot_spreadsheet
 from godot_scene_bindings import (ATTRIBUTES, CHAPTER_CALL, HEADER_FIELDS, QUOTED, SECTIONS,
@@ -534,8 +535,9 @@ def remove_instanced_button_proofs(documents, units):
 def scene_entries(text, collector, file, major=None):
     control_fields = SCENE_CONTROL_TEXT.get(major, {})
     confirmation_locations = confirmation_nodes(text, file, major)
+    node_positions = source_context.scene_positions(file, text)
     confirmation_context = None
-    node, node_type = '', None
+    node, node_type, header = '', None, None
     option_count, option_selected, caption_reset = 0, -1, -1
     fields = []
 
@@ -553,6 +555,8 @@ def scene_entries(text, collector, file, major=None):
             context = {'node': node, 'property': field, 'line': number}
             field_key = scene_field_key(field)
             if field_key not in control_fields or node_type in control_fields[field_key]:
+                context[source_context.RAW_CONTEXT] = source_context.scene_context(
+                    file, node_positions, header, field, start, number)
                 plain_caption = isinstance(field_key, tuple) or field == 'text' and node_type in PLAIN_TEXT_NODES
                 markup = 'godot_plain' if plain_caption or field.startswith('items/') else 'renpy'
                 target = formats.span(start, end, 'quoted')
@@ -575,6 +579,7 @@ def scene_entries(text, collector, file, major=None):
             continue
         if line[0].startswith('['):
             collect_node()
+            header = line.start()
             confirmation_context = {} if line.start() in confirmation_locations else None
             option_count, option_selected, caption_reset = 0, -1, -1
             node = line[0].strip() if line[0].startswith('[node ') else ''
@@ -968,12 +973,12 @@ def dialogue_resource_entries(text, collector, file):
     open_index = _dialogue_lines_open(tokens, text)
     if open_index is None:
         return []
-    entries = []
-    for key, value_start, value_end in _resource_dict_entries(tokens, open_index, len(tokens)):
-        if tokens[value_start][0:2] != ('punct', '{'):
-            continue
+    records = source_context.dialogue_records(tokens, open_index, _resource_dict_entries)
+    positions = source_context.DialogueContext(file, tokens, records, _resource_scalar)
+    entries, ordinals = [], {}
+    for ordinal, (key, _, record_fields) in enumerate(records):
         fields, tag_range = {}, None
-        for field, field_start, field_end in _resource_dict_entries(tokens, value_start, value_end):
+        for field, field_start, field_end in record_fields:
             if field == 'tags':
                 tag_range = (field_start, field_end)
                 continue
@@ -986,22 +991,25 @@ def dialogue_resource_entries(text, collector, file):
         type_token, text_token = fields.get('type'), fields.get('text')
         if not type_token or not text_token or type_token[1] not in DIALOGUE_LINE_TYPES:
             continue
+        ordinals[text_token[2]] = ordinal
         entries.append((str(key), len(entries), type_token[1], text_token[1], text_token,
                         fields.get('character'), tag_range))
     entries.sort(key=lambda item: (0, int(item[0])) if item[0].isdigit() else (1, item[1]))
     tag_entries = []
     for key, _, line_type, source, token, character, tag_range in entries:
+        ordinal = ordinals[token[2]]
         context = {'file': file, 'line': text.count('\n', 0, token[2]) + 1,
                    'line_id': key, 'type': line_type}
+        context[source_context.RAW_CONTEXT] = positions.context(ordinal, token[2], context['line'])
         if character is not None and character[1]:
             context['character'] = character[1]
         collector.add(file, formats.span(token[2], token[3], 'quoted'), source,
                       'choice' if line_type == 'response' else 'dialogue', context,
                       'godot_dialogue')
         if tag_range:
-            tag_entries.append((tag_range, context))
+            tag_entries.append((tag_range, context, ordinal))
     # Collector IDs are ordinal within each file. Keep every existing line/choice ID first.
-    for tag_range, context in tag_entries:
+    for tag_range, context, ordinal in tag_entries:
         try:
             strings = list(_dialogue_tag_strings(tokens, *tag_range))
         except ValueError:
@@ -1011,6 +1019,8 @@ def dialogue_resource_entries(text, collector, file):
             if tag:
                 name, value, target = tag
                 tag_context = {**context, 'tag': name, 'line': text.count('\n', 0, tag_token[2]) + 1}
+                tag_context[source_context.RAW_CONTEXT] = positions.context(
+                    ordinal, tag_token[2], tag_context['line'], attribute=name)
                 collector.add(file, target, value, 'display_attribute', tag_context, 'godot_dialogue')
     return entries
 
@@ -1511,13 +1521,16 @@ def script_entries(text, collector, file, messages, wrappers=None, provenance=No
         canvas = {}
     paint_pairs = godot_canvas_text.paint_pairs(masked, canvas, call_arguments)
     fills = set(paint_pairs.values())
+    positions = source_context.script_positions(file, provenance)
     for (start, end), (source, evidence) in sorted(selected.items()):
         if (start, end) in fills:
             continue
         fill = paint_pairs.get((start, end))
         syntax = 'godot_plain' if (start, end) in canvas else 'renpy'
+        line = text.count('\n', 0, start) + 1
         ident = collector.add(file, formats.span(start, end, 'quoted'), source, 'script_display',
-                              {'line': text.count('\n', 0, start) + 1, 'evidence': evidence}, syntax)
+                              {'line': line, 'evidence': evidence, source_context.RAW_CONTEXT:
+                               source_context.script_context(file, positions, start, line, evidence)}, syntax)
         if ident and fill:
             collector.link_span(ident, formats.span(*fill, 'quoted'))
     for start, end, value in literals:
@@ -1919,6 +1932,11 @@ def _extract(game, work, info, helpers, args, attempt):
             scene = scene_by_editable[unit['file']]
             for context in unit['contexts']:
                 context.update(carrier=scene['archive'], member=scene['original'])
+    main_scene_remaps = source_context.pack_scene_origins(
+        pack, index.get('entries', ()), lambda raw: chapter_scene_target(raw, helpers))
+    source_context.bind_origins(collector.units.values(), source_files, pack.name if pack else None,
+                                attempt.resources.values(), chapter_by_member, scene_by_editable,
+                                main_scene_remaps, chapter_remaps)
     report = collector.finish(work, allow_empty=args.get('allowEmpty') is True)
     manifest, sheets = core.load_work(work)
     fingerprint = core.sha(core.serialized(source_files))

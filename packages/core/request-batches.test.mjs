@@ -2,8 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { taskPrompt } from './provider.mjs';
 import { decodeTextResponse } from './text-wire.mjs';
+import { buildNativeSourceContext } from '../exchange/source-context.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { textRequestEstimate, textRequestLimits } from './text-capacity.mjs';
+import { groupUnits } from './unit-grouping.mjs';
 import {
   collectRequestReferences,
   createRequestReferenceSelector,
@@ -18,6 +20,49 @@ import {
 const makeUnit = (index, patch = {}) => ({
   id: `unit-${index}`, kind: 'message', source: `Complete neutral paragraph ${index}.`,
   translation: '', notes: '', tokens: [], context: { file: `scene-${index}.json`, event: index }, ...patch,
+});
+
+function nativeRequestUnit(index, { carrier = 'resources-a', blockKey = 'chapter', recordKey = `line-${index}`,
+  branchPath, unknownBranch = false, syncGroup } = {}) {
+  const values = { origin: { engine: 'godot', carrier, member: 'shared.dialogue', objectKey: 'root' },
+    blockKey, recordKey, branchPath };
+  const fact = field => ({ basis: 'native-resource-parse', locator: { field, recordKey } });
+  const facts = Object.fromEntries(Object.entries(values).filter(([, value]) => value != null).map(([field]) => [field, fact(field)]));
+  if (unknownBranch) facts.branchPath = { ...fact('branchPath'), state: 'unknown' };
+  return makeUnit(index, { context: { file: 'shared.dialogue', event: 1, branch: 'legacy hint',
+    ...(syncGroup ? { syncGroup } : {}), sourceContext: buildNativeSourceContext({ ...values, facts }, 'b'.repeat(64)) } });
+}
+
+test('native graph, logical batches and nearby references agree on carrier and confirmed block', () => {
+  const units = [nativeRequestUnit(0), nativeRequestUnit(1, { carrier: 'resources-b' }), nativeRequestUnit(2),
+    nativeRequestUnit(3, { blockKey: 'later' }), makeUnit(4, { context: { file: 'shared.dialogue', event: 1, branch: 'legacy hint' } })];
+  const groups = groupUnits(units), story = buildStoryContext(units), selector = createRequestReferenceSelector(units, { story });
+  assert.deepEqual(groups.map(group => group.map(unit => unit.id)), story.blocks.map(block => block.unitIds));
+  assert.deepEqual(groups.map(group => group.map(unit => unit.id)), [['unit-0', 'unit-2'], ['unit-1'], ['unit-3'], ['unit-4']]);
+  assert.deepEqual(selector([[units[0]]]).map(unit => unit.id), ['unit-2']);
+  assert.deepEqual(selector([[units[1]]]), []);
+});
+
+test('branch certainty gates references, and missing block evidence isolates records or units', () => {
+  const units = [nativeRequestUnit(0, { branchPath: ['left'] }), nativeRequestUnit(1, { branchPath: ['right'] }),
+    nativeRequestUnit(2, { branchPath: ['left'] }), nativeRequestUnit(3, { unknownBranch: true }),
+    nativeRequestUnit(4), nativeRequestUnit(5, { unknownBranch: true }),
+    nativeRequestUnit(6, { blockKey: null, recordKey: 'row' }), nativeRequestUnit(7, { blockKey: null, recordKey: 'row' }),
+    nativeRequestUnit(8, { blockKey: null, recordKey: null }), nativeRequestUnit(9, { blockKey: null, recordKey: null })];
+  const selector = createRequestReferenceSelector(units);
+  assert.deepEqual(selector([[units[0]]]).map(unit => unit.id), ['unit-2']);
+  for (const index of [1, 3, 4, 5, 8, 9]) assert.deepEqual(selector([[units[index]]]), []);
+  assert.deepEqual(selector([[units[6]]]).map(unit => unit.id), ['unit-7']);
+  assert.deepEqual(groupUnits(units).map(group => group.length), [6, 2, 1, 1]);
+});
+
+test('an explicit native sync group still travels atomically across positions', () => {
+  const rows = [nativeRequestUnit(0), nativeRequestUnit(1, { syncGroup: 'same-display' }),
+    nativeRequestUnit(2, { carrier: 'resources-b', syncGroup: 'same-display' })];
+  const [first, linked] = groupUnits(rows);
+  assert.deepEqual(linked, rows.slice(1));
+  assert.deepEqual(packRequestBatches([first, linked], { maxUnits: 1, allUnits: rows }), [first, linked]);
+  assert.deepEqual(createRequestReferenceSelector(rows)([first]), linked);
 });
 
 test('small logical scenes share requests without changing units, order or context', () => {

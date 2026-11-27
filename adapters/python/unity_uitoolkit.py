@@ -47,7 +47,7 @@ def document_sources(loaded, game, context):
     return selected
 
 
-def text_entries(tree, visible_text):
+def text_entries(tree, visible_text, *, element_contexts=None):
     """Follow the clone hierarchy; map only the built-in text trait to its stored value."""
     elements = tree.get('m_VisualElementAssets')
     if not isinstance(elements, list):
@@ -69,9 +69,9 @@ def text_entries(tree, visible_text):
         return [], REVIEW
     entries = []
     issue = REVIEW if tree.get('m_TemplateAssets') else None
-    pending = list(reversed(children[root['m_Id']]))
+    pending = [(index, (root['m_Id'],)) for index in reversed(children[root['m_Id']])]
     while pending:
-        index = pending.pop()
+        index, parents = pending.pop()
         element = elements[index]
         if element.get('m_SkipClone'):
             continue
@@ -83,7 +83,8 @@ def text_entries(tree, visible_text):
                         CLASS_PREFIX + 'VisualElement', CLASS_PREFIX + 'ScrollView'):
             issue = REVIEW
             continue
-        pending.extend(reversed(children[element['m_Id']]))
+        chain = (*parents, element['m_Id'])
+        pending.extend((child, chain) for child in reversed(children[element['m_Id']]))
         if kind in (CLASS_PREFIX + 'VisualElement', CLASS_PREFIX + 'ScrollView'):
             continue
         props = element.get('m_Properties')
@@ -107,4 +108,7 @@ def text_entries(tree, visible_text):
             continue
         if visible_text(value):
             entries.append({'path': path, 'source': value, 'kind': 'ui_text'})
+            if element_contexts is not None:
+                element_contexts[tuple(path)] = {'nodePath': '/' + '/'.join(map(str, chain)),
+                                                 'controlType': kind, 'elementIds': list(chain)}
     return entries, issue

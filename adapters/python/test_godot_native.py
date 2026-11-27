@@ -12,6 +12,7 @@ import zlib
 
 import worker
 import godot_native as godot
+from godot_dialogue_context import RAW_CONTEXT
 from test_support import cleanup_temporary
 from test_worker import snapshot
 
@@ -397,6 +398,10 @@ ProjectSettings.load_resource_pack("other/episode.pck")
         })
         self.assertFalse(unit.get('shared_value'))
         self.assertTrue(all('button_equivalence_proof' not in row['context'] for row in collector.rows))
+        context, = unit['contexts']
+        native = context[RAW_CONTEXT]
+        self.assertEqual((native['nodePath'], native['controlType']), ('Dialog', 'ConfirmationDialog'))
+        self.assertTrue({'speaker', 'branchPath', 'choice', 'edges'}.isdisjoint(native))
 
     def test_native_confirmation_button_proof_declines_ambiguous_declarations(self):
         scene = ('[gd_scene format=3]\n[node name="Root" type="Node"]\n'
@@ -843,6 +848,130 @@ lines = {
         _, _, _, fallback_collector, _ = self.dialogue_source(fallback, 'dialogue/fallback.tres')
         self.assertEqual([row['context']['line_id'] for row in fallback_collector.rows],
                          ['10', '17', '103', '169'])
+
+    def test_native_dialogue_context_resolves_only_unique_static_targets_and_keeps_write_spans(self):
+        text = '''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+[resource]
+lines = {
+  "50": { &"type": "response", &"text": "Board [b]now[/b].", &"condition": {"expression": []}, &"next_id": "5" },
+  "5": { &"type": "goto", &"next_id": "30" },
+  "30": { &"type": "dialogue", &"character": "Guide", &"text": "Welcome, [b]friend[/b]." },
+  "7": { &"type": "dialogue", &"text": "Dynamic route.", &"next_id": "30", &"next_id_expression": [] },
+  "8": { &"type": "dialogue", &"text": "Missing route.", &"next_id": "missing" },
+  "9": { &"type": "dialogue", &"text": "Repeated key route.", &"next_id": "42" },
+  "42": { &"type": "goto", &"next_id": "30" },
+  "42": { &"type": "goto", &"next_id": "30" }
+}
+'''
+        _, path, raw, collector, file = self.dialogue_source(text, 'story/main.tres')
+        rows = collector.rows
+        by_line = {row['context']['line_id']: row['context'][RAW_CONTEXT] for row in rows}
+        self.assertEqual(by_line['50']['edges'], [
+            {'kind': 'choice', 'fromRecordKey': '50', 'targetRecordKey': '5'},
+            {'kind': 'jump', 'fromRecordKey': '5', 'targetRecordKey': '30'}])
+        self.assertEqual(by_line['50']['choice'], {'key': '50', 'conditional': True})
+        self.assertEqual(by_line['50']['branchPath'], ['response:50'])
+        self.assertEqual(by_line['30']['speaker'], {'namespace': 'godot.dialogue.character',
+                                                  'key': 'Guide', 'label': 'Guide', 'scope': 'record'})
+        self.assertEqual(by_line['30']['origin'], {'engine': 'godot', 'carrier': file, 'member': file, 'objectKey': 'lines'})
+        self.assertEqual([by_line[key]['ordinal'] for key in ('7', '8', '9', '30', '50')], [3, 4, 5, 2, 0])
+        for control, field in [('7', 'next_id_expression'), ('8', 'next_id'), ('9', 'next_id')]:
+            context = by_line[control]
+            self.assertNotIn('edges', context)
+            self.assertEqual(context['facts']['edges']['state'], 'unknown')
+            self.assertEqual(context['facts']['edges']['locator']['unresolved'][0]['field'], field)
+            self.assertEqual(context['facts']['branchPath']['state'], 'unknown')
+        self.assertEqual([row['context']['line_id'] for row in rows], ['7', '8', '9', '30', '50'])
+        self.assertEqual([row['id'] for row in rows], [f'{file}:{n:05}' for n in range(1, 6)])
+        self.assertEqual([row['source_preview'] for row in rows], [
+            'Dynamic route.', 'Missing route.', 'Repeated key route.', 'Welcome, [b]friend[/b].', 'Board [b]now[/b].'])
+        for row in rows:
+            literal = json.dumps(row['source_preview'])
+            offset = text.index(literal)
+            unit = collector.units[row['id']]
+            self.assertEqual(unit['targets'], [godot.formats.span(offset, offset + len(literal), 'quoted')])
+            self.assertEqual(list(unit['controls'].values()), ['[b]', '[/b]'] if '[b]' in literal else [])
+        work, built = self.root / 'work', self.root / 'built'
+        collector.finish(work)
+        values = {row['id']: row['translation'].replace('friend', '朋友') for row in rows}
+        self.assertTrue(worker.roundtrip({'workspaceDir': str(work)})['byteIdentical'])
+        worker.build({'workspaceDir': str(work), 'outputDir': str(built),
+                      'translations': [{'id': key, 'translation': value} for key, value in values.items()]})
+        self.assertEqual((built / file).read_bytes(), self.expected_dialogue_spans(raw, collector, values))
+        self.assertEqual(path.read_bytes(), raw)
+
+    def test_native_dialogue_context_reads_conditional_edges_through_non_display_rows(self):
+        text = '''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+[resource]
+lines = {
+  "1": { &"type": "dialogue", &"text": "First.", &"next_id": "2" },
+  "2": { &"type": "condition", &"condition": {"expression": []}, &"next_id": "3", &"next_sibling_id": "4", &"next_id_after": "5" },
+  "3": { &"type": "dialogue", &"text": "When ready." },
+  "4": { &"type": "dialogue", &"text": "Otherwise." },
+  "5": { &"type": "title" },
+  "6": { &"type": "dialogue", &"id": "other", &"text": "Mismatched identity." }
+}
+'''
+        _, _, _, collector, _ = self.dialogue_source(text)
+        context = collector.rows[0]['context'][RAW_CONTEXT]
+        self.assertEqual([(edge['kind'], edge['targetRecordKey']) for edge in context['edges']], [
+            ('next', '2'), ('condition-true', '3'), ('condition-false', '4')])
+        self.assertEqual([row['context']['line_id'] for row in collector.rows], ['1', '3', '4', '6'])
+        context = collector.rows[-1]['context'][RAW_CONTEXT]
+        self.assertNotIn('recordKey', context)
+        self.assertEqual(context['facts']['recordKey']['state'], 'unknown')
+
+    def test_native_dialogue_context_routes_unique_literal_response_options(self):
+        text = '''[gd_resource type="Resource" script_class="DialogueResource" format=3]
+[resource]
+lines = {
+  "1": { &"type": "response", &"text": "Left.", &"responses": PackedStringArray("1", "2", "3", "5", "5", "missing", "external@2") },
+  "2": { &"type": "response", &"text": "Right.", &"next_id": "end" },
+  "3": { &"type": "dialogue", &"text": "Plain text." },
+  "4": { &"type": "response", &"text": "Unsupported options.", &"responses": get_routes() },
+  "5": { &"type": "response", &"text": "Duplicate option." },
+  "end": { &"type": "response", &"text": "Not the engine terminator." }
+}
+'''
+        _, _, _, collector, _ = self.dialogue_source(text)
+        first, second, _, dynamic, _, _ = (row['context'][RAW_CONTEXT] for row in collector.rows)
+        self.assertEqual(first['edges'], [{'kind': 'response-option', 'fromRecordKey': '1', 'targetRecordKey': '2'}])
+        self.assertEqual(len(first['facts']['edges']['locator']['unresolved']), 5)
+        self.assertNotIn('edges', second)
+        self.assertNotIn('edges', dynamic)
+        self.assertEqual(dynamic['facts']['edges']['state'], 'unknown')
+
+    def test_native_scene_paths_and_script_methods_keep_separate_boundaries(self):
+        scene = ('[gd_scene format=3]\n'
+                 '[ext_resource type="Script" path="res://route.gd" id="1"]\n'
+                 '[node name="Root" type="Control"]\nscript = ExtResource("1")\n'
+                 '[node name="Left" type="Control" parent="."]\n'
+                 '[node name="Right" type="Control" parent="."]\n'
+                 '[node name="Caption" type="Label" parent="Left"]\ntext = "Left caption"\n'
+                 '[node name="Caption" type="Button" parent="Right"]\ntext = "Right caption"\n'
+                 '[node name="Caption" type="Label" parent="Missing"]\ntext = "Unproven caption"\n')
+        script = ('extends Control\n'
+                  'func first():\n\tsay("First line.")\n'
+                  'func second():\n\tsay("Second line.")\n')
+        collector = worker.source_native.formats.Collector(self.root, 'Godot', 'spans', 120)
+        documents = []
+        for file, content in [('route.tscn', scene), ('route.gd', script)]:
+            path = self.root / file
+            path.write_text(content, encoding='utf-8')
+            documents.append((path, *collector.document(path)))
+        provenance = godot.godot_source_trace.analyze(documents, godot.script_literals, godot.value_at,
+                                                      godot.DISPLAY, godot.DISPLAY_CALLS)
+        godot.scene_entries(scene, collector, 'route.tscn', 4)
+        godot.script_entries(script, collector, 'route.gd', {}, provenance=provenance)
+        self.assertEqual([row['source_preview'] for row in collector.rows],
+                         ['Left caption', 'Right caption', 'Unproven caption', 'First line.', 'Second line.'])
+        left, right, missing, first, second = (row['context'][RAW_CONTEXT] for row in collector.rows)
+        self.assertEqual([(item['nodePath'], item['controlType']) for item in (left, right)],
+                         [('Left/Caption', 'Label'), ('Right/Caption', 'Button')])
+        self.assertNotIn('blockKey', missing)
+        self.assertNotIn('nodePath', missing)
+        self.assertEqual([(item['scriptPath'], item['method'], item['blockKey']) for item in (first, second)],
+                         [('route.gd', 'first', 'method:first'), ('route.gd', 'second', 'method:second')])
 
     def test_dialogue_resource_escapes_bbcode_and_placeholder_roundtrip(self):
         text = r'''[gd_resource type="Resource" script_class="DialogueResource" format=3]
@@ -1333,8 +1462,14 @@ class Godot4ChapterAcceptance(GodotRuntimeFixture, unittest.TestCase):
             godot.run(godot.executable(), ['--pck-create=' + str(directory), '--pck-version=2',
                       '--pck-engine-version=' + self.VERSION, '--output=' + str(self.game / name)])
         result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.root / 'work')})
-        self.assertEqual([row['file'] for row in result['units'] if row['source'] == 'Whole scene text'], [scene])
-        self.assertIn(('Open the tower', 'main.tscn'), [(row['source'], row['file']) for row in result['units']])
+        row, = [row for row in result['units'] if row['source'] == 'Whole scene text']
+        self.assertEqual(row['file'], scene)
+        origin = row['context'][RAW_CONTEXT]['origin']
+        self.assertEqual((origin['carrier'], origin['member']), ('episode.pck', compiled))
+        row, = [row for row in result['units'] if row['source'] == 'Open the tower']
+        self.assertEqual(row['file'], 'main.tscn')
+        origin = row['context'][RAW_CONTEXT]['origin']
+        self.assertEqual((origin['carrier'], origin['member']), ('Neutral.pck', 'main.tscn'))
         owners = [row.get('archive') for row in result['coverage']['resources'] if row['file'] == scene]
         self.assertEqual(owners, ['episode.pck'])
 

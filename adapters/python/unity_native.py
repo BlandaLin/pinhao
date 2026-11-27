@@ -657,7 +657,7 @@ def mono_runtime_available(context):
     return False
 
 
-def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, location=None):
+def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, location=None, element_contexts=None):
     # A base MonoBehaviour projection cannot prove that its custom fields contain no text.
     if obj.type.name == 'MonoBehaviour' and game:
         tree, _ = typed_tree(obj, carrier, loaded, game, schema_context=schema_context)
@@ -685,7 +685,7 @@ def native_entries(obj, carrier, loaded, game=None, schema_context=None, *, loca
             if 'uiDocumentSources' not in context:
                 context['uiDocumentSources'] = unity_uitoolkit.document_sources(loaded, game, context)
             if id(obj) in context['uiDocumentSources']:
-                entries, issue = unity_uitoolkit.text_entries(tree, visible_text)
+                entries, issue = unity_uitoolkit.text_entries(tree, visible_text, element_contexts=element_contexts)
             else:
                 issue = 'custom_monobehaviour_display_schema_required'
         elif standard_ui and identity in UI_CLASSES:
@@ -913,7 +913,54 @@ def review_entries(group, fields):
     return selected
 
 
-def collect_display_entry(collector, file, index, entry, context, syntax, issues, *, sync_sites=None):
+def source_context(entry, context, storage=None, element=None):
+    """Describe physical positions already qualified by the native display collectors."""
+    key = context['object']
+    member, _, object_id = key.rpartition(':')
+    origin = {'engine': 'unity', 'carrier': context['carrier'], 'member': member, 'objectKey': object_id}
+    path = entry['path']
+    locator = {'field': path, **{name: entry[name] for name in ('span', 'key', 'line') if name in entry}}
+    basis, block, record, ordinal = 'unity-serialized-field', None, path, None
+    fields = {}
+    if context['type'] == 'ManagedMethod':
+        origin.update(member='@', objectKey=key)
+        code = entry['codeOrigin']
+        fields['method'] = code['method']
+        locator.update(code, arrayField=context.get('arrayField'))
+        basis, block, ordinal = 'unity-managed-il', [key, context.get('arrayField')], code['elementIndex']
+    elif element:
+        fields.update(nodePath=element['nodePath'], controlType=element['controlType'])
+        locator.update(elementIds=element['elementIds'])
+        basis = 'unity-uitoolkit-parent-chain'
+        block, record, ordinal = element['elementIds'][:-1], element['elementIds'], path[1]
+    elif storage in ('unity-string-table', 'csv-spans'):
+        ordinal = path[1] if storage == 'unity-string-table' else path[0]
+        basis, block, record = 'unity-native-table', [storage], path[:-1]
+    elif storage in ('txt', 'markup-spans'):
+        basis, ordinal = 'unity-textasset-span', entry.get('line', path[0])
+        if 'line' in entry:
+            block, record = ['verified-reader'], [entry['line']]
+    else:
+        array = next((index for index in range(len(path) - 1, -1, -1) if type(path[index]) is int), None)
+        if array is not None:
+            block, record, ordinal = path[:array], path[:array + 1], path[array]
+    if block is not None:
+        fields['blockKey'] = json.dumps(block, ensure_ascii=False, separators=(',', ':'))
+    fields['recordKey'] = json.dumps(record, ensure_ascii=False, separators=(',', ':'))
+    if ordinal is not None:
+        fields['ordinal'] = ordinal
+    facts = {field: {'basis': basis, 'locator': locator} for field in fields}
+    facts['origin'] = {'basis': basis, 'locator': origin}
+    if entry.get('syntax') == 'unity_smart' and entry.get('branch'):
+        fields['formatBranch'] = {'type': 'plural', 'label': entry['branch']}
+        facts['formatBranch'] = {'basis': 'unity-smart-plural', 'locator': locator}
+    return {'origin': origin, **fields, 'facts': facts}
+
+
+def collect_display_entry(collector, file, index, entry, context, syntax, issues, *, sync_sites=None,
+                          storage=None, element=None):
+    if 'native_source_context' not in context and context.get('object'):
+        context = {**context, 'native_source_context': source_context(entry, context, storage, element)}
     try:
         ident = collector.add(file, ['entries', index, 'source'], entry['source'], entry['kind'], context, syntax,
                               locked_spans=entry.get('lockedSpans', ()))
@@ -1042,9 +1089,10 @@ def _extract(game, work, info, helpers, args, attempt):
                 continue
             if obj.type.name not in ('TextAsset', 'TextMesh', 'MonoBehaviour'):
                 continue
+            element_contexts = {}
             try:
                 tree, binding, entries, issue = native_entries(obj, rel, loaded, source, schema_context=schema_context,
-                                                              location=(rel, key))
+                                                              location=(rel, key), element_contexts=element_contexts)
             except MissingMonoScript as error:
                 issues.append({'file': rel, 'object': key, 'kind': 'unity_missing_script_reference', 'category': 'info',
                                'detail': str(error), 'originalBytesRetained': True, 'textContentsVerified': False})
@@ -1102,7 +1150,8 @@ def _extract(game, work, info, helpers, args, attempt):
                 syntax = entry.get('syntax') or ('unity_display' if display else 'formatted')
                 collect_display_entry(collector, file, index, entry,
                               {'carrier': rel, 'object': key, 'asset': tree.get('m_Name', ''), 'field': entry['path'], 'type': obj.type.name,
-                               **{name: entry[name] for name in ('language', 'key', 'branch') if name in entry}}, syntax, issues)
+                               **{name: entry[name] for name in ('language', 'key', 'branch') if name in entry}}, syntax, issues,
+                              storage=binding['format'], element=element_contexts.get(tuple(entry['path'])))
     issues.extend(sorted(prefiltered_groups.values(), key=lambda item: (item['file'], item['script']['className'])))
     streaming = reader_report.get('streamingTables', [])
     loose_hashes = unity_loose_chapters.collect(

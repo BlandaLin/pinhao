@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { createHash } from 'node:crypto';
+import { confirmedSourceFact, sourceBoundary, SOURCE_CONTEXT_VERSION } from './source-context.mjs';
 
 export const STORY_SCHEMA = 'pinhao-story-1';
 export const STORY_BUILDER_VERSION = 2;
@@ -10,6 +11,7 @@ const storyIndices = new WeakMap();
 const readingIndices = new WeakMap();
 const relationshipHashes = new WeakMap();
 const contextOf = unit => unit.context ?? {};
+const hasNativeContext = unit => contextOf(unit).sourceContext?.version === SOURCE_CONTEXT_VERSION;
 const fileOf = unit => contextOf(unit).file ?? unit.file ?? '';
 const syncOf = unit => unit.syncGroup ?? contextOf(unit).syncGroup ?? contextOf(unit).sync_group;
 
@@ -22,6 +24,10 @@ const scenePositionFields = ['map', 'event', 'page', 'common_event', 'troop', 's
 const locationText = value => value && typeof value === 'object' ? JSON.stringify(value) : String(value);
 
 export function storyBlockLocation(unit) {
+  return sourceBoundary(unit)?.location ?? legacyStoryBlockLocation(unit);
+}
+
+function legacyStoryBlockLocation(unit) {
   const c = contextOf(unit);
   const location = { file: fileOf(unit) };
   for (const key of blockFields) {
@@ -58,7 +64,8 @@ export function compactStoryContext(context, { file, keepLinks = false } = {}) {
 export function compactStoryUnits(units) {
   const groups = new Map();
   for (const unit of units) {
-    const context = contextOf(unit), key = id('block', storyBlockLocation(unit));
+    if (hasNativeContext(unit)) continue;
+    const context = contextOf(unit), key = id('block', legacyStoryBlockLocation(unit));
     const group = groups.get(key) ?? { anchor: unit.id, links: new Map(), arrays: new WeakSet() };
     const links = context.storyLinks;
     if (Array.isArray(links) && !group.arrays.has(links)) {
@@ -71,7 +78,8 @@ export function compactStoryUnits(units) {
     group.values = [...group.links.values()]; group.hash = hash(group.values);
   }
   return units.map(unit => {
-    const context = contextOf(unit), key = id('block', storyBlockLocation(unit)), group = groups.get(key);
+    if (hasNativeContext(unit)) return unit;
+    const context = contextOf(unit), key = id('block', legacyStoryBlockLocation(unit)), group = groups.get(key);
     if (!group.links.size) return unit;
     const { storyLinks: _links, ...compact } = context;
     compact.storyBlockRef = key; compact.storyLinksHash = group.hash;
@@ -85,26 +93,93 @@ const materialIdentity = unit => [unit.id, unit.source, unit.translation, unit.n
 const evidence = (basis, evidenceIds, value) => ({ basis, state: 'confirmed', evidenceIds,
   evidenceHash: hash(value), revision: 1 });
 
+const sourceResourceKey = ({ engine, carrier, member, objectKey }) => JSON.stringify([engine, carrier, member, objectKey]);
+const indexedResourceKey = (origin, resourceHash) => JSON.stringify([sourceResourceKey(origin), resourceHash]);
+
+function nativeStoryLinks(source, unitId, resources) {
+  const proof = confirmedSourceFact(source, 'edges');
+  if (!proof || !confirmedSourceFact(source, 'origin')) return [];
+  const resource = resources.get(indexedResourceKey(source.origin, proof.resourceHash));
+  if (!resource) return [];
+  // The parser proves control-only endpoints too. They belong to the resource's block
+  // when it is unambiguous, even if the endpoint has no writable unit to index here.
+  const recordPair = (from, to) => JSON.stringify([from, to]);
+  const locatedEdges = new Set((Array.isArray(proof.locator.positions) ? proof.locator.positions : [])
+    .filter(position => position?.offsets?.length === 1 && Number.isSafeInteger(position.offsets[0])
+      && Number.isSafeInteger(position.targetOffset))
+    .map(position => recordPair(position.recordKey, position.targetRecordKey)));
+  const recordBlock = (key, located) => {
+    const blocks = resource.records.get(key) ?? (located ? resource.blocks : undefined);
+    return blocks?.size === 1 ? blocks.values().next().value : undefined;
+  };
+  return (source.edges ?? []).flatMap(edge => {
+    const { kind, fromRecordKey, targetRecordKey } = edge;
+    const located = locatedEdges.has(recordPair(fromRecordKey, targetRecordKey));
+    const from = recordBlock(fromRecordKey, located), targetBlock = recordBlock(targetRecordKey, located);
+    if (!from || !targetBlock) return [];
+    return [{ id: id('link', [from, kind, fromRecordKey, targetRecordKey]), kind, from,
+      command: fromRecordKey, target: { recordKey: targetRecordKey }, targetBlockIds: [targetBlock],
+      ...evidence(proof.basis, [unitId], [proof.proofHash, edge]) }];
+  });
+}
+
+function nativeCharacterScope(source, unitId, blockId, scope) {
+  if (scope === 'resource') return sourceResourceKey(source.origin);
+  if (scope === 'block') return blockId;
+  if (scope === 'record' && confirmedSourceFact(source, 'recordKey')) {
+    return JSON.stringify([sourceResourceKey(source.origin), source.recordKey]);
+  }
+  return unitId;
+}
+
 /** Rebuild derived indices from the current immutable text snapshot; no name-based identity merging. */
 export function buildStoryContext(units, { sourceRevision, previous } = {}) {
   units = compactStoryUnits(units);
   const byId = new Map(), blockMap = new Map(), unitBlocks = new Map(), unitVersions = new Map();
+  const nativeContexts = new Map(), nativeBlocks = new Set(), nativeResources = new Map();
   for (const unit of units) {
     if (!unit || typeof unit.id !== 'string' || byId.has(unit.id)) throw new Error('Story materials require unique unit IDs');
     byId.set(unit.id, unit); unitVersions.set(unit.id, hash(materialIdentity(unit)));
-    const location = storyBlockLocation(unit), key = id('block', location);
+    const boundary = sourceBoundary(unit), location = boundary?.location ?? legacyStoryBlockLocation(unit);
+    const key = id('block', location);
     const block = blockMap.get(key) ?? { id: key, location, unitIds: [], links: [], ...evidence('engine', [], location) };
     block.unitIds.push(unit.id); blockMap.set(key, block); unitBlocks.set(unit.id, key);
+    if (!boundary) continue;
+    const source = boundary.sourceContext;
+    nativeContexts.set(unit.id, source); nativeBlocks.add(key);
+    if (!location.origin) continue;
+    const resourceKey = indexedResourceKey(source.origin, source.facts.origin.resourceHash);
+    const resource = nativeResources.get(resourceKey) ?? { blocks: new Set(), records: new Map() };
+    if (location.blockKey !== undefined) resource.blocks.add(key);
+    if (confirmedSourceFact(source, 'recordKey')) {
+      const record = resource.records.get(source.recordKey) ?? new Set();
+      record.add(key); resource.records.set(source.recordKey, record);
+    }
+    nativeResources.set(resourceKey, resource);
   }
   const blocks = [...blockMap.values()];
   const positionIndex = new Map();
-  for (const block of blocks) for (const [key, value] of Object.entries(block.location)) {
-    const indexKey = JSON.stringify([key, value]), matches = positionIndex.get(indexKey) ?? [];
-    matches.push(block); positionIndex.set(indexKey, matches);
+  for (const block of blocks) {
+    if (nativeBlocks.has(block.id)) continue;
+    for (const [key, value] of Object.entries(block.location)) {
+      const indexKey = JSON.stringify([key, value]), matches = positionIndex.get(indexKey) ?? [];
+      matches.push(block); positionIndex.set(indexKey, matches);
+    }
   }
   const links = [], linkIds = new Set();
+  const appendLink = link => {
+    if (linkIds.has(link.id)) return;
+    linkIds.add(link.id);
+    blockMap.get(link.from).links.push(link.id); links.push(link);
+  };
   for (const block of blocks) {
     block.evidenceIds = [...block.unitIds];
+    if (nativeBlocks.has(block.id)) {
+      for (const unitId of block.unitIds) {
+        for (const link of nativeStoryLinks(nativeContexts.get(unitId), unitId, nativeResources)) appendLink(link);
+      }
+      continue;
+    }
     for (const unitId of block.unitIds) for (const input of contextOf(byId.get(unitId)).storyLinks ?? []) {
       const kind = input.kind ?? input.type ?? 'unknown';
       const target = input.target ?? null;
@@ -114,8 +189,6 @@ export function buildStoryContext(units, { sourceRevision, previous } = {}) {
       const matches = target && input.state !== 'unknown' ? targetCandidates.filter(candidate =>
         targetEntries.every(([key, value]) => candidate.location[key] === value)) : [];
       const linkId = id('link', [block.id, kind, input.command, target]);
-      if (linkIds.has(linkId)) continue;
-      linkIds.add(linkId);
       const link = { id: linkId, kind, from: block.id, command: input.command ?? null,
         target, targetBlockIds: kind === 'conditional-branch' ? [block.id] : matches.map(item => item.id),
         ...(input.condition ? { condition: input.condition } : {}),
@@ -123,7 +196,7 @@ export function buildStoryContext(units, { sourceRevision, previous } = {}) {
         ...(input.coordinates ? { coordinates: input.coordinates } : {}),
         basis: 'engine', state: input.state === 'unknown' || !target ? 'unknown' : 'confirmed',
         evidenceIds: [unitId], evidenceHash: hash(input), revision: 1 };
-      block.links.push(linkId); links.push(link);
+      appendLink(link);
     }
   }
   const staticCalls = new Map();
@@ -142,13 +215,14 @@ export function buildStoryContext(units, { sourceRevision, previous } = {}) {
     const blockIds = relatedBlocks(block.id), unitIds = unique(blockIds.flatMap(key => blockMap.get(key).unitIds));
     const key = id('scene', block.id);
     return { id: key, blockIds: [block.id], relatedBlockIds: blockIds.slice(1),
-      title: Object.entries(block.location).map(([name, value]) => `${name}: ${locationText(value)}`).join(' · '),
+      title: nativeBlocks.has(block.id) ? `引擎位置块 · ${block.location.origin?.engine ?? block.id}`
+        : Object.entries(block.location).map(([name, value]) => `${name}: ${locationText(value)}`).join(' · '),
       relation: 'engine-position-block', plotRelation: 'unknown',
       ...evidence('engine', block.unitIds, block.location),
       scope: scopeFor('scene', key, block.unitIds, unitIds) };
   });
   const characterMap = new Map(), characterUnits = new Map(), characterBindings = new Map();
-  const addCharacter = (key, fields, unit, relation) => {
+  const addCharacter = (key, fields, unit, relation, proof) => {
     const entry = characterMap.get(key) ?? { id: key, names: [], aliases: [], unitIds: [], bindings: [],
       ...fields, basis: 'engine', state: 'confirmed', revision: 1 };
     if (fields.name && !entry.names.includes(fields.name)) entry.names.push(fields.name);
@@ -156,11 +230,25 @@ export function buildStoryContext(units, { sourceRevision, previous } = {}) {
     const ids = characterUnits.get(key) ?? new Set(), bindingIds = characterBindings.get(key) ?? new Set();
     if (!ids.has(unit.id)) { entry.unitIds.push(unit.id); ids.add(unit.id); }
     const bindingKey = JSON.stringify([unit.id, relation]);
-    if (!bindingIds.has(bindingKey)) { entry.bindings.push({ unitId: unit.id, relation }); bindingIds.add(bindingKey); }
+    if (!bindingIds.has(bindingKey)) {
+      entry.bindings.push({ unitId: unit.id, relation, ...(proof ? { basis: proof.basis, proofHash: proof.proofHash } : {}) });
+      bindingIds.add(bindingKey);
+    }
     characterUnits.set(key, ids); characterBindings.set(key, bindingIds);
     characterMap.set(key, entry);
   };
   for (const unit of units) {
+    if (nativeContexts.has(unit.id)) {
+      const source = nativeContexts.get(unit.id);
+      for (const role of ['speaker', 'addressee']) {
+        const proof = confirmedSourceFact(source, role), binding = source[role];
+        if (!proof || !binding || !confirmedSourceFact(source, 'origin')) continue;
+        const identityScope = nativeCharacterScope(source, unit.id, unitBlocks.get(unit.id), binding.scope);
+        const key = id('character', [binding.namespace, binding.key, identityScope]);
+        addCharacter(key, { name: binding.label, identityScope }, unit, `source-${role}`, proof);
+      }
+      continue;
+    }
     const c = contextOf(unit), actor = c.actorId ?? c.actor_id;
     const actorRecord = /(?:^|[/\\])Actors\./i.test(fileOf(unit)) || /^Actors:/i.test(unit.legacyId ?? unit.id);
     if (actorRecord && c.record !== undefined) addCharacter(`actor-${c.record}`, { actorId: c.record,
@@ -308,7 +396,10 @@ export function storyReadingMarkdown(story, units, kind = 'scene') {
     }
     for (const unitId of entry.scope.unitIds) {
       const unit = byId.get(unitId), c = contextOf(unit);
-      lines.push(`### ${unit.id}`, '', `说话人：${c.speaker || 'unknown'}`, `分支：${JSON.stringify(c.branch_path ?? c.branch ?? [])}`,
+      const boundary = sourceBoundary(unit), source = boundary?.sourceContext;
+      const speaker = source ? (confirmedSourceFact(source, 'speaker') && source.speaker?.label) : c.speaker;
+      const branch = boundary ? (boundary.branchKnown ? source.branchPath ?? [] : 'unknown') : c.branch_path ?? c.branch ?? [];
+      lines.push(`### ${unit.id}`, '', `说话人：${speaker || 'unknown'}`, `分支：${JSON.stringify(branch)}`,
         '', '原文：', '', unit.source, '', '当前译文：', '', unit.translation ?? unit.source, '', ...(unit.notes ? ['备注：', '', unit.notes, ''] : []));
     }
   }

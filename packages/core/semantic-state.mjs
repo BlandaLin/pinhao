@@ -2,6 +2,7 @@ import { sha256 } from '../exchange/index.mjs';
 import { relevantGlossary, containsTerm } from './glossary.mjs';
 import { promptContext, glossaryPromptProjection, preparationPromptProjection } from './provider.mjs';
 import { legacyPromptContext } from './text-context.mjs';
+import { SOURCE_CONTEXT_VERSION } from '../exchange/source-context.mjs';
 
 export const SEMANTIC_VERSION = 'pinhao-semantic-1';
 const BUTTON_EQUIVALENCE_VERSION = 'button-equivalence-1';
@@ -11,10 +12,16 @@ const stable = value => Array.isArray(value) ? value.map(stable) : value && type
   ? Object.fromEntries(Object.keys(value).sort().filter(key => value[key] !== undefined).map(key => [key, stable(value[key])])) : value;
 const digest = value => sha256(stable(value ?? null));
 const fail = message => { const error = new Error(message); error.code = 'SEMANTIC_CONFLICT'; throw error; };
+const nativeProjection = 'semantic-context-3';
+const legacyLanguageProjection = 'semantic-context-2';
+const projectionFor = unit => unit.context?.sourceContext?.version === SOURCE_CONTEXT_VERSION ? nativeProjection : legacyLanguageProjection;
 
-export function createReadReceipt(unit, { translation = true, notes = translation, projection = 'semantic-context-2' } = {}) {
+export function createReadReceipt(unit, { translation = true, notes = translation, projection = projectionFor(unit) } = {}) {
   const value = { id: unit.id, source: unit.source, sourceHash: unit.sourceHash, kind: unit.kind,
-    context: projection === 'semantic-context-1' ? legacyPromptContext(unit.context) : projection ? promptContext(unit.context) : unit.context, controls: unit.controls, tokens: unit.tokens, ...(notes ? { notes: unit.notes } : {}),
+    context: projection === 'semantic-context-1' ? legacyPromptContext(unit.context)
+      : projection ? promptContext(unit.context, { includeSourceContext: projection === nativeProjection }) : unit.context,
+    ...(projection === nativeProjection ? { sourceContext: unit.context?.sourceContext } : {}),
+    controls: unit.controls, tokens: unit.tokens, ...(notes ? { notes: unit.notes } : {}),
     ...(translation ? { revision: unit.revision, translation: unit.translation, locked: unit.locked, manualLock: unit.manualLock } : {}) };
   return { kind: 'unit', id: unit.id, translation, notes, ...(projection ? { projection } : {}), hash: digest(value) };
 }
@@ -33,9 +40,13 @@ function queryUnits(units, query) {
     && (!query.text || `${unit.source}\n${query.translation ? unit.translation ?? '' : ''}`.includes(query.text)));
 }
 
-export function createQueryReceipt(units, query = {}, { projection = 'semantic-context-2' } = {}) {
+export function createQueryReceipt(units, query = {}, { projection } = {}) {
   const spec = Object.fromEntries(['text', 'term', 'ids', 'kinds', 'file', 'translation'].filter(key => query[key] !== undefined).map(key => [key, clone(query[key])]));
-  return { kind: 'query', query: spec, ...(projection === 'semantic-context-2' ? { projection } : {}), results: queryUnits(units, spec).map(unit => createReadReceipt(unit, { translation: Boolean(spec.translation), projection })).sort((a, b) => a.id.localeCompare(b.id)) };
+  const matches = queryUnits(units, spec);
+  if (projection === undefined) projection = matches.some(unit => projectionFor(unit) === nativeProjection) ? nativeProjection : legacyLanguageProjection;
+  return { kind: 'query', query: spec, ...([legacyLanguageProjection, nativeProjection].includes(projection) ? { projection } : {}),
+    results: matches.map(unit => createReadReceipt(unit, { translation: Boolean(spec.translation),
+      projection: projection === nativeProjection ? projectionFor(unit) : projection })).sort((a, b) => a.id.localeCompare(b.id)) };
 }
 
 /** Share indexes and receipt hashes only within one unchanged project-unit snapshot. */

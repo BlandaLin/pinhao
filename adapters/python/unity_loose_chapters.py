@@ -97,9 +97,20 @@ def collect(game, collector, records, evidence, roots, assemblies, helpers, issu
         records[file] = {'carrier': rel, 'type': 'StreamingTable',
                          'binding': {'format': 'unity-streaming-column', 'delimiter': delimiter,
                                      'column': column, 'firstRow': first, 'encoding': encoding, 'bom': bom}}
+        origin = {'engine': 'unity', 'carrier': rel, 'member': '@', 'objectKey': 'streaming-table'}
+        reader_locators = [{key: r[key] for key in ('assemblyFile', 'assemblySha256', 'method', 'methodToken', 'offset')
+                            if key in r} for r in readers]
+        methods = {(r['assemblyFile'], r.get('methodToken'), r['method']) for r in readers}
         for index, entry in enumerate(entries):
             row, col = entry['path']
-            context = {'carrier': rel, 'line': row + 1, 'column': col + 1, 'method': reader['method']}
+            locator = {'row': row, 'column': col, 'span': entry['span'], 'readers': reader_locators}
+            source_context = {'origin': origin, 'blockKey': 'streaming-table', 'recordKey': str(row), 'ordinal': row}
+            if len(methods) == 1:
+                source_context['method'] = reader['method']
+            source_context['facts'] = {key: {'basis': 'unity-verified-streaming-reader', 'locator': locator}
+                                       for key in source_context}
+            context = {'carrier': rel, 'line': row + 1, 'column': col + 1, 'method': reader['method'],
+                       'native_source_context': source_context}
             add_entry(collector, file, index, entry, context, 'unity_display', issues)
     return hashes
 

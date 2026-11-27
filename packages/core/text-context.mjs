@@ -1,4 +1,5 @@
 import { compactStoryContext } from '../exchange/story.mjs';
+import { confirmedSourceFact, SOURCE_CONTEXT_VERSION } from '../exchange/source-context.mjs';
 
 const contextFields = new Set(['file', 'field', 'record', 'recordId', 'map', 'mapId', 'mapName', 'event', 'eventId', 'eventName', 'page', 'scene', 'sceneId', 'blockId', 'storyBlockRef', 'storyLinksHash', 'characterId', 'characterIds',
   'speaker', 'speakerId', 'actorId', 'speakerBasis', 'speakerState', 'semanticScope', 'branch', 'branch_path', 'branchPath', 'choice', 'choices', 'condition',
@@ -15,8 +16,19 @@ function projectFields(value, fields) {
   return Object.fromEntries(Object.entries(value).filter(([key]) => fields.has(key)).map(([key, item]) => [key, key === 'controls' && item && typeof item === 'object'
     ? Object.fromEntries(Object.entries(item).filter(([, meaning]) => typeof meaning === 'string')) : projectFields(item, detailFields)]).filter(([, item]) => item !== undefined));
 }
+const nativeReading = entry => Object.keys(entry ?? {}).length === 1 && entry?.sourceContext?.version === SOURCE_CONTEXT_VERSION;
 // Kept byte-for-byte in meaning for paid receipts written before language projection.
-export const legacyPromptContext = context => context ? projectFields(compactStoryContext(context), contextFields) : context;
+export function legacyPromptContext(context) {
+  if (context?.sourceContext?.version === SOURCE_CONTEXT_VERSION) {
+    const { sourceContext, ...legacy } = context;
+    if (Array.isArray(legacy.reading) && legacy.reading.some(nativeReading)) {
+      legacy.reading = legacy.reading.filter(entry => !nativeReading(entry));
+      if (!legacy.reading.length) delete legacy.reading;
+    }
+    return projectFields(compactStoryContext(legacy), contextFields);
+  }
+  return context ? projectFields(compactStoryContext(context), contextFields) : context;
+}
 
 const sections = new Set(['evidence', 'reading', 'references']);
 const locations = new Set(['path', 'file', 'field', 'index', 'offset', 'revision', 'recordId', 'command', 'code', 'indent', 'line_count']);
@@ -51,11 +63,33 @@ function languageEvidence(value) {
   return row;
 }
 
+function sourceSummary(sourceContext) {
+  if (!sourceContext) return undefined;
+  const confirmed = field => confirmedSourceFact(sourceContext, field) ? sourceContext[field] : undefined;
+  const summary = { version: SOURCE_CONTEXT_VERSION };
+  for (const field of ['speaker', 'addressee']) {
+    const identity = confirmed(field);
+    if (identity) summary[field] = { label: identity.label, scope: identity.scope };
+  }
+  for (const field of ['controlType', 'branchPath', 'choice', 'formatBranch']) {
+    const value = confirmed(field);
+    if (value !== undefined) summary[field] = value;
+  }
+  const edges = confirmed('edges');
+  if (edges) summary.transitionKinds = [...new Set(edges.map(edge => edge.kind))];
+  return Object.keys(summary).length > 1 ? summary : undefined;
+}
+
 /** Language facts travel inline; complete engineering records stay addressable on their owner. */
-export function languageContext(context, { unitId, detail = false } = {}) {
+export function languageContext(context, { unitId, detail = false, includeSourceContext = true } = {}) {
   const projected = legacyPromptContext(context);
-  if (detail || !projected || typeof projected !== 'object' || Array.isArray(projected)) return projected;
+  if (!projected || typeof projected !== 'object' || Array.isArray(projected)) return projected;
+  const native = includeSourceContext && confirmedSourceFact(context.sourceContext, 'origin') ? context.sourceContext : undefined;
+  if (detail) return native ? { ...projected, sourceContext: native } : projected;
   const result = { ...projected }, access = [];
+  const summary = sourceSummary(native);
+  if (summary) result.sourceContext = summary;
+  if (summary?.formatBranch) delete result.branch;
   for (const field of ['speaker_key', 'speaker_name']) {
     if (typeof context[field] === 'string' && context[field]) result[field] = context[field];
   }
@@ -64,8 +98,10 @@ export function languageContext(context, { unitId, detail = false } = {}) {
     const value = languageEvidence(projected[section]);
     if (present(value)) result[section] = value;
     else delete result[section];
-    if (unitId && JSON.stringify(value) !== JSON.stringify(context[section])) access.push({ section,
-      total: Array.isArray(context[section]) ? context[section].length : 1,
+    const raw = section === 'reading' && !includeSourceContext && Array.isArray(context[section])
+      ? context[section].filter(entry => !nativeReading(entry)) : context[section];
+    if (unitId && JSON.stringify(value) !== JSON.stringify(raw) && (includeSourceContext || section !== 'reading' || raw?.length !== 0)) access.push({ section,
+      total: Array.isArray(raw) ? raw.length : 1,
       query: { evidence: { unitId, section }, offset: 0, limit: 16 } });
   }
   if (access.length) result.evidenceAccess = access;

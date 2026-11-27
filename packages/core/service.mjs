@@ -43,6 +43,7 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
   isReviewCovered } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
+import { buildNativeSourceContext } from '../exchange/source-context.mjs';
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
@@ -166,12 +167,19 @@ const asError = (error) => {
   return { status, code, global: isTransientRequestFailure(error) || [401, 402, 403].includes(status) || status >= 500 || unavailable };
 };
 
+function withoutSourceContext(context) {
+  const { sourceContext, native_source_context, ...legacy } = context ?? {};
+  return legacy;
+}
+
+const supplementalUnits = units => units.map(raw => ({ ...raw, context: withoutSourceContext(raw.context) }));
+
 function extractedUnit(projectId, raw) {
   const legacyId = raw.legacyId ?? raw.id;
   if (typeof legacyId !== 'string' || typeof raw.source !== 'string') throw new Error('适配器需要稳定 ID 与有效源文');
   return { id: `u-${sha256(`${projectId}:${legacyId}`).slice(0, 24)}`, legacyId, kind: raw.kind ?? 'text', source: raw.source,
     translation: typeof raw.translation === 'string' ? raw.translation : raw.source, notes: typeof raw.notes === 'string' ? raw.notes : '', tokens: raw.tokens ?? [],
-    context: { ...(raw.file ? { file: raw.file } : {}), ...raw.context,
+    context: { ...(raw.file ? { file: raw.file } : {}), ...withoutSourceContext(raw.context),
       ...(raw.locator ? { adaptationLocator: raw.locator, adaptationSourceHash: sha256(raw.rawSource ?? raw.source) } : {}),
       ...(raw.controls ? { controlFingerprint: sha256(raw.controls) } : {}), protectedControlSyntax: 'rpgmaker-v1' },
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
@@ -677,10 +685,17 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     store: { unit: store.unit, revision: store.revision, tasks: store.tasks, putUnit: store.putUnit, transaction: store.transaction },
     getSettings: () => settings, requiredProject, textSnapshot, commitUnit, pendingTranslation, validateTextTranslation,
   });
-  async function withControlEvidence(units, workbenchDir, scriptBinding, engine) {
-    let nativeUnits = {};
+  async function withControlEvidence(units, workbenchDir, scriptBinding, engine, { admitSourceContext = true } = {}) {
+    let manifest;
     if (workbenchDir) {
-      try { nativeUnits = JSON.parse(await readFile(path.join(workbenchDir, 'manifest.json'), 'utf8')).units ?? {}; }
+      try { manifest = JSON.parse(await readFile(path.join(workbenchDir, 'manifest.json'), 'utf8')); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+    }
+    const nativeUnits = manifest?.units ?? {};
+    const contextEngine = admitSourceContext && manifest?.engine === engine && ['Godot', 'Unity'].includes(engine) ? engine.toLowerCase() : undefined;
+    let sourceFiles = {};
+    if (contextEngine && Object.values(nativeUnits).some(unit => unit.contexts?.[0]?.native_source_context)) {
+      try { sourceFiles = JSON.parse(await readFile(path.join(workbenchDir, 'technical', 'product-source.json'), 'utf8')).sourceFiles ?? {}; }
       catch (error) { if (error.code !== 'ENOENT') throw error; }
     }
     const overlappingTargets = new Set();
@@ -713,8 +728,19 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         && nativeUnit.file === proof.locator.file && nativeUnit.file === unit.context?.file
         && !nativeUnit.sync_group && !nativeUnit.shared_value && nativeUnit.targets?.length === 1
         && target?.render === 'quoted' && sha256(target) === sha256(proof.locator.target) && !overlappingTargets.has(spanKey(nativeUnit.file, target));
+      // Accept a descriptor only for its matching native row. The resource digest comes from the host's native inventory.
+      const descriptor = contextEngine && nativeUnit?.contexts?.length === 1 && nativeUnit.id === (unit.legacyId ?? unit.id)
+        && nativeUnit.source === unit.source && nativeUnit.kind === unit.kind && nativeUnit.file === unit.context?.file
+        ? nativeUnit.contexts[0].native_source_context : undefined;
+      const carrier = descriptor?.origin?.carrier;
+      const resourceHash = carrier && (Object.hasOwn(sourceFiles, carrier) ? sourceFiles[carrier]
+        : carrier === nativeUnit.file ? manifest?.files?.[carrier]?.sha256 : undefined);
+      const sourceContext = descriptor && descriptor.origin?.engine === contextEngine ? buildNativeSourceContext(descriptor, resourceHash) : undefined;
+      const reading = unit.context?.reading;
       return { ...unit, ...(verifiedButton ? { nativeButtonProof: proof } : {}),
-        context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}), ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}) } };
+        context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}),
+          ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}), ...(sourceContext ? { sourceContext,
+            reading: [...(reading == null ? [] : Array.isArray(reading) ? reading : [reading]), { sourceContext }] } : {}) } };
     });
   }
 
@@ -906,7 +932,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   function projectStory(projectId, units = textSnapshot(projectId).units) {
     const project = requiredProject(projectId);
     const snapshot = textSnapshot(projectId);
-    const key = sha256([project.sourceFingerprint, snapshot.units === units ? snapshot.structureVersion : units.map(unit => [unit.id, unit.sourceHash])]);
+    const key = sha256([project.sourceFingerprint, snapshot.units === units ? snapshot.structureVersion : units.map(unit => [unit.id, unit.sourceHash,
+      ...(unit.context?.sourceContext ? [unit.context.sourceContext] : [])])]);
     let entry = storyCache.get(projectId);
     if (entry?.key !== key) { entry = { key, story: buildStoryContext(units, { sourceRevision: project.sourceFingerprint }) }; storyCache.set(projectId, entry); }
     return entry.story;
@@ -2697,10 +2724,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         if (firstWorkbench) {
           if (!item.units.length) throw Object.assign(new Error('首次工作台材料尚未准备好'), { code: 'INTEGRATION_PENDING', hostFailure: true });
           const existing = store.units(projectId);
-          const selected = selectSupplementalUnits({ projectId, incoming: item.units, existing });
+          const selected = selectSupplementalUnits({ projectId, incoming: supplementalUnits(item.units), existing });
           const probe = { engine: item.engine ?? current.engine, root: '.', capabilities: { extract: true, nativeBuild: true, assist: false } };
           const { layout, coverage, units } = await stageWorkbench({ project: current, probe, extraction: item, extractedWorkbench: item.workspaceDir,
-            scripts: { units: [], binding: current.scriptBinding ?? null }, allowAdditional: true, signal });
+            scripts: { units: [], binding: current.scriptBinding ?? null }, allowAdditional: true, admitSourceContext: false, signal });
           const previousUnits = new Map(existing.map(unit => [unit.id, unit]));
           for (const unit of units) {
             const previous = previousUnits.get(unit.id);
@@ -2784,7 +2811,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           }
         }
         const nativeLocations = await (await import('../technical/coverage.mjs')).resolveNativeLocations({ inventory: current.inventory, units: textSnapshot(projectId).units, roots: [sourceDir], signal });
-        const selected = selectSupplementalUnits({ projectId, incoming: item.units, existing: store.units(projectId), nativeLocations });
+        const selected = selectSupplementalUnits({ projectId, incoming: supplementalUnits(item.units), existing: store.units(projectId), nativeLocations });
         if (!selected.units.length) {
           await checkProof();
           await publish(() => {}, { addedUnits: 0, registryChanged: false, generation: baseGeneration });
@@ -3184,7 +3211,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
   }
 
-  async function stageWorkbench({ project, probe, extraction, extractedWorkbench, scripts, allowAdditional, signal, onProgress }) {
+  async function stageWorkbench({ project, probe, extraction, extractedWorkbench, scripts, allowAdditional, admitSourceContext, signal, onProgress }) {
     const { id, workspaceDir } = project;
     const resourceRoot = typeof probe.root === 'string' ? probe.root : '.';
     if (path.isAbsolute(resourceRoot) || resourceRoot.split(/[\\/]/).includes('..')) throw new Error('适配器资源目录定位无效');
@@ -3220,7 +3247,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       seen.add(legacyId);
       return extractedUnit(id, raw);
     });
-    const units = await withControlEvidence(rawUnits, extractedWorkbench, extractedScripts.binding, extraction.engine ?? probe.engine);
+    const units = await withControlEvidence(rawUnits, extractedWorkbench, extractedScripts.binding, extraction.engine ?? probe.engine, { admitSourceContext });
     signal.throwIfAborted();
     const previousUnits = store.units(id);
     const incomingIndex = new Map(units.map(unit => [unit.id, unit]));

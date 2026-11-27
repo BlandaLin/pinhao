@@ -1,5 +1,6 @@
 import { taskPrompt, REQUEST_BATCH_LIMITS } from './provider.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
+import { sourceBoundary } from '../exchange/source-context.mjs';
 import { textRequestLimits, textRequestEstimate, textGroupCapacityError, textOutputShape } from './text-capacity.mjs';
 
 export { REQUEST_BATCH_LIMITS } from './provider.mjs';
@@ -9,6 +10,12 @@ export function requestPromptCharacters({ system, prompt }) {
 }
 
 const nearestFirst = (left, right) => left.distance - right.distance || left.position - right.position;
+
+function referencePartition(unit) {
+  const boundary = sourceBoundary(unit);
+  if (!boundary) return JSON.stringify(unit.context?.branch_path ?? unit.context?.branchPath ?? unit.context?.branch ?? null);
+  return boundary.branchKnown ? `source:${JSON.stringify([boundary.blockKey, boundary.branchKey])}` : `unknown:${unit.id}`;
+}
 
 // Retain only the nearest rows, with the original scope position breaking ties.
 function nearestScopeRows(index, anchors, requested, existing, limit, branches) {
@@ -54,8 +61,7 @@ function nearestScopeRows(index, anchors, requested, existing, limit, branches) 
 /** Reuse for one unchanged project snapshot; create a new selector after unit writes. */
 export function createRequestReferenceSelector(allUnits, { story = buildStoryContext(allUnits), referenceRowsPerTarget } = {}) {
   const byId = new Map(allUnits.map(unit => [unit.id, unit])), order = new Map(allUnits.map((unit, index) => [unit.id, index])), syncMembers = new Map();
-  const branches = new Map(allUnits.map(unit => [unit.id,
-    JSON.stringify(unit.context?.branch_path ?? unit.context?.branchPath ?? unit.context?.branch ?? null)]));
+  const branches = new Map(allUnits.map(unit => [unit.id, referencePartition(unit)]));
   const scopeIndexes = new WeakMap();
   const scopeIndex = scope => {
     let index = scopeIndexes.get(scope);
