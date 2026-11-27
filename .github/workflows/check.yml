@@ -21,8 +21,101 @@ jobs:
         with:
           node-version: '24'
           cache: npm
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: '3.12.10'
       - run: npm ci
       - run: npm run build
       - run: npm run check:public
       - run: npm run test:ci
+        env:
+          PINHAO_PYTHON: ${{ steps.python.outputs.python-path }}
+          PINHAO_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+
+  windows-extended:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.16.0'
+          cache: npm
+      - uses: actions/setup-python@v7
+        id: python
+        with:
+          python-version: '3.12.10'
+      - run: npm ci
+      - name: Build the pinned DSH SDK for the service integration fixture
+        run: npm run prepare:dsh -- --build
+      - name: Prepare packaging and image fixtures
+        run: |
+          New-Item -ItemType Directory -Force 'local/managed-node', 'local/runtime/fonts' | Out-Null
+          Copy-Item -LiteralPath (node -p 'process.execPath') -Destination 'local/managed-node/node.exe'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.16.0/SHASUMS256.txt' -OutFile 'local/managed-node/SHASUMS256.txt'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/nodejs/node/v24.16.0/LICENSE' -OutFile 'local/managed-node/LICENSE'
+          $font = 'local/runtime/fonts/LXGWWenKai-Regular.ttf'
+          Invoke-WebRequest -Uri 'https://github.com/lxgw/LxgwWenKai/releases/download/v1.522/LXGWWenKai-Regular.ttf' -OutFile $font
+          if ((Get-FileHash -LiteralPath $font -Algorithm SHA256).Hash -ne '39ad71264b588165b469e35e6afb162a378dacd1f95348160240ba9038ac3009') {
+            throw 'The pinned LXGW WenKai test font checksum differs.'
+          }
+      - run: npm run test:ci:extended
+        env:
+          PINHAO_PYTHON: ${{ steps.python.outputs.python-path }}
+          PINHAO_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+          PINHAO_DSH_TEST_RUNTIME: ${{ github.workspace }}/local/upstream/deepseek-harness
+
+  windows-engine-tools:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+      - run: npm ci
+      - name: Prepare .NET Framework 2.0 references for managed tools
+        shell: powershell
+        run: |
+          $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework/v2.0.50727/mscorlib.dll'
+          if (-not (Test-Path -LiteralPath $framework)) {
+            Enable-WindowsOptionalFeature -Online -FeatureName NetFx3 -All -NoRestart
+          }
+          if (-not (Test-Path -LiteralPath $framework)) { throw 'The managed tests require .NET Framework 2.0 references.' }
+      - run: npm run prepare:tools
+      - name: Run engine adapter and runtime tests
+        env:
+          PINHAO_MANAGED_TOOLS: ${{ github.workspace }}/local/dependencies/managed
+        run: |
+          Write-Host 'Standalone Godot 2/3/4 and KiriKiriZ runtime probes may skip because those application runtimes are separate from the pinned codec/tool setup. Unittest prints fixture-level skip reasons.'
+          npm run test:engines
+      - name: Test tutorial lessons
+        run: python -B -m unittest discover -s kits/workbench-tutorial -p test_lesson.py -v
+      - name: Test tutorial toolkit
+        run: python -B -m unittest discover -s kits/workbench-tutorial/toolkit -p 'test_*.py' -v
+      - name: Test release size measurement
+        run: python -B -m unittest scripts/test_release_size.py -v
+
+  windows-ui:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
       - run: npm run test:ui

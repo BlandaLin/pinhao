@@ -1,12 +1,14 @@
 import electron from "electron";
 import { build } from "esbuild";
-import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
-const parent = path.join(root, "local/ui-regression");
+const parent = path.resolve(tmpdir());
+const directoryPrefix = "pinhao-ui-";
 async function main() {
   const { app, BrowserWindow } = electron;
   const directory = process.env.PINHAO_UI_TEST_DIR;
@@ -20,10 +22,12 @@ async function main() {
       { fixture: "onboarding", run: "runOnboardingChecks" },
       { fixture: "theme", run: "runThemeChecks" },
       { fixture: "settings-feedback", run: "runSettingsFeedbackChecks" },
+      { fixture: "assist-controls", run: "runAssistControlsChecks" },
     ];
     const selectedSuite = process.env.PINHAO_UI_TEST_SUITE;
     const suites = selectedSuite ? availableSuites.filter(suite => suite.fixture === selectedSuite) : availableSuites;
     if (!suites.length) throw new Error(`Unknown UI test suite: ${selectedSuite}`);
+    if (selectedSuite) console.log(`UI suites skipped: PINHAO_UI_TEST_SUITE selects ${selectedSuite} only.`);
     await build({
       entryPoints: suites.map(({ fixture }) => path.join(root, `apps/desktop/electron/tests/fixtures/${fixture}.tsx`)),
       outdir: directory,
@@ -53,7 +57,11 @@ async function main() {
       console.log(`UI suite: ${fixture}`);
       // Separate documents keep each fixture's captured API mock isolated.
       await window.loadFile(path.join(directory, `${fixture}.html`));
-      results.push(...await window.webContents.executeJavaScript(`window.${run}()`));
+      const suiteResults = await window.webContents.executeJavaScript(`window.${run}()`);
+      if (!suiteResults.length) throw new Error(`UI suite returned no checks: ${fixture}`);
+      const passed = suiteResults.filter(result => result.passed).length;
+      console.log(`UI suite results: ${fixture} ${passed} passed, ${suiteResults.length - passed} failed`);
+      results.push(...suiteResults);
     }
     code = results.every((result) => result.passed) ? 0 : 1;
     console.log(JSON.stringify({ uiRegression: results }));
@@ -76,13 +84,12 @@ if (process.versions.electron) {
   });
 
 async function run() {
-  await mkdir(parent, { recursive: true });
-  const directory = await mkdtemp(path.join(parent, "editor-"));
+  const directory = await mkdtemp(path.join(parent, directoryPrefix));
   try {
     const result = spawnSync(electron, [fileURLToPath(import.meta.url)], {
       encoding: "utf8",
       windowsHide: true,
-      timeout: 30_000,
+      timeout: 60_000,
       env: { ...process.env, PINHAO_UI_TEST_DIR: directory },
     });
     process.stdout.write(result.stdout || "");
@@ -98,7 +105,7 @@ async function run() {
     // Profile handles are released only after the Electron child has exited.
     if (
       path.dirname(directory) !== parent ||
-      !path.basename(directory).startsWith("editor-")
+      !path.basename(directory).startsWith(directoryPrefix)
     )
       throw new Error("Unexpected test directory");
     await rm(directory, {

@@ -408,8 +408,16 @@ test('six ordinary text agents preserve name choices and disjoint commits on res
     assert.equal(new Set(resumed.flat()).size, resumed.flat().length);
     assert.ok(resumed.flat().every(id => !committed.has(id)));
     const tasks = inspect.tasks('neutral-project');
-    const byId = new Map(tasks.map(task => [task.id, task]));
-    for (const task of previousTasks) assert.deepEqual(byId.get(task.id)?.unitIds, task.unitIds);
+    const previousSteps = Map.groupBy(previousTasks, task => task.logicalStepId);
+    const resumedSteps = Map.groupBy(tasks, task => task.logicalStepId);
+    for (const [stepId, previousChain] of previousSteps) {
+      assert.ok(stepId, 'Resumable text tasks must have a logical step ID');
+      const before = previousChain.flatMap(task => task.unitIds);
+      const after = (resumedSteps.get(stepId) ?? []).flatMap(task => task.unitIds);
+      const members = new Set(after);
+      assert.deepEqual(members, new Set(before), `Logical step ${stepId} must conserve its members on resume`);
+      assert.equal(members.size, after.length, `Logical step ${stepId} must assign each member to one task`);
+    }
     const assigned = tasks.filter(task => ['running', 'queued'].includes(task.status)).flatMap(task => task.unitIds);
     assert.equal(new Set(assigned).size, assigned.length, 'Two live tasks must not own the same name');
     assert.ok(tasks.every(task => task.role === 'translation' && !['glossary', 'glossary-repair'].includes(task.kind)));

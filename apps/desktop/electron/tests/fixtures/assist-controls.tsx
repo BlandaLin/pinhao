@@ -22,7 +22,13 @@ window.pinhao = {
     return current;
   },
   configureAssist: async input => { configured.push(input); detail = { ...detail, assistEnabled: input.enabled }; return detail; },
-  listAssistSaveBackups: async () => ({ saveFile: current.saveFile!, backups: [{ id: backupId, sha256: 'd'.repeat(64), createdAt: '2026-10-25T00:00:00Z', bytes: 120 }] }),
+  listAssistSaveBackups: async () => ({
+    saveFile: current.saveFile!,
+    backups: [{
+      id: backupId, filePath: current.saveFile!.path, status: 'available',
+      currentSha256: current.saveFile!.sha256, sha256: 'd'.repeat(64), createdAt: '2026-10-25T00:00:00Z', bytes: 120,
+    }],
+  }),
   restoreAssistSave: async input => { restored.push(input); current = { ...current, gold: 4, saveFile: { ...current.saveFile!, sha256: restoredHash } }; return current; },
 } as DesktopApi;
 const { default: Assist } = await import('../../../src/Assist');
@@ -60,8 +66,8 @@ export async function runAssistControlsChecks() {
     ['disabled live assistance does not promise an automatic connection or repeat stale connection instructions', async () => {
       await mount('live', { enabled: false, detail: '点击启动后自动连接旧状态' });
       const text = document.body.textContent || '';
-      assert(text.includes('当前不会连接或显示游戏状态') && text.includes('开启实时辅助'), 'The disabled state must explain how to resume assistance');
-      assert(!text.includes('点击启动后自动连接旧状态') && !text.includes('这里会自动显示当前游戏状态'), 'The disabled state must override stale or enabled-only instructions');
+      assert(text.includes('实时辅助已关闭。要修改游戏数据，请先开启辅助，再从这里启动成品。') && text.includes('开启实时辅助'), 'The disabled state must explain how to resume assistance');
+      assert(!text.includes('点击启动后自动连接旧状态') && !text.includes('连接后显示游戏状态'), 'The disabled state must override stale or enabled-only instructions');
       assert(configured.length === 0 && commands.length === 0, 'Rendering the disabled state must not silently enable or edit the game');
     }],
     ['unnamed real ID can be searched and edited without an AI gate', async () => {
@@ -81,7 +87,7 @@ export async function runAssistControlsChecks() {
       inputValue(document.querySelector<HTMLInputElement>('[aria-label="新的游戏金钱"]')!, '99'); await wait();
       button('恢复存档备份').click(); await until(dialog);
       assert(restored.length === 0, 'Opening the backup dialog must not restore immediately');
-      assert(dialog()!.textContent?.includes('当前进度会先另存为备份'), 'Restore must describe the pre-restore backup');
+      assert(dialog()!.textContent?.includes('已有文件先备份，缺失文件重新创建'), 'Restore must describe the pre-restore backup and missing-file behavior');
       button('确认恢复', dialog()!).click();
       await until(() => restored.length === 1 && !dialog());
       assert(restored[0].backupId === backupId && restored[0].expectedSaveSha256 === selectedHash, 'Restore must submit the selected backup and current CAS hash');
@@ -103,7 +109,7 @@ export async function runAssistControlsChecks() {
       button('关闭实时辅助').click();
       await until(() => configured.length === 1 && document.body.textContent?.includes('实时辅助已关闭，仍可正常游玩'));
       assert(configured[0].enabled === false && configured[0].projectId === detail.id, 'Close must configure the selected project');
-      assert(document.body.textContent?.includes('已经修改的游戏进度和存档不会撤销'), 'Closing must not imply undoing progress');
+      assert(document.body.textContent?.includes('实时辅助已关闭，下次启动仍保持关闭。此前修改的进度和存档不会还原。'), 'Closing must stay in effect after restart and preserve progress');
       button('开启实时辅助').click();
       await until(() => configured.length === 2 && document.body.textContent?.includes('实时辅助已开启。重新启动成品后连接。'));
       assert(configured[1].enabled === true && !errors.length, 'Reopen must be explicit and leave no mock error');

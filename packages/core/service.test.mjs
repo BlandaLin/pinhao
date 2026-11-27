@@ -253,7 +253,7 @@ test('text profile handoff merges non-overlapping concurrent changes', async (t)
 const sameSceneUnits = (count) => Array.from({ length: count }, (_, i) => ({ id: `partial-${i}`, source: `neutral line ${i}`, translation: `neutral line ${i}`, tokens: [], kind: 'message', context: { file: 'OneScene.json' } }));
 async function withoutProofreading(service) { const settings = (await service.snapshot()).settings; await service.saveSettings({ ...settings, proofreading: false }); }
 
-test('partial model records repair only the missing ID with the accepted scene as reference', async (t) => {
+test('partial model records repair only the missing ID without resending accepted translations', async (t) => {
   const requests = [];
   const { service, gameDir, root } = await fixture(t, { units: sameSceneUnits(16), provider: async (args) => {
     const payload = args.wire.payload; requests.push(payload);
@@ -266,10 +266,15 @@ test('partial model records repair only the missing ID with the accepted scene a
   const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
   assert.equal(done.skipped, 0); assert.deepEqual(requests.map((p) => p.units.length), [16, 1]);
   const missing = requests[0].units.at(-1);
-  assert.equal(requests[1].units[0].id, missing.id);
-  assert.deepEqual(requests[1].repairInstruction.missingIds, [missing.id]);
-  const accepted = requests[0].units.slice(0, -1);
-  assert.ok(requests[1].referenceOnly.some(ref => ref.id === accepted.at(-1).id && ref.currentTranslation === `译文 ${ref.source}`));
+  const repair = requests[1];
+  assert.deepEqual(repair.units.map(unit => unit.id), [missing.id]);
+  assert.deepEqual(repair.repairInstruction.missingIds, [missing.id]);
+  const acceptedIds = new Set(requests[0].units.slice(0, -1).map(unit => unit.id));
+  assert.ok([...repair.units, ...repair.referenceOnly].every(unit => !acceptedIds.has(unit.id)),
+    'Repair must omit every accepted unit from both targets and references');
+  const { units } = await service.listText({ projectId: p.id });
+  assert.equal(units.length, 16);
+  assert.ok(units.every(unit => unit.status === 'translated' && unit.revision === 1 && unit.translation === `译文 ${unit.source}`));
   const store = createStore(path.join(root, 'data'));
   assert.equal(store.all('tasks', p.id).find((task) => task.role === 'translation').responseSummary.finishReason, 'stop'); store.close();
 });
@@ -713,11 +718,24 @@ test('pause propagates cancellation, preserves revisions and supports continue',
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
 });
 test('all projects share the configured concurrency pool', async (t) => {
-  let inFlight = 0, peak = 0;
-  const units = Array.from({ length: 64 }, (_, i) => ({ id: `x-${i}`, source: `word ${i}`, translation: `word ${i}`, tokens: [], context: { file: `scene${i}` } }));
-  const { service, gameDir } = await fixture(t, { units, provider: async (args) => { inFlight++; peak = Math.max(peak, inFlight); await new Promise((resolve) => setTimeout(resolve, 10)); try { return await provider(args); } finally { inFlight--; } } });
-  const a = await service.createProject({ gameDir }); const b = await service.createProject({ gameDir });
-  await service.startProject({ projectId: a.id }); await service.startProject({ projectId: b.id });
+  let inFlight = 0, peak = 0, release;
+  const firstWave = new Promise(resolve => { release = resolve; });
+  const { service, gameDir } = await fixture(t, { provider: async (args) => {
+    inFlight++;
+    peak = Math.max(peak, inFlight);
+    try {
+      await firstWave;
+      await new Promise(resolve => setTimeout(resolve, 10));
+      return await provider(args);
+    } finally { inFlight--; }
+  } });
+  // Each project has one translation batch, so three overlapping requests must span projects.
+  const projects = [];
+  for (let index = 0; index < 4; index++) projects.push(await service.createProject({ gameDir }));
+  try {
+    for (const project of projects) await service.startProject({ projectId: project.id });
+    await eventually(() => peak >= 3);
+  } finally { release(); }
   await eventually(async () => (await service.snapshot()).projects.every((p) => p.status === 'completed'));
   assert.equal(peak, 3);
 });

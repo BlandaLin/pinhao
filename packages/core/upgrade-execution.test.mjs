@@ -103,39 +103,55 @@ test('zero-edit review records evidence issues without rewriting accepted transl
   assert.deepEqual(f.calls.filter(call => call.role === 'proofreading').map(call => call.payload.reviewScope?.stage), ['scene', 'consistency']);
 });
 
-test('explicit semantic equivalence reuses an accepted source for a pending occurrence', async t => {
+test('ordinary dialogue is translated independently despite a model-declared equivalence', async t => {
   // The duplicate line carries a different term scope, so host-side fan-out deliberately skips it
   // (fanOutKeyFor includes semanticScope) and this exercises the model-declared equivalence path.
   const raw = Array.from({ length: 18 }, (_, i) => ({ id: `line-${i}`, source: (i === 16 ? 'A quiet room 0.' : `A quiet room ${i}.`).repeat(15), kind: 'message', tokens: [], context: { file: 'scene.json', ...(i === 16 ? { semanticScope: 'room-label' } : {}) } }));
-  let sharedTarget, evidenceQueries = 0;
+  let sharedSource, sharedTarget, evidenceQueries = 0;
   const f = await fixture(t, { units: raw,
     // This case needs a separate target batch even when the chosen model can combine over 16 short rows.
     settings: { connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral', contextWindow: 32768, maxOutputTokens: 900 } },
     provider: async (_args, payload) => {
-    const records = payload.units.map(unit => ({ id: unit.id, translation: `中文 ${unit.source}` }));
-    if (payload.units[0].source.startsWith('A quiet room 0.')) {
+      const records = payload.units.map(unit => ({ id: unit.id,
+        translation: `${unit.id === sharedTarget ? '另一处译文' : '中文'} ${unit.source}` }));
       const source = payload.units[0];
+      if (sharedTarget || !source.source.startsWith('A quiet room 0.')) return { records };
       if (!payload.evidenceResults?.some(answer => answer.query?.text === source.source)) {
         evidenceQueries++;
         return { evidenceRequests: [{ query: { text: source.source, offset: 0, limit: 32 }, reason: 'Find the separately scoped duplicate location label.' }] };
       }
       const target = payload.referenceOnly.find(unit => unit.id !== source.id && unit.source === source.source);
-      assert.ok(target); sharedTarget = target.id;
+      assert.ok(target);
+      sharedSource = source.id;
+      sharedTarget = target.id;
       assert.ok(payload.units.every(unit => unit.id !== target.id), 'The separately scoped occurrence must still be a pending read-only reuse target');
       assert.ok(payload.evidenceResults.some(answer => answer.returnedIds.includes(target.id)), 'The host must actually supply the queried occurrence before it becomes equivalence evidence');
       return { records, semanticDecisions: [{ id: 'quiet-room-label', entity: 'room-label', sense: 'same authored location label',
         scope: { unitIds: [source.id, target.id] }, evidenceIds: [source.id, target.id], expectedRevision: 0,
         equivalence: { fromUnitId: source.id, toUnitIds: [target.id] } }] };
-    }
-    return { records };
-  } });
+    } });
   await f.service.startProject({ projectId: f.project.id });
   const done = await finish(f.service, f.project.id);
   assert.equal(done.status, 'completed', done.lastError);
-  const target = (await f.service.listText({ projectId: f.project.id })).units.find(unit => unit.id === sharedTarget);
   assert.equal(evidenceQueries, 1);
-  assert.equal(target.semanticDecision.id, 'quiet-room-label');
-  assert.equal(f.calls.some(call => call.payload.units.some(unit => unit.id === sharedTarget)), false);
+  const { units } = await f.service.listText({ projectId: f.project.id });
+  const source = units.find(unit => unit.id === sharedSource);
+  const target = units.find(unit => unit.id === sharedTarget);
+  assert.equal(source.translation, `中文 ${source.source}`);
+  assert.equal(target.translation, `另一处译文 ${target.source}`);
+  assert.equal(target.status, 'translated');
+  assert.equal(target.revision, 1);
+  assert.equal(target.semanticDecision, undefined);
+  assert.equal(target.buttonEquivalence, undefined);
+  assert.equal(f.calls.filter(call => call.role === 'translation'
+    && call.payload.units.some(unit => unit.id === sharedTarget)).length, 1);
+  const inspection = createStore(f.dataDir);
+  try {
+    const decision = inspection.one('projects', f.project.id).semanticPreparation.decisions.find(item => item.id === 'quiet-room-label');
+    assert.deepEqual(decision?.equivalenceSuggestion, { fromUnitId: sharedSource, toUnitIds: [sharedTarget] });
+    assert.equal(decision.equivalence, undefined);
+  } finally { inspection.close(); }
+  assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'preserved original');
 });
 
 test('modified managed output is retained and gets a fresh build instead of stale acceptance', async t => {
