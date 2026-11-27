@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, lockedNameMismatches } from './glossary.mjs';
+import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, lockedNameMismatches } from './glossary.mjs';
 
 const unit = (id, source, translation, patch = {}) => ({ id, source, sourceHash: `hash-${id}`, translation, status: 'translated', kind: 'dialogue', tokens: [], context: {}, ...patch });
 const line = (id, translation = '米娜', patch = {}) => unit(id, `ミナ、場面${id}です。`, `${translation}，这是场景${id}。`, { termChoices: [{ source: 'ミナ', translation }], ...patch, context: { speaker: 'ミナ', ...patch.context } });
@@ -9,6 +9,26 @@ const nineToTwo = () => [unit('name', 'ミナ', '美娜', { kind: 'character_nam
   ...Array.from({ length: 9 }, (_, index) => line(`a${index}`)), line('b', '美娜')];
 const lockedName = (source, translation = '凛', patch = {}) => unit('locked-name', source, translation, {
   kind: 'character_name', context: { actorId: 1 }, manualLock: true, ...patch,
+});
+
+test('incremental scans carry forward the persisted spelling of disputed explicit locks', () => {
+  const rows = [lockedName('Dart', '共名', { id: 'first' }), lockedName('Dart', '共名', { id: 'second' }),
+    unit('unrelated', 'A lantern is lit.', '亮起灯火。', { termChoices: [{ source: 'lantern', translation: '灯火' }] })];
+  const original = scan(rows);
+  const prior = { ...original, entries: original.entries.map(entry => entry.source === 'Dart'
+    ? { ...entry, lockSource: { kind: 'glossary' }, translation: '钉名', approvedAliases: ['短名'] } : entry) };
+  const tracker = trackTerminology(rows, prior, 'zh-Hans');
+  let expected = scan(rows, prior);
+  assert.deepEqual(tracker.glossary, expected);
+  rows[0] = { ...rows[0], translation: '异名' };
+  expected = scan(rows, expected);
+  assert.deepEqual(tracker.update([rows[0]]), expected);
+  assert.equal(expected.entries.find(entry => entry.source === 'Dart').recommended, '钉名');
+  rows[2] = { ...rows[2], translation: '已有照明。', termChoices: undefined };
+  expected = scan(rows, expected);
+  assert.deepEqual(tracker.update([rows[2]]), expected);
+  assert.equal(expected.entries.find(entry => entry.source === 'Dart').recommended, 'Dart');
+  assert.equal(tracker.update([{ ...rows[0], context: { actorId: 2 } }]), undefined);
 });
 
 test('a unique locked name without term choices routes once and ignores vote aliases until explicitly approved', () => {

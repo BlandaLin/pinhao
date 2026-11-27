@@ -131,34 +131,36 @@ function nameLock(entry, old, witnesses) {
   } : {}) };
 }
 
-/** Derive terminology from accepted language work only; this never creates billable prerequisite tasks. */
-export function scanTerminology(units, previous, targetLanguage) {
-  const anchors = anchorIndex(units), origins = independentOrigins(units), groups = new Map();
-  const byId = new Map(units.map(unit => [unit.id, unit]));
-  const oldEntries = previous?.targetLanguage === targetLanguage ? previous.entries ?? [] : [];
-  const oldById = new Map(oldEntries.map(entry => [entry.id, entry]));
-  for (const unit of units) {
-    if (!accepted(unit) || !inLanguage(unit, targetLanguage)) continue;
-    const originalTranslation = voteTranslation(unit), choices = [...(Array.isArray(unit.termChoices) ? unit.termChoices : [])];
-    if (isTermField(unit)) choices.push({ source: plain(unit.source), translation: plain(originalTranslation) });
-    for (const choice of choices) {
-      if (!validTerm(choice?.source) || !validTerm(choice?.translation) || !containsTerm(unit.source, choice.source) || !containsTerm(originalTranslation, choice.translation)) continue;
-      const source = plain(choice.source), translation = plain(choice.translation), relation = termScope(unit, source, anchors);
-      const key = JSON.stringify([source, relation.category, relation.scope.identity ?? null]), id = `g-${sha256(key).slice(0, 24)}`;
-      let group = groups.get(id);
-      if (!group) { group = { id, source, category: relation.category, scope: { category: relation.category, ...relation.scope }, identityProven: relation.proven, choices: new Map(), unitIds: new Set(), lockedTranslations: new Set(), nameLocks: new Map() }; groups.set(id, group); }
-      group.unitIds.add(unit.id);
-      const origin = origins.get(unit.id), votes = group.choices.get(origin) ?? new Map(), ids = votes.get(translation) ?? new Set();
-      ids.add(unit.id); votes.set(translation, ids); group.choices.set(origin, votes);
-      const lockedNameField = isNameField(unit) && isAutomationProtected(unit) && plain(unit.source) === source
-        && validTerm(plain(unit.translation)) && plain(unit.translation) === translation && !(unit.tokens?.length ?? 0) && !/\{\{/u.test(unit.source);
-      if (lockedNameField) {
-        const ids = group.nameLocks.get(translation) ?? [];
-        ids.push(unit.id); group.nameLocks.set(translation, ids);
-      }
-      if (locked(unit) || lockedNameField) group.lockedTranslations.add(translation);
+function terminologyChoices(unit, targetLanguage) {
+  if (!accepted(unit) || !inLanguage(unit, targetLanguage)) return [];
+  const originalTranslation = voteTranslation(unit), choices = [...(Array.isArray(unit.termChoices) ? unit.termChoices : [])];
+  if (isTermField(unit)) choices.push({ source: plain(unit.source), translation: plain(originalTranslation) });
+  return choices.filter(choice => validTerm(choice?.source) && validTerm(choice?.translation)
+    && containsTerm(unit.source, choice.source) && containsTerm(originalTranslation, choice.translation))
+    .map(choice => [plain(choice.source), plain(choice.translation)]);
+}
+
+function addTerminologyChoices(groups, unit, choices, anchors, origins) {
+  for (const [source, translation] of choices) {
+    const relation = termScope(unit, source, anchors);
+    const key = JSON.stringify([source, relation.category, relation.scope.identity ?? null]), id = `g-${sha256(key).slice(0, 24)}`;
+    let group = groups.get(id);
+    if (!group) { group = { id, source, category: relation.category, scope: { category: relation.category, ...relation.scope }, identityProven: relation.proven, choices: new Map(), unitIds: new Set(), lockedTranslations: new Set(), nameLocks: new Map() }; groups.set(id, group); }
+    group.unitIds.add(unit.id);
+    const origin = origins.get(unit.id), votes = group.choices.get(origin) ?? new Map(), ids = votes.get(translation) ?? new Set();
+    ids.add(unit.id); votes.set(translation, ids); group.choices.set(origin, votes);
+    const lockedNameField = isNameField(unit) && isAutomationProtected(unit) && plain(unit.source) === source
+      && validTerm(plain(unit.translation)) && plain(unit.translation) === translation && !(unit.tokens?.length ?? 0) && !/\{\{/u.test(unit.source);
+    if (lockedNameField) {
+      const ids = group.nameLocks.get(translation) ?? [];
+      ids.push(unit.id); group.nameLocks.set(translation, ids);
     }
+    if (locked(unit) || lockedNameField) group.lockedTranslations.add(translation);
   }
+}
+
+function terminologyEntries(groups, oldEntries, byId, changedLocks) {
+  const oldById = new Map(oldEntries.map(entry => [entry.id, entry]));
   const entries = [];
   for (const group of groups.values()) {
     const variants = new Map();
@@ -185,13 +187,86 @@ export function scanTerminology(units, previous, targetLanguage) {
       return reviewedTerm(unit, entry);
     })) entry.needsReview = false;
     if (old && glossaryHash([{ ...old, revision: 0 }]) !== glossaryHash([{ ...entry, revision: 0 }])) entry.revision++;
+    // A disputed explicit lock can display the source. Its persisted spelling is the next scan's input.
+    if (changedLocks && (explicitlyLocked(entry) ? entry.translation : undefined) !== manuallySet) changedLocks.add(entry.source);
     entries.push(entry);
   }
   // Explicit user decisions survive rescans; old generated pending/confirmed candidates do not.
   for (const entry of oldEntries) if (explicitlyLocked(entry) && !groups.has(entry.id)) entries.push({ ...entry, status: 'confirmed', votes: [], unitIds: entry.unitIds ?? [], identityProven: true,
     ...(entry.category === 'name' ? nameLock(entry, entry, []) : {}) });
+  return entries;
+}
+
+const priorEntries = (previous, language) => previous?.targetLanguage === language ? previous.entries ?? [] : [];
+function terminologyResult(entries, targetLanguage) {
   entries.sort((a, b) => a.id.localeCompare(b.id));
   return { version: GLOSSARY_VERSION, targetLanguage, entries, prepared: true, hash: glossaryHash(entries) };
+}
+
+/** Derive terminology from accepted language work only. */
+export function scanTerminology(units, previous, targetLanguage) {
+  const anchors = anchorIndex(units), origins = independentOrigins(units), groups = new Map();
+  const byId = new Map(units.map(unit => [unit.id, unit]));
+  for (const unit of units) addTerminologyChoices(groups, unit, terminologyChoices(unit, targetLanguage), anchors, origins);
+  return terminologyResult(terminologyEntries(groups, priorEntries(previous, targetLanguage), byId), targetLanguage);
+}
+
+const terminologyStructure = unit => JSON.stringify([unit.source, unit.kind, unit.legacyId, unit.context, unit.locator, unit.syncGroup, unit.translationSourceUnitId]);
+
+/** Index accepted contributions by source and reuse frozen identity anchors and vote origins. */
+export function trackTerminology(units, previous, targetLanguage) {
+  const anchors = anchorIndex(units), origins = independentOrigins(units), groups = new Map();
+  const byId = new Map(), positions = new Map(), sourcesById = new Map(), bySource = new Map();
+  function add(unit, choices) {
+    byId.set(unit.id, unit);
+    const sources = new Map();
+    for (const choice of choices) {
+      const [source] = choice, list = sources.get(source) ?? [];
+      list.push(choice); sources.set(source, list);
+    }
+    if (sources.size) sourcesById.set(unit.id, sources);
+    for (const [source, list] of sources) {
+      const contributors = bySource.get(source) ?? new Map();
+      contributors.set(unit.id, list); bySource.set(source, contributors);
+    }
+    return sources.keys();
+  }
+  for (const [position, unit] of units.entries()) {
+    positions.set(unit.id, position);
+    const choices = terminologyChoices(unit, targetLanguage);
+    add(unit, choices);
+    addTerminologyChoices(groups, unit, choices, anchors, origins);
+  }
+  let changedLocks = new Set();
+  let glossary = terminologyResult(terminologyEntries(groups, priorEntries(previous, targetLanguage), byId, changedLocks), targetLanguage);
+  return {
+    get glossary() { return glossary; },
+    update(changes) {
+      if (changes.some(unit => !byId.has(unit.id) || terminologyStructure(unit) !== terminologyStructure(byId.get(unit.id)))) return undefined;
+      const affected = new Set(changedLocks);
+      for (const unit of changes) {
+        for (const source of sourcesById.get(unit.id)?.keys() ?? []) {
+          affected.add(source);
+          const contributors = bySource.get(source);
+          contributors.delete(unit.id);
+          if (!contributors.size) bySource.delete(source);
+        }
+        sourcesById.delete(unit.id);
+        for (const source of add(unit, terminologyChoices(unit, targetLanguage))) affected.add(source);
+      }
+      if (!affected.size) return glossary;
+      const affectedGroups = new Map();
+      for (const source of affected) {
+        const contributors = [...(bySource.get(source) ?? [])].sort(([a], [b]) => positions.get(a) - positions.get(b));
+        for (const [id, choices] of contributors) addTerminologyChoices(affectedGroups, byId.get(id), choices, anchors, origins);
+      }
+      const previousEntries = [], untouched = [];
+      for (const entry of glossary.entries) (affected.has(entry.source) ? previousEntries : untouched).push(entry);
+      changedLocks = new Set();
+      glossary = terminologyResult([...untouched, ...terminologyEntries(affectedGroups, previousEntries, byId, changedLocks)], targetLanguage);
+      return glossary;
+    },
+  };
 }
 
 // Cached multi-pattern matching avoids the old all-terms x all-project-units scan.

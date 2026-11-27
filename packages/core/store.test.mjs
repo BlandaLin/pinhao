@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from './store.mjs';
@@ -13,6 +14,140 @@ async function fixture(t) {
 }
 
 const unit = (id, status = 'pending', changed = false) => ({ id, source: `Neutral scene ${id}.`, translation: changed ? `Translated scene ${id}.` : `Neutral scene ${id}.`, notes: '', status, revision: 0, sourceHash: `hash-${id}` });
+
+test('legacy issue history upgrades in place and keeps strict four-field deduplication, order and filters', async t => {
+  const directory = await fixture(t), dbPath = path.join(directory, 'pinhao.sqlite');
+  const previous = new DatabaseSync(dbPath);
+  previous.exec('CREATE TABLE issues (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL)');
+  const base = { category: 'synthetic', message: 'A\u0000β\uD801', severity: 'warning', createdAt: '2026-10-01' };
+  const rows = [
+    { ...base, id: 'resolved-first', resolvedAt: base.createdAt },
+    { ...base, id: 'duplicate-later' },
+    { ...base, id: 'null-unit', unitId: null },
+    { ...base, id: 'empty-unit', unitId: '' },
+    { ...base, id: 'null-task', taskId: null },
+    { ...base, id: 'empty-task', taskId: '' },
+    { ...base, id: 'different-category', category: 'distinct' },
+    { ...base, id: 'different-message', message: 'A' },
+    { ...base, id: 'encoding', category: 'wolf-encoding', unitId: 'line', severity: 'error', revision: 3,
+      sourceHash: 'source', sourceFingerprint: 'fingerprint', wolfEncoding: {} },
+    { ...base, id: 'info', severity: 'info' },
+  ];
+  const insert = previous.prepare('INSERT INTO issues VALUES(?,?,?)');
+  insert.run('other-project', 'different-project', JSON.stringify({ ...base, id: 'other-project' }));
+  for (const row of rows) insert.run(row.id, 'project', JSON.stringify(row).replace('β', '\\u03b2').replace('"revision":3', '"revision":3.0'));
+  const original = previous.prepare('SELECT rowid,* FROM issues ORDER BY rowid').all();
+  previous.close();
+
+  for (let opening = 0; opening < 2; opening++) {
+    const store = createStore(directory);
+    try {
+      assert.deepEqual(store.db.prepare('SELECT rowid,* FROM issues ORDER BY rowid').all(), original);
+      const keys = ['category', 'message', 'unitId', 'taskId'];
+      for (const issue of rows) {
+        const legacyMatch = rows.find(row => keys.every(key => row[key] === issue[key]));
+        assert.deepEqual(store.findIssue('project', issue), legacyMatch);
+      }
+      assert.equal(store.findIssue('project', { ...base, message: 'missing' }), undefined);
+      assert.equal(store.findIssue('different-project', base).id, 'other-project');
+      assert.deepEqual(store.issueSummary('project'), { total: 10, resolved: 1, information: 1,
+        outstandingTotal: 8, outstanding: 7, wolfEncoding: 1 });
+      const page = (options = {}) => store.issuePage('project', { offset: 0, limit: 2, ...options });
+      assert.deepEqual(page({ offset: 1 }), { total: 10, issues: rows.slice(1, 3) });
+      assert.deepEqual(page({ filter: 'information' }), { total: 1, issues: [rows[9]] });
+      assert.deepEqual(page({ filter: 'resolved' }), { total: 1, issues: [rows[0]] });
+      assert.deepEqual(page({ filter: 'outstanding', offset: 6 }), { total: 7, issues: [rows[7]] });
+      const exact = { filter: 'wolf-encoding', unitId: 'line', revision: 3, sourceHash: 'source', sourceFingerprint: 'fingerprint' };
+      assert.deepEqual(page(exact), { total: 1, issues: [rows[8]] });
+      assert.deepEqual(page({ ...exact, revision: 2 }), { total: 0, issues: [] });
+      assert.deepEqual(page({ offset: 100 }), { total: 10, issues: [] });
+      assert.deepEqual(store.openIssuesByCategory('project', ['wolf-encoding', 'synthetic'], ['', 'line']), [rows[3], rows[8]]);
+      assert.deepEqual(store.openIssuesByCategory('project', ['synthetic'], [undefined]), [rows[1], rows[4], rows[5], rows[7], rows[9]]);
+
+      const version = store.issueVersion('project');
+      assert.throws(() => store.transaction(() => {
+        store.put('issues', { ...rows[8], resolvedAt: base.createdAt }, 'project');
+        assert.equal(store.issueSummary('project').wolfEncoding, 0);
+        throw new Error('rollback issue');
+      }), /rollback issue/);
+      assert.ok(store.issueVersion('project') > version);
+      assert.equal(store.issueSummary('project').wolfEncoding, 1);
+      if (opening === 1) {
+        const external = new DatabaseSync(dbPath), beforeCommit = store.issueVersion('project');
+        try {
+          external.prepare('UPDATE issues SET body=? WHERE id=?').run(JSON.stringify({ ...rows[8], resolvedAt: base.createdAt }), rows[8].id);
+          assert.ok(store.issueVersion('project') > beforeCommit);
+          assert.equal(store.issueSummary('project').wolfEncoding, 0);
+          assert.equal(store.issueSummary('project').resolved, 2);
+          assert.deepEqual(page(exact), { total: 0, issues: [] });
+        } finally { external.close(); }
+      }
+    } finally { store.close(); }
+  }
+});
+
+test('preparing a project writes 1,000 different issues with one indexed lookup per add', async t => {
+  const { createService } = await import('./service.mjs');
+  const directory = await fixture(t), gameDir = path.join(directory, 'game');
+  await mkdir(gameDir);
+  const issues = Array.from({ length: 1000 }, (_, index) => ({ file: 'game-script.js', line: 1, message: `Diagnostic ${index}` }));
+  const originalPrepare = DatabaseSync.prototype.prepare;
+  let missingKeys = 0, matchedKeys = 0, bulkReads = 0, pointPlan;
+  DatabaseSync.prototype.prepare = function (sql) {
+    const statement = originalPrepare.call(this, sql);
+    if (sql.includes('FROM issues WHERE project_id=$project AND') && sql.endsWith('ORDER BY rowid LIMIT 1')) {
+      const get = statement.get.bind(statement);
+      statement.get = params => {
+        pointPlan ??= originalPrepare.call(this, `EXPLAIN QUERY PLAN ${sql}`).all(params).map(row => row.detail).join('\n');
+        const match = get(params);
+        if (match) matchedKeys++;
+        else missingKeys++;
+        return match;
+      };
+    }
+    if (sql === 'SELECT body FROM issues WHERE project_id=? ORDER BY rowid') {
+      const all = statement.all.bind(statement);
+      statement.all = (...args) => { bulkReads++; return all(...args); };
+    }
+    return statement;
+  };
+  let service;
+  try {
+    service = await createService({ dataDir: path.join(directory, 'profile'), compactIssueDetails: true,
+      worker: async (command, input) => {
+        if (command === 'catalog') return { engines: [] };
+        if (command === 'probe') return { engine: 'RPG Maker MZ', root: '.', capabilities: { extract: true } };
+        if (command === 'extract') return { workspaceDir: input.workspaceDir,
+          units: [{ id: 'line', source: 'One synthetic line.', kind: 'message', tokens: [], context: {} }] };
+        if (command === 'roundtrip') return { valid: true };
+        throw new Error(`Unexpected worker command: ${command}`);
+      }, scriptTools: { extractDisplayText: async () => ({ units: [], binding: null, issues: [...issues, issues[417]] }) },
+      imageTools: null, coverageScanner: async () => ({ needsAdaptation: false }) });
+    let project = await service.beginProject({ gameDir });
+    assert.equal(project.status, 'preparing');
+    for (const deadline = Date.now() + 10000; project.status === 'preparing' && Date.now() < deadline;) {
+      await delay(10);
+      project = await service.getProject({ projectId: project.id, summaryOnly: true });
+    }
+    assert.equal(project.status, 'ready', project.lastError);
+    assert.equal(missingKeys, 1000);
+    assert.equal(matchedKeys, 1);
+    assert.match(pointPlan, /SEARCH issues USING INDEX issues_duplicate \(project_id=\?(?: AND <expr>=\?){4}\)/);
+    assert.equal(project.issueCount, 1000);
+    assert.equal(project.issueSummary.outstanding, 1000);
+    assert.equal(Object.hasOwn(project, 'issues'), false);
+    const summary = await service.getProject({ projectId: project.id, summaryOnly: true });
+    assert.equal(summary.issueCount, 1000);
+    assert.equal(Object.hasOwn(summary, 'issues'), false);
+    const history = await service.listProjectIssues({ projectId: project.id, offset: 416, limit: 3 });
+    assert.equal(history.total, 1000);
+    assert.deepEqual(history.issues.map(row => row.message), issues.slice(416, 419).map(({ file, line, message }) => `${file}:${line}：${message}`));
+    assert.equal(bulkReads, 0);
+  } finally {
+    DatabaseSync.prototype.prepare = originalPrepare;
+    await service?.close();
+  }
+});
 
 test('scene result task projection leaves request histories out and preserves receipt data without writes', async t => {
   const store = createStore(await fixture(t));
@@ -158,6 +293,32 @@ test('indexed pages retain ordering, project boundaries, search, filters and cou
     assert.deepEqual(store.counts('missing'), { total: 0, proofread: 0, translated: 0, skipped: 0, needsEvidence: 0 });
     assert.throws(() => store.transaction(() => { store.putUnit('project', unit('rolled-back'), 0); throw new Error('rollback fixture'); }), /rollback/);
     assert.equal(store.unit('project', 'rolled-back'), undefined);
+  } finally { store.close(); }
+});
+
+test('zero-hit substring searches count once and never execute the page scan', async t => {
+  const store = createStore(await fixture(t));
+  const originalPrepare = store.db.prepare.bind(store.db), reads = [];
+  store.db.prepare = sql => {
+    const statement = originalPrepare(sql);
+    if (sql.includes('instr(lower(json_extract')) for (const method of ['get', 'all']) {
+      const execute = statement[method].bind(statement);
+      statement[method] = (...args) => { reads.push(method); return execute(...args); };
+    }
+    return statement;
+  };
+  try {
+    store.putUnit('project', { ...unit('one'), notes: 'Searchable note' });
+    store.putUnit('other-project', unit('exclusive'));
+    const page = (search, options) => store.page('project', { offset: 0, limit: 40, search, ...options });
+    assert.deepEqual(page('exclusive'), { total: 0, units: [] });
+    assert.deepEqual(reads.splice(0), ['get']);
+    const match = page('SEARCHABLE');
+    assert.equal(match.total, 1);
+    assert.deepEqual(match.units.map(row => row.id), ['one']);
+    assert.deepEqual(reads.splice(0), ['get', 'all']);
+    assert.deepEqual(page('SEARCHABLE', { filter: 'proofread' }), { total: 0, units: [] });
+    assert.deepEqual(reads, ['get']);
   } finally { store.close(); }
 });
 

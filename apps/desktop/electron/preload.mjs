@@ -2,7 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import { restoreCommandError } from '../../../packages/contracts/command-errors.js';
 
 const methods = [
-  'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listText', 'saveSettings',
+  'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listProjectIssues', 'listText', 'saveSettings',
   'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision', 'exportPackage',
   'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject', 'chooseDirectory',
   'chooseFile', 'chooseSaveFile', 'openPath', 'revealPath', 'launchGame', 'assistSnapshot', 'assistCommand',

@@ -6,7 +6,8 @@ import { PROJECT_LAYOUT, readProjectWorkspace } from './project-layout.mjs';
 import { emptyTextEvidenceQuality, summarizeTextRequests } from './usage.mjs';
 
 const projectMethods = ['counts', 'hasUnits', 'unitVersion', 'unitChangesSince', 'taskByFingerprint', 'taskStats', 'diagnosticStats',
-  'taskSummaries', 'buildSummaries', 'latestBuild', 'units', 'unitIndex', 'unitProgress', 'page', 'unit', 'revision'];
+  'taskSummaries', 'buildSummaries', 'latestBuild', 'units', 'unitsInSyncGroup', 'unitIndex', 'unitProgress', 'page', 'unit', 'revision',
+  'findIssue', 'issuePage', 'issueSummary', 'issueVersion', 'openIssuesByCategory'];
 const emptyCounts = () => ({ total: 0, proofread: 0, translated: 0, skipped: 0, needsEvidence: 0 });
 const catalogProject = value => Object.fromEntries(['id', 'name', 'gameDir', 'workspaceDir', 'engine', 'createdAt'].filter(key => value[key] !== undefined).map(key => [key, value[key]]));
 
@@ -172,11 +173,14 @@ export function createStore(dataDir) {
     if (method === 'unitVersion') return 0;
     if (method === 'hasUnits') return false;
     if (method === 'page') return { total: 0, units: [] };
+    if (method === 'issuePage') return { total: 0, issues: [] };
+    if (method === 'issueSummary') return { total: 0, resolved: 0, information: 0, outstandingTotal: 0, outstanding: 0, wolfEncoding: 0 };
+    if (method === 'issueVersion') return 0;
     if (method === 'taskSummaries') return { total: 0, tasks: [] };
     if (method === 'taskStats') return { counts: { total: 0 }, timing: {}, lanes: { adaptation: {}, text: {} } };
     if (method === 'diagnosticStats') return { tasks: { total: 0 }, requests: { total: 0, byRole: {} }, failures: [], batchSize: { byRole: {} } };
     if (method === 'unitProgress') return args[0] === undefined ? [] : undefined;
-    return ['units', 'unitIndex', 'buildSummaries'].includes(method) ? [] : undefined;
+    return ['units', 'unitsInSyncGroup', 'unitIndex', 'buildSummaries', 'openIssuesByCategory'].includes(method) ? [] : undefined;
   };
   return api;
 }

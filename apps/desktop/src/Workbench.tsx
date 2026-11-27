@@ -1,5 +1,5 @@
 import { tr, uiLocale, uiLanguage } from "../shared/ui-language.js";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -13,6 +13,9 @@ import {
 } from "lucide-react";
 import type {
   ImportResult,
+  Issue,
+  IssuePage,
+  IssueQuery,
   ProjectDetail,
   TextPage,
   TextUnit,
@@ -66,6 +69,66 @@ function unitListDetail(unit: TextUnit) {
   return unit.translation ? unit.source : unit.id;
 }
 
+export function IssuePages({ project, filter, children }: {
+  project: ProjectDetail;
+  filter: NonNullable<IssueQuery["filter"]>;
+  children: (issues: Issue[]) => ReactNode;
+}) {
+  const [requestedPage, setPage] = useState(0);
+  const [retry, setRetry] = useState(0);
+  const [result, setResult] = useState<{ key: string; data?: IssuePage; error?: string }>();
+  const { id: projectId, issueVersion } = project;
+  const count = project.issueSummary[filter === "wolf-encoding" ? "wolfEncoding" : filter];
+  const limit = filter === "wolf-encoding" ? 6 : pageSize;
+  const page = Math.min(requestedPage, Math.max(0, Math.ceil(count / limit) - 1));
+  const offset = page * limit;
+  const key = JSON.stringify([projectId, filter, issueVersion, offset, retry]);
+  const current = result?.key === key ? result : undefined;
+  const pages = Math.ceil((current?.data?.total ?? count) / limit);
+
+  useEffect(() => {
+    if (!count) return;
+    let active = true;
+    void api.listProjectIssues({ projectId, filter, offset, limit }).then(data => {
+      if (!active) return;
+      setPage(current => Math.min(current, Math.max(0, Math.ceil(data.total / limit) - 1)));
+      setResult({ key, data });
+    }, failure => {
+      if (active) setResult({ key, error: errorMessage(failure) });
+    });
+    return () => { active = false; };
+  }, [key, count, projectId, filter, offset, limit]);
+
+  if (!count) return null;
+  return <>
+    {current?.data ? children(current.data.issues) : current?.error !== undefined ? (
+      <div className="button-row">
+        <p role="alert">{current.error}</p>
+        <Button onClick={() => setRetry(value => value + 1)}>{tr("重新读取问题记录")}</Button>
+      </div>
+    ) : <p className="muted" role="status">{tr("正在读取问题记录…")}</p>}
+    {pages > 1 && <nav className="button-row" aria-label={tr("问题记录分页")}>
+      <Button disabled={!page} onClick={() => setPage(page - 1)}>{tr("上一页")}</Button>
+      <span aria-live="polite">{page + 1} / {pages}</span>
+      <Button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>{tr("下一页")}</Button>
+    </nav>}
+  </>;
+}
+
+export function ProjectWolfEncodingIssues({ project, onLocate }: {
+  project: ProjectDetail;
+  onLocate: (location: WolfLocation) => void;
+}) {
+  return <IssuePages key={project.id} project={project} filter="wolf-encoding">
+    {issues => <WolfEncodingIssues issues={issues} onLocate={onLocate} />}
+  </IssuePages>;
+}
+
+async function hasEncodingIssue(query: IssueQuery) {
+  const { issues } = await api.listProjectIssues(query);
+  return issues.length > 0;
+}
+
 export default function Workbench({
   project,
   initialLocation,
@@ -116,18 +179,33 @@ export default function Workbench({
   const decision = selected?.wolfExportDecision;
   const decisionCurrent = Boolean(decision && selected && decision.revision === selected.revision
     && decision.sourceHash === selected.sourceHash && decision.sourceFingerprint === project.sourceFingerprint);
-  const currentEncodingIssue = selected && project.issues?.some(issue =>
-    issue.wolfEncoding && !issue.resolvedAt && issue.unitId === selected.id && issue.revision === selected.revision
-    && issue.sourceHash === selected.sourceHash && issue.sourceFingerprint === project.sourceFingerprint);
+  const viewingReview = filter === "reviewed";
+  const encodingUnit = !viewingReview && project.issueSummary.wolfEncoding ? selected : null;
+  const unitId = encodingUnit?.id, revision = encodingUnit?.revision, sourceHash = encodingUnit?.sourceHash;
+  const { id: projectId, sourceFingerprint, issueVersion } = project;
+  const encodingQuery = useMemo<IssueQuery | null>(() => unitId ? {
+    projectId, filter: "wolf-encoding", unitId, revision, sourceHash, sourceFingerprint, limit: 1,
+  } : null, [projectId, unitId, revision, sourceHash, sourceFingerprint]);
+  const [encodingStatus, setEncodingStatus] = useState<{ query: IssueQuery; version: number; found: boolean }>();
+  const currentEncodingIssue = encodingStatus?.query === encodingQuery && encodingStatus.version === issueVersion
+    ? encodingStatus.found : undefined;
   const checkReplacement = Boolean((currentEncodingIssue || decision) && translation !== selected?.translation);
   const pageCount = Math.ceil(result.total / pageSize);
   const currentPage = result.total ? Math.floor(offset / pageSize) + 1 : 0;
-  const viewingReview = filter === "reviewed";
   const viewRef = useRef("");
   viewRef.current = viewingReview ? `reviewed:${reviewRoundId ?? ""}` : "formal";
   const reviewVersion = viewingReview ? JSON.stringify(project.reviewRound) : "";
   const unfinishedReview = !project.reviewRound?.committedAt &&
     ["scene", "consistency", "resolve", "commit"].includes(project.reviewRound?.stage ?? "");
+
+  useEffect(() => {
+    if (!encodingQuery) return;
+    let active = true;
+    void hasEncodingIssue(encodingQuery).then(found => {
+      if (active) setEncodingStatus({ query: encodingQuery, version: issueVersion, found });
+    }, () => { /* Saving retries the lookup and reports any failure. */ });
+    return () => { active = false; };
+  }, [encodingQuery, issueVersion]);
 
   useEffect(() => {
     setPageDraft(String(currentPage));
@@ -296,14 +374,17 @@ export default function Workbench({
     const submitted = { translation, notes };
     setSaving(true);
     try {
+      const validateReplacement = translation !== selected.translation && Boolean(decision
+        || (currentEncodingIssue ?? (encodingQuery && await hasEncodingIssue(encodingQuery))));
+      if (projectRef.current !== projectId || viewRef.current !== view) return;
       const input = {
         projectId,
         unitId: selected.id,
         translation,
         notes,
         expectedRevision: selected.revision,
-        action: checkReplacement ? 'confirm' as const : action,
-        ...(checkReplacement ? { checkWolfEncoding: true } : {}),
+        action: validateReplacement ? 'confirm' as const : action,
+        ...(validateReplacement ? { checkWolfEncoding: true } : {}),
       };
       const saved = await api.saveText(input);
       if (projectRef.current !== projectId || viewRef.current !== view) return;
@@ -319,7 +400,7 @@ export default function Workbench({
           unit.id === saved.id ? saved : unit,
         ),
       }));
-      onNotice(checkReplacement ? tr("替词已通过编码检查并保存。")
+      onNotice(validateReplacement ? tr("替词已通过编码检查并保存。")
         : action === 'confirm' ? tr("此条已确认，关联条目的疑点未改动") : tr("译文与备注已保存。"));
       await onRefresh();
     } catch (error) {
@@ -401,7 +482,7 @@ export default function Workbench({
       </Heading>
       <ProgressPanel progress={progress} compact onViewSceneReview={viewSceneResults} />
       {!progress && <ReviewCoverageStatus coverage={project.reviewCoverage} />}
-      <WolfEncodingIssues key={project.id} issues={project.issues ?? []} onLocate={locate} />
+      <ProjectWolfEncodingIssues project={project} onLocate={locate} />
       <div className="workbench-toolbar">
         <label className="search-field">
           <Search size={17} />

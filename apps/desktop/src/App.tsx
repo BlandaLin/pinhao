@@ -46,8 +46,8 @@ import {
   Progress,
   Status,
 } from "./components";
-import Workbench from "./Workbench";
-import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
+import Workbench, { IssuePages, ProjectWolfEncodingIssues } from "./Workbench";
+import type { WolfLocation } from "./WolfEncodingIssues";
 import {
   CompletionCard,
   NameCheckSummary,
@@ -1294,10 +1294,7 @@ function Release({
     });
     return () => { current = false; };
   }, [project.id, latest?.id]);
-  const outstanding = project.issues.filter((issue) => !issue.resolvedAt && issue.severity !== "info");
-  const otherOutstanding = outstanding.filter(issue => !issue.wolfEncoding);
-  const information = project.issues.filter((issue) => !issue.resolvedAt && issue.severity === "info");
-  const resolved = project.issues.filter((issue) => issue.resolvedAt);
+  const { outstandingTotal, outstanding, information, resolved } = project.issueSummary;
   async function share(event: FormEvent) {
     event.preventDefault();
     if (!filePath.trim()) return;
@@ -1377,7 +1374,7 @@ function Release({
           {tr("生成汉化版")}
         </Button>
       </Heading>
-      <WolfEncodingIssues key={project.id} issues={project.issues} onLocate={onLocate} />
+      <ProjectWolfEncodingIssues project={project} onLocate={onLocate} />
       <section className="panel">
         <div className="panel-heading">
           <h2>{tr("成品目录")}</h2>
@@ -1508,7 +1505,7 @@ function Release({
         <div className="panel-heading">
           <h2>{tr("处理摘要")}</h2>
           <div className="button-row">
-            <span className="tag">{outstanding.length} {tr("项待处理")}</span>
+            <span className="tag">{outstandingTotal} {tr("项待处理")}</span>
             {(project.adaptationAvailable && project.coverage?.needsAdaptation || canCheckOmissions(project)) && (
               <Button
                 busy={busy === "retry-adaptation"}
@@ -1520,25 +1517,13 @@ function Release({
             )}
           </div>
         </div>
-        {otherOutstanding.length ? (
-          <IssueList issues={otherOutstanding} />
-        ) : !outstanding.length && (
+        {outstanding > 0 ? (
+          <IssuePages key={project.id} project={project} filter="outstanding">{issues => <IssueList issues={issues} />}</IssuePages>
+        ) : !outstandingTotal && (
           <p className="muted spaced">{tr("当前待处理事项：0 项。")}</p>
         )}
-        {information.length > 0 && (
-          <details className="checks">
-            <summary>{tr("处理说明")} <span>{information.length} {tr("项")}</span></summary>
-            <IssueList issues={information} />
-          </details>
-        )}
-        {resolved.length > 0 && (
-          <details className="checks">
-            <summary>
-              {tr("已解决记录")} <span>{resolved.length} {tr("项")}</span>
-            </summary>
-            <IssueList issues={resolved} />
-          </details>
-        )}
+        {information > 0 && <IssueHistory key={`${project.id}:information`} project={project} filter="information" />}
+        {resolved > 0 && <IssueHistory key={`${project.id}:resolved`} project={project} filter="resolved" />}
       </section>
       {project.builds.length > 1 && (
         <section className="panel">
@@ -1676,6 +1661,14 @@ function WolfDecisionReceipt({ build, onLocate }: { build: Build; onLocate: (loc
       <span aria-live="polite">{page + 1} / {pages}</span>
       <Button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>{tr("下一页")}</Button>
     </div>}
+  </details>;
+}
+
+function IssueHistory({ project, filter }: { project: ProjectDetail; filter: "information" | "resolved" }) {
+  const [open, setOpen] = useState(false);
+  return <details className="checks" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>{filter === "information" ? tr("处理说明") : tr("已解决记录")} <span>{project.issueSummary[filter]} {tr("项")}</span></summary>
+    {open && <IssuePages project={project} filter={filter}>{issues => <IssueList issues={issues} />}</IssuePages>}
   </details>;
 }
 

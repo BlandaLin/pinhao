@@ -39,7 +39,8 @@ const detail: ProjectDetail = {
   engine: "mv", status: "completed", stage: "本轮制作完成", total: 3, done: 3,
   skipped: 0, translated: 3, proofread: 3, pending: 0,
   createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z",
-  issues: [], tasks: [],
+  issueCount: 0, issueVersion: 0, tasks: [],
+  issueSummary: { outstandingTotal: 0, outstanding: 0, information: 0, resolved: 0, wolfEncoding: 0 },
   builds: [{ id: "fixture-build", path: "fixture/output", launchPath: "fixture/output/Game.exe", createdAt: "2026-01-01T00:00:00.000Z", changed: 3, checks: [] }],
   assistance: { supported: true, modes: ["live"] },
 };

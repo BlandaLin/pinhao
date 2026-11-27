@@ -20,7 +20,7 @@ const defaultFont = await seedDefaultFont({ dataDir, bundledFontDir: path.join(r
 // Browser development keeps keys in this process; the desktop app uses Windows encryption.
 const keyring = new Map();
 const service = await createService({
-  dataDir, defaultFontPath: defaultFont.fontPath,
+  dataDir, defaultFontPath: defaultFont.fontPath, compactIssueDetails: true,
   adaptationProvider: options => runDshAdaptation({ ...options, dsh: { sourceRoot: path.join(root, 'local/dsh-runtime') } }),
   worker: productWorker({
     pythonPath: process.env.PINHAO_PYTHON || path.join(root, 'local', 'runtime', 'python', 'python.exe'),

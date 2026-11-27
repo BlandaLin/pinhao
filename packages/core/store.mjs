@@ -12,6 +12,27 @@ const JSON_KIND = "json_extract(body,'$.kind')";
 const JSON_REVISION = "json_extract(body,'$.revision')";
 const JSON_SOURCE_HASH = "json_extract(body,'$.sourceHash')";
 const JSON_REVIEW_STATUS = "json_extract(body,'$.review.status')";
+const JSON_SYNC_GROUP = "json_extract(body,'$.context.syncGroup')";
+// Compare decoded strings byte-for-byte, numbers as doubles, and keep absent and JSON null distinct.
+const issueKey = (json, path) => `CASE json_type(${json},'${path}')
+  WHEN 'text' THEN CAST(json_extract(${json},'${path}') AS BLOB)
+  WHEN 'integer' THEN CAST(json_extract(${json},'${path}') AS REAL)
+  WHEN 'real' THEN json_extract(${json},'${path}') ELSE ${json}->'${path}' END`;
+const issueFields = ['category', 'message', 'unitId', 'taskId'];
+const issueColumn = field => issueKey('body', `$.${field}`);
+const issueMatch = (field, parameter) => `${issueColumn(field)} IS ${issueKey(parameter, '$')}`;
+const issueTruthy = field => `(COALESCE(json_extract(body,'$.${field}'),'') NOT IN ('',0))`;
+const ISSUE_RESOLVED = issueTruthy('resolvedAt');
+const ISSUE_WOLF = issueTruthy('wolfEncoding');
+const ISSUE_INFO = `(json_extract(body,'$.severity') IS 'info')`;
+const issueFilters = {
+  outstanding: `${ISSUE_RESOLVED}=0 AND ${ISSUE_INFO}=0 AND ${ISSUE_WOLF}=0`,
+  information: `${ISSUE_RESOLVED}=0 AND ${ISSUE_INFO}=1`,
+  resolved: `${ISSUE_RESOLVED}=1`,
+  'wolf-encoding': `${ISSUE_RESOLVED}=0 AND ${ISSUE_WOLF}=1`,
+};
+const issueScopeFields = ['unitId', 'revision', 'sourceHash', 'sourceFingerprint'];
+const issueStringSet = parameter => `SELECT CAST(value AS BLOB) FROM json_each(${parameter})`;
 const countProjection = ({ status, reviewStatus } = {}) => ({
   proofread: Number(status === 'proofread' && reviewStatus !== 'needs_evidence'),
   translated: Number(status === 'translated' || status === 'proofread' && reviewStatus === 'needs_evidence'),
@@ -123,6 +144,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS units (project_id TEXT NOT NULL, id TEXT NOT NULL, position INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project_id,id));
     CREATE INDEX IF NOT EXISTS units_project_position ON units(project_id,position);
+    CREATE INDEX IF NOT EXISTS units_project_sync_group ON units(project_id,${JSON_SYNC_GROUP},position) WHERE ${JSON_SYNC_GROUP} IS NOT NULL;
     CREATE TABLE IF NOT EXISTS revisions (project_id TEXT NOT NULL, unit_id TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project_id,unit_id,revision));
     CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, fingerprint TEXT NOT NULL, body TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS tasks_fingerprint ON tasks(project_id,fingerprint);
@@ -130,6 +152,9 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     CREATE INDEX IF NOT EXISTS tasks_project ON tasks(project_id);
     CREATE INDEX IF NOT EXISTS tasks_project_review_round ON tasks(project_id,json_extract(body,'$.reviewRoundId'));
     CREATE TABLE IF NOT EXISTS issues (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS issues_duplicate ON issues(project_id,${issueFields.map(issueColumn).join(',')});
+    CREATE INDEX IF NOT EXISTS issues_project ON issues(project_id);
+    CREATE INDEX IF NOT EXISTS issues_project_unit ON issues(project_id,${issueColumn('unitId')});
     CREATE TABLE IF NOT EXISTS builds (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS settings (id TEXT PRIMARY KEY, body TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS imports (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, body TEXT NOT NULL);
@@ -182,7 +207,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     'launchPath',json_extract(body,'$.launchPath'),'launchArgs',json_extract(body,'$.launchArgs'),
     'wolfExportDecisions',json_extract(body,'$.wolfExportDecisions'),'assistance',json_extract(body,'$.assistance')))`;
   const countCache = new Map(), versions = new Map(), unitChanges = new Map(), taskViews = new Map();
-  const reviewCoverageCache = new Map();
+  const reviewCoverageCache = new Map(), issueSummaries = new Map();
   const unitChangeFloor = 4096, unitChangeCeiling = 65536;
   // 变更日志上限随项目规模缩放（约两个整轮）。21k 单元的整轮改动不再溢出成
   // unitChangesSince()=null，调用方因此不必回落全量 store.units()（22 MB / 约 160 ms 一次）。
@@ -203,6 +228,44 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     const key = versionKey(table, id);
     versions.set(key, ++serial);
     transactionChanges?.add(key);
+  };
+  const issueVersion = id => {
+    syncExternal();
+    return versions.get(versionKey('projectIssues', id)) ?? externalEpoch;
+  };
+  const issueSummary = projectId => {
+    const version = issueVersion(projectId);
+    const cached = issueSummaries.get(projectId);
+    if (cached?.version === version) return cached.summary;
+    const row = prepare(`SELECT COUNT(*) AS total, SUM(${ISSUE_RESOLVED}) AS resolved,
+      SUM(${ISSUE_RESOLVED}=0 AND ${ISSUE_INFO}=1) AS information,
+      SUM(${ISSUE_RESOLVED}=0 AND ${ISSUE_INFO}=0) AS outstandingTotal,
+      SUM(${ISSUE_RESOLVED}=0 AND ${ISSUE_INFO}=0 AND ${ISSUE_WOLF}=0) AS outstanding,
+      SUM(${ISSUE_RESOLVED}=0 AND ${ISSUE_WOLF}=1) AS wolfEncoding
+      FROM issues WHERE project_id=?`).get(projectId);
+    const summary = Object.fromEntries(Object.entries(row).map(([key, count]) => [key, count ?? 0]));
+    issueSummaries.set(projectId, { version, summary });
+    return summary;
+  };
+  const issuePage = (projectId, { offset, limit, filter, ...scope }) => {
+    const group = Object.hasOwn(issueFilters, filter) ? filter : undefined;
+    const filters = group ? [issueFilters[group]] : [];
+    const fields = issueScopeFields.filter(field => scope[field] !== undefined);
+    const params = { $project: projectId };
+    for (const field of fields) {
+      const parameter = `$${field}`;
+      filters.push(issueMatch(field, parameter));
+      params[parameter] = JSON.stringify(scope[field]);
+    }
+    const where = ['project_id=$project', ...filters].join(' AND ');
+    const summaryKey = group === 'wolf-encoding' ? 'wolfEncoding' : group ?? 'total';
+    const total = fields.length
+      ? prepare(`SELECT COUNT(*) AS total FROM issues WHERE ${where}`).get(params).total
+      : issueSummary(projectId)[summaryKey];
+    if (offset >= total) return { total, issues: [] };
+    const rows = prepare(`SELECT body FROM issues WHERE ${where} ORDER BY rowid LIMIT $limit OFFSET $offset`)
+      .all({ ...params, $limit: limit, $offset: offset });
+    return { total, issues: parse(rows) };
   };
   const counts = (id, { reviewCoverage = false } = {}) => {
     syncExternal();
@@ -260,6 +323,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     else prepare(`INSERT INTO ${table}(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body`).run(value.id, JSON.stringify(value));
     touch(table, value.id);
     if (table === 'tasks') taskViews.clear();
+    if (table === 'issues') touch('projectIssues', projectId);
   };
   const patchBody = (table, id, patch) => {
     const set = [], remove = [];
@@ -395,11 +459,28 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       countCache.delete(projectId);
       unitChanges.delete(projectId);
       taskViews.delete(projectId);
-      touch('units', projectId); touch('projects', projectId);
+      touch('units', projectId); touch('projects', projectId); touch('projectIssues', projectId);
     },
     removeBuild: (projectId, id) => prepare('DELETE FROM builds WHERE project_id=? AND id=?').run(projectId, id),
     all: (table, projectId) => table === 'projects' ? prepare(`${projectSelect} ORDER BY p.rowid DESC`).all().map(projectRecord)
       : parse(projectId ? prepare(`SELECT body FROM ${table} WHERE project_id=? ORDER BY rowid`).all(projectId) : prepare(`SELECT body FROM ${table} ORDER BY rowid DESC`).all()),
+    issueVersion, issueSummary, issuePage,
+    openIssuesByCategory: (projectId, categories, unitIds) => {
+      if (!categories.length || unitIds?.length === 0) return [];
+      const scoped = unitIds?.every(id => typeof id === 'string');
+      const rows = parse(prepare(`SELECT body FROM issues ${scoped ? 'INDEXED BY issues_project_unit' : 'INDEXED BY issues_duplicate'}
+        WHERE project_id=$project AND ${ISSUE_RESOLVED}=0 AND ${issueColumn('category')} IN (${issueStringSet('$categories')})
+        ${scoped ? `AND ${issueColumn('unitId')} IN (${issueStringSet('$units')})` : ''} ORDER BY rowid`)
+        .all({ $project: projectId, $categories: JSON.stringify(categories), ...(scoped ? { $units: JSON.stringify(unitIds) } : {}) }));
+      return unitIds && !scoped ? rows.filter(row => unitIds.includes(row.unitId)) : rows;
+    },
+    findIssue: (projectId, keys) => {
+      const filters = issueFields.map(field => issueMatch(field, `$${field}`));
+      const params = Object.fromEntries(issueFields.map(field => [`$${field}`, JSON.stringify(keys[field]) ?? null]));
+      const row = prepare(`SELECT body FROM issues WHERE project_id=$project AND ${filters.join(' AND ')} ORDER BY rowid LIMIT 1`)
+        .get({ $project: projectId, ...params });
+      return row ? JSON.parse(row.body) : undefined;
+    },
     tasks: (projectId, { statuses, reviewRoundId, sceneResultsOnly = false } = {}) => {
       if (statuses?.length === 0) return [];
       const clauses = [], args = [];
@@ -450,6 +531,10 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       return row ? JSON.parse(row.body) : undefined;
     },
     units: (id) => parse(prepare('SELECT body FROM units WHERE project_id=? ORDER BY position').all(id)),
+    unitsInSyncGroup: (id, group) => ['string', 'number', 'boolean'].includes(typeof group)
+      ? parse(prepare(`SELECT body FROM units WHERE project_id=? AND ${JSON_SYNC_GROUP}=json_extract(?,'$') ORDER BY position`).all(id, JSON.stringify(group)))
+        .filter(unit => unit.context?.syncGroup === group)
+      : [],
     unitProgress: (projectId, unitId) => {
       const sql = `SELECT id,CASE WHEN ${JSON_STATUS}='proofread' AND ${JSON_REVIEW_STATUS}='needs_evidence'
         THEN 'translated' ELSE ${JSON_STATUS} END AS status FROM units WHERE project_id=?`;
@@ -490,7 +575,8 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         const current = countCache.get(id);
         total = filter === 'untranslated' ? current.pending + current.skipped : current[!filter || filter === 'all' ? 'total' : filter === 'needs_evidence' ? 'needsEvidence' : filter];
       } else total = prepare(`SELECT COUNT(*) AS total FROM units WHERE ${where}`).get(...args).total;
-      return { total, units: parse(prepare(`SELECT body FROM units WHERE ${where} ORDER BY position LIMIT ? OFFSET ?`).all(...args, limit, offset)) };
+      const units = total === 0 ? [] : parse(prepare(`SELECT body FROM units WHERE ${where} ORDER BY position LIMIT ? OFFSET ?`).all(...args, limit, offset));
+      return { total, units };
     },
     unit: (projectId, id) => { const row = prepare('SELECT body FROM units WHERE project_id=? AND id=?').get(projectId, id); return row ? JSON.parse(row.body) : undefined; },
     putUnit: (projectId, unit, position = 0) => {

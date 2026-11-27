@@ -13,7 +13,7 @@ import { readFormatKernelIdentity } from '../../../packages/technical/adaptation
 export { seedDefaultFont } from './fonts.mjs';
 
 export const serviceMethods = new Set([
-  'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listText', 'saveSettings',
+  'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listProjectIssues', 'listText', 'saveSettings',
   'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision',
   'exportPackage', 'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject',
   'getRecollection', 'scanRecollection', 'setWorkspaceExecution',

@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { WolfLocation } from "../../../src/WolfEncodingIssues";
 import type {
   DesktopApi,
+  Issue,
   ProjectDetail,
   TextUnit,
 } from "../../../../../packages/contracts/index";
@@ -34,6 +35,8 @@ let delayPage = false;
 let listCalls = 0;
 let listInputs: Parameters<DesktopApi["listText"]>[0][] = [];
 let currentRows = rows;
+let currentIssues: Issue[] = [];
+let issueReads: Parameters<DesktopApi["listProjectIssues"]>[0][] = [];
 let reviewedRows: TextUnit[] = [];
 let reviewRoundId = "review-round";
 let onRefresh = async () => {};
@@ -42,6 +45,15 @@ let saveInputs: Parameters<DesktopApi["saveText"]>[0][] = [];
 let decisionInputs: Parameters<DesktopApi["setWolfExportDecision"]>[0][] = [];
 let exportInputs: Parameters<DesktopApi["exportPackage"]>[0][] = [];
 window.pinhao = {
+  listProjectIssues: async input => {
+    issueReads.push(input);
+    const matches = currentIssues.filter(issue =>
+      !issue.resolvedAt && issue.wolfEncoding && (!input.unitId || input.unitId === issue.unitId)
+      && (input.revision === undefined || input.revision === issue.revision)
+      && (!input.sourceHash || input.sourceHash === issue.sourceHash)
+      && (!input.sourceFingerprint || input.sourceFingerprint === issue.sourceFingerprint));
+    return { total: matches.length, issues: matches.slice(input.offset, (input.offset ?? 0) + (input.limit ?? 6)) };
+  },
   listText: (input) => {
     listCalls++;
     listInputs.push(input);
@@ -115,6 +127,9 @@ const project = {
   total: 2,
   updatedAt: "neutral",
   textVersion: 1,
+  issueCount: 0,
+  issueVersion: 0,
+  issueSummary: { outstandingTotal: 0, outstanding: 0, information: 0, resolved: 0, wolfEncoding: 0 },
 } as ProjectDetail;
 const container = document.createElement("div");
 document.body.append(container);
@@ -146,6 +161,8 @@ async function mount() {
   listCalls = 0;
   listInputs = [];
   currentRows = rows;
+  currentIssues = [];
+  issueReads = [];
   reviewedRows = [];
   reviewRoundId = "review-round";
   onRefresh = async () => {};
@@ -264,7 +281,10 @@ export async function runEditorChecks() {
             context: {}, encoding: "CP932", reason: "unencodable", resourceSha256: "resource", codecSha256: "codec", characters,
           },
         };
-        const state = { ...project, engine: "WOLF", textVersion: 2, sourceFingerprint: "baseline", issues: [item] };
+        currentIssues = [item];
+        const state = { ...project, engine: "WOLF", textVersion: 2, sourceFingerprint: "baseline",
+          issueCount: 1, issueVersion: 1, issueSummary: { ...project.issueSummary, outstandingTotal: 1, wolfEncoding: 1 },
+        };
         render(state);
         await until(() => document.querySelectorAll(".wolf-encoding-issues li").length === 6);
         click("下一页");
@@ -277,6 +297,10 @@ export async function runEditorChecks() {
         if (listInputs.at(-1)?.unitId !== target.id || editor().value.slice(editor().selectionStart, editor().selectionEnd) !== "𠀀")
           throw new Error("The jump must select the reported code point in the correct unit");
         const box = () => document.querySelector<HTMLInputElement>(".wolf-export-decision input")!;
+        await until(box);
+        if (!issueReads.some(input => input.unitId === target.id && input.revision === 8
+            && input.sourceHash === target.sourceHash && input.sourceFingerprint === "baseline" && input.limit === 1))
+          throw new Error("Editor encoding lookup must target the selected revision");
         if (box().checked || decisionInputs.length) throw new Error("Falling back to the original must be opt-in");
         box().click();
         await until(() => box().checked && notice.includes("已保存沿用原句"));

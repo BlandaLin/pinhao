@@ -12,7 +12,7 @@ import { createTextWire } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
 import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
-import { scanTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates,
+import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints, terminologyReviewStamp, relevantGlossary, glossaryConflicts, incrementalTerminologyCandidates,
   lockedNameMismatches, lockedNameReviewStamp, samplingTerminologyRiskIds } from './glossary.mjs';
 import { inspectArtifact, removeArtifact, managedBuildOwner } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
@@ -249,7 +249,7 @@ export function createRunScope(scopeUnitIds) {
 }
 
 /** Persistent domain service. Filesystem and model transports are injected by the desktop host. */
-export async function createService({ dataDir, worker, secrets, provider = sdkProvider, adaptationProvider, adapterLab, displayVerifier, formatCapabilities, coverageScanner, scriptTools, imageTools, recollectionTools, runtimeVerifier, adaptationLimits = {}, defaultFontPath = '', defaultTargetLanguage = 'zh-Hans', deferCatalog = false, onChanged = () => {} }) {
+export async function createService({ dataDir, worker, secrets, provider = sdkProvider, adaptationProvider, adapterLab, displayVerifier, formatCapabilities, coverageScanner, scriptTools, imageTools, recollectionTools, runtimeVerifier, adaptationLimits = {}, defaultFontPath = '', defaultTargetLanguage = 'zh-Hans', deferCatalog = false, compactIssueDetails = false, onChanged = () => {} }) {
   if (!dataDir || typeof worker !== 'function') throw new Error('dataDir 和 worker 为必需参数');
   const technicalLimits = { maxHttpAttempts: adaptationLimits.maxHttpAttempts ?? null, maxWindows: adaptationLimits.maxWindows ?? null };
   for (const value of Object.values(technicalLimits)) if (value !== null && (!Number.isSafeInteger(value) || value < 1)) throw new Error('显式技术测试限额需要正整数');
@@ -297,8 +297,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       if (!units) { units = store.units(id); positions = undefined; }
       structureVersion ??= sha256(units.map(unit => [unit.id, unit.sourceHash, unit.context]));
-      snapshot = { version, structureVersion, units, context: createSemanticContext(units),
-        positions,
+      snapshot = { version, structureVersion, units, positions,
+        get context() { return this.semanticContext ??= createSemanticContext(units); },
         get references() { return this.selector ??= createRequestReferenceSelector(units, { story: projectStory(id, units) }); } };
       textSnapshots.set(id, snapshot);
     }
@@ -477,7 +477,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     return message.slice(0, 1800);
   };
   const addIssue = (projectId, category, message, unitId, severity = 'warning', details) => {
-    const existing = store.all('issues', projectId).find((i) => i.category === category && i.message === message && i.unitId === unitId && i.taskId === details?.taskId);
+    const existing = store.findIssue(projectId, { category, message, unitId, taskId: details?.taskId });
     if (existing) {
       const refreshCapacity = category === 'text-capacity' && details?.capacityFailure
         && sha256(existing.capacityFailure ?? null) !== sha256(details.capacityFailure);
@@ -521,9 +521,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     return result;
   };
   const resolveIssues = (projectId, categories, unitIds) => {
-    for (const issue of store.all('issues', projectId)) {
-      if (!issue.resolvedAt && categories.includes(issue.category) && (!unitIds || unitIds.includes(issue.unitId))) store.put('issues', { ...issue, resolvedAt: now() }, projectId);
-    }
+    for (const issue of store.openIssuesByCategory(projectId, categories, unitIds)) store.put('issues', { ...issue, resolvedAt: now() }, projectId);
   };
   // Only the failures that belong to the batch which just succeeded become resolved; older evidence stays visible.
   const resolveTaskIssues = (projectId, taskId) => {
@@ -648,6 +646,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const detail = (id, { summaryOnly = false } = {}) => {
     const project = requiredProject(id);
     const capability = project.inventory?.capabilities;
+    const { total: issueCount, ...issueSummary } = store.issueSummary(id);
     const builds = (summaryOnly ? store.buildSummaries(id) : store.all('builds', id)).map(build => build.assistance
       ? { ...build, assistance: assistanceProjection(project, build.assistance) } : build);
     // 全量任务记录只读一次：进度的吞吐/ETA 与返回的 tasks 投影共用同一份，不再二次查库。
@@ -689,7 +688,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         : { ...project.coverage, resources: undefined, reviewItems: undefined, dynamicCandidates: undefined, imageCandidates: undefined }
         : undefined, adaptation, glossaryProgress: project.nameGlossary ? { total: project.nameGlossary.entries.length,
           completed: project.nameGlossary.entries.filter(entry => entry.status === 'confirmed').length,
-          conflicts: project.nameGlossary.entries.filter(entry => entry.needsReview).length } : undefined, issues: store.all('issues', id), builds, progress,
+          conflicts: project.nameGlossary.entries.filter(entry => entry.needsReview).length } : undefined,
+      issueCount, issueSummary, issueVersion: store.issueVersion(id),
+      ...(!summaryOnly && !compactIssueDetails ? { issues: store.all('issues', id) } : {}), builds, progress,
       ...(assistance ? { assistance } : {}),
       ...(taskView ? { taskTotal: taskView.total } : {}),
       tasks: taskView?.tasks ?? taskRecords.map(({ id, role, kind, status, unitIds, input, attempts, error, requestHistory, candidateRecords }) => ({ id, role, kind, status, unitIds, attempts,
@@ -3722,6 +3723,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       return detail(projectId, { summaryOnly });
     },
+    async listProjectIssues({ projectId, offset = 0, limit = 50, filter, unitId, revision, sourceHash, sourceFingerprint }) {
+      requiredProject(projectId);
+      offset = Number.isFinite(offset) ? Math.max(0, Math.min(Number.MAX_SAFE_INTEGER, Math.floor(offset))) : 0;
+      limit = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 50;
+      return store.issuePage(projectId, { offset, limit, filter, unitId, revision, sourceHash, sourceFingerprint });
+    },
     async diagnosticSnapshot({ projectId } = {}) {
       const head = project => ({ id: project.id, status: project.status, stage: project.stage,
         createdAt: project.createdAt, updatedAt: project.updatedAt, workspaceDir: project.workspaceDir,
@@ -4122,22 +4129,30 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       } finally { cleaning.delete(projectId); }
     },
     async saveText({ projectId, unitId, translation, notes, expectedRevision, action = 'save', checkWolfEncoding = false }) {
-      const project = availableProject(projectId);
-      const unit = store.unit(projectId, unitId);
-      if (!unit) throw new Error('请刷新文字工作台后重新选择条目');
       if (!['save', 'confirm'].includes(action)) throw new Error('未知的文字保存动作');
       if (notes !== undefined && typeof notes !== 'string') throw new Error('备注须为文字');
-      const validation = { submitted: true, allowUnchanged: true,
-        targetLanguage: project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage };
-      translation = validateTextTranslation(unit, translation, validation);
-      const linked = unit.context?.syncGroup ? store.units(projectId).filter((other) => other.context?.syncGroup === unit.context.syncGroup) : [unit];
-      for (const other of linked) validateTextTranslation(other, translation, validation);
+      const readSave = () => {
+        const project = availableProject(projectId), unit = store.unit(projectId, unitId);
+        if (!unit) throw new Error('请刷新文字工作台后重新选择条目');
+        const targetLanguage = project.runConfig?.targetLanguage ?? project.targetLanguage;
+        const validation = { submitted: true, allowUnchanged: true, targetLanguage: targetLanguage ?? settings.targetLanguage };
+        const replacement = validateTextTranslation(unit, translation, validation);
+        const peers = unit.context?.syncGroup && store.unitsInSyncGroup(projectId, unit.context.syncGroup);
+        const linked = peers?.length ? peers : [unit];
+        for (const other of linked) validateTextTranslation(other, replacement, validation);
+        return { project, unit, linked, targetLanguage, replacement };
+      };
+      const wolfBasis = ({ project, linked, targetLanguage, replacement }) => sha256([project.workbenchDir, project.sourceFingerprint,
+        targetLanguage, replacement, linked.map(other => [other.id, other.legacyId, other.revision, other.sourceHash])]);
+      let checkedBasis, checkedIds;
       if (checkWolfEncoding) {
+        const checked = readSave(), { project, unit, linked, replacement } = checked;
         if (!project.wolfNative || unit.revision !== expectedRevision) throw wolfFailure('REVISION_CONFLICT', '请重新载入当前 WOLF 文字后核对替词。');
+        checkedBasis = wolfBasis(checked); checkedIds = linked.map(other => other.id);
         const directory = path.join(project.workspaceDir, 'builds', randomUUID());
         try {
           await workerCall('build', { projectId, workspaceDir: project.workbenchDir, gameDir: project.gameDir, outputDir: path.join(directory, 'data'),
-            translations: linked.map(other => ({ id: other.legacyId, translation })), fontPath: settings.fontPath || undefined });
+            translations: linked.map(other => ({ id: other.legacyId, translation: replacement })), fontPath: settings.fontPath || undefined });
         } catch (error) {
           if (error.code === 'WOLF_TEXT_ENCODING') {
             const bound = await bindWolfRejections(error, project.workbenchDir, linked);
@@ -4147,35 +4162,42 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           }
           throw error;
         } finally { await discardArtifact(projectId, directory, path.dirname(directory)); }
-        const current = requiredProject(projectId);
-        if (current.workbenchDir !== project.workbenchDir || current.sourceFingerprint !== project.sourceFingerprint) {
-          throw wolfFailure('WOLF_EXPORT_STALE', '核对替词期间原生工作台已更新，请重新载入。');
-        }
       }
       const next = store.transaction(projectId, () => {
+        const current = readSave(), { project, unit, linked, targetLanguage, replacement } = current;
+        if (checkedBasis && unit.revision !== expectedRevision) throw wolfFailure('REVISION_CONFLICT', '请重新载入当前 WOLF 文字后核对替词。');
+        if (checkedBasis && checkedBasis !== wolfBasis(current)) throw wolfFailure('WOLF_EXPORT_STALE', '核对替词期间原生工作台已更新，请重新载入。');
+        const previous = project.nameGlossary, before = previous && textSnapshots.get(projectId);
+        const tracker = before && before.version === store.unitVersion(projectId) && before.terminology?.glossary === previous
+          && previous.targetLanguage === targetLanguage ? before.terminology : undefined;
+        const rescan = previous && (action === 'confirm' || linked.some(other => other.translation !== replacement));
+        const updates = [];
         let selected;
         for (const other of linked) {
           const confirmed = action === 'confirm' && other.id === unit.id;
-          const textChanged = translation !== other.translation;
+          const textChanged = replacement !== other.translation;
           const ownEdit = other.id === unit.id && (confirmed || textChanged || notes !== undefined && notes !== other.notes);
           const membership = ownEdit && (other.buttonEquivalence ?? (other.nativeButtonProof
             ? provenButtonEquivalence(other, buttonOptions(project)) ?? {} : undefined));
-          const updated = commitUnit(projectId, other, { translation, notes: other.id === unit.id ? notes ?? unit.notes : other.notes,
+          const updated = commitUnit(projectId, other, { translation: replacement, notes: other.id === unit.id ? notes ?? unit.notes : other.notes,
             ...(membership ? { buttonEquivalence: { ...membership, detached: true } } : {}),
             ...(other.id === unit.id && notes !== undefined && notes !== unit.notes ? { notesOrigin: 'human' } : {}),
             status: confirmed ? 'proofread' : textChanged ? 'translated' : other.status,
             review: confirmed ? undefined : textChanged && other.review?.status !== 'needs_evidence' ? undefined : other.review,
             ...(confirmed ? { confirmation: { source: 'human', confirmedAt: now() } } : textChanged ? { confirmation: undefined } : {}) }, other.id === unit.id ? expectedRevision : other.revision, { semanticIntent: confirmed });
+          if (textChanged || confirmed) updates.push(updated);
           if (other.id === unit.id) selected = updated;
         }
+        if (rescan) {
+          const snapshot = textSnapshot(projectId);
+          snapshot.terminology = tracker?.update(updates) ? tracker : trackTerminology(snapshot.units, previous, targetLanguage);
+          const nameGlossary = snapshot.terminology.glossary;
+          updateProject(projectId, nameGlossary === previous ? {} : { nameGlossary });
+        } else if (tracker) textSnapshot(projectId).terminology = tracker;
         return selected;
       });
-      if (unit.translation !== translation) {
-        const project = requiredProject(projectId);
-        if (project.nameGlossary) updateProject(projectId, { nameGlossary: scanTerminology(store.units(projectId), project.nameGlossary, project.runConfig?.targetLanguage ?? project.targetLanguage) });
-      }
-      if (action === 'confirm') resolveIssues(projectId, ['review-evidence', 'text-question'], [unit.id]);
-      if (checkWolfEncoding) resolveIssues(projectId, ['wolf-encoding'], linked.map(other => other.id));
+      if (action === 'confirm') resolveIssues(projectId, ['review-evidence', 'text-question'], [unitId]);
+      if (checkedIds) resolveIssues(projectId, ['wolf-encoding'], checkedIds);
       emit(); wake(); return next;
     },
     async setWolfExportDecision({ projectId, unitId, expectedRevision, useSource }) {

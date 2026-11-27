@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createService, createRunScope, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
+import { scanTerminology } from './glossary.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
 function traceReads(t) {
@@ -38,14 +39,14 @@ function unit(index, status = 'pending') {
 async function fixture(t, options = {}) {
   const count = options.count ?? 1500;
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-service-performance-'));
-  const dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original');
+  const dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original'), workspaceDir = path.join(root, 'workspace');
   await mkdir(gameDir);
   const seed = createStore(dataDir);
-  seed.put('projects', { id: 'neutral-project', name: 'Neutral large project', gameDir, workspaceDir: path.join(root, 'workspace'),
+  seed.put('projects', { id: 'neutral-project', name: 'Neutral large project', gameDir, workspaceDir,
       engine: 'MV', prepared: true, status: 'ready', stage: '文字工作台就绪', targetLanguage: 'zh-Hans',
       workbenchDir: path.join(root, 'workspace'), technicalPlan: { decision: 'native' }, sampleValidation: { nativeStructure: 'passed' },
       createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z',
-      inventory: { capabilities: { assist: true, assistModes: ['live'] } },
+      inventory: { capabilities: { assist: true, assistModes: ['live'] } }, nameGlossary: options.nameGlossary,
       coverage: { format: 1, unitCount: count, summary: { extracted: count }, needsAdaptation: false, triggers: [], completeness: 'structural',
         unknownClusters: Array.from({ length: count }, (_, index) => ({ resource: `resource:${index}`, candidates: ['Neutral candidate.'] })),
         resources: [{ file: 'data/Scene001.json' }], reviewItems: [], dynamicCandidates: [], imageCandidates: [] } });
@@ -67,7 +68,7 @@ async function fixture(t, options = {}) {
     throw new Error('This fixture uses no model requests');
   }, scriptTools: null, imageTools: null });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }); });
-  return { dataDir, service, modelCalls: () => modelCalls };
+  return { dataDir, workspaceDir, service, modelCalls: () => modelCalls };
 }
 
 function seedHistory(store, count) {
@@ -79,6 +80,72 @@ function seedHistory(store, count) {
     candidateRecords: [{ id: `old:${index}`, translation: 'Retained neutral candidate.' }],
   });
 }
+
+test('three hot manual saves in 10,000 rows match a full terminology scan with no full text reads', async t => {
+  const trace = traceReads(t), projectId = 'neutral-project', language = 'zh-Hans';
+  const rows = Array.from({ length: 10_000 }, (_, index) => unit(index));
+  const name = (index, actorId, translation, status, context = {}, fields = {}) => ({ ...rows[index], source: 'Nova', sourceHash: sha256('Nova'),
+    kind: 'speaker_name', translation, status, context: { actorId, ...context }, ...fields });
+  const syncGroup = 'name-link\uD800';
+  rows[0] = name(0, 1, '诺娃', 'proofread', {}, { confirmation: { source: 'human' } });
+  rows[1] = name(1, 2, 'Nova', 'pending', { syncGroup });
+  rows[2] = name(2, 1, '洛娃', 'translated', { syncGroup });
+  const source = 'The Lantern is lit.';
+  rows[3] = { ...rows[3], source, sourceHash: sha256(source), translation: '灯亮了。', status: 'translated', termChoices: [{ source: 'Lantern', translation: '灯' }] };
+  let expected = scanTerminology(rows, undefined, language);
+  let db;
+  t.after(() => db?.close());
+  const f = await fixture(t, { count: rows.length, unit: index => rows[index], nameGlossary: expected });
+  db = new DatabaseSync(path.join(f.workspaceDir, 'pinhao.sqlite'));
+  db.exec(`CREATE TRIGGER reject_glossary_write BEFORE UPDATE ON projects
+    WHEN instr(new.body, '拒绝译名') > 0 BEGIN SELECT RAISE(ABORT, 'fixture glossary write rejected'); END`);
+  const savedGlossary = () => JSON.parse(db.prepare('SELECT body FROM projects WHERE id=?').get(projectId).body).nameGlossary;
+  const read = async (index, service = f.service) => (await service.listText({ projectId, unitId: rows[index].id })).units[0];
+  const input = (index, translation, action = 'save') => ({ projectId, unitId: rows[index].id, expectedRevision: rows[index].revision, translation, action });
+  const save = async (index, translation, { action, linked = [], service = f.service } = {}) => {
+    rows[index] = await service.saveText(input(index, translation, action));
+    for (const other of linked) rows[other] = await read(other, service);
+    expected = scanTerminology(rows, expected, language);
+    assert.deepEqual(savedGlossary(), expected);
+    return expected.entries;
+  };
+
+  await save(4, '预热文字。');
+  trace.clear();
+  let entries = await save(1, '新星', { action: 'confirm', linked: [2] });
+  assert.equal(rows[2].translation, '新星');
+  assert.deepEqual(entries.find(entry => entry.scope.identity === 'actor:2').lockSource, { kind: 'unit', unitIds: [rows[1].id] });
+  const firstActor = entries.find(entry => entry.scope.identity === 'actor:1');
+  assert.deepEqual(firstActor.votes.map(vote => vote.count), [0, 0]);
+  assert.equal(firstActor.needsReview, true);
+  assert.equal(firstActor.translation, '诺娃');
+  assert.deepEqual(firstActor.lockSource, { kind: 'unit', unitIds: [rows[0].id] });
+  entries = await save(1, '娜薇', { linked: [2] });
+  assert.equal(entries.find(entry => entry.scope.identity === 'actor:2').translation, '娜薇');
+  assert.equal(entries.find(entry => entry.scope.identity === 'actor:2').locked, undefined);
+  entries = await save(3, '照明已经打开。');
+  assert.equal(entries.some(entry => entry.source === 'Lantern'), false);
+  assert.equal(trace.count(/^all:SELECT body FROM units WHERE project_id=\? ORDER BY position$/), 0);
+  assert.equal(trace.count(/all:SELECT body FROM units WHERE project_id=\? AND json_extract\(body,'\$\.context\.syncGroup'\)=json_extract\(\?/), 2);
+  assert.match(db.prepare(`EXPLAIN QUERY PLAN SELECT body FROM units WHERE project_id=? AND json_extract(body,'$.context.syncGroup')=json_extract(?,'$') ORDER BY position`)
+    .get(projectId, JSON.stringify(syncGroup)).detail, /SEARCH units USING INDEX units_project_sync_group/);
+
+  await assert.rejects(f.service.saveText(input(1, '拒绝译名')), /fixture glossary write rejected/);
+  assert.deepEqual(await read(1), rows[1]);
+  assert.deepEqual(await read(2), rows[2]);
+  assert.deepEqual(savedGlossary(), expected);
+  await save(5, '回滚后文字。');
+  rows[6] = name(6, 3, '外部定稿', 'proofread', {}, { confirmation: { source: 'human' } });
+  db.prepare('UPDATE units SET body=? WHERE project_id=? AND id=?').run(JSON.stringify(rows[6]), projectId, rows[6].id);
+  entries = await save(7, '外部修改后文字。');
+  assert.equal(entries.find(entry => entry.scope.identity === 'actor:3').translation, '外部定稿');
+  await f.service.close();
+  const reopened = await createService({ dataDir: f.dataDir, worker: async () => ({ engines: [] }), scriptTools: null, imageTools: null });
+  try {
+    assert.deepEqual(await read(6, reopened), rows[6]);
+    await save(8, '重开后文字。', { service: reopened });
+  } finally { await reopened.close(); }
+});
 
 async function waitUntil(predicate, message) {
   const deadline = Date.now() + 5000;

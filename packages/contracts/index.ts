@@ -100,6 +100,11 @@ export interface Issue {
   resolvedAt?: string;
   revision?: number; sourceHash?: string; sourceFingerprint?: string; wolfEncoding?: WolfEncodingDiagnostic;
 }
+export interface IssueQuery {
+  projectId: string; filter?: 'outstanding' | 'information' | 'resolved' | 'wolf-encoding';
+  offset?: number; limit?: number; unitId?: string; revision?: number; sourceHash?: string; sourceFingerprint?: string;
+}
+export interface IssuePage { issues: Issue[]; total: number; }
 export interface Build {
   id: string; path: string; createdAt: string; changed: number;
   launchPath?: string; checks: { name: string; status: string; detail?: string }[];
@@ -126,7 +131,9 @@ export interface ProjectDetail extends ProjectSummary {
   sourceFingerprint?: string;
   lcfSelectionRequired?: boolean;
   lcfNeedsNewProject?: boolean;
-  issues: Issue[]; builds: Build[]; tasks: TaskRecord[]; taskTotal?: number;
+  issueCount: number; issueVersion: number;
+  issueSummary: { outstandingTotal: number; outstanding: number; information: number; resolved: number; wolfEncoding: number };
+  builds: Build[]; tasks: TaskRecord[]; taskTotal?: number;
   publication?: { generation: number; status?: string; accepted?: number; integrated?: number; pendingIntegration?: number; stale?: number;
     materialReady?: boolean; lastError?: string };
   lanes?: { adaptation?: { status: string }; text?: { status: string }; build?: { status: string } };
@@ -254,6 +261,7 @@ export interface DesktopApi {
   beginProject(input: ProjectImport): Promise<ProjectDetail>;
   reconnectProject(input: { workspaceDir: string }): Promise<ProjectDetail>;
   getProject(input: { projectId: string; summaryOnly?: boolean }): Promise<ProjectDetail>;
+  listProjectIssues(input: IssueQuery): Promise<IssuePage>;
   listText(input: { projectId: string; unitId?: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
   saveSettings(input: Settings): Promise<Settings>;
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;

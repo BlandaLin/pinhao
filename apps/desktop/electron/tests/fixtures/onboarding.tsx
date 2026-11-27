@@ -3,6 +3,7 @@ import { flushSync } from "react-dom";
 import type { ProgressInfo, RuntimeInfo } from "../../../src/status";
 import type {
   DesktopApi,
+  Issue,
   ProjectDetail,
   Settings,
   Snapshot,
@@ -51,10 +52,18 @@ let detailReads = 0;
 let selectedWorkspaceDir: string | null = null;
 let reconnectCalls: string[] = [];
 let reconnectFailure = "";
+let issueRows: Issue[] = [];
+let issueReads: Parameters<DesktopApi["listProjectIssues"]>[0][] = [];
 window.pinhao = {
   snapshot: () => { snapshotReads++; return workspace; },
   getProject: async () => { detailReads++; return currentProject!; },
   listText: async () => ({ units: [], total: 0 }),
+  listProjectIssues: async input => {
+    issueReads.push(input);
+    const rows = issueRows.filter(issue => input.filter === "resolved" ? issue.resolvedAt
+      : !issue.resolvedAt && (input.filter === "information" ? issue.severity === "info" : issue.severity !== "info"));
+    return { issues: rows.slice(input.offset, (input.offset ?? 0) + (input.limit ?? 40)), total: rows.length };
+  },
   startProject: async (input) => { starts++; startedMode = input.mode; return currentProject!; },
   continueAvailableText: async () => {
     availableStarts++;
@@ -113,7 +122,9 @@ function project(status: ProjectDetail["status"]): ProjectDetail & { progress: P
       phaseLabel: status === "running" ? "正在校对场景" : "译文已齐，继续后续制作", runtime: null },
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
-    issues: [],
+    issueCount: 0,
+    issueVersion: 0,
+    issueSummary: { outstandingTotal: 0, outstanding: 0, information: 0, resolved: 0, wolfEncoding: 0 },
     tasks: [],
     builds: status === "completed" ? [{
       id: "neutral-build",
@@ -125,12 +136,26 @@ function project(status: ProjectDetail["status"]): ProjectDetail & { progress: P
     }] : [],
   };
 }
+function replaceIssues(issues: Issue[]) {
+  issueRows = issues;
+  const outstanding = issues.filter(issue => !issue.resolvedAt && issue.severity !== "info").length;
+  currentProject = { ...currentProject!, issueCount: issues.length, issueVersion: currentProject!.issueVersion + 1,
+    issueSummary: { outstandingTotal: outstanding, outstanding, wolfEncoding: 0,
+      information: issues.filter(issue => !issue.resolvedAt && issue.severity === "info").length,
+      resolved: issues.filter(issue => issue.resolvedAt).length,
+    },
+  };
+}
 async function mount(options: {
   deferred?: boolean;
   project?: ProjectDetail;
+  issues?: Issue[];
 } = {}) {
   if (root) flushSync(() => root!.unmount());
   currentProject = options.project;
+  issueRows = [];
+  issueReads = [];
+  if (options.issues) replaceIssues(options.issues);
   savedSettings = undefined;
   starts = 0;
   startedMode = undefined;
@@ -470,8 +495,9 @@ export async function runOnboardingChecks() {
         unitCount: detail.total, completeness: "partial", needsAdaptation: false, triggers: [],
         summary: { extracted: 2, nativeReviewObjects: 0, presentationItems: 2 },
       };
-      detail.issues = [{ id: "font-note", category: "technical-review", severity: "info", message: "两项字体提示随成品检查。", createdAt: detail.createdAt }];
-      await mount({ project: detail });
+      await mount({ project: detail, issues: [
+        { id: "font-note", category: "technical-review", severity: "info", message: "两项字体提示随成品检查。", createdAt: detail.createdAt },
+      ] });
       assert(document.querySelector('[aria-label="文字提取与文件检查"]')?.textContent?.includes("字体与显示提示 2 项"), "Presentation hints should remain visible");
       assert(!button("翻译待处理文字").disabled, "Font hints should retain text production");
       button("成品与导出").click();
@@ -480,19 +506,35 @@ export async function runOnboardingChecks() {
       assert([...document.querySelectorAll("summary")].some(item => item.textContent?.includes("处理说明") && item.textContent?.includes("1 项")), "Information must remain available as processing notes");
       assert(![...document.querySelectorAll("button")].some(item => item.textContent?.trim() === "提取剩余文字"), "Font-only information should not create a resource-adaptation action");
     }],
-    ["release summary preserves warning counts alongside informational notes", async () => {
+    ["release summary loads history only when expanded, pages it and refreshes count-neutral changes", async () => {
       localStorage.setItem(welcomeKey, "seen");
       const detail = project("ready");
-      detail.issues = [
+      const issues: Issue[] = [
         { id: "note", category: "technical-review", severity: "info", message: "文件检查记录已保存。", createdAt: detail.createdAt },
         { id: "warning", category: "validation", severity: "warning", message: "一条译文的占位符需要检查。", createdAt: detail.createdAt },
-        { id: "resolved", category: "validation", severity: "error", message: "已修复的历史记录。", createdAt: detail.createdAt, resolvedAt: detail.updatedAt },
+        ...Array.from({ length: 41 }, (_, index): Issue => ({
+          id: `resolved-${index}`, category: "validation", severity: "error", message: `已修复项目 ${index + 1}`,
+          createdAt: detail.createdAt, resolvedAt: detail.updatedAt,
+        })),
       ];
-      await mount({ project: detail });
+      await mount({ project: detail, issues });
       button("成品与导出").click();
-      await until(() => document.querySelector("h1")?.textContent === "成品与导出");
+      await until(() => document.querySelector(".issue-list")?.textContent?.includes("一条译文的占位符需要检查。"));
       assert(document.body.textContent?.includes("1 项待处理"), "Warnings should remain actionable alongside informational records");
-      assert(document.body.textContent?.includes("已解决记录"), "Resolved issue history should remain available");
+      const history = [...document.querySelectorAll("details")].find(item => item.querySelector("summary")?.textContent?.includes("已解决记录"));
+      assert(history?.querySelector("summary")?.textContent?.includes("41 项"), "Collapsed history should show its full count");
+      assert(issueReads.length === 1 && issueReads[0].filter === "outstanding", "Collapsed history must not read records");
+      history.querySelector("summary")!.click();
+      await until(() => history.querySelectorAll(".issue-list .issue").length === 40);
+      assert(issueReads[1]?.filter === "resolved" && issueReads[1]?.offset === 0 && issueReads[1]?.limit === 40, "Expanding should request one bounded page");
+      button("下一页").click();
+      await until(() => history.querySelectorAll(".issue-list .issue").length === 1 && history.textContent?.includes("已修复项目 41"));
+      assert(issueReads[2]?.offset === 40 && issueReads[2]?.limit === 40, "Next should request only the remaining page");
+      issues[42] = { ...issues[42], message: "已更新历史末项" };
+      replaceIssues(issues);
+      workspaceChanged?.();
+      await until(() => history.querySelector(".issue-list")?.textContent?.includes("已更新历史末项"));
+      assert(issueReads.at(-1)?.filter === "resolved" && issueReads.at(-1)?.offset === 40, "Refreshing should keep the current history page");
     }],
     ["post-translation name checks show disagreements in the text phase rather than technical preparation", async () => {
       localStorage.setItem(welcomeKey, "seen");

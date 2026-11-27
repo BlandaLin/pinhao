@@ -74,12 +74,13 @@ test('LCF version choices, project permissions and reports reach their desktop s
     ['setWorkspaceExecution', { projectId: 'interface-project', granted: true }],
     ['setWorkspaceExecution', { projectId: 'interface-project', granted: false }],
     ['completionReport', { projectId: 'interface-project' }],
+    ['listProjectIssues', { projectId: 'interface-project', filter: 'resolved', offset: 40, limit: 40 }],
   ]) {
     assert.ok(serviceMethods.has(method));
     assert.equal(await api[method](input), 'received');
     assert.deepEqual(calls.at(-1), ['pinhao:command', method, input]);
   }
-  assert.equal(calls.length, 7);
+  assert.equal(calls.length, 8);
 });
 
 test('the actual preload API reconstructs structured command failures', async () => {
