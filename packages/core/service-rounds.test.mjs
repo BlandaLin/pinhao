@@ -422,6 +422,13 @@ test('duplicate evidence is a local hit with zero additional paid continuations'
   assert.equal(calls, 2);
   assert.deepEqual([total.httpAttempts, total.evidenceRounds, total.evidenceQueries, total.localPages, total.pageHits,
     total.paidEvidenceContinuations], [2, 2, 2, 1, 1, 1]);
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  const resumed = await until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    return current.status === 'paused' && current;
+  }, 'Duplicate stop did not persist');
+  assert.equal(calls, 2);
+  assert.equal(resumed.issues.filter(issue => issue.category === 'semantic-evidence' && issue.code === 'TEXT_READING_STOP').length, 1);
   const inspect = createStore(path.join(f.root, 'data'));
   try {
     const task = inspect.tasks(project.id).find(task => task.role === 'translation');
@@ -431,15 +438,68 @@ test('duplicate evidence is a local hit with zero additional paid continuations'
   } finally { inspect.close(); }
 });
 
+test('a search that changes during native validation requeues its translation without replacing the logical step', async t => {
+  const units = rows(1), worker = fixtureWorker(units);
+  const source = 'Captain example', observedTotals = [];
+  let samples = 0, targetId;
+  const f = await fixture(t, {
+    units,
+    worker: async (command, args) => {
+      if (command === 'build' && ++samples === 1) {
+        const db = createStore(path.join(f.root, 'data'));
+        try {
+          const added = { id: 'new-evidence', legacyId: 'new-evidence', source, sourceHash: sha256(source), translation: '船长',
+            notes: '', revision: 0, status: 'translated', kind: 'dialogue', tokens: [], context: { file: 'extra.json' } };
+          db.putUnit(args.projectId, added, 1); db.addRevision(args.projectId, added);
+        } finally { db.close(); }
+      }
+      return worker(command, args);
+    },
+    provider: async ({ wire: { payload } }) => {
+      targetId = payload.units[0].id;
+      const answer = payload.evidenceResults?.at(-1);
+      if (!answer) return { evidenceRequests: [{ query: { text: source } }] };
+      observedTotals.push(answer.total);
+      return { records: [{ id: targetId, translation: answer.total ? '新依据下的译文' : '旧依据下的译文' }],
+        ...(answer.total ? { semanticDecisions: [{ id: 'captain', entity: 'Captain', sense: 'A title found in the new text',
+          scope: { unitIds: [targetId] }, evidenceIds: [targetId, ...answer.returnedIds] }] } : {}) };
+    },
+  });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id, mode: 'translation' });
+  await until(async () => (await f.service.getProject({ projectId: project.id })).status === 'completed', 'Evidence refresh did not finish', 5000);
+  assert.deepEqual(observedTotals, [0, 1]);
+  const db = createStore(path.join(f.root, 'data'));
+  try {
+    const [task, ...otherTasks] = db.tasks(project.id).filter(task => task.role === 'translation');
+    assert.equal(otherTasks.length, 0);
+    assert.equal(db.textRequestUsage(project.id, task.logicalStepId).total.httpAttempts, 4);
+    const target = db.unit(project.id, targetId);
+    assert.deepEqual([target.translation, target.revision, target.status], ['新依据下的译文', 1, 'translated']);
+    assert.equal(db.revision(project.id, targetId, 1).translation, target.translation);
+    assert.deepEqual(db.one('projects', project.id).semanticPreparation.decisions[0].evidenceIds, [targetId, 'new-evidence']);
+  } finally { db.close(); }
+});
+
 test('three no-progress readings persist stop, EOF and cursor across service restart with zero new sends', async t => {
   let calls = 0;
   const units = rows(1).map(unit => ({ ...unit, context: { ...unit.context, evidence: ['neutral material'] } }));
-  const provider = async ({ wire }) => {
+  const provider = async ({ connection, wire }) => {
     const unitId = wire.payload.units[0].id;
+    if (connection.model === 'neutral-replacement') {
+      calls++;
+      assert.ok(wire.payload.evidenceHistory.some(answer => answer.query.term === 'absent-word-3' && answer.total === 0));
+      assert.ok(wire.payload.evidenceResults.some(answer => answer.query.term === 'absent-word-4' && answer.total === 0));
+      return { records: [{ id: unitId, translation: '沿用补查结果后的译文' }] };
+    }
     const query = calls++ ? { term: `absent-word-${calls}`, offset: 0, limit: 8 } : { evidence: { unitId, section: 'evidence' } };
     return { readingNotes: `Reworded note ${calls}`, evidenceRequests: [{ query, reason: 'neutral request' }] };
   };
   const f = await fixture(t, { units, provider });
+  const settings = defaultSettings();
+  settings.connection.model = 'neutral-fixture';
+  settings.textRequestBudget.maxActualSends = 4;
+  await f.service.saveSettings(settings);
   const project = await f.service.createProject({ gameDir: f.gameDir });
   const waitPaused = service => until(async () => (await service.getProject({ projectId: project.id })).status === 'paused', 'Reading did not stop');
   await f.service.startProject({ projectId: project.id, mode: 'translation' }); await waitPaused(f.service);
@@ -463,6 +523,26 @@ test('three no-progress readings persist stop, EOF and cursor across service res
   assert.equal(after.readNoProgress, 3);
   assert.deepEqual(after.readingCheckpoint, before.readingCheckpoint);
   assert.deepEqual(after.pendingEvidencePage, before.pendingEvidencePage);
+
+  settings.connection.model = 'neutral-replacement';
+  await reopened.saveSettings(settings);
+  await reopened.startProject({ projectId: project.id, mode: 'translation' }); await waitPaused(reopened);
+  assert.equal(calls, 4);
+  const capped = readTask();
+  assert.equal(capped.logicalStepId, before.logicalStepId);
+  assert.equal(capped.textStop.code, 'TEXT_REQUEST_BUDGET_STOP');
+  assert.equal(capped.readNoProgress, 0);
+  assert.deepEqual(capped.evidenceReplies, before.evidenceReplies);
+  assert.deepEqual(capped.readingCheckpoint, before.readingCheckpoint);
+  assert.deepEqual(capped.pendingEvidencePage, before.pendingEvidencePage);
+
+  settings.textRequestBudget.maxActualSends = 5;
+  await reopened.saveSettings(settings);
+  await reopened.startProject({ projectId: project.id, mode: 'translation' });
+  await until(async () => (await reopened.getProject({ projectId: project.id })).status === 'completed', 'Replacement did not resume', 5000);
+  assert.equal(calls, 5);
+  const final = (await reopened.listText({ projectId: project.id })).units[0];
+  assert.equal(final.translation, '沿用补查结果后的译文');
 });
 
 test('same cap restart sends zero and a larger cap delivers the staged page before reading the next range', async t => {

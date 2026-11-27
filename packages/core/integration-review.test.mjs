@@ -121,20 +121,36 @@ test('semantic publication retains pre-request existing-translation evidence ins
 });
 
 test('semantic decisions can reference a proposed candidate once that same candidate commits', async t => {
-  let calls = 0;
+  let calls = 0, proposedId, evidenceIds;
   const raw = [0, 1].map(id => ({ id: `line-${id}`, source: `A room ${id}.`, kind: 'message', tokens: [], context: { file: 'scene.json' } }));
   const f = await fixture(t, { units: raw, provider: async (_args, payload) => {
-    if (++calls === 1) return { records: [{ id: payload.units[0].id, translation: '第一个房间' }] };
-    const candidate = payload.referenceOnly.find(unit => unit.currentTranslation === '第一个房间');
-    assert.ok(candidate);
-    return { records: payload.units.map(unit => ({ id: unit.id, translation: '第二个房间' })), semanticDecisions: [{ id: 'rooms', entity: 'rooms', sense: 'two authored room labels',
-      scope: { unitIds: [candidate.id, payload.units[0].id] }, evidenceIds: [candidate.id, payload.units[0].id], expectedRevision: 0 }] };
+    if (++calls === 1) {
+      evidenceIds = payload.units.map(unit => unit.id);
+      assert.equal(evidenceIds.length, 2);
+      [proposedId] = evidenceIds;
+      return { records: [{ id: proposedId, translation: '第一个房间' }],
+        semanticDecisions: [{ id: 'rooms', entity: 'rooms', sense: 'two authored room labels',
+          scope: { unitIds: evidenceIds }, evidenceIds, expectedRevision: 0 }] };
+    }
+    assert.deepEqual(payload.units.map(unit => unit.id), [evidenceIds[1]]);
+    assert.ok(payload.referenceOnly.every(unit => unit.id !== proposedId));
+    const inspect = createStore(path.join(f.root, 'profile'));
+    try {
+      assert.equal(inspect.unit(f.project.id, proposedId).status, 'pending');
+      assert.equal(inspect.one('projects', f.project.id).semanticPreparation?.decisions.length ?? 0, 0);
+    } finally { inspect.close(); }
+    return { records: [{ id: evidenceIds[1], translation: '第二个房间' }] };
   } });
   await f.service.startProject({ projectId: f.project.id });
   const done = await finish(f.service, f.project.id);
-  assert.equal(done.status, 'completed');
+  assert.equal(done.status, 'completed'); assert.equal(calls, 2);
   const store = createStore(path.join(f.root, 'profile'));
-  try { assert.equal(store.one('projects', f.project.id).semanticPreparation.decisions[0].id, 'rooms'); }
+  try {
+    assert.equal(store.unit(f.project.id, proposedId).translation, '第一个房间');
+    const [decision] = store.one('projects', f.project.id).semanticPreparation.decisions;
+    assert.equal(decision.id, 'rooms');
+    assert.deepEqual(decision.evidenceIds, evidenceIds);
+  }
   finally { store.close(); }
   assert.equal(done.issues.some(issue => issue.category === 'semantic-evidence'), false);
 });
@@ -183,7 +199,10 @@ test('translation Agent can search supplementary evidence and finish in the same
   const done = await finish(f.service, f.project.id);
   assert.equal(done.status, 'completed'); assert.equal(calls.length, 2);
   assert.equal(calls[1].evidenceResults[0].total, 1);
-  assert.ok(calls[1].referenceOnly.some(unit => unit.source === 'A quiet room.'));
+  const [target] = calls[1].units;
+  assert.equal(target.source, 'A quiet room.');
+  assert.deepEqual(calls[1].evidenceResults[0].returnedIds, [target.id]);
+  assert.ok(calls[1].referenceOnly.every(unit => unit.id !== target.id));
   assert.equal(done.tasks.find(task => task.role === 'translation').attempts, 1);
 });
 
@@ -239,8 +258,8 @@ test('repeated evidence questions stop at a finite round limit and retain a visi
   const f = await fixture(t, { provider: async () => { calls++; return { records: [], evidenceRequests: [{ query: { text: 'unresolved' } }] }; } });
   await f.service.startProject({ projectId: f.project.id });
   const done = await finish(f.service, f.project.id);
-  assert.equal(calls, 3); assert.equal(done.status, 'paused');
-  assert.ok(done.issues.some(issue => issue.category === 'semantic-evidence'));
+  assert.equal(calls, 2); assert.equal(done.status, 'paused');
+  assert.ok(done.issues.some(issue => issue.category === 'semantic-evidence' && issue.code === 'TEXT_READING_STOP'));
   assert.equal((await f.service.listText({ projectId: f.project.id })).units[0].translation, 'A quiet room.');
 });
 
@@ -305,13 +324,17 @@ test('a replacement model receives a new evidence window while retaining prior q
   let changed = false, calls = 0;
   const f = await fixture(t, { provider: async (_args, payload) => {
     calls++;
-    return changed ? { records: payload.units.map(unit => ({ id: unit.id, translation: '新模型完成了任务' })) }
-      : { records: [], evidenceRequests: [{ query: { text: 'unresolved' } }] };
+    if (changed) {
+      assert.ok(payload.evidenceResults?.some(answer => answer.query.text === 'unresolved' && answer.total === 0));
+      return { records: payload.units.map(unit => ({ id: unit.id, translation: '新模型完成了任务' })) };
+    }
+    return { records: [], evidenceRequests: [{ query: { text: 'unresolved' } }] };
   } });
   await f.service.startProject({ projectId: f.project.id });
-  assert.equal((await finish(f.service, f.project.id)).status, 'paused'); assert.equal(calls, 3);
+  assert.equal((await finish(f.service, f.project.id)).status, 'paused'); assert.equal(calls, 2);
   const settings = (await f.service.snapshot()).settings;
   settings.connection.model = 'another-neutral-model'; await f.service.saveSettings(settings); changed = true;
   await f.service.startProject({ projectId: f.project.id });
-  assert.equal((await finish(f.service, f.project.id)).status, 'completed'); assert.equal(calls, 4);
+  assert.equal((await finish(f.service, f.project.id)).status, 'completed'); assert.equal(calls, 3);
+  assert.equal((await f.service.listText({ projectId: f.project.id })).units[0].translation, '新模型完成了任务');
 });

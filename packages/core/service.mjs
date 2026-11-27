@@ -107,6 +107,10 @@ const staleReading = { evidenceReplies: undefined, evidenceReferences: undefined
   readUnitIds: undefined, readMaterialHashes: undefined, readingNotes: undefined, storyReadingReceipts: undefined, readNoProgress: 0,
   localReadingReceipts: undefined, evidenceReadReceipts: undefined };
 const readingState = task => Object.fromEntries(Object.keys(staleReading).map(key => [key, task[key]]));
+const renewedReadingWindow = (task, selected) => task?.textStop?.code === 'TEXT_READING_STOP'
+  && (task.connection?.baseUrl !== selected.baseUrl || task.connection?.model !== selected.model
+    || (task.connection?.reasoning ?? 'auto') !== (selected.reasoning ?? 'auto'))
+  ? { textStop: undefined, readNoProgress: 0 } : {};
 const combineReceipts = (...lists) => [...new Map(lists.flat().map(receipt => [sha256(receipt), receipt])).values()];
 const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });
 const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_READING_STOP'].includes(error?.code);
@@ -961,6 +965,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           : preserveEvidence ? retainDependencySnapshot(existing.dependencies, units.map(unit => unit.id)) : dependencies;
         const next = { ...existing, buttonReuse, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,
           ...(hasEvidence && !preserveEvidence ? { ...staleReading, ...(existing.textStop?.code === 'TEXT_READING_STOP' ? { textStop: undefined } : {}) } : {}),
+          ...renewedReadingWindow(existing, selected),
           status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, attempts: existing.attempts, windowAttempts: 0, transportWindowAttempts: 0, error: undefined };
         store.putTask(projectId, next); index.set(next);
         return next;
@@ -982,6 +987,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           nativeRejections: predecessor.nativeRejections,
           nativeRepair: predecessor.nativeRepair && { ...predecessor.nativeRepair, unitIds: predecessor.nativeRepair.unitIds.filter(id => owned.has(id)) },
           ...(fresh || predecessor.textStop?.code !== 'TEXT_READING_STOP' ? { textStop: predecessor.textStop } : {}),
+          ...renewedReadingWindow(predecessor, selected),
           ...(retained ? { dependencies: retained, dependencyHash: dependencyHash(retained) } : {}) });
       store.transaction(projectId, () => {
         const remaining = predecessor.input.filter(item => !owned.has(item.id));
@@ -1278,7 +1284,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           reviewIssues: (prior.reviewIssues ?? []).filter(issue => candidates.has(issue.unitId)),
           reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
       }
-      const task = { readNoProgress: 0, ...carried, ...existing, id, logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
+      const task = { readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected),
+        id, logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
         reviewRoundId: round.id, reviewStage: round.stage, reviewScopeId: scope.id, reviewScopeVersion: version,
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
@@ -1672,6 +1679,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const queueSignal = AbortSignal.any([signal, recoveryFor(task.projectId).controller.signal]);
     queueSignal.throwIfAborted();
     if (task.textStop?.code === 'TEXT_READING_STOP') {
+      addIssue(task.projectId, 'semantic-evidence', task.textStop.message, undefined, 'warning', { code: task.textStop.code });
       throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
     }
     const budget = normalizeTextRequestBudget(requiredProject(task.projectId).runConfig?.textRequestBudget ?? settings.textRequestBudget);
@@ -1693,19 +1701,21 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (outdatedHistory || staged?.receipts?.some(receipt => !evidenceIsFresh(receipt))) {
       const requests = staged?.requests;
       readingNotes = undefined;
+      semanticReceipts = semanticReceipts.filter(receipt => receipt.kind !== 'query' || evidenceIsFresh(receipt));
       task = { ...task, ...(outdatedHistory ? staleReading : {}), pendingEvidencePage: undefined, readingNotes };
       if (requests?.length) {
         const resolved = evidencePage(requests, task, pending, currentUnits, requestContext, connection, accepted, readingNotes);
         const { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, localReceipts } = resolved;
         staged = answers.length ? { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, requests, localReceipts } : undefined;
         task.pendingEvidencePage = staged;
-        if (task.dependencies) {
-          const dependencies = { ...task.dependencies, receipts: combineReceipts(
-            task.dependencies.receipts.filter(receipt => receipt.purpose !== 'evidence'),
-            receipts.map(receipt => ({ ...receipt, purpose: 'evidence' }))) };
-          task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) };
-        }
+        if (staged) semanticReceipts = combineReceipts(semanticReceipts, staged.receipts);
       } else staged = undefined;
+      if (task.dependencies) {
+        const dependencies = { ...task.dependencies, receipts: combineReceipts(
+          task.dependencies.receipts.filter(receipt => receipt.purpose !== 'evidence'),
+          (staged?.receipts ?? []).map(receipt => ({ ...receipt, purpose: 'evidence' }))) };
+        task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) };
+      }
       store.putTask(task.projectId, task); onTask(task);
       if (!staged) prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
         { ...requestContext.promptOptions, evidenceResults: [], evidenceHistory: [], readingNotes: undefined });
@@ -1919,6 +1929,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             ...(localReceipts.length ? { localReadingReceipts: [...(task.localReadingReceipts ?? []), ...localReceipts] } : {}),
             ...(localStop ? { textStop: { code: localStop.code, message: localStop.message, reason: localStop.stopReason } } : {}),
             candidateRecords: [...candidates.values()] }, true);
+          if (localStop) addIssue(task.projectId, 'semantic-evidence', errorMessage(localStop), undefined, 'warning', { code: localStop.code });
         });
         emit();
         await artifact.observe({ type: 'locally-resolved' });
@@ -2205,13 +2216,22 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           candidates.clear();
           throw Object.assign(new Error('共享资料已更新，正在按最新资料重新安排本批文字'), { code: 'REVISION_CONFLICT' });
         }
+        const ready = units.filter(unit => candidates.has(unit.id));
         retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
+        if (ready.some(unit => !candidates.has(unit.id))) {
+          // Evidence changed after receipt. Keep the unfinished targets available for a fresh request.
+          task = { ...task, status: 'queued', candidateRecords: [...candidates.values()], windowAttempts: 0, transportWindowAttempts: 0 };
+          store.putTask(projectId, task);
+          return;
+        }
         return refreshCandidates(true);
       };
-      let { accepted, remaining } = currentCandidates();
+      let current = currentCandidates();
+      if (!current) return;
       let sampleValidation;
       const project = requiredProject(projectId);
-      if (accepted.length && task.role === 'translation' && !project.sampleValidation) {
+      if (current.accepted.length && task.role === 'translation' && !project.sampleValidation) {
+        const { accepted } = current;
         updateProject(projectId, { stage: '首批原生回写小样' });
         const sampleDir = path.join(project.workspaceDir, 'samples', randomUUID(), 'data');
         const translations = accepted.filter((u) => !u.legacyId.startsWith('script:') && !u.legacyId.startsWith('image:')).map((u) => ({ id: u.legacyId, legacyId: u.legacyId, translation: candidates.get(u.id).translation, notes: candidates.get(u.id).notes ?? u.notes }));
@@ -2251,8 +2271,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         if (signal.aborted) throw new Error('小样验证已暂停');
         sampleValidation = { path: sample.buildDir ?? sampleDir, unitIds: accepted.map((u) => u.id), productionInput: sampleInput, inputHash: sha256([...candidates.values()]), validatedAt: now(), nativeStructure: 'passed', runtime: 'pending' };
-        ({ accepted, remaining } = currentCandidates());
+        current = currentCandidates();
+        if (!current) return;
       }
+      const { accepted, remaining } = current;
       store.transaction(projectId, () => {
         const buttonProofs = task.buttonReuse && buttonOptions(requiredProject(projectId));
         const owners = buttonProofs && translationOwners(projectId, activeTranslations(projectId), buttonProofs.targetLanguage);
