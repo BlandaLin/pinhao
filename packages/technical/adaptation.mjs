@@ -14,7 +14,7 @@ import { boundedToolOutput, projectToolResultGroup, deduplicateToolMessages, res
 import { createNativeReviewReferences, nativeReviewReferenceSchema, nativeDisplayReferenceSchema, nativeReviewReferenceRecovery } from './adaptation/native-review-references.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
 import { contextMap, technicalToolCharacters } from './adaptation/context-map.mjs';
-import { persistAcceptedBatch } from '../core/accepted-batches.mjs';
+import { matchesAcceptedBatchOwner, persistAcceptedBatch } from '../core/accepted-batches.mjs';
 import { unitFileMatches } from './adaptation/unit-location.mjs';
 import { nativeFailureArtifacts, readNativeArtifact, inspectNativeArtifact } from './adaptation/native-failure.mjs';
 import { createSessionControl } from './adaptation/session-control.mjs';
@@ -543,6 +543,9 @@ native_archive_index 只读分页目录；native_unpack 可用 --files 与成员
 export function adaptationTools({ project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir = gameDir, readRoots = [], copySourceFiles, workspaceDir, state, signal, persist = async () => {}, onProgress = () => {}, onLessons = async () => {}, onAcceptedBatch, research = {}, maxAttempts = 6, secrets = [], verifyCoverage, assignment, initialExtractions = [], requestScopeChange, trustedToolNames, trustedToolCatalog, requestContext, controlLimits, connection, getSharedEvidence = () => [], runtimePolicy = 'legacy' }) {
   if (!['legacy', 'external'].includes(runtimePolicy)) throw new Error('Unknown adaptation runtime policy');
   const legacyControl = runtimePolicy === 'legacy';
+  // The host supplies receipt ownership independently of the file write scope.
+  const acceptanceAssignment = requestContext?.originOwnerId === undefined ? assignment : { ...assignment,
+    id: requestContext.jobId, kind: requestContext.jobKind, ownerId: requestContext.originOwnerId, assignmentRevision: requestContext.assignmentRevision };
   const recheck = incrementalRecheckContext(project.adaptationRequest);
   const batchCompletesTask = (moreBatches, publication) => (!verifyCoverage || !coverage.needsAdaptation)
     && (!recheck || (!moreBatches && publication?.addedUnits > 0));
@@ -1524,7 +1527,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
         const directory = path.join(project.workspaceDir ?? workspaceDir, 'technical', requestContext?.adaptationRequestId ?? 'local', 'accepted-receipts');
         const acceptanceProof = await lab.assertAcceptedFresh?.({ extraction, gameDir, signal });
         const record = await persistAcceptedBatch({ directory, projectId: project.id,
-          adaptationRequestId: requestContext?.adaptationRequestId ?? 'local', assignment,
+          adaptationRequestId: requestContext?.adaptationRequestId ?? 'local', assignment: acceptanceAssignment,
           windowId: requestContext?.windowId, operationId: execution.operation?.operationId,
           extraction, candidateId: input.candidateId, validationId: input.validationId, acceptanceProof });
         state.acceptedReceiptRefs = [...new Map([...(state.acceptedReceiptRefs ?? []), record].map(item => [item.id, item])).values()];
@@ -1624,9 +1627,9 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
   };
   return { tools, control, result: () => result, partialExtractions: () => accepted, coverage: () => coverage, done: () => Boolean(result || legacyControl && state.windowStop || state.coordinationPending), event, recordModelToolError,
     recoverAcceptedBatch: async (record, extraction, input = {}, terminal) => {
+      const recovery = { recovered: true };
       if (record.payload.projectId !== project.id || record.payload.adaptationRequestId !== (requestContext?.adaptationRequestId ?? 'local')
-          || record.payload.originOwnerId !== (assignment?.ownerId ?? assignment?.id ?? 'coordinator')
-          || record.payload.assignmentRevision !== (assignment?.assignmentRevision ?? 0)) throw new Error('接受回执不属于当前技术任务');
+          || !matchesAcceptedBatchOwner(record.payload, acceptanceAssignment, recovery)) throw new Error('接受回执不属于当前技术任务');
       await lab.assertAcceptedFresh?.({ extraction, gameDir, signal });
       if (verifyCoverage) {
         const batches = accumulateVerifiedExtractions(accepted, [extraction]);
@@ -1636,7 +1639,7 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
       retainPartial(extraction, coverage);
       state.acceptedReceiptRefs = [...new Map([...(state.acceptedReceiptRefs ?? []), record].map(item => [item.id, item])).values()];
       await checkpoint();
-      const publication = await onAcceptedBatch?.(record);
+      const publication = await onAcceptedBatch?.(record, recovery);
       const delivery = await control.prepareDelivery('submit_recipe', input, { accepted: true,
         taskComplete: batchCompletesTask(input.moreBatches, publication), recipeId: record.payload.recipeId, unitCount: extraction.units.length,
         ...(recheck && publication ? { addedUnits: publication.addedUnits } : {}),

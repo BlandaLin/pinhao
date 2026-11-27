@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { planAdaptationJobs, runAdaptationPool, scopeAdaptationCoverage, mergeAdaptationUnits } from './adaptation-pool.mjs';
+import { adaptationTools } from './adaptation.mjs';
+import { createEvidenceStore } from './adaptation/evidence.mjs';
+import { discoverAcceptedBatches, persistAcceptedBatch, readAcceptedBatch } from '../core/accepted-batches.mjs';
 import { configureRequestSlots, acquireRequestSlot, liveRequestSlots } from '../core/provider.mjs';
 
 const files = ['data/a.json', 'data/b.json', 'scripts/c.gd'];
@@ -448,6 +454,68 @@ test('preclassification keeps adapter attempts, build repairs and coordinators r
   assert.deepEqual(called.sort(), ['adapter', 'coordinator', 'repair']);
   assert.equal(progress[0].resolvedJobs, 1); assert.equal(progress[0].pendingJobs, 3);
   assert.equal(result.pendingJobs, 3); assert.equal(result.verifiedJobs, 0);
+});
+
+test('unassigned repair receipts reach the host only with the current job identity or eligible legacy recovery', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-pool-receipt-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const budget = neutralOwner(8);
+  const requestContext = { adaptationRequestId: 'repair-request', owner: budget, jobId: 'stale-job', originOwnerId: 'stale-owner', assignmentRevision: 99 };
+  const cases = [
+    { name: 'current owner and revision', accepted: true },
+    { name: 'wrong owner', ownerId: 'other-owner' },
+    { name: 'wrong revision', revision: 8 },
+    { name: 'wrong project', projectId: 'other-project' },
+    { name: 'wrong request', requestId: 'other-request' },
+    { name: 'legacy coordinator through live callback', ownerId: 'coordinator', jobRevision: 0 },
+    { name: 'current owner and revision through recovery', recovered: true, accepted: true },
+    { name: 'wrong owner through recovery', ownerId: 'other-owner', recovered: true },
+    { name: 'wrong revision through recovery', revision: 8, recovered: true },
+    { name: 'legacy coordinator through recovery', ownerId: 'coordinator', jobRevision: 0, recovered: true, accepted: true },
+    { name: 'legacy coordinator with nonzero receipt revision', ownerId: 'coordinator', jobRevision: 0, revision: 1, recovered: true },
+    { name: 'legacy coordinator for a newer job revision', ownerId: 'coordinator', revision: 0, recovered: true },
+  ];
+  for (const fixture of cases) await t.test(fixture.name, async () => {
+    const workspaceDir = path.join(root, fixture.name);
+    const project = { id: 'neutral-project', ...(fixture.recovered ? { sourceFingerprint: 'baseline' } : {}) };
+    const job = { id: `build-repair-${requestContext.adaptationRequestId}`, assignmentRevision: fixture.jobRevision ?? 7, kind: 'build-repair', files: null,
+      ...(fixture.ownerId === 'coordinator' ? {} : { ownerId: 'repair-owner' }) };
+    const ownerId = job.ownerId ?? job.id;
+    const delivered = [];
+    let observed, record;
+    const result = await runAdaptationPool({ jobs: [job], workspaceDir, project, requestContext,
+      onAcceptedBatch: async (origin, record) => { delivered.push([origin, record.id]); },
+      run: async args => {
+        observed = args;
+        const directory = path.join(workspaceDir, 'technical', requestContext.adaptationRequestId, 'accepted-receipts');
+        record = await persistAcceptedBatch({ directory,
+          projectId: fixture.projectId ?? project.id, adaptationRequestId: fixture.requestId ?? requestContext.adaptationRequestId,
+          assignment: { ownerId: fixture.ownerId ?? ownerId, assignmentRevision: fixture.revision ?? job.assignmentRevision },
+          extraction: { ...extraction(files[0]), recipeId: 'neutral-recipe' } });
+        if (fixture.recovered) {
+          await createEvidenceStore(workspaceDir).readReceipts({ limit: 1 });
+          const [saved] = await discoverAcceptedBatches(directory);
+          const restored = await readAcceptedBatch({ directory, record: saved });
+          const session = adaptationTools({ ...args, gameDir: root, inventory: {}, state: {}, lab: {} });
+          try {
+            const delivery = await session.recoverAcceptedBatch(saved, restored);
+            assert.equal(delivery.output.acceptedBatchId, record.id);
+            assert.equal(delivery.output.recovered, true);
+            return session.result();
+          } finally { await session.close(); }
+        }
+        await args.onAcceptedBatch(record);
+        return { status: 'verified' };
+      } });
+    assert.equal(result.status, fixture.accepted ? 'verified' : 'needs-review');
+    assert.deepEqual(delivered, fixture.accepted ? [[job, record.id]] : []);
+    if (!fixture.accepted) assert.match(result.reason, fixture.recovered ? /接受回执不属于当前技术任务/ : /共享成果回执不属于当前来源作业/);
+    assert.equal(observed.assignment, undefined);
+    assert.equal(observed.requestContext.owner, budget);
+    assert.equal(observed.requestContext.jobId, job.id);
+    assert.equal(observed.requestContext.originOwnerId, ownerId);
+    assert.equal(observed.requestContext.assignmentRevision, job.assignmentRevision);
+  });
 });
 
 test('nine independent resource assignments can occupy the configured nine slots', async () => {

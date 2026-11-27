@@ -4,7 +4,7 @@ import { lstat, mkdir, stat, readFile, writeFile, readdir, realpath, rename } fr
 import path from 'node:path';
 import { createStore } from './workspace-store.mjs';
 import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-budget.mjs';
-import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches } from './accepted-batches.mjs';
+import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, createProductDirectory, releaseProductDirectory, ownsProjectWorkspace } from './project-layout.mjs';
 import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling } from './provider.mjs';
@@ -2867,7 +2867,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           await nativeTools.seed({ gameDir: sourceDir, workDir: nativeWorkDir, reviewDir: path.join(project.workspaceDir, 'nr'), ...staged });
         }
       }
-      const integrate = async (item, acceptedRecord) => {
+      const integrate = async (item, acceptedRecord, recovery) => {
         const current = requiredProject(projectId);
         const baseGeneration = publication().generation;
         const baseSource = current.sourceFingerprint;
@@ -2879,13 +2879,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const ownerFingerprint = () => {
           const request = requiredProject(projectId).adaptationRequest;
           const origin = acceptedRecord.payload.originOwnerId;
-          const owner = (request?.jobs ?? []).find(job => (job.ownerId ?? job.id) === origin
-            && (job.assignmentRevision ?? 0) === acceptedRecord.payload.assignmentRevision
+          const owner = (request?.jobs ?? []).find(job => matchesAcceptedBatchOwner(acceptedRecord.payload, job, recovery)
             && (!job.files || writeSet.every(file => job.files.includes(file))));
           const transfer = (request?.ownerTransfers ?? []).find(row => row.originOwnerId === origin
             && row.originRevision === acceptedRecord.payload.assignmentRevision
             && writeSet.every(file => row.files.includes(file)) && request.jobs.some(job => job.id === row.targetOwnerId));
-          if (!owner && !transfer && !(origin === 'coordinator' && request?.jobs?.some(job => !job.files))) throw Object.assign(new Error('已接受成果的写入归属已改变，保留回执等待对账'), { code: 'INTEGRATION_OWNER_STALE', hostFailure: true });
+          if (!owner && !transfer) throw Object.assign(new Error('已接受成果的写入归属已改变，保留回执等待对账'), { code: 'INTEGRATION_OWNER_STALE', hostFailure: true });
           return sha256([owner ?? transfer, request?.ownerTransfers]);
         };
         const ownerRevision = ownerFingerprint();
@@ -3020,13 +3019,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         roundAdded += selected.units.length;
         return selected.units.length;
       };
-      const consumeAccepted = async record => {
+      const consumeAccepted = async (record, recovery) => {
         const saved = acceptance.enqueue(record);
         if (saved.status === 'integrated') return { ...saved.result, reused: true };
         updateProject(projectId, { acceptance: acceptance.summary() });
         try {
           const item = await readAcceptedBatch({ directory: acceptanceDirectory, record });
-          const addedUnits = await integrate(item, record);
+          const addedUnits = await integrate(item, record, recovery);
           const latest = requiredProject(projectId);
           updateProject(projectId, { acceptance: acceptance.summary(), adaptationProgress: { ...latest.adaptationProgress,
             addedUnits: roundAdded, integratedUnits: latest.adaptationRequest?.integratedUnitIds?.length ?? 0 } });
@@ -3042,14 +3041,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           throw error;
         }
       };
-      const enqueueAccepted = record => {
+      const enqueueAccepted = (record, recovery) => {
         acceptance.enqueue(record);
         updateProject(projectId, { acceptance: acceptance.summary() });
-        const operation = commit.then(() => consumeAccepted(record));
+        const operation = commit.then(() => consumeAccepted(record, recovery));
         commit = operation.catch(() => {});
         return operation;
       };
-      for (const record of await discoverAcceptedBatches(acceptanceDirectory)) await enqueueAccepted(record);
+      for (const record of await discoverAcceptedBatches(acceptanceDirectory)) await enqueueAccepted(record, { recovered: true });
       if (initial.reconciliationOnly) return;
       const initialCoverage = await refreshCoverage();
       project = requiredProject(projectId);
@@ -3119,7 +3118,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         },
         coverage: project.coverage, failure: project.adaptationRequest.failure, statePath: path.join(technicalDir, 'progress.jsonl'), signal,
         verifyCoverage, hostFailure,
-        onAcceptedBatch: (_job, record) => enqueueAccepted(record),
+        onAcceptedBatch: (_job, record, recovery) => enqueueAccepted(record, recovery),
         shouldYield: () => store.tasks(projectId, { statuses: ['queued'] }).some(item => ['translation', 'proofreading'].includes(item.role)),
         lessons: project.technicalLessons ?? [],
         onLessons: lessons => { if (!closed) updateProject(projectId, { technicalLessons: lessons }); },

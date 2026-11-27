@@ -7,7 +7,7 @@ import { adaptationUnitLocationKey } from '../core/adaptation-results.mjs';
 import { distillLessons, mergeLessons, lessonsForSource } from './lessons.mjs';
 import { resourcePrefilterReason, resourceRouteSummary } from './resource-routing.mjs';
 import { createEvidenceStore } from './adaptation/evidence.mjs';
-import { readAcceptedBatch } from '../core/accepted-batches.mjs';
+import { matchesAcceptedBatchOwner, readAcceptedBatch } from '../core/accepted-batches.mjs';
 import { adaptationBudgetError, budgetStopResult, ADAPTATION_BUDGET_EXHAUSTED, JOB_HTTP_CAP_REACHED } from './adaptation/budget-stop.mjs';
 
 const normalize = value => typeof value === 'string' ? value.replace(/^res:\/\//, '').replaceAll('\\', '/').replace(/^\.\//, '') : '';
@@ -183,9 +183,9 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
     const entry = previous ?? { jobId: job.id, files: job.files, namespaceId: page.namespaceId,
       workspaceDir, evidenceFingerprint, referenceOnly: true, accepted: [] };
     if (record) {
-      if (record.payload?.projectId !== args.project?.id || record.payload?.adaptationRequestId !== (args.requestContext?.adaptationRequestId ?? 'local')
-          || record.payload?.originOwnerId !== (job.ownerId ?? job.id)) throw new Error('共享成果回执不属于当前来源作业');
-      const extraction = await readAcceptedBatch({ directory: path.dirname(record.receiptFile), record });
+      const directory = record.receiptFile ? path.dirname(record.receiptFile)
+        : path.join(args.project?.workspaceDir ?? workspaceDir, 'technical', record.payload.adaptationRequestId, 'accepted-receipts');
+      const extraction = await readAcceptedBatch({ directory, record });
       if (!entry.accepted.some(item => item.acceptedBatchId === record.id)) entry.accepted.push({ acceptedBatchId: record.id,
         recipeId: record.payload.recipeId, candidateId: record.payload.candidateId, validationId: record.payload.validationId,
         unitCount: extraction.units?.length ?? 0, files: job.files });
@@ -271,15 +271,21 @@ export async function runAdaptationPool({ run, jobs, concurrency = 1, acquireSlo
       // Only queued admissions stop here; already-running independent jobs keep their original signal.
       if (cursor >= runnable.length) admissionController.abort(new Error('本轮资源任务已全部派发'));
       await report(job, { status: 'running', phase: 'starting', ...(perJobMaxHttp ? { jobHttpCap: perJobMaxHttp } : {}) });
-      const jobRequestContext = args.requestContext ? { ...args.requestContext, jobId: job.id,
-        ...(perJobMaxHttp && fundedCount > 1 ? { owner: jobHttpCap(budgetOwner, perJobMaxHttp) } : {}) } : undefined;
+      const jobRequestContext = { ...args.requestContext, jobId: job.id, jobKind: job.kind,
+        originOwnerId: job.ownerId ?? job.id, assignmentRevision: job.assignmentRevision ?? 0,
+        ...(perJobMaxHttp && fundedCount > 1 ? { owner: jobHttpCap(budgetOwner, perJobMaxHttp) } : {}) };
       let result;
       try {
         result = await run({ ...args, getLessons: () => sharedLessons,
           getSharedEvidence: () => structuredClone([...sharedEvidence.values()].filter(item => item.jobId !== job.id)),
-          onAcceptedBatch: async record => { await publishEvidence(job, record); return onAcceptedBatch?.(job, record); },
+          onAcceptedBatch: async (record, recovery) => {
+            if (record.payload?.projectId !== args.project?.id || record.payload?.adaptationRequestId !== (jobRequestContext.adaptationRequestId ?? 'local')
+                || !matchesAcceptedBatchOwner(record.payload, job, recovery)) throw new Error('共享成果回执不属于当前来源作业');
+            await publishEvidence(job, record);
+            return onAcceptedBatch?.(job, record, recovery);
+          },
           inheritStates: args.inheritStatesByJob?.[job.id] ?? [],
-          ...(jobRequestContext ? { requestContext: jobRequestContext } : {}),
+          requestContext: jobRequestContext,
           onLessons: lessons => shareLessons(lessons, job.id), assignment: job.files ? job : undefined,
           coverage: jobCoverage,
           workspaceDir: jobDirectory(job),

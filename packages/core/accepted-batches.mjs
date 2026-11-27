@@ -6,6 +6,18 @@ const canonical = value => JSON.stringify(value, (_key, item) => item && typeof 
   ? Object.fromEntries(Object.keys(item).sort().filter(key => item[key] !== undefined).map(key => [key, item[key]])) : item);
 const hash = value => createHash('sha256').update(canonical(value)).digest('hex');
 const failure = (code, message) => Object.assign(new Error(message), { code, hostFailure: true });
+const receiptOwner = assignment => ({ originOwnerId: assignment?.ownerId ?? assignment?.id ?? 'coordinator',
+  assignmentRevision: assignment?.assignmentRevision ?? 0 });
+
+export function matchesAcceptedBatchOwner(payload, assignment, { recovered = false } = {}) {
+  const { originOwnerId, assignmentRevision } = receiptOwner(assignment);
+  if (payload?.assignmentRevision !== assignmentRevision) return false;
+  if (payload.originOwnerId === originOwnerId) return true;
+  // Older unassigned build repairs issued coordinator receipts at revision zero.
+  return recovered === true && payload.schemaVersion === 1 && assignment?.kind === 'build-repair' && !assignment.files && assignmentRevision === 0
+    && assignment.id === `build-repair-${payload.adaptationRequestId}` && originOwnerId === assignment.id
+    && payload.originOwnerId === 'coordinator';
+}
 
 async function immutable(file, value) {
   await mkdir(path.dirname(file), { recursive: true });
@@ -29,8 +41,7 @@ async function immutable(file, value) {
 /** Producer files survive a lost callback; the project database owns delivery state. */
 export async function persistAcceptedBatch({ directory, projectId, adaptationRequestId, assignment, windowId, operationId, extraction, candidateId, validationId, acceptanceProof }) {
   const extractionHash = hash(extraction);
-  const payload = { schemaVersion: 1, projectId, adaptationRequestId,
-    originOwnerId: assignment?.ownerId ?? assignment?.id ?? 'coordinator', assignmentRevision: assignment?.assignmentRevision ?? 0,
+  const payload = { schemaVersion: 1, projectId, adaptationRequestId, ...receiptOwner(assignment),
     windowId, operationId, candidateId, validationId, recipeId: extraction.binding?.recipeId ?? extraction.recipeId,
     extractionHash, workspaceDir: extraction.workspaceDir, acceptanceProof };
   const acceptedBatchId = hash(payload);
