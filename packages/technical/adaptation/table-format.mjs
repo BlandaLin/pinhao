@@ -78,34 +78,41 @@ function schemaFor(locator) {
 }
 
 function select(doc, schema) {
-  const columns = ['keyColumn', 'sourceColumn', 'targetColumn'].map(name => doc.header.indexOf(schema[name]));
-  if (columns.some(column => column < 0)) fail('Table schema column is missing');
+  const [keyColumn, sourceColumn, targetColumn] = ['keyColumn', 'sourceColumn', 'targetColumn']
+    .map(name => doc.header.indexOf(schema[name]));
+  if (Math.min(keyColumn, sourceColumn, targetColumn) < 0) fail('Table schema column is missing');
   if (!doc.keyedRows) {
     doc.keyedRows = new Map();
-    for (const cells of doc.rows.slice(1)) {
-      const key = cells[columns[0]].value;
+    for (const [ordinal, cells] of doc.rows.slice(1).entries()) {
+      const key = cells[keyColumn].value;
       if (!key || doc.keyedRows.has(key)) fail('Table keys must be nonempty and unique');
-      doc.keyedRows.set(key, cells);
+      doc.keyedRows.set(key, { cells, ordinal });
     }
   }
-  const cells = doc.keyedRows.get(schema.key);
-  if (!cells) fail('Table key no longer exists');
-  return { cell: cells[columns[2]], source: cells[columns[1]].value };
+  const row = doc.keyedRows.get(schema.key);
+  if (!row) fail('Table key no longer exists');
+  return { ...row, keyColumn, sourceColumn, targetColumn, cell: row.cells[targetColumn], source: row.cells[sourceColumn].value };
 }
 
-// Display review must compare the decoded field value while checking its original lexical span.
-export function createTableSourceReader({ bytes, file }) {
+// Both display review and record evidence must match the decoded keyed field and its original bytes.
+export function createTableRecordReader({ bytes, file }) {
   const delimiter = path.extname(file).toLowerCase() === '.tsv' ? '\t' : ',';
   const doc = document(bytes, delimiter), indexes = new Map();
-  return locator => {
+  const resolve = locator => {
     const schema = schemaFor(locator);
     if (locator.file !== file || schema.delimiter !== delimiter) fail('Table locator file or delimiter differs from the source');
     const indexed = indexes.get(schema.keyColumn) ?? { ...doc };
-    const { cell, source } = select(indexed, schema);
+    const { cell, source, ...record } = select(indexed, schema);
     indexes.set(schema.keyColumn, indexed);
     if (locator.byteStart !== cell.byteStart || locator.byteEnd !== cell.byteEnd) fail('Table locator differs from the keyed cell span');
-    return cell.value || source;
+    return { ...record, source: cell.value || source };
   };
+  return { header: doc.header, rows: doc.rows.slice(1), delimiter, resolve };
+}
+
+export function createTableSourceReader(input) {
+  const { resolve } = createTableRecordReader(input);
+  return locator => resolve(locator).source;
 }
 
 export function readTable({ bytes, file }) {

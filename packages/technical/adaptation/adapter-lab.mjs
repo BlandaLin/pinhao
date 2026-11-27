@@ -153,9 +153,8 @@ function protectUnits(result, scope) {
     });
     if (/\{\{|\}\}/.test(source.replace(/\{\{CTRL\d{4}\}\}/g, ''))) throw new Error(`源文保护标记存在歧义：${raw.id}`);
     const context = { ...raw.context, file, protectedControlSyntax: 'rpgmaker-v1', adaptationLocator: raw.locator };
-    // The host attaches the verified archive identity when it binds a member view.
-    delete context.carrier;
-    delete context.carrierHash;
+    // The host establishes record and carrier proofs separately from guest extraction.
+    for (const key of ['carrier', 'carrierHash', 'sourceContext', 'native_source_context', 'roleMap', 'formatBinding']) delete context[key];
     return { id: raw.id, legacyId: raw.id, source, rawSource: raw.source, kind: typeof raw.kind === 'string' ? raw.kind : 'text', tokens, controls, context, locator: raw.locator };
   });
 }
@@ -950,7 +949,8 @@ export async function createAdapterLab({ dataDir, workspaceFor, trustedTools = {
       if (binding.recordNamespace?.root && executionContext.getStore()?.recordRoot !== binding.recordNamespace.root) return executionContext.run({ ...executionContext.getStore(), recordRoot:binding.recordNamespace.root }, () => assertAcceptedFresh(input));
       const candidate = await readCandidate(binding.candidateId), validation = await readJson(fileFor('validations', binding.validationId));
       const expectedUnits = unitsFromValidation(validation);
-      if (!isDeepStrictEqual(extraction.units ?? binding.units,expectedUnits) || !isDeepStrictEqual(binding.units,expectedUnits) || !isDeepStrictEqual(binding.resourceHashes,validation.resourceHashes)) throw Object.assign(new Error('接受回执的单位或来源绑定与主机验证不一致'), { code: 'ADAPTER_ACCEPTED_STALE' });
+      if (!isDeepStrictEqual(extraction.units ?? binding.units,expectedUnits) || !isDeepStrictEqual(binding.units,expectedUnits)
+          || !isDeepStrictEqual(binding.sourceView,validation.sourceView) || !isDeepStrictEqual(binding.resourceHashes,validation.resourceHashes)) throw Object.assign(new Error('接受回执的单位或来源绑定与主机验证不一致'), { code: 'ADAPTER_ACCEPTED_STALE' });
       if (candidate.codeHash !== binding.codeHash || !await proofMatches(validation,candidate,binding.gameDir ?? gameDir,signal)) throw Object.assign(new Error('已接受成果的来源、消费者或验证资格已经变化，请保留成果并重验'), { code: 'ADAPTER_ACCEPTED_STALE' });
       if (validation.sourceView && await archiveHash(gameDir ?? validation.sourceView.originalGameDir,validation.sourceView.container.file) !== validation.sourceView.archiveHash) throw Object.assign(new Error('已接受成果的原容器已经变化'), { code: 'ADAPTER_ACCEPTED_STALE' });
       return { validationId: validation.validationId, candidateId: candidate.candidateId, codeHash: candidate.codeHash, resourceHashes: validation.resourceHashes, dependencyFingerprint: hash(validation.dependencies), verificationPlan: validation.verificationPlan, representationContracts: validation.representationContracts, displayFactRefs: validation.displayReview?.displayFactRefs ?? [] };

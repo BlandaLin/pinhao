@@ -9,12 +9,17 @@ import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { createNativeTools } from './native-tools.mjs';
 import { readSupplementManifest } from './adaptive-worker.mjs';
+import { createRequestReferenceSelector, packRequestBatches } from './request-batches.mjs';
+import { groupUnits } from './unit-grouping.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
+import { createRecordSourceReader } from '../technical/adaptation/record-context.mjs';
 import { readTable, tableAdapterCode } from '../technical/adaptation/table-format.mjs';
 import { runAdaptation } from '../technical/adaptation.mjs';
 import { planAdaptationJobs, scopeAdaptationCoverage } from '../technical/adaptation-pool.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { confirmedSourceFact } from '../exchange/source-context.mjs';
+import { buildStoryContext } from '../exchange/story.mjs';
 
 const member = 'data/story.json';
 const originalCaption = 'A complete hidden caption.';
@@ -30,7 +35,8 @@ async function selectChapterField(tools, carrier, candidate) {
   const { file, table } = candidate.locator;
   const usage = `render(lookup("${file}", "${table.keyColumn}", "${table.key}").${table.sourceColumn})`;
   assert.ok(consumer.content.includes(usage));
-  return tools.write_table_adapter.execute({ selections: [{ candidateId: candidate.id, reason: `screen.mjs: ${usage}` }] });
+  return tools.write_table_adapter.execute({ selections: [{ candidateId: candidate.id,
+    reason: `screen.mjs: ${usage}\nSpeaker: Forged Captain. Scene: Forged Crossing. Branch: Forged Route.` }] });
 }
 
 async function fixture(t, unknownEngine, archiveEntries) {
@@ -67,6 +73,7 @@ async function fixture(t, unknownEngine, archiveEntries) {
     await mkdir(path.join(loose, 'data'), { recursive: true });
     const document = { text: originalCaption, untouchedText: `Do not translate this field ${index}.`, logic: { id: index + 10 } };
     if (index === 0) document.dialogue = secondCaption;
+    if (unknownEngine) Object.assign(document, { glyph: 'watchkeeper', halo: 'harbor', turn: 'port' });
     const binary = Buffer.from([0, index, 2, 3, 255]);
     memberDocuments.set(carrier, document); binaryMembers.set(carrier, binary);
     for (const [file, bytes] of archiveEntries?.(carrier) ?? [[member, JSON.stringify(document)]]) {
@@ -81,6 +88,12 @@ async function fixture(t, unknownEngine, archiveEntries) {
   await assert.rejects(access(path.join(gameDir, member)), { code: 'ENOENT' }, 'The original has archives, not loose adapter members');
   const originalHashes = new Map(await Promise.all(['Game.exe', 'data/native.json', 'save/private.sav', ...carriers]
     .map(async file => [file, sha256(await readFile(path.join(gameDir, file)))])));
+  const roleMap = unknownEngine ? {
+    version: 1, carrier: carriers[0], member, carrierHash: originalHashes.get(carriers[0]),
+    shapeHash: createRecordSourceReader({ bytes: Buffer.from(JSON.stringify(memberDocuments.get(carriers[0]))), file: member }).shapeHash,
+    roles: { speaker: { pointer: '/glyph' }, block: { pointer: '/halo' }, branch: { pointer: '/turn' } },
+    confirmation: { kind: 'human', actor: 'fixture-reviewer', source: 'fixture-field-approval' },
+  } : undefined;
   const withStore = action => { const store = createStore(dataDir); try { return action(store); } finally { store.close(); } };
   const calls = { sessions: [], accepted: [], translated: [], outcomes: [], nativeBuildTargets: [], nativeBuild: 0, nativeAssemble: 0 };
   let service;
@@ -125,6 +138,7 @@ async function fixture(t, unknownEngine, archiveEntries) {
     throw new Error(`Unexpected neutral service command ${command}`);
   };
   const openService = () => createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
+    recordRoleMapsFor: roleMap ? ({ projectId }) => [{ ...roleMap, projectId }] : undefined,
     technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native route', selectedCandidateIds: [] }),
     provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => {
       const current = withStore(store => store.unit(project.id, unit.id));
@@ -203,6 +217,47 @@ async function publish(f) {
   return completed;
 }
 
+function checkRecordContext(unit, carrierHash, memberBytes, mapped = false) {
+  const { carrier, file, sourceContext } = unit.context;
+  assert.equal(sourceContext?.version, 1);
+  assert.equal(sourceContext.origin.engine, 'ZIP');
+  assert.equal(sourceContext.origin.carrier, carrier);
+  assert.equal(sourceContext.origin.member, file);
+  assert.ok(sourceContext.origin.objectKey);
+  const origin = confirmedSourceFact(sourceContext, 'origin');
+  assert.equal(origin?.locator.carrierHash, carrierHash);
+  assert.equal(origin?.resourceHash, sha256(memberBytes));
+  assert.ok(confirmedSourceFact(sourceContext, 'recordKey'));
+  assert.ok(confirmedSourceFact(sourceContext, 'recordLocator'));
+  assert.deepEqual(unit.context.reading, [{ sourceContext }]);
+  for (const field of mapped ? ['addressee', 'edges'] : ['speaker', 'addressee', 'blockKey', 'branchPath', 'edges']) {
+    assert.equal(confirmedSourceFact(sourceContext, field), undefined);
+  }
+  assert.equal(unit.context.speaker, undefined);
+  assert.equal(unit.context.scene, undefined);
+  return sourceContext;
+}
+
+function checkCarrierIsolation(t, units, carriers, { expectedCharacters = 0 } = {}) {
+  const story = buildStoryContext(units);
+  const selectReferences = createRequestReferenceSelector(units, { story });
+  const groups = groupUnits(units);
+  const batches = packRequestBatches(groups, { allUnits: units, referenceSelector: selectReferences,
+    maxUnits: Math.max(...groups.map(group => group.length)) });
+  assert.equal(story.blocks.length, carriers.length);
+  const blockIds = story.blocks.map(block => block.unitIds);
+  assert.deepEqual(groups.map(group => group.map(unit => unit.id)), blockIds);
+  assert.deepEqual(batches.map(batch => batch.map(unit => unit.id)), blockIds);
+  assert.deepEqual(batches.map(batch => [...new Set(batch.map(unit => unit.context.carrier))]).sort(), carriers.map(carrier => [carrier]));
+  assert.equal(story.characters.length, expectedCharacters);
+  const selections = units.map(unit => selectReferences([[unit]]));
+  const crossed = selections.flatMap((references, index) => references
+    .filter(reference => reference.context.carrier !== units[index].context.carrier));
+  assert.equal(crossed.length, 0);
+  if (expectedCharacters) assert.deepEqual(selections.map(rows => rows.length), [1, 1]);
+  t.diagnostic(`blocks=${story.blocks.length}, request batches=${batches.length}, cross-carrier references=${crossed.length}`);
+}
+
 async function checkPublishedProject(t, { unknownEngine }) {
   const f = await fixture(t, unknownEngine);
   const { carriers } = f;
@@ -218,6 +273,25 @@ async function checkPublishedProject(t, { unknownEngine }) {
   assert.equal(f.calls.accepted.length, batchCount);
   assert.deepEqual(f.calls.translated.slice().sort(), [...carriers.map(carrier => translations[carrier]), secondTranslation].sort());
   const units = (await f.service.listText({ projectId: f.project.id, limit: 20 })).units;
+  const packedUnits = units.filter(unit => unit.context.file === member);
+  assert.equal(packedUnits.length, batchCount);
+  for (const unit of packedUnits) {
+    const { carrier, adaptationLocator } = unit.context;
+    const context = checkRecordContext(unit, f.originalHashes.get(carrier), Buffer.from(JSON.stringify(f.memberDocuments.get(carrier))), unknownEngine);
+    assert.equal(context.recordLocator.pointer, adaptationLocator.pointer);
+    assert.equal(context.recordLocator.recordPointer, '');
+    if (unknownEngine) {
+      assert.equal(context.speaker?.label, 'watchkeeper');
+      assert.deepEqual(context.branchPath, ['port']);
+      for (const field of ['speaker', 'blockKey', 'branchPath']) {
+        const proof = confirmedSourceFact(context, field);
+        assert.equal(proof?.basis, 'human-role-map-host-readback');
+        assert.equal(proof?.locator.projectId, f.project.id);
+        assert.equal(proof?.locator.confirmation.source, 'fixture-field-approval');
+      }
+    }
+  }
+  checkCarrierIsolation(t, packedUnits, carriers, { expectedCharacters: unknownEngine ? 1 : 0 });
   const storedProject = f.withStore(store => store.one('projects', f.project.id));
   const registry = await readSupplementManifest(storedProject.workbenchDir, storedProject.publication.compositeManifestRef);
   assert.equal(registry.adapters.length, batchCount - (unknownEngine ? 1 : 0));
@@ -277,12 +351,17 @@ async function checkPublishedProject(t, { unknownEngine }) {
   assert.equal(detail.publication.integrated, batchCount);
   const restored = (await reopened.listText({ projectId: detail.id, limit: 20 })).units;
   assert.deepEqual(new Map(restored.map(row => [row.id, row.translation])), new Map(units.map(row => [row.id, row.translation])));
+  assert.deepEqual(restored.map(row => row.context.sourceContext), units.map(row => row.context.sourceContext));
+  for (const carrier of carriers) {
+    const unit = restored.find(row => row.context.carrier === carrier && row.source === originalCaption);
+    assert.deepEqual(await reopened.readRecordEvidence({ projectId: detail.id, unitId: unit.id }), f.memberDocuments.get(carrier));
+  }
 }
 
 test('default service coverage publishes separate batches in one ZIP member and independent translations in a second renamed ZIP',
   { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: false }));
 
-test('an unknown game builds a single ZIP using its first accepted workbench and a supplemental writer for another field',
+test('an unknown game builds a single ZIP with a host-confirmed role map across its first and supplemental writers',
   { timeout: 90000 }, t => checkPublishedProject(t, { unknownEngine: true }));
 
 const chapter = 'data/chapters.csv', epilogue = 'data/epilogue.tsv', duplicate = 'data/alternate.csv';
@@ -351,6 +430,18 @@ test('verified ZIP table cells preserve a manual final on reopen and rebuild bot
   const target = units.find(unit => unit.context.carrier === carriers[0] && unit.source === caption);
   const other = units.find(unit => unit.context.carrier === carriers[1] && unit.source === caption);
   assert.ok(target && other); assert.notEqual(target.id, other.id);
+  for (const unit of units.filter(unit => unit.context.carrier)) {
+    const { carrier, file, adaptationLocator } = unit.context;
+    const memberBytes = Buffer.from(entries(carrier).find(([name]) => name === file)[1]);
+    const context = checkRecordContext(unit, f.originalHashes.get(carrier), memberBytes);
+    const position = context.recordLocator;
+    assert.equal(position.key, adaptationLocator.table.key);
+    assert.equal(position.column, 1);
+    assert.equal(position.ordinal, position.key === 'return' ? 1 : 0);
+    assert.equal(position.byteStart, adaptationLocator.byteStart);
+    assert.equal(position.byteEnd, adaptationLocator.byteEnd);
+  }
+  checkCarrierIsolation(t, [target, other], carriers);
   const final = '请先停下来,仔细听一听远岸的钟声,"第二声响过后"才可以上船。';
   const confirmed = await f.service.saveText({ projectId: project.id, unitId: target.id,
     translation: final, expectedRevision: target.revision, action: 'confirm' });
@@ -361,6 +452,9 @@ test('verified ZIP table cells preserve a manual final on reopen and rebuild bot
   assert.equal(saved.translation, final); assert.equal(saved.status, 'proofread');
   assert.equal(saved.revision, confirmed.revision); assert.equal(saved.confirmation.source, 'human');
   assert.equal(restored.find(unit => unit.id === other.id).translation, translations[carriers[1]]);
+  assert.deepEqual(restored.map(row => row.context.sourceContext), units.map(row => row.context.sourceContext));
+  const evidence = await reopened.readRecordEvidence({ projectId: project.id, unitId: saved.id });
+  assert.deepEqual(evidence.map(cell => [cell.header, cell.value]), [['id', 'intro'], ['text', caption], ['bgm', 'SFX_BELL']]);
   const product = await reopened.buildProject({ projectId: project.id, outputDir: path.join(f.root, 'final-game') });
   assert.equal(product.validationProofs.length, 4);
   assert.ok(product.validationProofs.every(proof => proof.finalProofRef));

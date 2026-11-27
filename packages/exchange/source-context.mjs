@@ -2,12 +2,13 @@
 import { createHash } from 'node:crypto';
 
 export const SOURCE_CONTEXT_VERSION = 1;
-const fields = ['origin', 'blockKey', 'recordKey', 'ordinal', 'nodePath', 'controlType', 'scriptPath', 'method',
+const fields = ['origin', 'blockKey', 'recordKey', 'recordLocator', 'ordinal', 'nodePath', 'controlType', 'scriptPath', 'method',
   'speaker', 'addressee', 'branchPath', 'choice', 'edges', 'formatBranch'];
 const states = new Set(['confirmed', 'hint', 'unknown']);
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const position = value => Number.isSafeInteger(value) && value >= 0;
 const canonical = value => Array.isArray(value) ? value.map(canonical) : record(value)
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical(value[key])])) : value;
 const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
@@ -21,7 +22,18 @@ function factValue(field, value) {
   switch (field) {
     case 'origin': return complete(value, originFields) ? select(value, originFields) : undefined;
     case 'speaker': case 'addressee': return complete(value, identityFields) ? select(value, identityFields) : undefined;
-    case 'ordinal': return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+    case 'ordinal': return position(value) ? value : undefined;
+    case 'recordLocator': {
+      if (value?.kind === 'table' && complete(value, ['key', 'keyColumn', 'sourceColumn', 'targetColumn'])
+          && [value.ordinal, value.column, value.byteStart, value.byteEnd].every(position) && value.byteEnd >= value.byteStart) {
+        return select(value, ['kind', 'key', 'keyColumn', 'sourceColumn', 'targetColumn', 'ordinal', 'column', 'byteStart', 'byteEnd']);
+      }
+      if (value?.kind === 'json' && typeof value.pointer === 'string' && typeof value.recordPointer === 'string'
+          && (typeof value.position === 'string' || position(value.position))) {
+        return select(value, ['kind', 'pointer', 'recordPointer', 'position']);
+      }
+      return undefined;
+    }
     case 'branchPath': return Array.isArray(value) && value.length ? canonical(value) : undefined;
     case 'choice': return record(value) && Object.keys(value).length ? canonical(value) : undefined;
     case 'edges': return Array.isArray(value) && value.length && value.every(edge =>
@@ -67,8 +79,10 @@ export function confirmedSourceFact(sourceContext, field) {
 export function sourceBoundary(unit) {
   const sourceContext = unit?.context?.sourceContext;
   if (sourceContext?.version !== SOURCE_CONTEXT_VERSION) return null;
-  const origin = confirmedSourceFact(sourceContext, 'origin') && sourceContext.origin;
+  const originProof = confirmedSourceFact(sourceContext, 'origin');
+  const origin = originProof && sourceContext.origin;
   const location = origin ? { origin: select(origin, originFields) } : {};
+  if (hex(originProof?.locator.carrierHash)) location.carrierHash = originProof.locator.carrierHash;
   if (origin && confirmedSourceFact(sourceContext, 'blockKey')) location.blockKey = sourceContext.blockKey;
   else if (origin && confirmedSourceFact(sourceContext, 'recordKey')) location.recordKey = sourceContext.recordKey;
   else location.unit = unit.id;

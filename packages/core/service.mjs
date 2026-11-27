@@ -23,7 +23,8 @@ import { findCheckpointFile } from '../technical/adaptation/checkpoint-files.mjs
 import { createCoverageBatcher } from '../technical/coverage-batcher.mjs';
 import { readJson as readAdapterRecord, checkedPath as checkedAdapterPath } from '../technical/adaptation/paths.mjs';
 import { createDisplaySourceResolver } from '../technical/adaptation/source-origins.mjs';
-import { selectSupplementalUnits, adaptationUnitLocationKey } from './adaptation-results.mjs';
+import { selectSupplementalUnits, adaptationUnitLocationKey, supplementalUnitContext } from './adaptation-results.mjs';
+import { createRecordSourceReader, readRecordSourceContexts } from '../technical/adaptation/record-context.mjs';
 import { createNativeTools, nativeWorkbenchIdentity, passedNativeRoundtrip } from './native-tools.mjs';
 import { lcfFamily, checkLcfEngine, lcfFields, explicitLcfEngine, matchesLcfMode, frozenLcfMode, hasLcfSupplements } from './lcf-version.mjs';
 import { nativeWorkerError, isNativeDependencyFailure, registerNativeFailure } from '../technical/adaptation/native-failure.mjs';
@@ -43,7 +44,7 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
   isReviewCovered } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
-import { buildNativeSourceContext } from '../exchange/source-context.mjs';
+import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
@@ -172,14 +173,13 @@ function withoutSourceContext(context) {
   return legacy;
 }
 
-const supplementalUnits = units => units.map(raw => ({ ...raw, context: withoutSourceContext(raw.context) }));
-
-function extractedUnit(projectId, raw) {
+function extractedUnit(projectId, raw, recordContexts) {
   const legacyId = raw.legacyId ?? raw.id;
   if (typeof legacyId !== 'string' || typeof raw.source !== 'string') throw new Error('适配器需要稳定 ID 与有效源文');
   return { id: `u-${sha256(`${projectId}:${legacyId}`).slice(0, 24)}`, legacyId, kind: raw.kind ?? 'text', source: raw.source,
     translation: typeof raw.translation === 'string' ? raw.translation : raw.source, notes: typeof raw.notes === 'string' ? raw.notes : '', tokens: raw.tokens ?? [],
-    context: { ...(raw.file ? { file: raw.file } : {}), ...withoutSourceContext(raw.context),
+    context: { ...(raw.file ? { file: raw.file } : {}), ...(recordContexts
+      ? supplementalUnitContext(raw, recordContexts.get(raw.id)) : withoutSourceContext(raw.context)),
       ...(raw.locator ? { adaptationLocator: raw.locator, adaptationSourceHash: sha256(raw.rawSource ?? raw.source) } : {}),
       ...(raw.controls ? { controlFingerprint: sha256(raw.controls) } : {}), protectedControlSyntax: 'rpgmaker-v1' },
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
@@ -214,7 +214,7 @@ function normalizeMissingClues(input) {
 }
 
 /** Persistent domain service. Filesystem and model transports are injected by the desktop host. */
-export async function createService({ dataDir, worker, secrets, provider = sdkProvider, adaptationProvider, adapterLab, displayVerifier, formatCapabilities, coverageScanner, scriptTools, imageTools, recollectionTools, runtimeVerifier, adaptationLimits = {}, defaultFontPath = '', defaultTargetLanguage = 'zh-Hans', deferCatalog = false, compactIssueDetails = false, onChanged = () => {} }) {
+export async function createService({ dataDir, worker, secrets, provider = sdkProvider, adaptationProvider, adapterLab, displayVerifier, formatCapabilities, coverageScanner, scriptTools, imageTools, recollectionTools, runtimeVerifier, recordRoleMapsFor, adaptationLimits = {}, defaultFontPath = '', defaultTargetLanguage = 'zh-Hans', deferCatalog = false, compactIssueDetails = false, onChanged = () => {} }) {
   if (!dataDir || typeof worker !== 'function') throw new Error('dataDir 和 worker 为必需参数');
   const technicalLimits = { maxHttpAttempts: adaptationLimits.maxHttpAttempts ?? null, maxWindows: adaptationLimits.maxWindows ?? null };
   for (const value of Object.values(technicalLimits)) if (value !== null && (!Number.isSafeInteger(value) || value < 1)) throw new Error('显式技术测试限额需要正整数');
@@ -2487,6 +2487,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       });
       const checkOriginalSources = async writeSet => {
         const sources = JSON.parse(await readFile(`${sourceCopyPath}.snapshot.json`, 'utf8'));
+        const originalRoots = new Map();
         for (const file of writeSet) {
           const original = sources.files.find(row => row.relative === file);
           if (!original) throw Object.assign(new Error('接入资源缺少真实来源绑定'), { code: 'INTEGRATION_SOURCE_STALE', hostFailure: true });
@@ -2494,7 +2495,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           const digest = createHash('sha256');
           for await (const chunk of createReadStream(await checkedAdapterPath(root, file))) { signal.throwIfAborted(); digest.update(chunk); }
           if (digest.digest('hex') !== original.sha256) throw Object.assign(new Error('原版资源在接受后已变化，保留配方等待重验'), { code: 'INTEGRATION_SOURCE_STALE', hostFailure: true });
+          originalRoots.set(file, root);
         }
+        return originalRoots;
       };
       if (project.nativeStage?.path) {
         const relative = path.relative(project.workspaceDir, project.nativeStage.path);
@@ -2704,10 +2707,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const ownerRevision = ownerFingerprint();
         const checkProof = async () => {
           const adapter = await getLab();
-          if (adapter.assertAcceptedFresh) await adapter.assertAcceptedFresh({ extraction: item, gameDir: sourceDir, projectId, signal });
-          await checkOriginalSources(writeSet);
+          const proof = await adapter.assertAcceptedFresh?.({ extraction: item, gameDir: sourceDir, projectId, signal });
+          const originalRoots = await checkOriginalSources(writeSet);
+          return { proof, originalRoots };
         };
-        await checkProof();
+        const { proof, originalRoots } = await checkProof();
         const assertPublication = () => {
           const latest = requiredProject(projectId);
           signal.throwIfAborted();
@@ -2721,13 +2725,28 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           return adapter.withAcceptedPublication ? adapter.withAcceptedPublication({ extraction: item, projectId, gameDir: sourceDir, signal, commit: commitPublication }) : commitPublication();
         };
         if (!item.workspaceDir || !Array.isArray(item.units)) throw new Error('已验证配方需要独立工作台和文字定位');
+        const readAcceptedRecordContexts = async () => {
+          const sourceView = item.binding?.sourceView;
+          if (!proof?.resourceHashes || sourceView && sourceView.container.format !== 'zip') return new Map();
+          const files = [...new Set(item.units.map(unit => unit.locator?.file).filter(file =>
+            /\.(csv|tsv|json)$/i.test(file ?? '') && Object.hasOwn(proof.resourceHashes, file)))];
+          if (!files.length) return new Map();
+          const memberBytes = sourceView && await nativeTools.readVerifiedArchiveMembers({
+            sourceView, files, gameDir: originalRoots.get(sourceView.container.file), workDir: path.join(technicalDir, 'record-evidence'), signal,
+          });
+          // Only the local host can supply human confirmations. Accepted batches contain writer data.
+          const roleMaps = await recordRoleMapsFor?.({ projectId });
+          return readRecordSourceContexts({ projectId, units: item.units, sourceRoots: originalRoots,
+            sourceView, memberBytes, resourceHashes: proof.resourceHashes, roleMaps, signal });
+        };
         if (firstWorkbench) {
           if (!item.units.length) throw Object.assign(new Error('首次工作台材料尚未准备好'), { code: 'INTEGRATION_PENDING', hostFailure: true });
           const existing = store.units(projectId);
-          const selected = selectSupplementalUnits({ projectId, incoming: supplementalUnits(item.units), existing });
+          const contexts = await readAcceptedRecordContexts();
+          const selected = selectSupplementalUnits({ projectId, incoming: item.units, existing, recordContexts: contexts });
           const probe = { engine: item.engine ?? current.engine, root: '.', capabilities: { extract: true, nativeBuild: true, assist: false } };
           const { layout, coverage, units } = await stageWorkbench({ project: current, probe, extraction: item, extractedWorkbench: item.workspaceDir,
-            scripts: { units: [], binding: current.scriptBinding ?? null }, allowAdditional: true, admitSourceContext: false, signal });
+            scripts: { units: [], binding: current.scriptBinding ?? null }, allowAdditional: true, admitSourceContext: false, recordContexts: contexts, signal });
           const previousUnits = new Map(existing.map(unit => [unit.id, unit]));
           for (const unit of units) {
             const previous = previousUnits.get(unit.id);
@@ -2811,7 +2830,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           }
         }
         const nativeLocations = await (await import('../technical/coverage.mjs')).resolveNativeLocations({ inventory: current.inventory, units: textSnapshot(projectId).units, roots: [sourceDir], signal });
-        const selected = selectSupplementalUnits({ projectId, incoming: supplementalUnits(item.units), existing: store.units(projectId), nativeLocations });
+        const selected = selectSupplementalUnits({ projectId, incoming: item.units, existing: store.units(projectId), nativeLocations, recordContexts: await readAcceptedRecordContexts() });
         if (!selected.units.length) {
           await checkProof();
           await publish(() => {}, { addedUnits: 0, registryChanged: false, generation: baseGeneration });
@@ -3211,7 +3230,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
   }
 
-  async function stageWorkbench({ project, probe, extraction, extractedWorkbench, scripts, allowAdditional, admitSourceContext, signal, onProgress }) {
+  async function stageWorkbench({ project, probe, extraction, extractedWorkbench, scripts, allowAdditional, admitSourceContext, recordContexts, signal, onProgress }) {
     const { id, workspaceDir } = project;
     const resourceRoot = typeof probe.root === 'string' ? probe.root : '.';
     if (path.isAbsolute(resourceRoot) || resourceRoot.split(/[\\/]/).includes('..')) throw new Error('适配器资源目录定位无效');
@@ -3245,7 +3264,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const legacyId = raw.legacyId ?? raw.id;
       if (typeof legacyId !== 'string' || seen.has(legacyId) || typeof raw.source !== 'string') throw new Error('适配器返回重复 ID 或无效源文');
       seen.add(legacyId);
-      return extractedUnit(id, raw);
+      return extractedUnit(id, raw, recordContexts);
     });
     const units = await withControlEvidence(rawUnits, extractedWorkbench, extractedScripts.binding, extraction.engine ?? probe.engine, { admitSourceContext });
     signal.throwIfAborted();
@@ -3567,6 +3586,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         inFlight: [...active.values()].filter(job => job.projectId === project.id).length });
       if (!projectId) return projects().map(head);
       return { ...head(requiredProject(projectId)), ...store.diagnosticStats(projectId) };
+    },
+    async readRecordEvidence({ projectId, unitId }) {
+      const project = availableProject(projectId);
+      const sourceContext = store.unit(projectId, unitId)?.context?.sourceContext;
+      const origin = confirmedSourceFact(sourceContext, 'origin');
+      if (origin?.basis !== 'host-record-resource' || !confirmedSourceFact(sourceContext, 'recordLocator')) return undefined;
+      const { carrier, member, engine } = sourceContext.origin;
+      const { carrierHash } = origin.locator;
+      for (const gameDir of technicalReadRoots(project)) {
+        let bytes;
+        try {
+          bytes = engine === 'ZIP' ? (await nativeTools.readVerifiedArchiveMembers({
+            gameDir, workDir: path.join(project.workspaceDir, 'record-evidence'),
+            sourceView: { container: { file: carrier, format: 'zip' }, archiveHash: carrierHash }, files: [member],
+          })).get(member) : await readFile(await checkedAdapterPath(gameDir, member));
+        } catch { continue; }
+        if (!bytes || sha256(bytes) !== origin.resourceHash) continue;
+        const reader = createRecordSourceReader({ bytes, file: member, carrier, carrierHash, engine, projectId });
+        const evidence = reader?.readEvidence(sourceContext);
+        if (evidence !== undefined) return evidence;
+      }
     },
     async listText({ projectId, offset = 0, limit = 100, search = '', filter = '', reviewRoundId, unitId }) {
       const project = availableProject(projectId);
@@ -4020,7 +4060,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       store.close();
     },
   };
-  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection', 'saveText']) {
+  for (const method of ['buildProject', 'exportPackage', 'importPackage', 'exportRelease', 'scanRecollection', 'saveText', 'readRecordEvidence']) {
     const execute = api[method];
     api[method] = async (input) => {
       if (cleaning.has(input.projectId)) throw new Error('项目正在清理，请稍后操作');

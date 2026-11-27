@@ -280,10 +280,11 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     archiveCatalogs.set(key, { version, catalog, owners: new Set([owner]) });
     return catalog;
   };
-  const resolveArchive = async ({ gameDir, workDir, container, files, signal }) => {
+  const resolveArchive = async ({ gameDir, workDir, container, files, expectedArchiveHash, signal }) => {
     const archive = await checkedPath(gameDir, container.file), version = await stamp(archive);
     const selected = files === undefined ? undefined : archiveOptions([container.file, '--files', JSON.stringify(files)]).files;
     const archiveHash = await fileHash(archive);
+    if (expectedArchiveHash && archiveHash !== expectedArchiveHash) throw new Error('归档与已验证的原版摘要不一致');
     const sidecars = [];
     if ((container.format ?? path.extname(container.file).slice(1)) === 'asar') {
       const catalog = await indexArchive({ gameDir, workDir, container, signal });
@@ -303,6 +304,34 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     const originalArchive = await checkedPath(gameDir, container.file);
     return call('native_repack', { inputDir, outputFile, format: container.format, originalArchive, originalSha256 }, signal);
   };
+  const readArchiveMembers = async (options, expectedHash, selected) => {
+    const { gameDir, workDir, signal } = options;
+    const scratch = await mkdtemp(path.join(await independentRoot(gameDir, workDir), 'members-'));
+    try {
+      const view = await resolveArchive({ ...options, workDir: scratch, files: selected.map(row => row.path), expectedArchiveHash: expectedHash });
+      if (view.archiveHash !== expectedHash || !within(scratch, view.sourceDir)) throw new Error('归档成员视图与原版归档不一致');
+      const extracted = new Map(view.members.map(row => [row.path, row]));
+      const members = new Map();
+      for (const row of selected) {
+        signal?.throwIfAborted();
+        const receipt = extracted.get(row.path);
+        if (!receipt || row.size !== undefined && row.size !== receipt.size) throw new Error('归档成员大小与目录不一致');
+        const file = await checkedPath(view.sourceDir, row.path);
+        if ((await lstat(file)).size !== receipt.size) throw new Error('归档成员大小与提取回执不一致');
+        const bytes = await readFile(file, { signal });
+        if (bytes.length !== receipt.size || hash(bytes) !== receipt.sha256) throw new Error('归档成员内容与提取回执不一致');
+        members.set(row.path, bytes);
+      }
+      return members;
+    } finally {
+      await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
+    }
+  };
+  const readVerifiedArchiveMembers = async ({ sourceView, files, ...options }) => {
+    if (sourceView?.container?.format !== 'zip' || !/^[a-f0-9]{64}$/.test(sourceView.archiveHash)) throw new Error('记录复读需要已验证的 ZIP 载体');
+    if (!files.length) return new Map();
+    return readArchiveMembers({ ...options, container: sourceView.container }, sourceView.archiveHash, files.map(file => ({ path: file })));
+  };
   const inspectZipMembers = async (options, archive, version) => {
     const { gameDir, workDir, signal } = options;
     const catalog = await indexArchive(options);
@@ -321,22 +350,8 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     if (selected.length) {
       // Only the verified bytes escape discovery. A cancelled extraction never leaves a
       // half-published member view for the next scan to reuse.
-      const scratch = await mkdtemp(path.join(await independentRoot(gameDir, workDir), 'scan-'));
-      try {
-        const view = await resolveArchive({ ...options, workDir: scratch, files: selected.map(row => row.path) });
-        if (view.archiveHash !== catalog.archiveHash || !within(scratch, view.sourceDir)) throw new Error('归档成员视图与本次资源目录不一致');
-        const extracted = new Map(view.members.map(row => [row.path, row]));
-        for (const row of selected) {
-          signal.throwIfAborted();
-          const file = await checkedPath(view.sourceDir, row.path);
-          if ((await lstat(file)).size !== row.size) throw new Error('归档成员大小与目录不一致');
-          const bytes = await readFile(file, { signal });
-          if (bytes.length !== row.size || hash(bytes) !== extracted.get(row.path)?.sha256) throw new Error('归档成员内容与提取回执不一致');
-          members.push({ file: row.path, bytes });
-        }
-      } finally {
-        await rm(scratch, { recursive: true, force: true, maxRetries: 3 });
-      }
+      const verified = await readArchiveMembers(options, catalog.archiveHash, selected);
+      for (const [file, bytes] of verified) members.push({ file, bytes });
     }
     if (await stamp(archive) !== version) throw Object.assign(new Error('归档在检查成员期间发生变化'), { code: 'SOURCE_CHANGED' });
     return { archiveHash: catalog.archiveHash, members, truncated };
@@ -584,6 +599,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     materializeSource,
     indexArchive,
     resolveArchive,
+    readVerifiedArchiveMembers,
     readZipJsonMembers,
     repackArchive,
     resolveFinalView,

@@ -20,8 +20,18 @@ export function adaptationUnitLocationKey(unit) {
   return key && carrier ? JSON.stringify([carrier, 'member-view', key]) : key;
 }
 
+export function supplementalUnitContext(raw, sourceContext) {
+  const { carrier, carrierHash, formatBinding } = raw.context ?? {};
+  return {
+    file: raw.locator?.file,
+    ...(carrier ? { carrier, carrierHash } : {}),
+    ...(formatBinding ? { formatBinding } : {}),
+    ...(sourceContext ? { sourceContext, reading: [{ sourceContext }] } : {}),
+  };
+}
+
 /** A validated writer contributes only locations not already owned by another writer. */
-export function selectSupplementalUnits({ projectId, incoming, existing, nativeLocations = [] }) {
+export function selectSupplementalUnits({ projectId, incoming, existing, nativeLocations = [], recordContexts }) {
   const ids = new Map(existing.map(unit => [unit.legacyId ?? unit.id, unit]));
   const positions = new Map(nativeLocations.map(item => [adaptationLocationKey(item), item.sourceHash]));
   const containers = new Map();
@@ -54,7 +64,7 @@ export function selectSupplementalUnits({ projectId, incoming, existing, nativeL
     }
     const unit = { id: `u-${sha256(`${projectId}:${legacyId}`).slice(0, 24)}`, legacyId, kind: raw.kind ?? 'text',
       source: raw.source, translation: raw.source, notes: '', tokens: raw.tokens ?? [], sourceHash: sha256(raw.source), revision: 0, status: 'pending',
-      context: { ...raw.context, file: raw.locator.file, adaptationLocator: raw.locator, adaptationSourceHash: sourceHash,
+      context: { ...supplementalUnitContext(raw, recordContexts?.get(raw.id)), adaptationLocator: raw.locator, adaptationSourceHash: sourceHash,
         controlFingerprint: sha256(Object.fromEntries(Object.entries(raw.controls ?? {}).sort(([a], [b]) => a.localeCompare(b)))), protectedControlSyntax: 'rpgmaker-v1' } };
     validateTranslation(unit, unit.translation);
     rawUnits.push(raw); units.push(unit); positions.set(key, sourceHash);

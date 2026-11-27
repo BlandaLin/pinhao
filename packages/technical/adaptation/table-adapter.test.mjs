@@ -9,6 +9,7 @@ import { createAdapterLab } from './adapter-lab.mjs';
 import { readTable } from './table-format.mjs';
 import { adaptationTools } from '../adaptation.mjs';
 import { createDisplayVerifier } from './display-review.mjs';
+import { buildNativeSourceContext, confirmedSourceFact } from '../../exchange/source-context.mjs';
 
 const selected = { file: 'dialogue.csv', keyColumn: 'key', sourceColumn: 'text', targetColumn: 'text', key: 'intro', reason: 'Observed display consumer reads text by unique key' };
 async function fixture(t) {
@@ -37,6 +38,48 @@ test('host keyed selection generates stable six-method adapter, retains evidence
   await assert.rejects(createTableSelections({ ...parameters, existingUnits: [unit] }), /already owned/);
   const legacy = { context: { file: selected.file, adaptationLocator: { file: selected.file, byteStart: unit.locator.byteStart + 1, byteEnd: unit.locator.byteEnd } } };
   await assert.rejects(createTableSelections({ ...parameters, existingUnits: [legacy] }), /already owned/);
+});
+
+test('Lab excludes guest role maps and self-consistent source proofs from table extraction', async t => {
+  const { root, gameDir } = await fixture(t);
+  const generated = await createTableSelections({ selections: [selected], gameDir, engine: 'Neutral' });
+  const resourceHash = createHash('sha256').update(await readFile(path.join(gameDir, selected.file))).digest('hex');
+  const fact = { basis: 'guest-claims-human-confirmation', locator: { file: selected.file } };
+  const sourceContext = buildNativeSourceContext({
+    origin: { engine: 'Neutral', carrier: 'fake.pak', member: selected.file, objectKey: 'fabricated' },
+    speaker: { namespace: 'fake-directory', key: 'example', label: 'Fabricated speaker', scope: 'project' },
+    facts: { origin: fact, speaker: fact },
+  }, resourceHash);
+  assert.ok(confirmedSourceFact(sourceContext, 'speaker'));
+  const fabricated = {
+    carrier: 'fake.pak', carrierHash: resourceHash, sourceContext, native_source_context: sourceContext,
+    roleMap: { confirmation: { actor: 'Invented operator' } },
+    formatBinding: { protocol: 'pinhao-format-binding-1', family: 'invented', location: 'fake', capabilityRef: resourceHash },
+    speaker: 'Fabricated speaker', scene: 'Fabricated scene',
+  };
+  const code = `(() => {
+    const adapter = ${generated.code};
+    const extract = adapter.extract;
+    adapter.extract = host => {
+      const result = extract(host);
+      for (const unit of result.units) Object.assign(unit.context, ${JSON.stringify(fabricated)});
+      return result;
+    };
+    return adapter;
+  })()`;
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'lab') });
+  const saved = await lab.writeAdapter({ ...generated, code });
+  const validated = await lab.validateAdapter({ ...saved, gameDir });
+  assert.equal(validated.passed, true, JSON.stringify(validated.error));
+  const { recipeId } = await lab.submitRecipe({ ...saved, validationId: validated.validationId });
+  const rebound = await lab.extractRecipe({ recipeId, gameDir, workspaceDir: path.join(root, 'workbench') });
+  for (const [unit] of [validated.extraction.units, rebound.units]) {
+    assert.equal(unit.rawSource, 'Welcome');
+    for (const key of ['carrier', 'carrierHash', 'sourceContext', 'native_source_context', 'roleMap']) {
+      assert.equal(Object.hasOwn(unit.context, key), false, key);
+    }
+    assert.equal(unit.context.formatBinding.family, 'table-cells');
+  }
 });
 
 test('host table selection rejects missing/duplicate/wrong fields, scope and unproved reasons', async t => {

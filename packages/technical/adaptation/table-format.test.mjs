@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { tableCells, readTable, composeTable, verifyTable, tableAdapterCode, renderTableCell } from './table-format.mjs';
+import { tableCells, readTable, createTableRecordReader, composeTable, verifyTable, tableAdapterCode, renderTableCell } from './table-format.mjs';
 import { createAdapterLab } from './adapter-lab.mjs';
 import { createFormatCapabilities } from './format-capabilities.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
@@ -36,6 +36,24 @@ test('CSV/TSV lexical fields retain multiline, escaped quotes, empty/trailing fi
     assert.equal(verifyTable({ before: bytes, after: bytes, units: [unit], translations: {} }).status, 'passed');
   }
   assert.deepEqual(tableCells('key,text\na,', ',').rows[1].map(cell => cell.value), ['a', '']);
+});
+
+test('host record reader checks same-row identity and lexical positions for arbitrary CSV/TSV columns', () => {
+  for (const [file, delimiter] of [['records.csv', ','], ['records.tsv', '\t']]) {
+    const rows = [['锚', 'mosaic/Ω', '🟣', '△'], ['r1', 'Same source', '"国\r\n王"', ''], ['r2', 'Same source', '旅人', '']];
+    const bytes = Buffer.from('\ufeff' + rows.map(row => row.join(delimiter)).join('\r\n'));
+    const table = { delimiter, keyColumn: '锚', sourceColumn: 'mosaic/Ω', targetColumn: '△', key: 'r2' };
+    const locator = unitFor(bytes, table, file).locator;
+    const { header, rows: records, resolve } = createTableRecordReader({ bytes, file });
+    assert.deepEqual(header, rows[0]);
+    const { source, ordinal, keyColumn, sourceColumn, targetColumn, cells } = resolve(locator);
+    assert.deepEqual([source, ordinal, keyColumn, sourceColumn, targetColumn], ['Same source', 1, 0, 1, 3]);
+    assert.deepEqual(cells.map(cell => cell.value), rows[2]);
+    assert.equal(bytes.subarray(records[0][2].byteStart, records[0][2].byteEnd).toString(), '"国\r\n王"');
+    assert.throws(() => resolve({ ...locator, table: { ...table, key: 'r1' } }), /keyed cell span/);
+    assert.equal(resolve({ ...locator, table: { ...table, keyColumn: '🟣', key: '旅人' } }).ordinal, 1);
+    assert.throws(() => resolve({ ...locator, table: { ...table, keyColumn: 'mosaic/Ω', sourceColumn: '🟣', key: 'Same source' } }), /unique/);
+  }
 });
 
 test('table oracle rejects old flat-span exploit, malformed structure, wrong schema/encoding/keys/spans and non-target changes', () => {
