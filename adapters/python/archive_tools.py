@@ -1,9 +1,13 @@
 """Managed, repeatable archive transforms for the technical Agent."""
 from __future__ import annotations
 
+import base64
+from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -12,11 +16,23 @@ import zipfile
 
 import godot_native
 import asar_native
+import private_paths
 import xp3_archive
+from zip_inspection import open_zip_source
 from native_attempt import filesystem_path
 from rgss_archive import archive_entries, advance, destination, repack_v3, take
 
 VERSION = 'pinhao-archive-tools-v4'
+ZIP_MEMBER_LIMIT = 16
+ZIP_FILE_BYTES = 256 * 1024
+ZIP_TOTAL_BYTES = 1024 * 1024
+ZIP_TABLE = re.compile(r'\.(?:csv|tsv)$', re.I | re.ASCII)
+ZIP_DISPLAY = re.compile(r'\.(?:json|csv|tsv)$', re.I | re.ASCII)
+ZIP_DIALOGUE = re.compile(r'\.(?:txt|csv|tsv|ks|rpy|po|srt|vtt|ass|ssa|ink|yarn)$', re.I | re.ASCII)
+ZIP_DOCUMENT = re.compile(r'^(?:licen[cs]es?|copying|notices?|third[-_ ]?party[-_ ]?notices?|readme|changelog)(?:[._ -]|$)', re.I | re.ASCII)
+ZIP_METADATA_TABLE = re.compile(r'(?:^|/)(?:configs?|configurations?|settings?|parameters?|licen[cs]es?|copying|notices?|third[-_ ]?party(?:[-_ ]?notices?)?|readme|changelog|docs?)(?:[._ /-]|$)', re.I | re.ASCII)
+ZIP_DEPENDENCY = re.compile(r'(?:^|/)(?:node_modules|__MACOSX|site-packages|[^/]+\.dist-info)/', re.I | re.ASCII)
+ZIP_PACKAGE_METADATA = re.compile(r'^(?:(?:package(?:-lock)?|npm-shrinkwrap|(?:ts|js)config(?:\.[^.]+)?)\.json)$', re.I | re.ASCII)
 
 
 def inventory(root, host):
@@ -42,6 +58,27 @@ def check_v3_receipt(saved, identity, host):
         raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid RGSS3A publication receipt')
 
 
+def check_zip_receipt(saved, identity, output, host):
+    result = saved.get('result')
+    if not isinstance(result, dict) or result.get('format') != 'zip' or result.get('toolVersion') != VERSION:
+        raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid ZIP publication receipt')
+    members = result.get('members')
+    if not isinstance(members, list) or result.get('files') != len(members):
+        raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid ZIP member receipt')
+    if identity.get('operation') == 'unpack':
+        valid = (result.get('outputDir') == str(output) and result.get('archiveHash') == identity.get('archiveHash')
+                 and result.get('selectedFiles') == identity.get('selectedFiles')
+                 and result.get('members') == saved.get('content'))
+    else:
+        rows = {row['path']: row for row in members if isinstance(row, dict) and isinstance(row.get('path'), str)}
+        valid = (result.get('filePath') == result.get('outputFile') == str(output)
+                 and result.get('sha256') == saved.get('content') and result.get('memberReadback') is True
+                 and result.get('originalSha256') == identity.get('originalHash') and len(rows) == len(members)
+                 and all(rows.get(row['path']) == row for row in identity['members']))
+    if not valid:
+        raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid ZIP publication receipt')
+
+
 def reusable(output, identity, host, directory):
     receipt = receipt_path(output)
     if not filesystem_path(output).exists() and not filesystem_path(receipt).exists():
@@ -51,10 +88,12 @@ def reusable(output, identity, host, directory):
         saved = json.loads(filesystem_path(receipt).read_text(encoding='utf-8'))
     except (OSError, ValueError):
         raise host.WorkerError('ARTIFACT_CONFLICT', 'Choose an empty archive tool output location')
-    if saved.get('identity') != identity:
+    if not isinstance(saved, dict) or saved.get('identity') != identity:
         raise host.WorkerError('ARTIFACT_CONFLICT', 'Archive tool inputs changed; choose a new output location')
     if identity.get('archiveVersion') == 3:
         check_v3_receipt(saved, identity, host)
+    if identity['format'] == 'zip':
+        check_zip_receipt(saved, identity, output, host)
     actual = inventory(output, host) if directory else host.digest_file(output)
     if actual != saved.get('content'):
         raise host.WorkerError('ARTIFACT_CHANGED', 'Archive tool output changed; preserve it and choose a new output location')
@@ -68,15 +107,108 @@ def publish_receipt(output, identity, content, result, host):
     os.replace(filesystem_path(temporary), filesystem_path(receipt))
 
 
-def archive_directory(source, kind, host):
+def _publish_zip(staged, output, identity, content, result, verify_source, host, *, directory=False):
+    prepared = staged.parent / 'receipt.json'
+    host.json_write(prepared, {'identity': identity, 'content': content, 'result': result})
+    verify_source()
+    target = filesystem_path(output)
+    reserved = installed = False
+    try:
+        if directory:
+            if os.name == 'nt':
+                os.rename(filesystem_path(staged), target)
+            else:
+                # Reserve the path before replacing it, including for an empty ZIP.
+                target.mkdir()
+                reserved = True
+                os.replace(filesystem_path(staged), target)
+        else:
+            install_new(staged, output)
+        installed = True
+        install_new(prepared, receipt_path(output))
+    except BaseException:
+        if installed:
+            os.replace(target, filesystem_path(staged))
+        elif reserved:
+            target.rmdir()
+        raise
+
+
+def _zip_game_member(file):
+    name = file.rsplit('/', 1)[-1]
+    # Match the public source scanner's private-path policy for file paths.
+    parts = file.lower().split('/')
+    directories, private_name = parts[:-1], parts[-1]
+    joined = '/'.join(directories)
+    policy = private_paths.POLICY
+    private = (any(part in private_paths.DIRECTORY_NAMES for part in directories)
+               or bool(directories and directories[0] in private_paths.ROOT_DIRECTORIES)
+               or any(joined == prefix or joined.startswith(prefix + '/') for prefix in policy['directoryPaths'])
+               or private_name in private_paths.FILES
+               or private_name.endswith(tuple(private_paths.EXTENSIONS))
+               or private_name.startswith(tuple(policy['prefixes'])) or private_name.endswith(tuple(policy['suffixes']))
+               or any(pattern.search(private_name) for pattern in private_paths.NAME_PATTERNS))
+    return not (private or ZIP_DEPENDENCY.search(file) or ZIP_PACKAGE_METADATA.match(name)
+                or name.startswith('._') or name.lower().endswith('.pinhao-archive.json')
+                or ZIP_TABLE.search(file) and ZIP_METADATA_TABLE.search(file))
+
+
+def _select_zip_members(entries):
+    selected, total, truncated = [], 0, False
+    # Preserve the coverage scanner's previous JavaScript string order.
+    for file, entry in sorted(entries, key=lambda pair: pair[0].encode('utf-16-be')):
+        if entry.is_dir() or not _zip_game_member(file):
+            continue
+        size = entry.file_size
+        if not ZIP_DISPLAY.search(file):
+            if size > 0 and ZIP_DIALOGUE.search(file) and not ZIP_DOCUMENT.match(file.rsplit('/', 1)[-1]):
+                truncated = True
+            continue
+        if (not xp3_archive.filesystem_member(file) or not 0 < size <= ZIP_FILE_BYTES
+                or len(selected) >= ZIP_MEMBER_LIMIT or total + size > ZIP_TOTAL_BYTES):
+            truncated = True
+            continue
+        selected.append((file, entry))
+        total += size
+    return selected, truncated
+
+
+def _read_zip_members(archive, selected, host):
+    members = []
+    for file, entry in selected:
+        with archive.open(entry) as reader:
+            data = reader.read(entry.file_size + 1)
+        if len(data) != entry.file_size:
+            raise host.WorkerError('ARCHIVE_READBACK', 'ZIP member size differs from its directory')
+        members.append({'file': file, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest(),
+                        'base64': base64.b64encode(data).decode('ascii')})
+    return members
+
+
+def inspect_zip(args, host):
+    source = host.path_arg(args, 'archive', resolve=False)
+    snapshot_dir = host.path_arg(args, 'snapshotDir') if args.get('snapshotDir') else None
+    with open_zip_source(source, host, snapshot_dir=snapshot_dir) as binding:
+        binding.stream.seek(0)
+        if binding.stream.read(4) not in (b'PK\x03\x04', b'PK\x05\x06'):
+            raise host.WorkerError('SOURCE_CHANGED', 'ZIP source signature changed before inspection')
+        binding.stream.seek(0)
+        with zipfile.ZipFile(binding.stream) as archive:
+            selected, truncated = _select_zip_members(host.zip_entries(archive))
+            members = _read_zip_members(archive, selected, host)
+        binding.verify_current(rehash=bool(selected))
+        return {'requestId': args.get('requestId'), 'archiveHash': binding.archive_hash,
+                'receipt': binding.receipt(VERSION), 'members': members, 'truncated': truncated}
+
+
+def archive_directory(source, kind, host, *, zip_entries=None, zip_hash=None):
     """Read directory metadata without expanding or hashing member payloads."""
     path = filesystem_path(source)
     details = {}
     if kind == 'zip':
-        with zipfile.ZipFile(path) as archive:
-            rows = [{'path': host.safe_member(entry.filename), 'size': entry.file_size,
-                     'storedSize': entry.compress_size, 'crc32': entry.CRC}
-                    for entry in archive.infolist() if not entry.is_dir()]
+        original_digest = zip_hash
+        rows = [{'path': name, 'size': entry.file_size, 'storedSize': entry.compress_size, 'crc32': entry.CRC}
+                for name, entry in zip_entries if not entry.is_dir()]
     elif kind == 'xp3':
         _, entries = xp3_archive.index(path)
         rows = [{'path': entry.name, 'size': entry.size, 'adler32': entry.checksum,
@@ -103,7 +235,7 @@ def archive_directory(source, kind, host):
     for row in rows:
         row['materializable'] = xp3_archive.filesystem_member(row['path'])
         row['disposition'] = 'available' if row['materializable'] else 'retained-in-original-archive'
-    return {'format': kind, 'archiveHash': original_digest if kind == 'rgss' else host.digest_file(source),
+    return {'format': kind, 'archiveHash': original_digest if kind in ('zip', 'rgss') else host.digest_file(source),
             'members': sorted(rows, key=lambda row: row['path']),
             'archiveMembers': len(rows), 'toolVersion': VERSION, **details,
             'capabilities': {'index': True, 'select': True,
@@ -151,15 +283,40 @@ def unpack_to(source, output, kind, host, *, names=None):
 
 
 def unpack(args, host):
-    source = host.path_arg(args, 'archive', 'filePath', 'sourcePath')
+    source = host.path_arg(args, 'archive', 'filePath', 'sourcePath', resolve=False)
     requested = args.get('format')
     kind = kind_for(source, requested)
     if type(args.get('indexOnly', False)) is not bool:
         raise host.WorkerError('INVALID_ARGUMENT', 'indexOnly must be boolean')
     if requested is None and kind not in ('zip', 'xp3', 'rgss', 'pck', 'asar') and zipfile.is_zipfile(filesystem_path(source)):
         kind = 'zip'
-    catalog = archive_directory(source, kind, host)
+    if kind != 'zip':
+        return _unpack(args, host, source.resolve(), kind)
+    # Close the original before removing the staging tree on success or failure.
+    with ExitStack() as cleanup, open_zip_source(source, host) as binding:
+        expected_sha = args.get('originalSha256', binding.archive_hash)
+        _require_zip_original(binding, expected_sha, host)
+        with zipfile.ZipFile(binding.stream) as archive:
+            return _unpack(args, host, source, kind, binding=binding, archive=archive,
+                           expected_sha=expected_sha, cleanup=cleanup)
+
+
+def _require_zip_original(binding, expected_sha, host):
+    if binding.archive_hash != expected_sha:
+        raise host.WorkerError('SOURCE_CHANGED', 'The original ZIP does not match its original SHA-256')
+
+
+def _unpack(args, host, source, kind, *, binding=None, archive=None, expected_sha=None, cleanup=None):
+    planned = host.zip_entries(archive) if binding else None
+    catalog = archive_directory(source, kind, host, zip_entries=planned,
+                                zip_hash=binding.archive_hash if binding else None)
+    def verify_zip(*, rehash=True):
+        _require_zip_original(binding, expected_sha, host)
+        binding.verify_current(rehash=rehash)
+
     if args.get('indexOnly'):
+        if binding:
+            verify_zip(rehash=False)
         return {**catalog, 'operation': 'index', 'memberPayloadsDecoded': False, 'filesMaterialized': 0}
     output = host.path_arg(args, 'outputDir', 'outDir')
     identity = {'tool': VERSION, 'operation': 'unpack', 'format': kind, 'archiveHash': catalog['archiveHash']}
@@ -178,10 +335,14 @@ def unpack(args, host):
                                     if offset is None and (requested is None or name in requested)}
     prior = reusable(output, identity, host, True)
     if prior:
+        if binding:
+            verify_zip()
         return prior
     host.fresh(output, (source,))
     filesystem_path(output.parent).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.pinhao-unpack-', dir=filesystem_path(output.parent)) as temporary:
+    with ExitStack() as local:
+        temporary = (cleanup or local).enter_context(
+            tempfile.TemporaryDirectory(prefix='.pinhao-unpack-', dir=filesystem_path(output.parent)))
         # Keep extended Windows paths at the I/O boundary, not in artifact identities.
         staged = output.parent / Path(temporary).name / 'members'
         opaque = []
@@ -194,17 +355,23 @@ def unpack(args, host):
                        'disposition': 'retained-in-original-archive'}
                       for entry in entries if entry.name in requested and not xp3_archive.filesystem_member(entry.name)]
             selected = sorted(requested - {row['path'] for row in opaque})
-        unpack_to(source, staged, kind, host, names=selected)
+        if binding:
+            host.extract_zip_entries(archive, staged, planned, selected)
+        else:
+            unpack_to(source, staged, kind, host, names=selected)
         members = inventory(staged, host)
+        result = {'format': kind, 'outputDir': str(output), 'archiveHash': identity['archiveHash'],
+                  'members': members, 'files': len(members), 'toolVersion': VERSION, 'reused': False,
+                  'archiveMembers': catalog['archiveMembers'], 'selectedFiles': identity.get('selectedFiles'),
+                  'completeFilesystemView': len(members) == catalog['archiveMembers'],
+                  'unselectedMembers': catalog['archiveMembers'] - len(members) - len(opaque),
+                  'capabilities': catalog['capabilities']}
+        if binding:
+            _publish_zip(staged, output, identity, members, result, verify_zip, host, directory=True)
+            return result
         if kind == 'rgss' and host.digest_file(source) != identity['archiveHash']:
             raise host.WorkerError('SOURCE_CHANGED', 'RGSS archive changed while reading its members')
         os.replace(filesystem_path(staged), filesystem_path(output))
-    result = {'format': kind, 'outputDir': str(output), 'archiveHash': identity['archiveHash'],
-              'members': members, 'files': len(members), 'toolVersion': VERSION, 'reused': False,
-              'archiveMembers': catalog['archiveMembers'], 'selectedFiles': identity.get('selectedFiles'),
-              'completeFilesystemView': len(members) == catalog['archiveMembers'],
-              'unselectedMembers': catalog['archiveMembers'] - len(members) - len(opaque),
-              'capabilities': catalog['capabilities']}
     if kind == 'rgss':
         result['archiveVersion'] = catalog['archiveVersion']
     if kind == 'xp3':
@@ -414,18 +581,41 @@ def repack_rgss3(source, output, original, digest, identity, view_receipt_hash, 
 def repack(args, host, *, omit_pck_remaps=()):
     source = host.path_arg(args, 'inputDir', 'sourceDir')
     output = host.path_arg(args, 'outputFile', 'filePath')
-    original = host.path_arg(args, 'originalArchive', 'reference') if args.get('originalArchive') or args.get('reference') else None
     kind = kind_for(output, args.get('format'))
+    original = (host.path_arg(args, 'originalArchive', 'reference', resolve=kind != 'zip')
+                if args.get('originalArchive') or args.get('reference') else None)
     if kind == 'asar':
         raise host.WorkerError('REPACK_UNSUPPORTED', 'ASAR supports indexed member reads; use the engine assembly route for an expanded product')
+    if kind == 'zip' and original:
+        with ExitStack() as cleanup, open_zip_source(original, host) as binding:
+            return _repack(args, host, source, output, original, kind, omit_pck_remaps, binding=binding, cleanup=cleanup)
+    if kind == 'zip' and 'originalSha256' in args:
+        raise host.WorkerError('REPACK_REFERENCE', 'The original ZIP is required to verify its SHA-256')
+    return _repack(args, host, source, output, original, kind, omit_pck_remaps)
+
+
+def _repack(args, host, source, output, original, kind, omit_pck_remaps, *, binding=None, cleanup=None):
+    zip_sha = args.get('originalSha256', binding.archive_hash) if binding else None
+    if binding:
+        _require_zip_original(binding, zip_sha, host)
+
     unpack_receipt = receipt_path(source)
     unpack_identity = {}
     view_receipt_hash = None
     if filesystem_path(unpack_receipt).is_file():
         if kind == 'rgss':
             view_receipt_hash = host.digest_file(host.clean_path(unpack_receipt))
-        saved = json.loads(filesystem_path(host.clean_path(unpack_receipt)).read_text(encoding='utf-8'))
+        receipt_bytes = filesystem_path(host.clean_path(unpack_receipt)).read_bytes()
+        saved = json.loads(receipt_bytes)
+        if kind == 'zip' and (not isinstance(saved, dict) or not isinstance(saved.get('identity'), dict)):
+            raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid ZIP member view receipt')
         unpack_identity = saved.get('identity', {})
+        if kind == 'zip':
+            if (unpack_identity.get('operation') != 'unpack' or unpack_identity.get('tool') != VERSION
+                    or unpack_identity.get('format') != 'zip'):
+                raise host.WorkerError('ARTIFACT_CONFLICT', 'Invalid ZIP member view receipt')
+            check_zip_receipt(saved, unpack_identity, source, host)
+            view_receipt_hash = hashlib.sha256(receipt_bytes).hexdigest()
         if unpack_identity.get('operation') == 'unpack':
             result = saved.get('result', {})
             if kind == 'rgss' and result.get('archiveVersion') == 3 and original is None:
@@ -433,13 +623,18 @@ def repack(args, host, *, omit_pck_remaps=()):
             partial = bool(unpack_identity.get('selectedFiles') or result.get('opaqueMembers')) or result.get('completeFilesystemView') is False
             if partial and original is None:
                 raise host.WorkerError('REPACK_REFERENCE', 'A selected member view needs its original archive to retain unexpanded members')
-            if original is not None and (host.digest_file(original) != unpack_identity.get('archiveHash') or kind != unpack_identity.get('format')):
+            if binding:
+                _require_zip_original(binding, unpack_identity.get('archiveHash'), host)
+            elif original is not None and (host.digest_file(original) != unpack_identity.get('archiveHash') or kind != unpack_identity.get('format')):
                 raise host.WorkerError('SOURCE_CHANGED', 'The original archive does not match this member view')
     version = rgss_version(output, args.get('format'), original, kind, host)
     stamps = input_stamps(source, original, host) if version == 3 else None
     incoming = inventory(source, host)
+    original_hash = zip_sha
+    if original and not binding:
+        original_hash = host.digest_file(original)
     identity = {'tool': VERSION, 'operation': 'repack', 'format': kind, 'members': incoming,
-                'originalHash': host.digest_file(original) if original else None}
+                'originalHash': original_hash}
     if kind == 'rgss' and 'originalSha256' in args and args['originalSha256'] != identity['originalHash']:
         raise host.WorkerError('SOURCE_CHANGED', 'The RGSS template does not match its original SHA-256')
     if version == 3:
@@ -468,12 +663,25 @@ def repack(args, host, *, omit_pck_remaps=()):
                     or name[:-6] not in incoming_names for name in omitted)):
             raise host.WorkerError('REPACK_REFERENCE', 'Each omitted scene remap needs its replacement scene')
         identity['omitPckRemaps'] = omitted
+
+    def verify_zip():
+        if view_receipt_hash and (not filesystem_path(unpack_receipt).is_file()
+                                  or host.digest_file(host.clean_path(unpack_receipt)) != view_receipt_hash):
+            raise host.WorkerError('SOURCE_CHANGED', 'The ZIP member view receipt changed during repack')
+        if binding:
+            _require_zip_original(binding, zip_sha, host)
+            binding.verify_current()
+
     prior = reusable(output, identity, host, False)
     if prior:
+        if kind == 'zip':
+            verify_zip()
         return prior
     host.fresh(output, (source, *([original] if original else [])))
     filesystem_path(output.parent).mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='.pinhao-repack-', dir=filesystem_path(output.parent)) as temporary:
+    with ExitStack() as local:
+        temporary = (cleanup or local).enter_context(
+            tempfile.TemporaryDirectory(prefix='.pinhao-repack-', dir=filesystem_path(output.parent)))
         root = output.parent / Path(temporary).name
         members_root = root / 'members'
         staged = root / ('archive.' + ('rgssad' if kind == 'rgss' else kind))
@@ -491,7 +699,10 @@ def repack(args, host, *, omit_pck_remaps=()):
                 raise host.WorkerError('ARCHIVE_READBACK', 'Repacked XP3 member readback differs from the complete resource set')
             os.replace(filesystem_path(staged), filesystem_path(output))
         else:
-            if original:
+            if binding:
+                with zipfile.ZipFile(binding.stream) as archive:
+                    host.extract_zip_entries(archive, members_root, host.zip_entries(archive), None)
+            elif original:
                 unpack_to(original, members_root, kind, host)
             else:
                 filesystem_path(members_root).mkdir()
@@ -500,16 +711,35 @@ def repack(args, host, *, omit_pck_remaps=()):
                 if not remap.is_file() or filesystem_path(destination(members_root, name[:-6])).exists():
                     raise host.WorkerError('REPACK_REFERENCE', 'Original scene remap layout differs: ' + name)
                 remap.unlink()
-            for name, path in host.files_in(source):
+            overlay = host.files_in(source)
+            if kind == 'zip':
+                overlay_files = dict(overlay)
+                if overlay_files.keys() != {row['path'] for row in incoming}:
+                    raise host.WorkerError('SOURCE_CHANGED', 'ZIP replacement file list changed during repack')
+                overlay = overlay_files.items()
+            for name, path in overlay:
                 target = destination(members_root, host.safe_member(name))
                 filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(filesystem_path(path), filesystem_path(target))
             expected = inventory(members_root, host)
+            if kind == 'zip':
+                staged_rows = {row['path']: row for row in expected}
+                if any(staged_rows.get(row['path']) != row for row in incoming):
+                    raise host.WorkerError('SOURCE_CHANGED', 'ZIP replacement members changed during repack')
             pack_to(members_root, staged, kind, original, host)
             checked = root / 'checked'
             unpack_to(staged, checked, kind, host)
             if inventory(checked, host) != expected:
                 raise host.WorkerError('ARCHIVE_READBACK', 'Repacked archive member readback differs from the complete resource set')
+            if kind == 'zip':
+                sha256 = host.digest_file(staged)
+                result = {'format': kind, 'outputFile': str(output), 'filePath': str(output), 'sha256': sha256,
+                          'members': expected, 'files': len(expected), 'memberReadback': True,
+                          'toolVersion': VERSION, 'reused': False}
+                if binding:
+                    result['originalSha256'] = zip_sha
+                _publish_zip(staged, output, identity, sha256, result, verify_zip, host)
+                return result
             os.replace(filesystem_path(staged), filesystem_path(output))
     sha256 = host.digest_file(output)
     result = {'format': kind, 'outputFile': str(output), 'filePath': str(output), 'sha256': sha256,

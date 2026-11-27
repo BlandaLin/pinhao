@@ -52,8 +52,11 @@ async function fixture(t, unknownEngine, archiveEntries) {
     toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
   const codecCalls = [];
   const realCodec = async (command, args, options) => {
-    codecCalls.push({ command, archive: args.archive, outputFile: args.outputFile });
-    return codec(command, args, options);
+    const call = { command, archive: args.archive, outputFile: args.outputFile, originalSha256: args.originalSha256 };
+    codecCalls.push(call);
+    const result = await codec(command, args, options);
+    if (command === 'native_zip_inspect') call.receipt = result.receipt;
+    return result;
   };
   const openLab = () => {
     const archiveResolver = createNativeTools({ worker: realCodec });
@@ -104,7 +107,7 @@ async function fixture(t, unknownEngine, archiveEntries) {
     await rm(resolved, { recursive: true, force: true, maxRetries: 6, retryDelay: 30 });
   });
   const worker = async (command, args, options) => {
-    if (command === 'native_unpack' || command === 'native_repack') return realCodec(command, args, options);
+    if (['native_zip_inspect', 'native_unpack', 'native_repack'].includes(command)) return realCodec(command, args, options);
     if (command === 'catalog') return { engines: [] };
     if (command === 'assistInfo') return { supported: false, modes: [] };
     if (command === 'probe') return { engine: unknownEngine ? 'unknown' : 'Neutral Native', root: '.',
@@ -392,6 +395,12 @@ test('preparation schedules independent CSV and TSV chapter cells in renamed ZIP
   assert.deepEqual((await f.service.listText({ projectId: project.id })).units.map(row => row.context.file), ['data/native.json']);
   const coverage = f.withStore(store => store.one('projects', project.id).coverage);
   assert.equal(coverage.needsAdaptation, true);
+  const discovery = f.codecCalls.filter(call => call.archive && carriers.includes(path.basename(call.archive)));
+  assert.deepEqual(discovery.map(call => call.command), carriers.map(() => 'native_zip_inspect'));
+  for (const { archive, receipt } of discovery) {
+    assert.equal(receipt.archiveHash, f.originalHashes.get(path.basename(archive)));
+    assert.equal(receipt.digestBytes, receipt.size * (receipt.mode === 'protected' ? 1 : 2));
+  }
   assert.deepEqual(planAdaptationJobs(coverage, { partition: true }).map(job => job.files), carriers.map(file => [file]));
   const ids = new Set();
   for (const carrier of carriers) {
@@ -458,6 +467,10 @@ test('verified ZIP table cells preserve a manual final on reopen and rebuild bot
   const product = await reopened.buildProject({ projectId: project.id, outputDir: path.join(f.root, 'final-game') });
   assert.equal(product.validationProofs.length, 4);
   assert.ok(product.validationProofs.every(proof => proof.finalProofRef));
+  for (const carrier of carriers) {
+    assert.ok(f.codecCalls.some(call => call.command === 'native_repack' && path.basename(call.outputFile) === carrier
+      && call.originalSha256 === f.originalHashes.get(carrier)));
+  }
   for (const carrier of carriers) {
     const unpackDir = path.join(f.root, 'readback-' + carrier);
     const result = await f.codec('native_unpack', { archive: path.join(product.path, carrier), outputDir: unpackDir, format: 'zip' });

@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile, copyF
 import path from 'node:path';
 import { explicitLcfEngine, frozenLcfMode, lcfFamily, lcfFields, matchesLcfMode } from './lcf-version.mjs';
 import { checkedPath, independentRoot } from '../technical/adaptation/paths.mjs';
-import { detectZipFile, isMetadataTable } from '../technical/archive-discovery.mjs';
+import { detectZipFile } from '../technical/archive-discovery.mjs';
 import { isPrivateGamePath } from './private-paths.mjs';
 import { createEvidenceStore } from '../technical/adaptation/evidence.mjs';
 import { unitFileMatches } from '../technical/adaptation/unit-location.mjs';
@@ -13,9 +13,9 @@ import { nativeWorkerError, registerNativeFailure } from '../technical/adaptatio
 const hash = value => createHash('sha256').update(value).digest('hex');
 export const passedNativeRoundtrip = value => value?.valid !== false && value?.passed !== false
   && (value?.byteIdentical !== false || value?.nativeSemanticRoundtrip === true && value?.status === 'native_roundtrip_structurally_equal');
-const fileHash = async file => {
+const fileHash = async (file, signal) => {
   const digest = createHash('sha256');
-  for await (const chunk of createReadStream(file)) digest.update(chunk);
+  for await (const chunk of createReadStream(file, { signal })) digest.update(chunk);
   return digest.digest('hex');
 };
 const within = (root, file) => {
@@ -26,19 +26,31 @@ const archiveReadFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss2a', 'rgss3a', 
 const archiveWriteFormats = ['zip', 'xp3', 'rgss', 'rgssad', 'rgss3a', 'pck'];
 const archiveToolVersion = 'pinhao-archive-tools-v4';
 const zipMemberLimit = 16, zipFileBytes = 256 * 1024, zipTotalBytes = 1024 * 1024;
-const packageMetadata = /^(?:package(?:-lock)?|npm-shrinkwrap|(?:ts|js)config(?:\.[^.]+)?)\.json$/i;
-const dialogueMember = /\.(?:txt|csv|tsv|ks|rpy|po|srt|vtt|ass|ssa|ink|yarn)$/i;
-const documentationMember = /^(?:licen[cs]es?|copying|notices?|third[-_ ]?party[-_ ]?notices?|readme|changelog)(?:[._ -]|$)/i;
-function isGameArchiveMember(file) {
-  const name = path.posix.basename(file);
-  return !isPrivateGamePath(file) && !/(?:^|\/)(?:node_modules|__MACOSX|site-packages|[^/]+\.dist-info)\//i.test(file)
-    && !packageMetadata.test(name) && !name.startsWith('._') && !/\.pinhao-archive\.json$/i.test(name);
-}
+const validSha = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const fileVersion = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+const sameIdentity = (receipt, info) => receipt?.device === String(info.dev) && receipt?.inode === String(info.ino);
+const sameArchivePath = (left, right) => path.relative(path.toNamespacedPath(left), path.toNamespacedPath(right)) === '';
+const zipSourceChanged = () => Object.assign(new Error('归档或成员回执与本次检查的原档不一致'), { code: 'ARCHIVE_SOURCE_CHANGED' });
 const archiveMember = value => {
   if (typeof value !== 'string' || !value || path.isAbsolute(value) || value.includes(':')
       || value.split(/[\\/]/).some(part => !part || part === '.' || part === '..')) throw new Error('归档成员需要相对路径');
   return value.replaceAll('\\', '/');
 };
+
+function checkedZipMembers(rows) {
+  const seen = new Set();
+  let total = 0;
+  return rows.map(row => {
+    const file = archiveMember(row?.file), key = file.toLowerCase();
+    if (file !== row.file || seen.has(key) || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > zipFileBytes
+        || (total += row.size) > zipTotalBytes || typeof row.base64 !== 'string'
+        || row.base64.length !== 4 * Math.ceil(row.size / 3) || !validSha(row.sha256)) throw zipSourceChanged();
+    const bytes = Buffer.from(row.base64, 'base64');
+    if (bytes.length !== row.size || hash(bytes) !== row.sha256) throw zipSourceChanged();
+    seen.add(key);
+    return { file, bytes };
+  });
+}
 function archiveOptions(args, indexOnly = false) {
   if (!Array.isArray(args) || !args.length) throw new Error('需要归档相对路径');
   const result = { file: archiveMember(args[0]), offset: 0, limit: 50 };
@@ -167,7 +179,7 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
   const stamp = async file => {
     const info = await lstat(file, { bigint: true });
     if (!info.isFile() || info.isSymbolicLink()) throw new Error('归档与已展开资源需要普通文件');
-    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+    return fileVersion(info);
   };
   const verifySource = async (file, expected) => {
     const version = await stamp(file), key = JSON.stringify([file, version, expected]);
@@ -281,10 +293,11 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     return catalog;
   };
   const resolveArchive = async ({ gameDir, workDir, container, files, expectedArchiveHash, signal }) => {
+    signal?.throwIfAborted();
     const archive = await checkedPath(gameDir, container.file), version = await stamp(archive);
     const selected = files === undefined ? undefined : archiveOptions([container.file, '--files', JSON.stringify(files)]).files;
-    const archiveHash = await fileHash(archive);
-    if (expectedArchiveHash && archiveHash !== expectedArchiveHash) throw new Error('归档与已验证的原版摘要不一致');
+    const archiveHash = await fileHash(archive, signal);
+    if (expectedArchiveHash !== undefined && archiveHash !== expectedArchiveHash) throw zipSourceChanged();
     const sidecars = [];
     if ((container.format ?? path.extname(container.file).slice(1)) === 'asar') {
       const catalog = await indexArchive({ gameDir, workDir, container, signal });
@@ -295,14 +308,22 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     const artifactId = `archive-${hash(JSON.stringify([archiveToolVersion, container.file, container.format ?? '', archiveHash, selected ?? null, sidecars])).slice(0, 40)}`;
     const outputDir = path.join(workDir, 'native-archives', artifactId);
     await mkdir(path.dirname(outputDir), { recursive: true });
-    const unpacked = await call('native_unpack', { archive, outputDir, ...(container.format ? { format: container.format } : {}), ...(selected ? { files: selected } : {}) }, signal);
-    if (unpacked.archiveHash !== archiveHash || await stamp(archive) !== version) throw new Error('归档在解包期间发生变化，请从当前基线继续');
+    const unpacked = await call('native_unpack', { archive, outputDir, originalSha256: archiveHash,
+      ...(container.format ? { format: container.format } : {}), ...(selected ? { files: selected } : {}) }, signal);
+    if (unpacked.archiveHash !== archiveHash || await stamp(await checkedPath(gameDir, container.file)) !== version) throw zipSourceChanged();
     const format = unpacked.format === 'rgss' && unpacked.archiveVersion === 3 ? 'rgss3a' : unpacked.format ?? container.format;
-    return { ...unpacked, artifactId, archiveHash, sourceDir: await realpath(unpacked.outputDir ?? outputDir), container: { file: container.file, format } };
+    const sourceDir = await realpath(unpacked.outputDir ?? outputDir);
+    signal?.throwIfAborted();
+    return { ...unpacked, artifactId, archiveHash, sourceDir, container: { file: container.file, format } };
   };
   const repackArchive = async ({ gameDir, container, inputDir, outputFile, originalSha256, signal }) => {
+    signal?.throwIfAborted();
     const originalArchive = await checkedPath(gameDir, container.file);
-    return call('native_repack', { inputDir, outputFile, format: container.format, originalArchive, originalSha256 }, signal);
+    if (container.format === 'zip' && originalSha256 !== undefined && !validSha(originalSha256)) throw zipSourceChanged();
+    const result = await call('native_repack', { inputDir, outputFile, format: container.format, originalArchive, originalSha256 }, signal);
+    signal?.throwIfAborted();
+    if (container.format === 'zip' && originalSha256 !== undefined && result.originalSha256 !== originalSha256) throw zipSourceChanged();
+    return result;
   };
   const readArchiveMembers = async (options, expectedHash, selected) => {
     const { gameDir, workDir, signal } = options;
@@ -332,45 +353,44 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
     if (!files.length) return new Map();
     return readArchiveMembers({ ...options, container: sourceView.container }, sourceView.archiveHash, files.map(file => ({ path: file })));
   };
-  const inspectZipMembers = async (options, archive, version) => {
-    const { gameDir, workDir, signal } = options;
-    const catalog = await indexArchive(options);
-    const selected = [], members = [];
-    let size = 0, truncated = false;
-    for (const row of catalog.members) {
-      if (!isGameArchiveMember(row.path) || isMetadataTable(row.path)) continue;
-      if (!/\.(?:json|csv|tsv)$/i.test(row.path)) {
-        if (row.size > 0 && dialogueMember.test(row.path) && !documentationMember.test(path.posix.basename(row.path))) truncated = true;
-        continue;
-      }
-      if (row.materializable !== true || !Number.isSafeInteger(row.size) || row.size <= 0 || row.size > zipFileBytes
-          || selected.length >= zipMemberLimit || size + row.size > zipTotalBytes) { truncated = true; continue; }
-      selected.push(row); size += row.size;
-    }
-    if (selected.length) {
-      // Only the verified bytes escape discovery. A cancelled extraction never leaves a
-      // half-published member view for the next scan to reuse.
-      const verified = await readArchiveMembers(options, catalog.archiveHash, selected);
-      for (const [file, bytes] of verified) members.push({ file, bytes });
-    }
-    if (await stamp(archive) !== version) throw Object.assign(new Error('归档在检查成员期间发生变化'), { code: 'SOURCE_CHANGED' });
-    return { archiveHash: catalog.archiveHash, members, truncated };
+  const inspectZipMembers = async ({ gameDir, container, signal }, archive, info, parent) => {
+    const requestId = randomUUID();
+    const result = await call('native_zip_inspect', { archive, requestId }, signal);
+    signal.throwIfAborted();
+    const { receipt, archiveHash, members, truncated } = result;
+    if (result.requestId !== requestId || !receipt || typeof receipt.canonicalPath !== 'string' || !path.isAbsolute(receipt.canonicalPath)
+        || !sameArchivePath(archive, receipt.canonicalPath) || !sameIdentity(receipt.fileIdentity, info)
+        || !sameIdentity(receipt.parentIdentity, parent) || receipt.size !== Number(info.size) || receipt.mtimeNs !== String(info.mtimeNs)
+        || receipt.format !== 'zip' || receipt.toolVersion !== archiveToolVersion || !validSha(archiveHash)
+        || receipt.archiveHash !== archiveHash || !['protected', 'snapshot'].includes(receipt.mode)
+        || !Array.isArray(members) || members.length > zipMemberLimit || typeof truncated !== 'boolean'
+        || receipt.digestBytes !== receipt.size * (receipt.mode === 'snapshot' && members.length ? 2 : 1)) throw zipSourceChanged();
+    const verified = checkedZipMembers(members);
+    const current = await realpath(await checkedPath(gameDir, container.file));
+    if (!sameArchivePath(archive, current) || await stamp(current) !== fileVersion(info)
+        || !sameIdentity(receipt.parentIdentity, await lstat(path.dirname(current), { bigint: true }))) throw zipSourceChanged();
+    signal.throwIfAborted();
+    return { archiveHash, members: verified, truncated };
   };
-  const readZipJsonMembers = async ({ gameDir, workDir, container, signal }) => {
+  const readZipJsonMembers = async ({ gameDir, workDir, container, expectedInfo, signal }) => {
     signal?.throwIfAborted();
     if (container.format && container.format !== 'zip' || isPrivateGamePath(container.file)) return null;
     const archive = await checkedPath(gameDir, container.file);
-    const candidate = await detectZipFile(container.file, archive, (await lstat(archive)).size);
+    const info = await lstat(archive, { bigint: true });
+    if (!info.isFile() || !sameArchivePath(archive, await realpath(archive))) throw zipSourceChanged();
+    if (expectedInfo) {
+      const current = await lstat(archive);
+      if (['dev', 'ino', 'size', 'mtimeMs', 'ctimeMs'].some(field => current[field] !== expectedInfo[field])) throw zipSourceChanged();
+    } else if (!await detectZipFile(container.file, archive, Number(info.size))) return null;
+    const parent = await lstat(path.dirname(archive), { bigint: true });
     signal?.throwIfAborted();
-    if (!candidate) return null;
-    const version = await stamp(archive), key = JSON.stringify([archive, version, path.resolve(workDir)]);
-    signal?.throwIfAborted();
+    const key = JSON.stringify([archive, fileVersion(info), String(parent.dev), String(parent.ino), path.resolve(workDir ?? gameDir)]);
     let shared = zipDiscoveries.get(key);
     if (!shared || shared.controller.signal.aborted) {
       shared = { controller: new AbortController(), readers: 0 };
       zipDiscoveries.set(key, shared);
-      const options = { gameDir, workDir, container: { file: container.file, format: 'zip' }, signal: shared.controller.signal };
-      shared.result = inspectZipMembers(options, archive, version).finally(() => {
+      const options = { gameDir, container, signal: shared.controller.signal };
+      shared.result = inspectZipMembers(options, archive, info, parent).finally(() => {
         if (zipDiscoveries.get(key) === shared) zipDiscoveries.delete(key);
       });
     }
@@ -380,12 +400,18 @@ export function createNativeTools({ worker, lcfProjectFor = () => undefined }) {
       const cancelled = signal && new Promise((_, reject) => {
         cancel = () => reject(signal.reason);
         signal.addEventListener('abort', cancel, { once: true });
+        if (signal.aborted) cancel();
       });
       const result = await (cancelled ? Promise.race([shared.result, cancelled]) : shared.result);
+      signal?.throwIfAborted();
       return shared.readers === 1 ? result : { ...result, members: result.members.map(row => ({ ...row, bytes: Buffer.from(row.bytes) })) };
     } finally {
       if (cancel) signal.removeEventListener('abort', cancel);
-      if (--shared.readers === 0 && signal?.aborted) shared.controller.abort(signal.reason);
+      if (--shared.readers === 0 && signal?.aborted) {
+        shared.controller.abort(signal.reason);
+        // The worker settles after the process closes, including its Windows source handle.
+        await shared.result.catch(() => {});
+      }
     }
   };
   const resolveFinalView = async ({gameDir,outputDir,nativeWorkspaceDir,files,workDir,signal,rgssDelivery}) => {

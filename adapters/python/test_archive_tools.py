@@ -1,6 +1,8 @@
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import hashlib
+from io import BytesIO
 import json
 import os
 import shutil
@@ -16,6 +18,7 @@ import archive_tools
 import rgss_archive
 import godot_native
 import xp3_archive
+import zip_inspection
 from native_attempt import filesystem_path
 from test_godot_native import simple_pack
 from test_source_worker import asar
@@ -46,6 +49,365 @@ def layout_fixture(resources, physical, seed, terminator_words):
     end = len(directory)
     directory.extend(struct.pack('<I', mask) * terminator_words)
     return bytes(directory + payload + b'opaque trailing metadata\0'), slots, end
+
+
+class ZipInspectionTests(unittest.TestCase):
+    caption = b'{"text":"Hold fast"}'
+    member = 'Data/text.json'
+    media = 'texture.bin'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.archive = self.root / 'chapter.cards'
+        self.snapshots = self.root / 'snapshots'
+        self.snapshots.mkdir()
+        self.original = self.zip_bytes({self.member: self.caption, self.media: b'A' * (1024 * 1024)})
+        self.archive.write_bytes(self.original)
+        self.digest = hashlib.sha256(self.original).hexdigest()
+        self.assertEqual(len(self.original), 1_048_820)
+
+    def zip_bytes(self, members):
+        data = BytesIO()
+        with zipfile.ZipFile(data, 'w', compression=zipfile.ZIP_STORED) as archive:
+            for name, value in members.items():
+                archive.writestr(zipfile.ZipInfo(name), value)
+        return data.getvalue()
+
+    def inspect(self, **options):
+        return worker.COMMANDS['native_zip_inspect']({'archive': str(self.archive),
+                                                      'snapshotDir': str(self.snapshots),
+                                                      'requestId': 'zip-inspection-test', **options})
+
+    def assert_inspected(self, result, mode, digest_bytes):
+        self.assertEqual(result['requestId'], 'zip-inspection-test')
+        self.assertEqual(result['archiveHash'], self.digest)
+        receipt = result['receipt']
+        self.assertEqual(receipt['archiveHash'], self.digest)
+        self.assertEqual(receipt['mode'], mode)
+        self.assertEqual(receipt['digestBytes'], digest_bytes)
+        self.assertEqual(receipt['size'], len(self.original))
+        self.assertEqual(receipt['format'], 'zip')
+        self.assertEqual(receipt['toolVersion'], archive_tools.VERSION)
+        self.assertEqual(Path(receipt['canonicalPath']), self.archive.resolve())
+        self.assertEqual(int(receipt['mtimeNs']), self.archive.stat().st_mtime_ns)
+        for key in ('fileIdentity', 'parentIdentity'):
+            self.assertEqual(set(receipt[key]), {'device', 'inode'})
+            self.assertGreater(int(receipt[key]['inode']), 0)
+        self.assertEqual(result['members'], [{'file': self.member, 'size': len(self.caption),
+                                             'sha256': hashlib.sha256(self.caption).hexdigest(),
+                                             'base64': base64.b64encode(self.caption).decode('ascii')}])
+        self.assertFalse(result['truncated'])
+        self.assertEqual(list(self.snapshots.iterdir()), [])
+
+    def measured_inspection(self):
+        observed = []
+        digest = zip_inspection._read_sha256
+        digest_file = worker.digest_file
+
+        def measure(*args, **kwargs):
+            result = digest(*args, **kwargs)
+            observed.append(result[1])
+            return result
+
+        def measure_legacy(path):
+            result = digest_file(path)
+            if filesystem_path(path) == filesystem_path(self.archive):
+                observed.append(self.archive.stat().st_size)
+            return result
+
+        with (mock.patch.object(zip_inspection, '_read_sha256', side_effect=measure),
+              mock.patch.object(worker, 'digest_file', side_effect=measure_legacy)):
+            return self.inspect(), observed
+
+    def changed_non_target(self):
+        return self.zip_bytes({self.member: self.caption, self.media: b'B' * (1024 * 1024)})
+
+    def changed_caption(self):
+        return self.zip_bytes({self.member: b'{"text":"Seek help"}', self.media: b'A' * (1024 * 1024)})
+
+    def replace_original(self, data=None):
+        stamp = self.archive.stat()
+        replacement = self.root / 'replacement.cards'
+        replacement.write_bytes(self.original if data is None else data)
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        replacement.replace(self.archive)
+        self.assertEqual(self.archive.stat().st_mtime_ns, stamp.st_mtime_ns)
+        self.assertEqual(self.archive.stat().st_size, stamp.st_size)
+
+    def overwrite_preserving_size_and_time(self, data):
+        stamp = self.archive.stat()
+        with self.archive.open('r+b') as original:
+            original.write(data)
+        os.utime(self.archive, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        self.assertEqual(self.archive.stat().st_mtime_ns, stamp.st_mtime_ns)
+        self.assertEqual(self.archive.stat().st_size, stamp.st_size)
+
+    def repack_args(self):
+        overlay = self.root / 'overlay'
+        (overlay / 'Data').mkdir(exist_ok=True, parents=True)
+        (overlay / self.member).write_text('{"text":"拉紧缆绳"}', encoding='utf-8')
+        return {'inputDir': str(overlay), 'originalArchive': str(self.archive),
+                'originalSha256': self.digest, 'outputFile': str(self.root / 'translated.zip'), 'format': 'zip'}
+
+    def assert_no_publication(self, output):
+        self.assertFalse(output.exists())
+        self.assertFalse(archive_tools.receipt_path(output).exists())
+        self.assertEqual(list(self.root.glob('.pinhao-*')), [])
+        self.assertEqual(list(self.snapshots.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'Uses Windows file sharing')
+    def test_protected_renamed_zip_reads_one_archive_for_sha256(self):
+        result, observed = self.measured_inspection()
+        self.assert_inspected(result, 'protected', 1_048_820)
+        self.assertEqual(observed, [1_048_820])
+        self.assertEqual(self.archive.read_bytes(), self.original)
+
+    @unittest.skipUnless(os.name == 'nt', 'Uses a native Windows extended path')
+    def test_extended_windows_path_keeps_the_same_archive_identity(self):
+        path = '\\\\?\\' + str(self.archive)
+        self.assert_inspected(self.inspect(archive=path), 'protected', 1_048_820)
+
+    def test_snapshot_renamed_zip_reads_two_archives_for_sha256(self):
+        with mock.patch.object(zip_inspection, '_open_protected', return_value=None):
+            result, observed = self.measured_inspection()
+        self.assert_inspected(result, 'snapshot', 2_097_640)
+        self.assertEqual(observed, [1_048_820, 1_048_820])
+        self.assertEqual(self.archive.read_bytes(), self.original)
+
+    def test_no_selected_members_need_at_most_one_archive_digest(self):
+        data = self.zip_bytes({self.media: b'A' * (1024 * 1024)})
+        self.archive.write_bytes(data)
+        for no_protection in (False, True):
+            with self.subTest(no_protection=no_protection):
+                opened = zip_inspection._open_protected
+                with mock.patch.object(zip_inspection, '_open_protected',
+                                       side_effect=opened if not no_protection else lambda *_: None):
+                    result, observed = self.measured_inspection()
+                self.assertEqual(result['members'], [])
+                self.assertEqual(result['receipt']['digestBytes'], len(data))
+                self.assertEqual(observed, [len(data)])
+                self.assertEqual(list(self.snapshots.iterdir()), [])
+
+    def test_zip_inspection_enforces_each_selection_budget(self):
+        single_limit = 256 * 1024
+        files = {f'{n:02}.json': b'x' * single_limit for n in range(1, 5)}
+        self.archive.write_bytes(self.zip_bytes({'00.json': b'x' * (single_limit + 1),
+                                                  **files, '05.json': b'x'}))
+        result = self.inspect()
+        self.assertTrue(result['truncated'])
+        self.assertEqual([member['file'] for member in result['members']], list(files))
+        self.assertEqual(sum(member['size'] for member in result['members']), 1024 * 1024)
+
+        files = {f'{n:02}.csv': b'id,text\n1,Hold fast' for n in range(17)}
+        self.archive.write_bytes(self.zip_bytes(files))
+        result = self.inspect()
+        self.assertTrue(result['truncated'])
+        self.assertEqual([member['file'] for member in result['members']], list(files)[:16])
+
+    def test_snapshot_retains_selected_bytes_and_rejects_original_changes(self):
+        read = archive_tools._read_zip_members
+        for name, mutate in [('selected', lambda: self.overwrite_preserving_size_and_time(self.changed_caption())),
+                             ('non-target', lambda: self.overwrite_preserving_size_and_time(self.changed_non_target())),
+                             ('path', self.replace_original)]:
+            with self.subTest(change=name):
+                self.archive.write_bytes(self.original)
+
+                def mutate_before_read(*args, **kwargs):
+                    mutate()
+                    result = read(*args, **kwargs)
+                    self.assertEqual([row['sha256'] for row in result], [hashlib.sha256(self.caption).hexdigest()])
+                    return result
+
+                with (mock.patch.object(zip_inspection, '_open_protected', return_value=None),
+                      mock.patch.object(archive_tools, '_read_zip_members', side_effect=mutate_before_read),
+                      self.assertRaises(worker.WorkerError) as error):
+                    self.inspect()
+                self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+                self.assertEqual(set(self.root.iterdir()), {self.archive, self.snapshots})
+                self.assertEqual(list(self.snapshots.iterdir()), [])
+
+    @unittest.skipUnless(os.name == 'nt', 'Uses Windows file sharing')
+    def test_concurrent_readers_share_protection_and_deny_writes_and_replacement(self):
+        entered = threading.Barrier(3)
+        release = threading.Event()
+        read = archive_tools._read_zip_members
+
+        def hold_handle(*args, **kwargs):
+            entered.wait(timeout=10)
+            if not release.wait(timeout=10):
+                raise TimeoutError('Reader release did not arrive')
+            return read(*args, **kwargs)
+
+        with (mock.patch.object(archive_tools, '_read_zip_members', side_effect=hold_handle),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            readers = [pool.submit(self.inspect) for _ in range(2)]
+            try:
+                entered.wait(timeout=10)
+                self.assertEqual(self.archive.read_bytes(), self.original)
+                with self.assertRaises(PermissionError):
+                    self.overwrite_preserving_size_and_time(self.changed_non_target())
+                rejected = self.root / 'rejected-replacement.cards'
+                rejected.write_bytes(self.changed_non_target())
+                with self.assertRaises(PermissionError):
+                    rejected.replace(self.archive)
+            finally:
+                release.set()
+            for reader in readers:
+                self.assert_inspected(reader.result(timeout=10), 'protected', len(self.original))
+        self.replace_original()
+        self.assertEqual(self.archive.read_bytes(), self.original)
+
+    @unittest.skipUnless(os.name == 'nt', 'Uses Windows file sharing')
+    def test_existing_writer_cannot_be_inspected_or_repacked(self):
+        args = self.repack_args()
+        with self.archive.open('r+b'):
+            for operation in (self.inspect, lambda: archive_tools.repack(args, worker)):
+                with self.assertRaises(worker.WorkerError) as error:
+                    operation()
+                self.assertEqual(error.exception.code, 'SOURCE_BUSY')
+        self.assert_no_publication(Path(args['outputFile']))
+        self.replace_original()
+        self.assert_inspected(self.inspect(), 'protected', len(self.original))
+
+    def test_cancelled_inspection_discards_snapshot_and_releases_source_immediately(self):
+        for no_protection in (False, True):
+            with self.subTest(no_protection=no_protection):
+                opened = zip_inspection._open_protected
+                with (mock.patch.object(zip_inspection, '_open_protected',
+                                        side_effect=opened if not no_protection else lambda *_: None),
+                      mock.patch.object(archive_tools, '_read_zip_members', side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    self.inspect()
+                self.assertEqual(set(self.root.iterdir()), {self.archive, self.snapshots})
+                self.assertEqual(list(self.snapshots.iterdir()), [])
+                self.replace_original()
+                self.overwrite_preserving_size_and_time(self.original)
+        mode = 'protected' if os.name == 'nt' else 'snapshot'
+        self.assert_inspected(self.inspect(), mode, len(self.original) * (1 if mode == 'protected' else 2))
+
+    def test_explicit_sha_rejects_equal_size_and_time_changes_before_new_or_reused_zip_write(self):
+        args = self.repack_args()
+        output = Path(args['outputFile'])
+        receipt = archive_tools.receipt_path(output)
+        self.overwrite_preserving_size_and_time(self.changed_caption())
+        with self.assertRaises(worker.WorkerError) as error:
+            archive_tools.repack(args, worker)
+        self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assert_no_publication(output)
+
+        self.overwrite_preserving_size_and_time(self.original)
+        initial = archive_tools.repack(args, worker)
+        self.assertEqual(initial['originalSha256'], self.digest)
+        self.assertTrue(archive_tools.repack(args, worker)['reused'])
+        installed, record = output.read_bytes(), receipt.read_bytes()
+        with zipfile.ZipFile(output) as translated:
+            self.assertEqual(translated.read(self.media), b'A' * (1024 * 1024))
+            self.assertIn('拉紧缆绳', translated.read(self.member).decode('utf-8'))
+        self.assertEqual(self.archive.read_bytes(), self.original)
+
+        self.overwrite_preserving_size_and_time(self.changed_non_target())
+        with self.assertRaises(worker.WorkerError) as error:
+            archive_tools.repack(args, worker)
+        self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assertEqual(output.read_bytes(), installed)
+        self.assertEqual(receipt.read_bytes(), record)
+
+    def test_explicit_member_attachment_rechecks_expected_sha_even_for_a_reusable_view(self):
+        output = self.root / 'attachment'
+        receipt = archive_tools.receipt_path(output)
+        args = {'archive': str(self.archive), 'outputDir': str(output), 'format': 'zip',
+                'originalSha256': self.digest, 'files': [self.member]}
+        attached = archive_tools.unpack(args, worker)
+        self.assertEqual(attached['archiveHash'], self.digest)
+        self.assertTrue(archive_tools.unpack(args, worker)['reused'])
+        record = receipt.read_bytes()
+        self.overwrite_preserving_size_and_time(self.changed_non_target())
+        fresh = self.root / 'new-attachment'
+        for target in (output, fresh):
+            with self.assertRaises(worker.WorkerError) as error:
+                archive_tools.unpack({**args, 'outputDir': str(target)}, worker)
+            self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assertEqual((output / self.member).read_bytes(), self.caption)
+        self.assertEqual(receipt.read_bytes(), record)
+        self.assert_no_publication(fresh)
+
+    def test_zip_attachment_rechecks_snapshot_after_staging_before_install(self):
+        output = self.root / 'attachment'
+        args = {'archive': str(self.archive), 'outputDir': str(output), 'format': 'zip',
+                'originalSha256': self.digest, 'files': [self.member]}
+        extract = worker.extract_zip_entries
+
+        def replace_after_extract(*args, **kwargs):
+            result = extract(*args, **kwargs)
+            self.replace_original()
+            return result
+
+        with (mock.patch.object(zip_inspection, '_open_protected', return_value=None),
+              mock.patch.object(worker, 'extract_zip_entries', side_effect=replace_after_extract),
+              self.assertRaises(worker.WorkerError) as error):
+            archive_tools.unpack(args, worker)
+        self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assert_no_publication(output)
+
+    def test_zip_repack_rechecks_snapshot_after_packing_before_install(self):
+        args = self.repack_args()
+        output = Path(args['outputFile'])
+        pack = archive_tools.pack_to
+
+        def change_after_pack(*args, **kwargs):
+            result = pack(*args, **kwargs)
+            self.overwrite_preserving_size_and_time(self.changed_non_target())
+            return result
+
+        with (mock.patch.object(zip_inspection, '_open_protected', return_value=None),
+              mock.patch.object(archive_tools, 'pack_to', side_effect=change_after_pack),
+              self.assertRaises(worker.WorkerError) as error):
+            archive_tools.repack(args, worker)
+        self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assert_no_publication(output)
+
+    def test_cancelled_zip_repack_does_not_publish_and_releases_source(self):
+        args = self.repack_args()
+        output = Path(args['outputFile'])
+        with (mock.patch.object(archive_tools, 'pack_to', side_effect=KeyboardInterrupt),
+              self.assertRaises(KeyboardInterrupt)):
+            archive_tools.repack(args, worker)
+        self.assert_no_publication(output)
+        self.replace_original()
+        self.overwrite_preserving_size_and_time(self.original)
+        result = archive_tools.repack(args, worker)
+        self.assertEqual(result['originalSha256'], self.digest)
+
+    def test_zip_repack_never_returns_a_stale_or_forged_receipt(self):
+        args = self.repack_args()
+        output = Path(args['outputFile'])
+        receipt = archive_tools.receipt_path(output)
+        archive_tools.repack(args, worker)
+        installed, record = output.read_bytes(), receipt.read_bytes()
+        saved = json.loads(record)
+        saved['result']['originalSha256'] = hashlib.sha256(self.changed_non_target()).hexdigest()
+        receipt.write_text(json.dumps(saved), encoding='utf-8')
+        with self.assertRaises(worker.WorkerError) as error:
+            archive_tools.repack(args, worker)
+        self.assertEqual(error.exception.code, 'ARTIFACT_CONFLICT')
+        self.assertEqual(output.read_bytes(), installed)
+
+        receipt.write_bytes(record)
+        reusable = archive_tools.reusable
+
+        def swap_after_reuse_check(*args, **kwargs):
+            result = reusable(*args, **kwargs)
+            self.assertIsNotNone(result)
+            self.replace_original()
+            return result
+
+        with (mock.patch.object(zip_inspection, '_open_protected', return_value=None),
+              mock.patch.object(archive_tools, 'reusable', side_effect=swap_after_reuse_check),
+              self.assertRaises(worker.WorkerError) as error):
+            archive_tools.repack(args, worker)
+        self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+        self.assertEqual(output.read_bytes(), installed)
+        self.assertEqual(receipt.read_bytes(), record)
 
 
 class ArchiveToolTests(unittest.TestCase):

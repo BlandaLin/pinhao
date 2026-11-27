@@ -62,11 +62,12 @@ class WorkerError(ValueError):
         self.rejectedTranslations = rejectedTranslations
 
 
-def path_arg(args, *keys):
+def path_arg(args, *keys, resolve=True):
     for key in keys:
         value = args.get(key)
         if isinstance(value, str) and value.strip():
-            return clean_path(Path(value).expanduser().absolute()).resolve()
+            path = clean_path(Path(value).expanduser().absolute())
+            return path.resolve() if resolve else Path(os.path.abspath(path))
     raise WorkerError('INVALID_ARGUMENT', 'Missing path: ' + keys[0])
 
 
@@ -1167,45 +1168,52 @@ def safe_member(name):
     return clean
 
 
+def zip_entries(archive):
+    planned, seen = [], set()
+    for member in archive.infolist():
+        name = member.filename.rstrip('/') if member.is_dir() else member.filename
+        rel = safe_member(name)
+        folded = rel.casefold()
+        if folded in seen:
+            raise WorkerError('PATH_COLLISION', 'Duplicate package path: ' + rel)
+        seen.add(folded)
+        mode = member.external_attr >> 16
+        if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
+            raise WorkerError('SYMLINK', 'Archive contains a special file')
+        planned.append((rel, member))
+    file_paths = {rel.casefold() for rel, member in planned if not member.is_dir()}
+    if any(parent.as_posix().casefold() in file_paths
+           for rel, _ in planned for parent in PurePosixPath(rel).parents if str(parent) != '.'):
+        raise WorkerError('PATH_COLLISION', 'Archive file/directory collision')
+    return planned
+
+
+def extract_zip_entries(archive, output, planned, requested):
+    if requested is not None:
+        if not isinstance(requested, list) or not requested or any(not isinstance(name, str) for name in requested):
+            raise WorkerError('INVALID_ARGUMENT', 'Selected ZIP members need relative file paths')
+        requested = {safe_member(name) for name in requested}
+        if requested - {rel for rel, member in planned if not member.is_dir()}:
+            raise WorkerError('ARCHIVE_MEMBER_MISSING', 'Requested ZIP member is missing')
+        planned = [(rel, member) for rel, member in planned if rel in requested and not member.is_dir()]
+    filesystem_path(output).mkdir(parents=True)
+    for rel, member in planned:
+        target = destination(output, rel)
+        if member.is_dir():
+            filesystem_path(target).mkdir(parents=True, exist_ok=True)
+            continue
+        filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
+        with archive.open(member) as src, filesystem_path(target).open('xb') as dest:
+            shutil.copyfileobj(src, dest, length=1024 * 1024)
+    return {'outputDir': str(output), 'files': sum(not item.is_dir() for _, item in planned)}
+
+
 def unzip_command(args):
     source = clean_path(path_arg(args, 'filePath', 'sourcePath'))
     output = path_arg(args, 'outputDir', 'outDir')
     fresh(filesystem_path(output))
-    planned, seen = [], set()
     with zipfile.ZipFile(filesystem_path(source), 'r') as archive:
-        for member in archive.infolist():
-            name = member.filename.rstrip('/') if member.is_dir() else member.filename
-            rel = safe_member(name)
-            folded = rel.casefold()
-            if folded in seen:
-                raise WorkerError('PATH_COLLISION', 'Duplicate package path: ' + rel)
-            seen.add(folded)
-            mode = member.external_attr >> 16
-            if stat.S_IFMT(mode) not in (0, stat.S_IFREG, stat.S_IFDIR):
-                raise WorkerError('SYMLINK', 'Archive contains a special file')
-            planned.append((rel, member))
-        file_paths = {rel.casefold() for rel, member in planned if not member.is_dir()}
-        if any(parent.as_posix().casefold() in file_paths
-               for rel, _ in planned for parent in PurePosixPath(rel).parents if str(parent) != '.'):
-            raise WorkerError('PATH_COLLISION', 'Archive file/directory collision')
-        requested = args.get('files')
-        if requested is not None:
-            if not isinstance(requested, list) or not requested or any(not isinstance(name, str) for name in requested):
-                raise WorkerError('INVALID_ARGUMENT', 'Selected ZIP members need relative file paths')
-            requested = {safe_member(name) for name in requested}
-            if requested - {rel for rel, member in planned if not member.is_dir()}:
-                raise WorkerError('ARCHIVE_MEMBER_MISSING', 'Requested ZIP member is missing')
-            planned = [(rel, member) for rel, member in planned if rel in requested and not member.is_dir()]
-        filesystem_path(output).mkdir(parents=True)
-        for rel, member in planned:
-            target = destination(output, rel)
-            if member.is_dir():
-                filesystem_path(target).mkdir(parents=True, exist_ok=True)
-                continue
-            filesystem_path(target.parent).mkdir(parents=True, exist_ok=True)
-            with archive.open(member) as src, filesystem_path(target).open('xb') as dest:
-                shutil.copyfileobj(src, dest, length=1024 * 1024)
-    return {'outputDir': str(output), 'files': sum(not item.is_dir() for _, item in planned)}
+        return extract_zip_entries(archive, output, zip_entries(archive), args.get('files'))
 
 
 def wolf_evidence(args):
@@ -1231,6 +1239,7 @@ COMMANDS = {'catalog': catalog, 'probe': probe, 'extract': extract, 'validate': 
             'fontCoverage': font_coverage,
             'assistUninstall': lambda args: assist_install_rgss.uninstall(args, sys.modules[__name__]),
             'native_unpack': lambda args: archive_tools.unpack(args, sys.modules[__name__]),
+            'native_zip_inspect': lambda args: archive_tools.inspect_zip(args, sys.modules[__name__]),
             'native_yukar_members': lambda args: yukar_native.final_members(args, sys.modules[__name__]),
             'native_godot_direct_scene': lambda args: godot_native.final_direct_scene(args, sys.modules[__name__]),
             'native_repack': lambda args: archive_tools.repack(args, sys.modules[__name__]),

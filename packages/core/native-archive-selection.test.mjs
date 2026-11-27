@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -47,7 +47,10 @@ async function fixture(t) {
   const realWorker = productWorker({ pythonPath, workerPath: path.resolve('adapters/python/worker.py'),
     toolkitPath: path.resolve('kits/workbench-tutorial/toolkit'), dependencyDir: path.resolve('local/dependencies'), timeoutMs: 60000 });
   const calls = [], native = createNativeTools({ worker: async (command, input, options) => {
-    calls.push({ command, input }); return realWorker(command, input, options);
+    const call = { command, input };
+    calls.push(call);
+    call.result = await realWorker(command, input, options);
+    return call.result;
   } });
   return { root, source, gameDir, workDir, realWorker, native, calls };
 }
@@ -183,14 +186,21 @@ test('ZIP discovery shares member and byte limits across JSON, CSV and TSV and b
     'docs/LICENSE.csv', 'data/config.tsv', 'movie.bin'];
   const empty = await pack('framework.dat', metadata.map(file => [file, text]));
   assert.deepEqual(await inspect('framework.dat'), { archiveHash: digest(await readFile(empty)), members: [], truncated: false });
-  assert.ok(f.calls.every(call => call.input.indexOnly), 'No payloads materialized for dependencies, private data or media');
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].command, 'native_zip_inspect');
+  assert.equal(f.calls[0].result.receipt.digestBytes, (await stat(empty)).size);
   const samples = ['samples/0.json', 'samples/1.csv', 'samples/2.tsv', 'samples/3.json'];
   const archive = await pack('story.pak', [['data/story.json', text], ['oversize.csv', big + ' '], ...samples.map(file => [file, big])]);
   const found = await inspect('story.pak');
   assert.equal(found.archiveHash, digest(await readFile(archive))); assert.equal(found.truncated, true);
   assert.deepEqual(found.members.map(row => row.file), ['data/story.json', ...samples.slice(0, 3)]);
   assert.deepEqual(found.members[0].bytes, Buffer.from(text));
-  assert.deepEqual(f.calls.at(-1).input.files, found.members.map(row => row.file));
+  assert.equal(f.calls.at(-1).command, 'native_zip_inspect');
+  assert.deepEqual(f.calls.at(-1).result.members.map(row => row.file), found.members.map(row => row.file));
+  if (process.platform === 'win32') {
+    assert.deepEqual(await f.native.readZipJsonMembers({ gameDir: path.toNamespacedPath(f.gameDir), workDir: f.workDir,
+      container: { file: 'story.pak', format: 'zip' } }), found);
+  }
   await pack('many', Array.from({ length: 17 }, (_, i) => [`row-${i}.${['json', 'csv', 'tsv'][i % 3]}`, text]));
   const many = await inspect('many');
   assert.equal(many.members.length, 16); assert.equal(many.truncated, true);
@@ -199,10 +209,11 @@ test('ZIP discovery shares member and byte limits across JSON, CSV and TSV and b
   await writeFile(path.join(f.gameDir, 'broken.bin'), Buffer.from([0x50, 0x4b, 3, 4, 1, 2, 3]));
   await assert.rejects(inspect('broken.bin'));
   const changing = createNativeTools({ worker: async (command, input, options) => {
-    if (!input.indexOnly) await writeFile(archive, await readFile(empty));
+    await writeFile(archive, await readFile(empty));
     return f.realWorker(command, input, options);
   } });
-  await assert.rejects(inspect('story.pak', changing));
+  await assert.rejects(inspect('story.pak', changing), { code: 'ARCHIVE_SOURCE_CHANGED' });
+  assert.deepEqual(await readdir(f.workDir), []);
 });
 
 test('the text writer refuses a stale ZIP baseline even when the selected line is unchanged', { timeout: 60000 }, async t => {
@@ -244,7 +255,7 @@ test('the text writer refuses a stale ZIP baseline even when the selected line i
   } finally { await session.close(); await session.flush(); }
 });
 
-test('overlapping ZIP discoveries share the same version and a cancelled reader leaves the other reader running', async t => {
+test('overlapping ZIP discoveries share the same version and a cancelled reader leaves the other reader running', { timeout: 30000 }, async t => {
   const f = await fixture(t), container = { file: 'story.pak', format: 'zip' };
   await writeFile(path.join(f.source, 'data/story.json'), '{"text":"Ready to go."}');
   const archive = path.join(f.gameDir, container.file);
@@ -254,28 +265,121 @@ test('overlapping ZIP discoveries share the same version and a cancelled reader 
   const [first, second] = await Promise.all([read(), read()]);
   assert.deepEqual(first, second);
   assert.notEqual(first.members[0].bytes, second.members[0].bytes);
-  assert.equal(f.calls.filter(call => call.input.indexOnly).length, 1);
-  assert.equal(f.calls.filter(call => call.input.outputDir).length, 1);
+  assert.deepEqual(f.calls.map(call => call.command), ['native_zip_inspect']);
   assert.deepEqual(await readdir(f.workDir), []);
 
   const started = Promise.withResolvers(), proceed = Promise.withResolvers(), calls = [];
   const native = createNativeTools({ worker: async (command, args, options) => {
-    calls.push(args);
-    if (args.files) { started.resolve(options.signal); await proceed.promise; }
+    calls.push(command);
+    started.resolve(options.signal);
+    await proceed.promise;
     return f.realWorker(command, args, options);
   } });
-  const one = new AbortController(), two = new AbortController();
-  const stopped = native.readZipJsonMembers({ ...input, signal: one.signal });
-  const completing = native.readZipJsonMembers({ ...input, signal: two.signal });
+  const one = new AbortController(), subscribed = Promise.withResolvers();
+  const addListener = one.signal.addEventListener.bind(one.signal);
+  one.signal.addEventListener = (...args) => { addListener(...args); subscribed.resolve(); };
+  const completing = native.readZipJsonMembers(input);
   const workerSignal = await started.promise;
+  const stopped = native.readZipJsonMembers({ ...input, signal: one.signal });
   try {
+    await subscribed.promise;
     one.abort(new DOMException('First reader left', 'AbortError'));
     await assert.rejects(stopped, { name: 'AbortError' });
     assert.equal(workerSignal.aborted, false);
   } finally { proceed.resolve(); }
   assert.deepEqual(await completing, first);
-  assert.equal(calls.filter(call => call.files).length, 1);
+  assert.deepEqual(calls, ['native_zip_inspect']);
   assert.deepEqual(await readdir(f.workDir), []);
+});
+
+test('the last cancelled ZIP reader settles after the worker has released the source', { timeout: 30000 }, async t => {
+  const f = await fixture(t), container = { file: 'cancel.pak', format: 'zip' };
+  const archive = path.join(f.gameDir, container.file);
+  await f.realWorker('native_repack', { inputDir: f.source, outputFile: archive, format: 'zip' });
+  const started = Promise.withResolvers(), stopping = Promise.withResolvers(), release = Promise.withResolvers();
+  const controller = new AbortController();
+  const native = createNativeTools({ worker: async (_command, _args, { signal }) => {
+    signal.addEventListener('abort', () => stopping.resolve(), { once: true });
+    started.resolve();
+    await release.promise;
+    signal.throwIfAborted();
+  } });
+  let settled = false;
+  const stopped = native.readZipJsonMembers({ ...f, container, signal: controller.signal }).finally(() => { settled = true; });
+  const rejected = assert.rejects(stopped, { name: 'AbortError' });
+  await started.promise;
+  try {
+    controller.abort();
+    await stopping.promise;
+    await new Promise(setImmediate);
+    assert.equal(settled, false);
+  } finally { release.resolve(); }
+  await rejected;
+  await rename(archive, path.join(f.gameDir, 'cancelled.pak'));
+  assert.deepEqual(await readdir(f.workDir), []);
+});
+
+test('ZIP discovery drops a replayed worker receipt and an identically sized replacement path', async t => {
+  const f = await fixture(t), container = { file: 'replayed.pak', format: 'zip' };
+  const archive = path.join(f.gameDir, container.file);
+  await writeFile(path.join(f.source, 'data/story.json'), '{"text":"A caption from the old receipt."}');
+  await f.realWorker('native_repack', { inputDir: f.source, outputFile: archive, format: 'zip' });
+  await rm(archive + '.pinhao-archive.json');
+  let saved;
+  const replaying = createNativeTools({ worker: async (...args) => saved ??= await f.realWorker(...args) });
+  const scan = native => scanCoverage({ rootDir: f.gameDir, sampleFiles: 0, scanCache: false,
+    readZipJsonMembers: input => native.readZipJsonMembers({ ...input, workDir: f.workDir }) });
+  assert.equal((await scan(replaying)).dynamicCandidates.length, 1);
+  const replay = await scan(replaying);
+  assert.deepEqual(replay.dynamicCandidates, []);
+  assert.ok(replay.issues.some(issue => issue.message === 'ARCHIVE_SOURCE_CHANGED'));
+  const replacing = createNativeTools({ worker: async (...args) => {
+    const result = await f.realWorker(...args), original = path.join(f.root, 'original.pak');
+    const info = await stat(archive);
+    await rename(archive, original);
+    await copyFile(original, archive);
+    await utimes(archive, info.atime, info.mtime);
+    return result;
+  } });
+  const replaced = await scan(replacing);
+  assert.deepEqual(replaced.dynamicCandidates, []);
+  assert.ok(replaced.issues.some(issue => issue.message === 'ARCHIVE_SOURCE_CHANGED'));
+  assert.deepEqual(await readdir(f.workDir), []);
+});
+
+test('equal-size ZIP changes outside the selected member refresh cached candidates and block the old build', async t => {
+  const f = await fixture(t), container = { file: 'fresh.pak', format: 'zip' };
+  const archive = path.join(f.gameDir, container.file), changed = path.join(f.root, 'changed.pak');
+  const member = 'data/story.json', caption = '{"text":"The ship leaves at dawn."}';
+  await writeFile(path.join(f.source, member), caption);
+  const pack = outputFile => f.realWorker('native_repack', { inputDir: f.source, outputFile, format: 'zip' });
+  await pack(archive);
+  await rm(archive + '.pinhao-archive.json');
+  const time = new Date('2024-09-18T09:00:00Z');
+  await utimes(archive, time, time);
+  const scan = () => scanCoverage({ rootDir: f.gameDir, scanCacheFile: path.join(f.workDir, 'scan.json'),
+    readZipJsonMembers: input => f.native.readZipJsonMembers({ ...input, workDir: f.workDir }) });
+  const initial = await scan(), [old] = initial.dynamicCandidates;
+  assert.equal(old.locator.file, member);
+  await writeFile(path.join(f.source, 'media.bin'), Buffer.alloc(1024 * 1024, 29));
+  await pack(changed);
+  const bytes = await readFile(changed), before = await stat(archive);
+  assert.equal(bytes.length, before.size);
+  await writeFile(archive, bytes);
+  await utimes(archive, time, time);
+  assert.equal((await stat(archive)).mtimeMs, before.mtimeMs);
+  const { dynamicCandidates } = await scan();
+  const [current] = dynamicCandidates;
+  assert.equal(current.source, old.source);
+  assert.equal(current.carrierHash, digest(bytes));
+  assert.ok(dynamicCandidates.every(candidate => candidate.carrierHash !== old.carrierHash && candidate.id !== old.id));
+  const overlay = path.join(f.root, 'overlay'), outputFile = path.join(f.workDir, 'invalid.pak');
+  await mkdir(path.join(overlay, 'data'), { recursive: true });
+  await writeFile(path.join(overlay, member), '{"text":"船在黎明出发。"}');
+  await assert.rejects(f.native.repackArchive({ ...f, container, inputDir: overlay, outputFile, originalSha256: old.carrierHash }), { code: 'SOURCE_CHANGED' });
+  await assert.rejects(access(outputFile), { code: 'ENOENT' });
+  await assert.rejects(access(outputFile + '.pinhao-archive.json'), { code: 'ENOENT' });
+  assert.deepEqual(await readFile(archive), bytes);
 });
 
 test('archive directory caching is bound to current file identity and cancellation', async t => {
@@ -419,5 +523,5 @@ test('unchecked dialogue members and empty game JSON keep ZIP inspection open wi
   assert.equal(coverage.summary.archiveInspectionIncomplete, 2);
   assert.equal(coverage.summary.archivePendingFields, 0);
   assert.equal(coverage.completeness, 'review-required'); assert.equal(coverage.needsAdaptation, false);
-  assert.ok(f.calls.every(call => call.input.indexOnly));
+  assert.deepEqual(f.calls.map(call => call.command), Array(3).fill('native_zip_inspect'));
 });

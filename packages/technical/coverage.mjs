@@ -1,4 +1,5 @@
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
@@ -88,12 +89,26 @@ function scanDocuments(signal) {
   };
 }
 
+async function verifyCachedZip(target, expected, signal) {
+  abort(signal);
+  const version = info => [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(':');
+  const before = await lstat(target, { bigint: true });
+  if (!before.isFile() || path.relative(target, await realpath(target))) return false;
+  const hash = createHash('sha256');
+  let bytes = 0;
+  for await (const chunk of createReadStream(target, { end: Number(before.size), signal })) {
+    hash.update(chunk);
+    bytes += chunk.length;
+  }
+  return BigInt(bytes) === before.size && hash.digest('hex') === expected
+    && version(await lstat(target, { bigint: true })) === version(before) && !path.relative(target, await realpath(target));
+}
+
 /**
- * Per-file scan facts keyed by (path, mtime, size). A file whose stamp still matches is neither
- * re-read nor re-parsed: its digest, JSON leaf profile and script display calls are reused.
- * Any stamp change, a missing file, or a version bump makes the entry unusable.
+ * Per-file scan facts are located by path and stamp. ZIP facts also require a fresh digest
+ * of the original before reusing parsed member fields.
  */
-function createScanIndex(file) {
+function createScanIndex(file, signal) {
   const empty = { version: SCAN_INDEX_VERSION, files: {} };
   let state = empty, dirty = false, status = file ? 'miss' : 'disabled';
   const claimed = new Set();
@@ -132,17 +147,21 @@ function createScanIndex(file) {
       const entry = current(target, info);
       return typeof entry?.h === 'string' ? entry : undefined;
     },
-    zip(target, info) {
+    async zip(target, info) {
       const entry = current(target, info);
       if (entry?.zip === false && entry.c === info.ctimeMs && entry.dev === info.dev && entry.ino === info.ino) return false;
-      return typeof entry?.h === 'string' && entry.zip ? entry.zip : undefined;
+      if (!entry?.zip) return;
+      if (entry.zip.version === ZIP_FACTS_VERSION && entry.zip.hash === entry.h && await verifyCachedZip(target, entry.h, signal)) return entry.zip;
+      delete state.files[keyOf(target)];
+      dirty = true;
     },
     want(target, info, values) {
       if (!file || !info || !Number.isFinite(info.mtimeMs)) return;
       const key = keyOf(target), previous = current(target, info);
       const negative = values.zip === false || previous?.zip === false && values.zip === undefined;
       state.files[key] = { ...(values.zip === false ? previous : undefined), m: info.mtimeMs, c: info.ctimeMs, s: info.size,
-        ...(negative ? { zip: false, dev: info.dev, ino: info.ino } : {}), ...values };
+        ...(negative ? { zip: false, dev: info.dev, ino: info.ino } : {}), ...values,
+        ...(values.zip && { zip: { ...values.zip, version: ZIP_FACTS_VERSION }, dev: info.dev, ino: info.ino }) };
       claimed.add(key); dirty = true;
     },
     async save({ prune = true } = {}) {
@@ -169,6 +188,7 @@ function createScanIndex(file) {
 }
 
 const SCAN_INDEX_VERSION = `pinhao-coverage-index-6:${JSON_FIELD_POLICY_VERSION}:script-${SCRIPT_FIELD_POLICY_VERSION}:${RESOURCE_ROUTING_VERSION}`;
+const ZIP_FACTS_VERSION = 1;
 const SCAN_INDEX_LIMIT = 64 * 1024 * 1024;
 const scanIndexMemory = new Map();
 // mtime alone can be replayed (archive extraction, `touch -d`, copy tools); the inode change
@@ -679,7 +699,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   // All stages share bounded source bytes for this scan; a later scan re-reads only changed files.
   const documents = scanDocuments(signal);
   const readBytes = target => documents.bytes(target);
-  const index = await createScanIndex(scanCacheFile ?? scanCachePath({ rootDir, inventory, enabled: scanCache })).load();
+  const index = await createScanIndex(scanCacheFile ?? scanCachePath({ rootDir, inventory, enabled: scanCache }), signal).load();
   const roots = [rootDir, ...sourceRoots.map(item => typeof item === 'string' ? item : item.path)].filter(Boolean);
   const knownUnits = [...units, ...(Array.isArray(inventory.units) ? inventory.units : [])];
   // A packed member can have exactly the same path and text as a loose file.

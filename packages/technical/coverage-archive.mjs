@@ -76,7 +76,7 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
   let opened = 0, remainingBytes = 128 * 1024 * 1024;
   return async ({ gameDir, file, target, info, sourceIndex }) => {
     if (info.size < 4 || !isZipCandidate(file)) return;
-    let facts = index.zip(target, info);
+    let facts = await index.zip(target, info);
     if (facts === false) return;
     if (!facts) {
       const signature = await detectZipFile(file, target, info.size, info);
@@ -92,7 +92,7 @@ export function createZipCoverage({ readZipJsonMembers, inspectJson, units, inde
       if (info.size > limitBytes || info.size > remainingBytes || opened >= 16) return { hint, truncated: true };
       remainingBytes -= info.size;
       opened++;
-      const archive = await readZipJsonMembers({ gameDir, container: { file, format: 'zip' }, signal });
+      const archive = await readZipJsonMembers({ gameDir, container: { file, format: 'zip' }, expectedInfo: info, signal });
       if (!archive) throw Object.assign(new Error('文件头与归档目录的检查结果不同，请重新核对来源'), { code: 'ARCHIVE_SOURCE_CHANGED' });
       facts = { hash: archive.archiveHash, fields: [], truncated: archive.truncated };
       for (const member of archive.members) {
