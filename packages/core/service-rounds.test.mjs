@@ -11,6 +11,7 @@ import { makeWorker } from '../../apps/desktop/electron/host.mjs';
 import { createStore } from './workspace-store.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, reviewScopes, reviewScopeVersion } from './review-round.mjs';
+import { loadTextRequestLedger } from './request-artifacts.mjs';
 
 const rootPath = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/core-tests');
 await mkdir(rootPath, { recursive: true });
@@ -440,6 +441,134 @@ test('duplicate evidence is a local hit with zero additional paid continuations'
     assert.equal(task.textStop.reason, 'no-unread-page');
     assert.equal(task.localReadingReceipts[0].cached, true);
   } finally { inspect.close(); }
+});
+
+test('one offline provider buys two fewer cross-chapter title lookups and still reads a new clue', async t => {
+  const titleSource = 'The Warden speaks for the harbor.';
+  const titleTranslation = '本守望者代港口发言。';
+  const title = '本守望者';
+  const clueSource = 'The lantern flashes twice to signal the hidden gate.';
+  const clueTranslation = '灯闪两下就是开启暗门的信号。';
+  const first = 'The Warden is here to welcome you at the gate by the old harbor.';
+  const second = 'The Warden will return before the watch changes at the second bell.';
+  const novel = 'Did you see the lantern signal while you were climbing the stairs?';
+  const targets = [first, second, novel];
+  const materialByTarget = new Map([
+    [first, { source: titleSource, translation: titleTranslation, answer: '本守望者来旧港大门迎接你。' }],
+    [second, { source: titleSource, translation: titleTranslation, answer: '第二声钟响换岗前，本守望者会回来。' }],
+    [novel, { source: clueSource, translation: clueTranslation, answer: '上楼时看到开启暗门的灯光信号了吗？' }],
+  ]);
+  const chapter = lines => ({ events: [null, ...lines.map(source => ({ pages: [{ list: [
+    { code: 101, indent: 0, parameters: ['', 0, 0, 2, '\\N[1]'] },
+    { code: 401, indent: 0, parameters: [source] }, { code: 0, indent: 0, parameters: [] },
+  ] }] }))] });
+  const makeNativeWorker = () => makeWorker({ pythonPath: process.env.PINHAO_PYTHON ?? 'python', workerPath: path.resolve('adapters/python/worker.py'),
+    toolkitPath: path.resolve('kits/workbench-tutorial/toolkit') });
+  const sends = [];
+  const provider = async ({ role, wire, prompt }) => {
+    assert.equal(role, 'translation');
+    const { units, referenceOnly, evidenceResults = [], evidenceHistory = [] } = wire.payload;
+    assert.equal(units.length, 1, 'Chapter events are separate translation batches');
+    const [target] = units, material = materialByTarget.get(target.source);
+    assert.ok(material, `Unexpected target: ${target.source}`);
+    const cards = JSON.parse(prompt.match(/【本批人物用语依据，只读】\r?\n[^\r\n]+\r?\n([^\r\n]+)/u)?.[1] ?? '[]');
+    const card = cards.find(item => item.属性 === 'self-reference' && item.用语 === title && item.引文 === 'The Warden' && item.译文 === title);
+    const reference = referenceOnly.find(unit => unit.source === material.source && unit.currentTranslation === material.translation);
+    const page = evidenceResults.find(answer => answer.query.text === material.source);
+    const query = !(material.source === titleSource && card) && !reference;
+    sends.push({ targetId: target.id, card: Boolean(card), query, continuation: Boolean(page) });
+    assert.equal(evidenceHistory.length, 0);
+    if (page) {
+      assert.equal(evidenceResults.length, 1);
+      assert.deepEqual(page.returnedIds, [reference?.id]);
+      assert.deepEqual(page.readRanges, [[0, 1]]);
+      assert.equal(page.nextOffset, null);
+    }
+    if (query) return { evidenceRequests: [{ query: { text: material.source, offset: 0, limit: 1 }, reason: 'Resolve the missing chapter evidence' }] };
+    return { records: [{ id: target.id, translation: material.answer }] };
+  };
+  const totals = ({ evidenceQueries, paidEvidenceContinuations, httpAttempts, localPages, pageHits }) =>
+    [evidenceQueries, paidEvidenceContinuations, httpAttempts, localPages, pageHits];
+  const runs = [];
+  for (const enabled of [false, true]) {
+    const before = sends.length;
+    const f = await fixture(t, { concurrency: 1, strict: true, capacity: { maxOutputTokens: 320 }, worker: makeNativeWorker(), provider });
+    await Promise.all(['data', 'js'].map(dir => mkdir(path.join(f.gameDir, dir))));
+    await Promise.all(Object.entries({
+      'js/rmmz_core.js': "var Utils = { RPGMAKER_VERSION: '1.0' };\n", 'js/plugins.js': 'var $plugins = [];\n',
+      'Game.exe': 'Synthetic fixture launcher, never executed', 'data/System.json': JSON.stringify({ gameTitle: 'Neutral Lantern' }),
+      'data/Actors.json': JSON.stringify([null, { id: 1, name: 'Ari' }]),
+      'data/Map001.json': JSON.stringify(chapter([titleSource, clueSource, first])),
+      'data/Map002.json': JSON.stringify(chapter([second])),
+      'data/Map003.json': JSON.stringify(chapter([novel])),
+    }).map(([file, contents]) => writeFile(path.join(f.gameDir, file), contents)));
+    const { id: projectId, workspaceDir, status, lastError } = await f.service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' });
+    assert.equal(status, 'ready', lastError);
+    const { units } = await f.service.listText({ projectId });
+    const bySource = new Map(units.map(unit => [unit.source, unit]));
+    for (const unit of units.filter(unit => !targets.includes(unit.source))) {
+      const translation = unit.source === titleSource ? titleTranslation : unit.source === clueSource ? clueTranslation : unit.source;
+      await f.service.saveText({ projectId, unitId: unit.id, expectedRevision: unit.revision, translation, action: 'confirm' });
+    }
+    const { id: unitId } = bySource.get(titleSource);
+    const { revision } = await f.service.readVoiceMemory({ projectId });
+    const created = await f.service.changeVoiceMemory({ projectId, expectedRevision: revision, action: 'create',
+      claim: { kind: 'role', facet: 'self-reference', value: title, scope: { type: 'project' },
+        evidence: [{ unitId, start: 0, end: 'The Warden'.length, translationStart: 0, translationEnd: title.length }] } });
+    assert.equal(created.cards.find(card => card.facet === 'self-reference').state, 'candidate');
+    if (enabled) await f.service.changeVoiceMemory({ projectId, expectedRevision: created.revision, action: 'confirm',
+      cardId: created.cards.find(card => card.facet === 'self-reference').id });
+
+    await f.service.startProject({ projectId, mode: 'translation' });
+    await until(async () => {
+      const project = await f.service.getProject({ projectId });
+      if (['paused', 'failed'].includes(project.status)) throw new Error(`Evidence comparison paused: ${project.lastError} ${JSON.stringify(sends.slice(before))}`);
+      return project.status === 'completed';
+    }, 'Evidence comparison did not complete');
+    const accepted = (await f.service.listText({ projectId })).units;
+    const live = (await f.service.completionReport({ projectId })).textUsage;
+    assert.equal(live.basis, 'persistent-text-request-ledger');
+    await f.service.close();
+
+    const store = createStore(path.join(f.root, 'data'));
+    try {
+      assert.deepEqual(totals(store.textRequestUsage(projectId).total), totals(live.total));
+      const { entries, evidenceComplete } = await loadTextRequestLedger(path.join(workspaceDir, 'requests'), { projectId });
+      assert.equal(evidenceComplete, true);
+      assert.equal(entries.length, sends.length - before);
+      const measured = new Map();
+      for (const source of targets) {
+        const { id } = bySource.get(source);
+        const material = materialByTarget.get(source), actual = sends.slice(before).filter(send => send.targetId === id);
+        const [task, ...others] = store.tasks(projectId).filter(task => task.unitIds.includes(id));
+        assert.equal(others.length, 0);
+        assert.equal(task.status, 'succeeded');
+        const expectedQueries = !enabled || source === novel ? 1 : 0;
+        assert.deepEqual(actual.map(({ card, query, continuation }) => [card, query, continuation]),
+          expectedQueries ? [[enabled, true, false], [enabled, false, true]] : [[true, false, false]]);
+        assert.deepEqual(task.evidenceReplies?.map(reply => reply.query.text) ?? [], expectedQueries ? [material.source] : []);
+        assert.deepEqual(task.storyReadingReceipts ?? [], [], 'Voice citation never becomes a story or relationship reading receipt');
+        assert.equal(accepted.find(unit => unit.id === id).translation, material.answer);
+        const durable = totals(store.textRequestUsage(projectId, task.logicalStepId).total);
+        assert.deepEqual(durable, [expectedQueries, expectedQueries, actual.length, expectedQueries, 0]);
+        const receipts = entries.filter(entry => entry.taskId === task.id);
+        for (const entry of receipts) {
+          assert.deepEqual(entry.targetUnitIds, [id]);
+          assert.equal(Object.values(entry.sends).filter(send => send.dispatched || send.headers).length, 1);
+        }
+        assert.deepEqual(receipts.map(entry => [entry.evidenceQueries ?? 0, Number(Boolean(entry.evidenceContinuation))]).sort(),
+          actual.map(send => [Number(send.query), Number(send.continuation)]).sort());
+        measured.set(source, durable);
+      }
+      assert.deepEqual(totals(live.total), [enabled ? 1 : 3, enabled ? 1 : 3, sends.length - before, enabled ? 1 : 3, 0]);
+      runs.push(measured);
+    } finally { store.close(); }
+  }
+  const titleTotals = runs.map(run => [0, 1].map(metric => run.get(first)[metric] + run.get(second)[metric]));
+  const clueTotals = runs.map(run => run.get(novel).slice(0, 2));
+  assert.deepEqual(titleTotals, [[2, 2], [0, 0]]);
+  assert.deepEqual(clueTotals, [[1, 1], [1, 1]]);
+  t.diagnostic('Recurring title: evidenceQueries 2→0, paidEvidenceContinuations 2→0. New clue: both 1→1. Total actual sends 6→4.');
 });
 
 test('a search that changes during native validation requeues its translation without replacing the logical step', async t => {

@@ -6,6 +6,11 @@ import type {
   Issue,
   ProjectDetail,
   TextUnit,
+  VoiceCard,
+  VoiceEvidence,
+  VoiceMemory,
+  VoiceMemoryChange,
+  VoiceRecordRoleMapStatus,
 } from "../../../../../packages/contracts/index";
 
 const wait = (ms = 20) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -44,6 +49,14 @@ let notice = "";
 let saveInputs: Parameters<DesktopApi["saveText"]>[0][] = [];
 let decisionInputs: Parameters<DesktopApi["setWolfExportDecision"]>[0][] = [];
 let exportInputs: Parameters<DesktopApi["exportPackage"]>[0][] = [];
+const voiceSpeaker = { namespace: "actor", key: "1", label: "Ada", scope: "project" as const };
+const emptyVoice = (): VoiceMemory => ({ version: 1, targetLanguage: "zh-CN", revision: 0, cards: [], roleMaps: [], history: [] });
+let voiceMemory = emptyVoice();
+let voiceInputs: VoiceMemoryChange[] = [];
+let voiceSourceReads: Parameters<DesktopApi["readVoiceSource"]>[0][] = [];
+let voiceEvidenceReads: Parameters<DesktopApi["readVoiceEvidence"]>[0][] = [];
+let roleMap: VoiceRecordRoleMapStatus | undefined;
+let staleEvidence = false;
 window.pinhao = {
   listProjectIssues: async input => {
     issueReads.push(input);
@@ -101,8 +114,51 @@ window.pinhao = {
           translation: input.translation,
           notes: input.notes,
           revision: input.expectedRevision + 1,
+          locked: input.action === "confirm",
         });
     });
+  },
+  readVoiceMemory: async () => voiceMemory,
+  readVoiceSource: async input => {
+    voiceSourceReads.push(input);
+    const unit = currentRows.find(row => row.id === input.unitId);
+    if (!unit) return;
+    return { unitId: unit.id, revision: unit.revision, source: unit.source, translation: unit.translation,
+      speaker: voiceSpeaker, scopes: { speaker: ["record", "project"], relationship: [] },
+      record: { carrier: "chapter-pack.zip", member: "dialogue.csv", fresh: true, roleMap,
+        fields: [{ kind: "column", key: "who", value: "Ada" }, { kind: "column", key: "where", value: "Deck" }] } };
+  },
+  readVoiceEvidence: async input => {
+    voiceEvidenceReads.push(input);
+    const evidence = voiceMemory.cards.find(card => card.id === input.cardId)?.evidence[input.evidenceIndex ?? 0];
+    if (evidence) return { evidence, fresh: !staleEvidence };
+  },
+  changeVoiceMemory: async input => {
+    voiceInputs.push(input);
+    if (input.expectedRevision !== voiceMemory.revision) throw new Error("Fixture received a stale ledger revision");
+    const revision = voiceMemory.revision + 1;
+    if (input.action === "confirmRoleMap") {
+      roleMap = { id: "role-map", revision, state: "confirmed", roles: input.claim.roles };
+    } else if (input.action === "create") {
+      const evidence = input.claim.evidence.map((span): VoiceEvidence => {
+        const unit = currentRows.find(row => row.id === span.unitId)!;
+        return { ...span, source: unit.source.slice(span.start, span.end), revision: unit.revision, sourceHash: "original",
+          sourceTextHash: "source-text", identityProofHash: "identity-proof",
+          locator: { speaker: { slot: "speaker", basis: "fixture", location: { engine: "ZIP",
+            carrier: "chapter-pack.zip", member: "dialogue.csv", objectKey: "row" }, source: { ordinal: 2 },
+            resourceHash: "resource", originProofHash: "origin", proofHash: "role" }, blockKey: "block" } };
+      });
+      const card: VoiceCard = { id: "voice-card", revision: 1, actor: "human:local", state: "candidate",
+        kind: input.claim.kind, facet: input.claim.facet, value: input.claim.value, subject: voiceSpeaker,
+        scope: input.claim.scope ?? { type: "record" }, evidence };
+      voiceMemory = { ...voiceMemory, cards: [card] };
+    } else {
+      const card = voiceMemory.cards.find(item => item.id === input.cardId)!;
+      const state = { confirm: "confirmed", lock: "locked", revoke: "revoked", restore: "locked", rebind: "locked" } as const;
+      voiceMemory = { ...voiceMemory, cards: [{ ...card, state: state[input.action], revision: card.revision + 1 }] };
+    }
+    voiceMemory = { ...voiceMemory, revision };
+    return voiceMemory;
   },
   setWolfExportDecision: async input => {
     decisionInputs.push(input);
@@ -170,6 +226,12 @@ async function mount() {
   saveInputs = [];
   decisionInputs = [];
   exportInputs = [];
+  voiceMemory = emptyVoice();
+  voiceInputs = [];
+  voiceSourceReads = [];
+  voiceEvidenceReads = [];
+  roleMap = undefined;
+  staleEvidence = false;
   root = createRoot(container);
   render(project);
   await until(
@@ -203,6 +265,18 @@ function click(text: string) {
   );
   if (!button) throw new Error("Missing button: " + text);
   button.click();
+}
+async function mountVoiceRows() {
+  await mount();
+  currentRows = rows.map(row => ({ ...row, kind: "dialogue" }));
+  render({ ...project, textVersion: 2 });
+  await until(() => [...document.querySelectorAll("button")].some(button => button.textContent?.trim() === "从原句建卡"));
+}
+function closeVoicePanel() {
+  document.querySelector<HTMLButtonElement>('dialog [aria-label="关闭对话框"]')!.click();
+}
+function voiceDialogContains(text: string) {
+  return document.querySelector("dialog")?.textContent?.includes(text);
 }
 async function savePending() {
   await type("B");
@@ -263,6 +337,127 @@ async function mountReview(open = true) {
 
 export async function runEditorChecks() {
   const cases = [
+    [
+      "voice cards use selected source, retain drafts, and keep human translation confirmation separate",
+      async () => {
+        await mountVoiceRows();
+        await type("Unsaved translation");
+        await typeNotes("Unsaved note");
+        click("从原句建卡");
+        await until(() => document.querySelector("dialog input"));
+        const snippet = document.querySelector<HTMLTextAreaElement>("dialog textarea")!;
+        snippet.focus();
+        snippet.setSelectionRange(0, 6);
+        snippet.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Shift" }));
+        await fill(document.querySelector<HTMLInputElement>("dialog input")!, "Dry tone");
+        click("新建候选卡");
+        await until(() => voiceDialogContains("待确认"));
+        click("确认人物卡");
+        await until(() => voiceDialogContains("已确认"));
+        click("锁定人物卡");
+        await until(() => voiceDialogContains("已锁定"));
+        click("撤销人物卡");
+        await until(() => voiceDialogContains("已撤销"));
+        click("恢复人物卡");
+        await until(() => voiceDialogContains("卡片版本 5"));
+        const [create] = voiceInputs;
+        const evidence = create?.action === "create" && create.claim.evidence[0];
+        if (!evidence || evidence.unitId !== rows[0].id || evidence.start !== 0 || evidence.end !== 6 || evidence.expectedUnitRevision !== 0)
+          throw new Error("Unexpected selected source span: " + JSON.stringify(evidence));
+        if (voiceInputs.map(input => input.action).join() !== "create,confirm,lock,revoke,restore"
+          || voiceInputs.some((input, index) => input.expectedRevision !== index || input.projectId !== project.id))
+          throw new Error("Unexpected card mutations: " + JSON.stringify(voiceInputs));
+        if (saveInputs.length || editor().value !== "Unsaved translation"
+          || document.querySelector<HTMLTextAreaElement>('[aria-label="译者备注"]')?.value !== "Unsaved note")
+          throw new Error("Card actions must preserve the unsaved translation and note");
+        closeVoicePanel();
+        click("确认此条已核对");
+        await until(() => pending);
+        pending!();
+        await until(() => notice.includes("此条已确认"));
+        if (saveInputs.length !== 1 || saveInputs[0].unitId !== rows[0].id || saveInputs[0].action !== "confirm"
+          || voiceInputs.length !== 5 || voiceMemory.cards[0].state !== "locked")
+          throw new Error("Translation confirmation must only send the selected translation revision");
+      },
+    ],
+    [
+      "voice source citations show provenance, find the exact row, and can be rebound when stale",
+      async () => {
+        await mountVoiceRows();
+        click("从原句建卡");
+        await until(() => document.querySelector("dialog input"));
+        await fill(document.querySelector<HTMLInputElement>("dialog input")!, "Steady tone");
+        click("新建候选卡");
+        await until(() => voiceDialogContains("待确认"));
+        click("锁定人物卡");
+        await until(() => voiceDialogContains("已锁定"));
+        closeVoicePanel();
+        (document.querySelectorAll(".unit-item")[1] as HTMLButtonElement).click();
+        await until(() => editor()?.value === "D");
+        click("人物用语卡");
+        await until(() => voiceDialogContains("已锁定"));
+        click("查看原句依据");
+        await until(() => voiceDialogContains("原句依据有效。"));
+        if (!voiceDialogContains("chapter-pack.zip · dialogue.csv") || !voiceDialogContains(rows[0].source)
+          || voiceEvidenceReads.at(-1)?.cardId !== "voice-card")
+          throw new Error("The citation should include the original fragment and carrier/member location");
+        click("跳转到原句");
+        await until(() => !document.querySelector("dialog") && editor()?.value === "A" && document.activeElement?.classList.contains("source-block"));
+        if (!listInputs.some(input => input.unitId === rows[0].id)) throw new Error("Citation navigation must fetch the exact unit ID");
+        staleEvidence = true;
+        voiceMemory = { ...voiceMemory, revision: voiceMemory.revision + 1,
+          cards: voiceMemory.cards.map(card => ({ ...card, state: "stale", staleFrom: "locked", revision: card.revision + 1 })) };
+        click("人物用语卡");
+        await until(() => voiceDialogContains("依据已失效，请重新绑定当前原句。"));
+        click("查看原句依据");
+        await until(() => voiceDialogContains("当前显示的是保存的片段。"));
+        click("返回人物用语卡");
+        await until(() => voiceDialogContains("依据已失效，请重新绑定当前原句。"));
+        click("重新绑定依据");
+        await until(() => document.querySelector("dialog textarea"));
+        click("保存重新绑定");
+        await until(() => voiceDialogContains("已锁定"));
+        if (voiceInputs.at(-1)?.action !== "rebind" || saveInputs.length) throw new Error("Evidence rebinding must use the card API");
+      },
+    ],
+    [
+      "a stale role map prompts reconfirmation of the selected source columns",
+      async () => {
+        await mountVoiceRows();
+        roleMap = { id: "role-map", revision: 1, state: "stale", roles: {} };
+        voiceMemory = { ...voiceMemory, revision: 1 };
+        click("人物用语卡");
+        await until(() => voiceDialogContains("角色列映射已失效"));
+        click("选择角色列");
+        await until(() => document.querySelectorAll("dialog select").length === 4);
+        const [speaker, , block] = document.querySelectorAll<HTMLSelectElement>("dialog select");
+        for (const [select, label] of [[speaker, "who"], [block, "where"]] as const) {
+          select.value = [...select.options].find(option => option.textContent?.startsWith(label))!.value;
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+          await wait();
+        }
+        click("确认角色列");
+        await until(() => voiceDialogContains("角色列已确认。"));
+        const [input] = voiceInputs;
+        if (input?.action !== "confirmRoleMap" || input.expectedRevision !== 1 || input.claim.unitId !== rows[0].id
+          || input.claim.expectedUnitRevision !== 0 || JSON.stringify(input.claim.roles) !== '{"speaker":{"column":"who"},"block":{"column":"where"}}'
+          || voiceSourceReads.at(-1)?.unitId !== rows[0].id || saveInputs.length)
+          throw new Error("The role map should bind the selected record and fields without updating translations");
+      },
+    ],
+    [
+      "switching projects closes the voice panel and drops its captured source selection",
+      async () => {
+        await mountVoiceRows();
+        click("从原句建卡");
+        await until(() => document.querySelector("dialog input"));
+        render({ ...project, id: "other-project", textVersion: 2 });
+        await until(() => !document.querySelector("dialog"));
+        render({ ...project, textVersion: 2 });
+        await until(() => editor()?.value === "A");
+        if (document.querySelector("dialog")) throw new Error("Returning to the project must not reopen its previous source form");
+      },
+    ],
     [
       "WOLF issues page individual losses and locate a supplementary character after a protected token",
       async () => {

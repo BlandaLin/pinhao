@@ -10,6 +10,8 @@ import { createStore } from './workspace-store.mjs';
 import { createStore as createDatabaseStore } from './store.mjs';
 import { productWorker } from '../../apps/desktop/electron/host.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { createRecordSourceReader } from '../technical/adaptation/record-context.mjs';
+import { readTable } from '../technical/adaptation/table-format.mjs';
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 async function eventually(check, timeout = 8000) {
@@ -467,15 +469,18 @@ function buttonFixture(t, buttons, provider) {
   } });
 }
 
-test('a frozen 10% menu sample discloses 2 reviewed, 2 representative and 36 exempt positions and full review buys all 40', async t => {
+test('a frozen 10% sample of 20 menu pairs plus two high-risk lines reviews four targets and builds no voice cards', async t => {
   const buttons = Array.from({ length: 20 }, (_, group) => ['a', 'b'].map(member =>
     cancelButton(`menu-${group}-${member}`, { constraints: { confirmationScope: `action-${group}`, register: 'neutral' } }))).flat();
   buttons.push(cancelButton('branch-menu', { context: { condition: 'conditional' } }),
     cancelButton('formatted-menu', { source: 'Cancel {0}', parameter: 'selection-id' }));
   const reviewTargets = requests => requests.filter(request => request.role === 'proofreading').flatMap(request => request.units.map(unit => unit.id));
-  const f = await buttonFixture(t, buttons, async ({ role }, payload) => role === 'proofreading'
-    ? { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits: [], issues: [] } }
-    : { records: payload.units.map(unit => ({ id: unit.id, translation: unit.source.includes('{0}') ? '取消 {0}' : '取消' })) });
+  const f = await buttonFixture(t, buttons, async ({ role, prompt }, payload) => {
+    assert.equal(prompt.includes('【本批人物用语依据，只读】'), false);
+    return role === 'proofreading'
+      ? { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits: [], issues: [] } }
+      : { records: payload.units.map(unit => ({ id: unit.id, translation: unit.source.includes('{0}') ? '取消 {0}' : '取消' })) };
+  });
   let service = f.service;
   const settings = { ...defaultSettings(), concurrency: 1, connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-fixture' } };
   assert.equal(settings.lowRiskMenuReviewPercent, 0);
@@ -494,6 +499,9 @@ test('a frozen 10% menu sample discloses 2 reviewed, 2 representative and 36 exe
   assert.deepEqual(['reviewed', 'representative', 'exempt'].map(count), [2, 2, 36]);
   assert.deepEqual(reviewTargets(f.requests).filter(id => highRisk.includes(id)).sort(), highRisk.sort());
   assert.equal(reviewTargets(f.requests).filter(id => menuIds.has(id)).length, 2);
+  assert.equal(new Set(reviewTargets(f.requests)).size, 4);
+  assert.equal(reviewTargets(f.requests).length, 4);
+  assert.deepEqual((await service.readVoiceMemory({ projectId })).cards, []);
   for (const unit of sampled) {
     const stamp = unit.reviewCoverage;
     assert.equal(stamp.revision, unit.revision);
@@ -517,25 +525,48 @@ test('a frozen 10% menu sample discloses 2 reviewed, 2 representative and 36 exe
   assert.deepEqual(full.sort(), before.map(unit => unit.id).sort());
   assert.ok((await readUnits()).every(unit => unit.status === 'proofread' && unit.reviewCoverage?.kind === 'reviewed'));
   assert.equal(await readFile(path.join(f.gameDir, 'original.txt'), 'utf8'), 'original');
+  assert.deepEqual((await service.readVoiceMemory({ projectId })).cards, []);
+  t.diagnostic('20 safe menu pairs sampled at 10% plus two high-risk positions: 4 actual review targets, 0 voice cards.');
 });
 
-test('an unannotated locked name buys one sentence judgment, persists a pronoun decision and preserves every protected origin', async t => {
+test('English, Japanese and Chinese locked names keep one original sentence judgment with an active voice card', async t => {
   const variants = [
     ['actor', 'Rin', '凛', { kind: 'character_name', context: { actorId: 4 } }],
-    ['dialogue', 'Rin arrived.', '铃到了。', {}],
+    ['dialogue', 'Rin arrived.', '铃到了。', { kind: 'dialogue' }],
     ['locked', 'Rin spoke.', '铃开口了。', { locked: true, context: { syncGroup: 'shared' } }],
     ['manual-lock', 'Rin came back.', '铃回来了。', { manualLock: true }],
     ['human', 'Rin sat down.', '铃坐下了。', { confirmation: { source: 'human' } }],
     ['external', 'Rin gave a nod.', '铃点头了。', { confirmation: { source: 'external', stage: 'proofreading', packageId: 'synthetic' } }],
     ['linked', 'We heard someone speak.', '铃开口了。', { context: { syncGroup: 'shared' } }],
     ['linked-peer', 'Someone spoke.', '铃开口了。', { context: { syncGroup: 'shared', file: 'other-scene' } }],
+    ['ja-actor', 'リン', '凛', { kind: 'character_name', manualLock: true, context: { actorId: 5, sourceLanguage: 'ja' } }],
+    ['ja-name', 'リンさん、お願い。', '「凛」，拜托了。', { context: { sourceLanguage: 'ja' } }],
+    ['ja-word', 'プリンを注文した。', '点了布丁。', { context: { sourceLanguage: 'ja' } }],
+    ['zh-actor', '霖', '林', { kind: 'character_name', manualLock: true, context: { actorId: 6, sourceLanguage: 'zh-Hans' } }],
+    ['zh-name', '快去找「霖」。', '快去找「林」。', { context: { sourceLanguage: 'zh-Hans', nameMentions: [{ start: 4, end: 5, text: '霖', identity: 'actor:6' }] } }],
+    ['zh-word', '甘霖降下。', '久旱逢雨。', { context: { sourceLanguage: 'zh-Hans' } }],
+    ['voice-evidence', 'Listen carefully.', '请仔细听。', { kind: 'dialogue', manualLock: true, context: { file: 'prior-scene' } }],
   ];
   const rows = variants.map(([id, source, , unit]) => ({ id, source, kind: unit.kind ?? 'message', tokens: [],
     context: { file: 'fixture-scene', ...unit.context } }));
+  const actorFile = 'Actors.json', actorData = JSON.stringify([null, null, null, null, { id: 4, name: 'Rin' }]);
+  const voiceRows = rows.filter(row => row.kind === 'dialogue');
+  const assets = Object.fromEntries([[actorFile, actorData], ...voiceRows.map(row => [row.context.file, row.source])]);
   let disposition = 'correction';
   let service, projectId, dataDir, waitingForReceipt = false, interrupted;
   const directed = [];
-  const f = await fixture(t, { units: rows, onChanged: () => {
+  const f = await fixture(t, { units: rows, worker: async (command, args) => {
+    if (command !== 'extract') return;
+    const baseline = path.join(args.workspaceDir, 'baseline');
+    await mkdir(baseline, { recursive: true });
+    await writeFile(path.join(baseline, actorFile), actorData);
+    await writeFile(path.join(args.workspaceDir, 'manifest.json'), JSON.stringify({ engine: 'MV', backend: 'json',
+      files: Object.fromEntries(Object.entries(assets).map(([file, bytes]) => [file, { sha256: sha256(bytes) }])),
+      units: Object.fromEntries(voiceRows.map(({ id, kind, source, context: { file } }) => [id, { id, kind, source, file,
+        targets: [], contexts: [{ speaker: '\\N[4]', speaker_basis: 'explicit-name-field', storyBlockRef: file, command: 1, branch_path: [] }] }])),
+    }));
+    return { units: rows, workspaceDir: args.workspaceDir };
+  }, onChanged: () => {
     if (!waitingForReceipt) return;
     const inspector = createStore(dataDir);
     let saved;
@@ -548,9 +579,10 @@ test('an unannotated locked name buys one sentence judgment, persists a pronoun 
       waitingForReceipt = false;
       interrupted = service.pauseProject({ projectId });
     }
-  }, provider: async (_args, payload) => {
+  }, provider: async ({ prompt }, payload) => {
     const checks = payload.lockedNameChecks ?? [];
     directed.push(...checks);
+    if (checks.length) assert.match(prompt, /【本批人物用语依据，只读】[\s\S]*礼貌/);
     if (disposition === 'correction' && checks.length) waitingForReceipt = true;
     return { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id),
       issues: disposition === 'correction' ? checks.map(check => ({ unitId: check.unitId, kind: 'correction', resolution: 'fixed', message: '该句明示姓名。' })) : [],
@@ -559,6 +591,7 @@ test('an unannotated locked name buys one sentence judgment, persists a pronoun 
         reason: disposition === 'correction' ? '该句明示姓名。' : '上一句已经给出主语，保留代词。' })) } };
   } });
   service = f.service; dataDir = f.dataDir;
+  await Promise.all(Object.entries(assets).map(([file, content]) => writeFile(path.join(f.gameDir, file), content)));
   ({ id: projectId } = await service.createProject({ gameDir: f.gameDir, sourceLanguage: 'en' }));
   const readUnits = async () => (await service.listText({ projectId })).units;
   const finished = () => eventually(async () => {
@@ -576,6 +609,13 @@ test('an unannotated locked name buys one sentence judgment, persists a pronoun 
       seed.transaction(projectId, () => { seed.putUnit(projectId, unit); seed.addRevision(projectId, unit); });
     }
   } finally { seed.close(); }
+  const beforeCard = await readUnits();
+  const { id: unitId, source: attested } = initial.find(unit => unit.legacyId === 'voice-evidence');
+  const created = await service.changeVoiceMemory({ projectId, expectedRevision: 0, action: 'create',
+    claim: { kind: 'voice', facet: 'register', value: '礼貌', scope: { type: 'project' }, evidence: [{ unitId, start: 0, end: attested.length }] } });
+  const { id: cardId } = created.cards[0];
+  const lockedCard = (await service.changeVoiceMemory({ projectId, expectedRevision: created.revision, action: 'lock', cardId })).cards[0];
+  assert.deepEqual(await readUnits(), beforeCard);
   const protectedIds = new Set(initial.slice(0, 6).filter(unit => unit.legacyId !== 'dialogue').map(unit => unit.id));
   const baseline = (await readUnits()).filter(unit => protectedIds.has(unit.id));
   const targetId = initial.find(unit => unit.legacyId === 'dialogue').id;
@@ -587,11 +627,19 @@ test('an unannotated locked name buys one sentence judgment, persists a pronoun 
   const first = await finished();
   assert.equal(f.requests.length - paidBeforeReopen, 0, 'A paid correction survives interruption before review task finalization');
   assert.deepEqual(directed.map(check => [check.unitId, check.identity, check.sourceSegment, check.canonical]), [[targetId, 'actor:4', 'Rin', '凛']]);
+  assert.deepEqual(directed[0].approvedAliases, []);
   assert.equal(first.issues.filter(issue => issue.category === 'locked-name-protected' && !issue.resolvedAt).length, 4);
   const corrected = (await readUnits()).find(unit => unit.id === targetId);
   assert.deepEqual([corrected.translation, corrected.revision, corrected.termChoices], ['凛，到了。', 2, undefined]);
   assert.ok(corrected.lockedNameReviews.some(receipt => receipt.outcome === 'correction'));
+  assert.deepEqual((await service.readVoiceMemory({ projectId })).cards.find(card => card.id === cardId), lockedCard);
+  const afterFirst = await readUnits();
+  for (const unit of afterFirst.filter(unit => /^(ja|zh)-/.test(unit.legacyId))) {
+    assert.equal(unit.lockedNameReviews, undefined);
+    assert.deepEqual(unit.context.nameMentions, initial.find(item => item.id === unit.id).context.nameMentions);
+  }
   assert.deepEqual((await readUnits()).filter(unit => protectedIds.has(unit.id)), baseline);
+  t.diagnostic('English, Japanese and Chinese cases with the voice card active: 1 actual original locked-name judgment.');
 
   disposition = 'retain_pronoun';
   await service.saveText({ projectId, unitId: targetId, expectedRevision: corrected.revision, translation: '她到了。' });
@@ -1012,4 +1060,138 @@ test('manual saves enforce managed format contracts and reopen units without tem
     const legacy = await accept(reopened, projectId, 3, '旧工程的字面文本');
     assert.equal(legacy.translation, '旧工程的字面文本');
   } finally { await reopened.close(); }
+});
+
+test('a pre-memory workspace reopens read-only and resumes pending text without an extra extraction or request', async t => {
+  const f = await fixture(t);
+  const { id: projectId } = await f.service.createProject({ gameDir: f.gameDir });
+  const finalized = await accept(f.service, projectId, 0, '旧工程里的人工定稿。');
+  const commands = f.commands.length;
+  const service = await f.reopen();
+  const memory = await service.readVoiceMemory({ projectId });
+  assert.deepEqual(memory, { version: 1, targetLanguage: 'zh-Hans', revision: 0, cards: [], history: [], roleMaps: [] });
+  assert.deepEqual((await service.listText({ projectId, unitId: finalized.id })).units, [finalized]);
+  assert.deepEqual(f.commands.slice(commands), ['catalog']);
+  assert.equal(f.requests.length, 0);
+  const store = createStore(f.dataDir);
+  try { assert.equal(Object.hasOwn(store.one('projects', projectId), 'voiceMemory'), false); }
+  finally { store.close(); }
+  await service.startProject({ projectId, mode: 'translation' });
+  await complete(service, projectId);
+  assert.ok(f.requests.length > 0);
+  assert.ok(f.requests.every(request => request.units.every(unit => unit.id !== finalized.id)));
+  assert.equal(f.commands.filter(command => command === 'extract').length, 1);
+  assert.deepEqual((await service.listText({ projectId, unitId: finalized.id })).units, [finalized]);
+});
+
+test('host-confirmed record columns and manual cards preserve their independent revisions across reopening', async t => {
+  const texts = ['Wait beside the lantern.', 'Keep the harbor gate open.'];
+  const f = await fixture(t, { units: texts.map((source, index) => ({ id: `r${index}`, kind: 'table-display', source, tokens: [] })) });
+  const file = 'records.csv';
+  const bytes = Buffer.from(`id,utterance,ink,emblem,coin,turn\nr0,${texts[0]},sailor,sailor,keeper,evening\nr1,${texts[1]},sailor,sailor,keeper,evening\n`);
+  await writeFile(path.join(f.gameDir, file), bytes);
+  const { id: projectId } = await f.service.createProject({ gameDir: f.gameDir });
+  // Seed the same digest-bound locator previously admitted by the host record reader.
+  const initial = (await f.service.listText({ projectId })).units;
+  const { rows } = readTable({ bytes, file }), reader = createRecordSourceReader({ bytes, file });
+  const store = createStore(f.dataDir);
+  try {
+    initial.forEach((unit, index) => {
+      const { byteStart, byteEnd } = rows[index][1];
+      const locator = { file, format: 'table-cell', encoding: 'utf-8', byteStart, byteEnd,
+        table: { delimiter: ',', key: unit.legacyId, keyColumn: 'id', sourceColumn: 'utterance', targetColumn: 'utterance' } };
+      const sourceContext = reader.contextFor({ locator, source: unit.source });
+      assert.equal(sourceContext.facts.recordLocator.state, 'confirmed');
+      store.putUnit(projectId, { ...unit, context: { ...unit.context, sourceContext, adaptationLocator: locator } });
+    });
+  } finally { store.close(); }
+  let service = await f.reopen();
+  const read = () => service.readVoiceMemory({ projectId });
+  const [first, second] = (await service.listText({ projectId })).units;
+  const selected = () => service.readVoiceSource({ projectId, unitId: first.id });
+  const before = await selected();
+  assert.equal(before.source, texts[0]);
+  assert.equal(before.record.fresh, true);
+  assert.deepEqual(before.scopes, { speaker: [], relationship: [] });
+  assert.ok(before.record.fields.some(field => field.kind === 'column' && field.key === 'ink' && field.value === 'sailor'));
+  let memory = await read(), cardId;
+  const change = async (action, claim) => {
+    memory = await service.changeVoiceMemory({ projectId, expectedRevision: memory.revision, cardId, action, claim });
+    return memory;
+  };
+  const roleClaim = { unitId: first.id, expectedUnitRevision: first.revision,
+    roles: { speaker: { column: 'ink' }, addressee: { column: 'coin' }, branch: { column: 'turn' } } };
+  await assert.rejects(change('confirmRoleMap', { ...roleClaim, roles: { speaker: { column: 'missing' } } }), { code: 'VOICE_MEMORY_CONFLICT' });
+  await change('confirmRoleMap', roleClaim);
+  assert.equal(memory.roleMaps[0].anchorUnitId, first.id);
+  assert.equal(Object.hasOwn(memory.roleMaps[0], 'records'), false);
+  const mapId = memory.roleMaps[0].id;
+  const draft = await accept(service, projectId, 0, '留在灯旁等待。', 'save');
+  const approved = await selected();
+  assert.equal(approved.speaker.label, 'sailor');
+  assert.equal(approved.addressee.label, 'keeper');
+  assert.equal(approved.record.roleMap.state, 'confirmed');
+  assert.deepEqual(approved.scopes.relationship, ['record']);
+  assert.equal((await service.readVoiceSource({ projectId, unitId: second.id })).speaker.label, 'sailor');
+
+  const claim = { kind: 'relationship', facet: 'relationship', value: '同伴', scope: { type: 'record' },
+    evidence: [{ unitId: first.id, expectedUnitRevision: approved.revision, start: 0, end: 4 }] };
+  await assert.rejects(change('create', { ...claim, evidence: [{ ...claim.evidence[0], expectedUnitRevision: approved.revision + 1 }] }),
+    { code: 'VOICE_MEMORY_CONFLICT' });
+  await change('create', claim);
+  cardId = memory.cards[0].id;
+  assert.equal(memory.cards[0].state, 'candidate');
+  await change('confirm'); await change('lock');
+  assert.equal(memory.cards[0].state, 'locked');
+  const evidence = await service.readVoiceEvidence({ projectId, cardId });
+  assert.equal(evidence.fresh, true);
+  assert.equal(evidence.evidence.source, 'Wait');
+  assert.equal(evidence.evidence.unitId, first.id);
+  assert.deepEqual((await service.listText({ projectId })).units, [draft, second]);
+
+  const locked = memory;
+  const confirmedDraft = await accept(service, projectId, 0, draft.translation);
+  assert.equal(confirmedDraft.confirmation.source, 'human');
+  assert.ok(confirmedDraft.revision > draft.revision);
+  assert.deepEqual(await read(), locked);
+  const final = await accept(service, projectId, 1, '让港口大门保持开启。');
+  assert.equal(final.confirmation.source, 'human');
+  service = await f.reopen();
+  assert.deepEqual(await read(), locked);
+  const reopened = (await service.listText({ projectId })).units;
+  assert.deepEqual(reopened, [confirmedDraft, final]);
+  await change('revoke');
+  assert.equal(memory.cards[0].state, 'revoked');
+  assert.equal(memory.history.at(-1).previous.state, 'locked');
+  assert.equal(memory.history.at(-1).actor, 'human:local');
+  service = await f.reopen();
+  assert.deepEqual(await read(), memory);
+  await change('restore');
+  assert.equal(memory.cards[0].state, 'locked');
+
+  const revisedDraft = await accept(service, projectId, 0, '在灯火旁等着。');
+  memory = await read();
+  assert.equal(memory.cards[0].state, 'stale');
+  const revisedEvidence = { evidence: [{ ...claim.evidence[0], expectedUnitRevision: revisedDraft.revision }] };
+  await change('rebind', revisedEvidence);
+  assert.equal(memory.cards[0].state, 'locked');
+
+  await change('confirmRoleMap', { ...roleClaim, expectedUnitRevision: revisedDraft.revision,
+    roles: { ...roleClaim.roles, speaker: { column: 'emblem' } } });
+  assert.equal(memory.roleMaps[0].id, mapId);
+  assert.equal(memory.cards[0].state, 'stale');
+  assert.equal(memory.cards[0].staleFrom, 'locked');
+  assert.equal((await service.readVoiceEvidence({ projectId, cardId })).fresh, false);
+  await change('rebind', revisedEvidence);
+  assert.equal(memory.cards[0].state, 'locked');
+  assert.equal(memory.cards[0].id, cardId);
+  assert.equal((await service.readVoiceEvidence({ projectId, cardId })).fresh, true);
+
+  await writeFile(path.join(f.gameDir, file), bytes.toString().replace('ink', 'changed'));
+  const stale = await selected();
+  assert.equal(stale.record.roleMap.state, 'stale');
+  assert.equal(stale.record.fresh, false);
+  assert.deepEqual(stale.record.fields, []);
+  assert.equal((await read()).cards[0].state, 'stale');
+  assert.equal(f.requests.length, 0);
 });

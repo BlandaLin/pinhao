@@ -24,6 +24,9 @@ import { api, errorMessage } from "./api";
 import { Button, Empty, Heading, LoadingState, Modal, PathField } from "./components";
 import { ProgressPanel, ReviewCoverageStatus, readProgress, reviewCoverageLabel } from "./status";
 import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
+import VoiceMemoryPanel from "./VoiceMemoryPanel";
+
+type WorkbenchLocation = WolfLocation & { focus?: "source" };
 
 const pageSize = 40;
 const kindNames: Record<string, string> = {
@@ -148,7 +151,8 @@ export default function Workbench({
   const [search, setSearch] = useState("");
   const [exactUnitId, setExactUnitId] = useState<string>();
   const editor = useRef<HTMLTextAreaElement>(null);
-  const pendingLocation = useRef<WolfLocation | undefined>(undefined);
+  const sourceBlock = useRef<HTMLDivElement>(null);
+  const pendingLocation = useRef<WorkbenchLocation | undefined>(undefined);
   const [filter, setFilter] = useState("all");
   const [reviewRoundId, setReviewRoundId] = useState<string>();
   const [offset, setOffset] = useState(0);
@@ -158,6 +162,7 @@ export default function Workbench({
   const [notes, setNotes] = useState("");
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [voicePanel, setVoicePanel] = useState<{ projectId: string; unitId?: string; create?: boolean }>();
   const [exchange, setExchange] = useState<"export" | "import" | null>(null);
   const [mobileEditor, setMobileEditor] = useState(false);
   const [pendingUnit, setPendingUnit] = useState<TextUnit | null>(null);
@@ -228,6 +233,7 @@ export default function Workbench({
   useEffect(() => {
     setOffset(0);
     setSelected(null);
+    setVoicePanel(undefined);
     setSearch(initialLocation?.unitId ?? "");
     setExactUnitId(initialLocation?.unitId);
     pendingLocation.current = initialLocation;
@@ -283,7 +289,13 @@ export default function Workbench({
 
   useEffect(() => {
     const location = pendingLocation.current;
-    if (!location || location.unitId !== selected?.id || !editor.current) return;
+    if (!location || location.unitId !== selected?.id) return;
+    if (location.focus === "source") {
+      sourceBlock.current?.focus();
+      pendingLocation.current = undefined;
+      return;
+    }
+    if (!editor.current) return;
     pendingLocation.current = undefined;
     editor.current.focus();
     const loss = location.loss;
@@ -297,10 +309,10 @@ export default function Workbench({
     }
   }, [selected, reload]);
 
-  function locate(location: WolfLocation) {
-    if (dirty) {
+  function locate(location: WorkbenchLocation) {
+    if (dirtyRef.current) {
       onNotice(tr("修改未保存。请先保存或读取已保存版本。"));
-      return;
+      return false;
     }
     pendingLocation.current = location;
     setSelected(null);
@@ -310,6 +322,7 @@ export default function Workbench({
     setOffset(0);
     setMobileEditor(true);
     setReload(value => value + 1);
+    return true;
   }
 
   function changeFilter(next: string) {
@@ -471,6 +484,9 @@ export default function Workbench({
         title={tr("文字工作台")}
         description={tr("查看上下文，编辑译文，导入或导出文字工作包。")}
       >
+        <Button onClick={() => setVoicePanel({ projectId, unitId: viewingReview || loading ? undefined : selected?.id })}>
+          {tr("人物用语卡")}
+        </Button>
         <Button onClick={() => setExchange("import")}>
           <ArrowDownToLine size={16} />
           {tr("导入文字工作包")}
@@ -657,10 +673,14 @@ export default function Workbench({
                   <span className="reload-text">{tr("读取已保存版本")}</span>
                 </Button>}
                 <p className="unit-id">{selected.id}</p>
-                <div className="source-block">
+                <div className="source-block" ref={sourceBlock} tabIndex={-1}>
                   <h2>{tr("原文")}</h2>
                   <p>{selected.source || tr("（空）")}</p>
                 </div>
+                {!viewingReview && selected.kind === "dialogue" && <Button variant="ghost"
+                  disabled={loading || saving} onClick={() => setVoicePanel({ projectId, unitId: selected.id, create: true })}>
+                  {tr("从原句建卡")}
+                </Button>}
                 <label className="field translation-field">
                   <span>
                     {viewingReview ? tr("场景校对译文") : tr("当前译文")}{" "}
@@ -734,6 +754,15 @@ export default function Workbench({
           </section>
         </div>
       )}
+      {voicePanel?.projectId === projectId && <VoiceMemoryPanel
+        key={projectId}
+        projectId={projectId}
+        projectVersion={project.updatedAt}
+        selectedUnitId={voicePanel.unitId}
+        createOnOpen={voicePanel.create}
+        onClose={() => setVoicePanel(undefined)}
+        onLocate={unitId => locate({ unitId, focus: "source" })}
+      />}
       {exchange && (
         <Exchange
           mode={exchange}

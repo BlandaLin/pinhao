@@ -16,6 +16,7 @@ export const serviceMethods = new Set([
   'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listProjectIssues', 'listText', 'saveSettings',
   'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision',
   'exportPackage', 'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject',
+  'readVoiceMemory', 'readVoiceSource', 'readVoiceEvidence', 'changeVoiceMemory',
   'getRecollection', 'scanRecollection', 'setWorkspaceExecution',
 ]);
 

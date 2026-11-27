@@ -183,6 +183,66 @@ export interface FontPreset {
 }
 export interface Snapshot { projects: ProjectSummary[]; settings: Settings; engines: EngineCapability[]; fonts?: FontPreset[]; }
 export interface ImportResult { accepted: number; unchanged: number; conflicts: { id: string; baseline: string; current: string; returned: string }[]; }
+export type VoiceScope = 'record' | 'block' | 'project';
+export type VoiceKind = 'role' | 'relationship' | 'voice';
+export type VoiceFacet = 'self-reference' | 'perspective' | 'address' | 'relationship' | 'register' | 'verbal-tic' | 'tone' | 'wording';
+export type VoiceCardState = 'candidate' | 'confirmed' | 'locked' | 'revoked' | 'stale';
+export interface VoiceIdentity {
+  namespace: string; key: string; label: string; scope: VoiceScope | 'resource'; scopeKey?: string;
+}
+export interface VoiceEvidenceInput {
+  unitId: string; start: number; end: number; expectedUnitRevision?: number; translationStart?: number; translationEnd?: number;
+}
+export interface VoiceEvidence extends VoiceEvidenceInput {
+  sourceHash: string; revision: number; source: string; sourceTextHash: string; identityProofHash: string;
+  translation?: string; translationHash?: string;
+  locator: {
+    speaker: VoiceEvidenceLocator; addressee?: VoiceEvidenceLocator; blockKey: string; branchKey?: string | null;
+  };
+}
+export interface VoiceEvidenceLocator {
+  slot: 'speaker' | 'addressee'; basis: string;
+  location: { engine: string; carrier: string; member?: string; objectKey: string };
+  source: Record<string, unknown>; resourceHash: string; originProofHash: string; proofHash: string; roleMapId?: string;
+}
+export interface VoiceCard {
+  id: string; kind: VoiceKind; subject: VoiceIdentity; object?: VoiceIdentity;
+  facet: VoiceFacet; value: string; scope: { type: VoiceScope; unitId?: string; blockKey?: string; branchKey?: string };
+  evidence: VoiceEvidence[]; state: VoiceCardState; revision: number; actor: string;
+  staleFrom?: 'candidate' | 'confirmed' | 'locked'; revokedFrom?: 'candidate' | 'confirmed' | 'locked';
+}
+export type VoiceRecordRole = 'speaker' | 'addressee' | 'block' | 'branch';
+export type VoiceRoleSelectors = Partial<Record<VoiceRecordRole, { column: string } | { pointer: string }>>;
+export interface VoiceRecordRoleMapStatus {
+  id: string; revision: number; state: 'confirmed' | 'stale'; roles: VoiceRoleSelectors;
+}
+interface VoiceRecordRoleMap {
+  id: string; revision: number; actor: string; version: 1; projectId: string;
+  carrier: string; carrierHash: string; member: string; shapeHash: string; anchorUnitId: string; roles: VoiceRoleSelectors;
+  confirmation: { kind: 'human'; actor: string; source: string };
+}
+interface VoiceIdentityRoleMap {
+  id: string; revision: number; actor: string; key: string;
+  bindings: { unitId: string; slot: 'speaker' | 'addressee'; identityProofHash: string }[];
+}
+export interface VoiceMemory {
+  version: 1; targetLanguage: string; revision: number; cards: VoiceCard[];
+  history: { id: string; revision: number; action: string; actor: string; previous?: VoiceCard | VoiceRecordRoleMap | VoiceIdentityRoleMap;
+    card?: VoiceCard; map?: VoiceRecordRoleMap | VoiceIdentityRoleMap }[];
+  roleMaps: (VoiceRecordRoleMap | VoiceIdentityRoleMap)[];
+}
+export interface VoiceSource {
+  unitId: string; revision: number; source: string; translation?: string; speaker?: VoiceIdentity; addressee?: VoiceIdentity;
+  scopes: { speaker: VoiceScope[]; relationship: VoiceScope[] };
+  record?: { carrier: string; member: string; fresh: boolean;
+    fields: { kind: 'column' | 'pointer'; key: string; value: string | number }[]; roleMap?: VoiceRecordRoleMapStatus };
+}
+export type VoiceMemoryChange = { projectId: string; targetLanguage?: string; expectedRevision: number } & (
+  | { action: 'create'; claim: { kind: VoiceKind; facet: VoiceFacet; value: string; scope?: { type: VoiceScope }; evidence: VoiceEvidenceInput[] } }
+  | { action: 'confirm' | 'lock' | 'revoke'; cardId: string }
+  | { action: 'restore' | 'rebind'; cardId: string; claim?: { evidence: VoiceEvidenceInput[] } }
+  | { action: 'confirmRoleMap'; claim: { unitId: string; expectedUnitRevision?: number; roles: VoiceRoleSelectors } }
+);
 export type AssistAction = 'setGold' | 'setItem' | 'setSwitch' | 'setVariable' | 'heal' | 'setLevel' | 'setExp' | 'setHp' | 'setMp' |
   'setThrough' | 'setMoveSpeed' | 'setEncounter' | 'jump' | 'transfer' | 'restoreMovement' |
   'captureRecollection' | 'applyRecollection' | 'restoreRecollection' | 'setNamedVariable';
@@ -273,6 +333,10 @@ export interface DesktopApi {
   cancelProject(input: { projectId: string }): Promise<ProjectDetail>;
   deleteProject(input: { projectId: string; removeWorkspace?: boolean }): Promise<{ deleted: true; retainedPaths: string[] }>;
   saveText(input: { projectId: string; unitId: string; translation: string; notes?: string; expectedRevision: number; action?: 'save' | 'confirm'; checkWolfEncoding?: boolean }): Promise<TextUnit>;
+  readVoiceMemory(input: { projectId: string; targetLanguage?: string }): Promise<VoiceMemory>;
+  readVoiceSource(input: { projectId: string; targetLanguage?: string; unitId: string }): Promise<VoiceSource | undefined>;
+  readVoiceEvidence(input: { projectId: string; targetLanguage?: string; cardId: string; evidenceIndex?: number }): Promise<{ evidence: VoiceEvidence; fresh: boolean } | undefined>;
+  changeVoiceMemory(input: VoiceMemoryChange): Promise<VoiceMemory>;
   setWolfExportDecision(input: { projectId: string; unitId: string; expectedRevision: number; useSource: boolean }): Promise<TextUnit>;
   exportPackage(input: { projectId: string; filePath: string; profile?: 'json' | 'text'; taskStage?: 'translation' | 'proofreading' }): Promise<{ path: string }>;
   importPackage(input: { projectId: string; filePath: string }): Promise<ImportResult>;

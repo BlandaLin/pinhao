@@ -90,6 +90,24 @@ test('the actual preload API reconstructs structured command failures', async ()
     e.code === 'RATE_LIMITED' && e.statusCode === 429 && e.category === 'rate_limit' && e.retryAfterMs === 5000);
 });
 
+test('voice memory and its source evidence use dedicated desktop service commands', async () => {
+  const calls = [];
+  const api = await preloadApi(async (...args) => { calls.push(args); return { ok: true, result: args[2] }; });
+  const scope = { projectId: 'interface-project', targetLanguage: 'zh-CN' };
+  for (const [method, input] of [
+    ['readVoiceMemory', scope],
+    ['readVoiceSource', { ...scope, unitId: 'line-1' }],
+    ['readVoiceEvidence', { ...scope, cardId: 'card-1', evidenceIndex: 1 }],
+    ['changeVoiceMemory', { ...scope, expectedRevision: 2, action: 'lock', cardId: 'card-1' }],
+    ['changeVoiceMemory', { ...scope, expectedRevision: 3, action: 'confirmRoleMap',
+      claim: { unitId: 'line-1', expectedUnitRevision: 4, roles: { speaker: { column: 'who' } } } }],
+  ]) {
+    assert.ok(serviceMethods.has(method));
+    assert.deepEqual(await api[method](input), input);
+    assert.deepEqual(calls.at(-1), ['pinhao:command', method, input]);
+  }
+});
+
 test('the browser API fallback preserves the same structured command failure', async () => {
   const previousWindow = globalThis.window, previousFetch = globalThis.fetch;
   globalThis.window = {};

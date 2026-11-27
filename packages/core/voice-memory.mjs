@@ -39,8 +39,21 @@ function storePartition(project, language, partition) {
     roleMaps: { ...before.roleMaps, [language]: partition.roleMaps } };
 }
 
-function sourceRoles(unit) {
+export function recordVoiceMap(roleMaps, unit) {
+  const origin = unit?.context?.sourceContext?.origin;
+  return origin && roleMaps.find(map => map.carrier === origin.carrier && map.member === origin.member);
+}
+
+export function voiceSourceContext(unit, roleMaps = []) {
   const source = unit?.voiceSourceContext ?? unit?.context?.sourceContext;
+  const records = recordVoiceMap(roleMaps, unit)?.records;
+  const record = records && Object.hasOwn(records, unit.id) && records[unit.id];
+  return record && record.sourceHash === unit?.sourceHash && record.locatorProof === source?.facts?.recordLocator?.proofHash
+    ? record.context : source;
+}
+
+function sourceRoles(unit, roleMaps) {
+  const source = voiceSourceContext(unit, roleMaps);
   const origin = confirmedSourceFact(source, 'origin');
   if (!origin) return;
   // Archive recipes have generic display kinds. A host-confirmed role and record locator establish dialogue there.
@@ -76,7 +89,7 @@ function sourceRoles(unit) {
 function identityFor(unit, slot, base, roleMaps) {
   const binding = base.roles[slot];
   if (!binding || binding.subject.scope === 'project') return binding;
-  const mappings = roleMaps.filter(map => map.bindings.some(entry => entry.unitId === unit.id && entry.slot === slot
+  const mappings = roleMaps.filter(map => map.bindings?.some(entry => entry.unitId === unit.id && entry.slot === slot
     && entry.identityProofHash === binding.proofHash));
   if (mappings.length !== 1) return binding;
   const { id } = mappings[0];
@@ -91,14 +104,14 @@ function makeContext(project, language, options, roleMaps) {
   const materialFor = unit => {
     if (!unit) return;
     if (materials.has(unit)) return materials.get(unit);
-    const base = sourceRoles(unit);
+    const base = sourceRoles(unit, roleMaps);
     if (!base) return;
     const value = { ...base, speaker: identityFor(unit, 'speaker', base, roleMaps),
       addressee: identityFor(unit, 'addressee', base, roleMaps) };
     materials.set(unit, value);
     return value;
   };
-  return { project, language, byId, materialFor, verifyEvidence: options.verifyEvidence };
+  return { project, language, byId, materialFor, verifyEvidence: options.verifyEvidence, sameEvidenceRevision: options.sameEvidenceRevision };
 }
 
 const identityKey = ({ namespace, key, scope, scopeKey }) => [namespace, key, scope, scopeKey ?? null];
@@ -155,6 +168,7 @@ function evidenceFor(card, input, context) {
   const unit = context.byId(input.unitId);
   const material = context.materialFor(unit);
   if (!material || !appliesTo(card, unit, material) || !Number.isSafeInteger(unit.revision) || unit.revision < 0
+    || input.expectedUnitRevision !== undefined && input.expectedUnitRevision !== unit.revision
     || typeof unit.source !== 'string' || hashText(unit.source) !== unit.sourceHash) return;
   const { start, end, translationStart, translationEnd } = input;
   const sourceText = controlsRestored(unit, unit.source), source = exactSpan(sourceText, start, end);
@@ -175,6 +189,9 @@ function evidenceFor(card, input, context) {
 
 const receiptFresh = (card, evidence, context) => {
   const current = evidenceFor(card, evidence, context);
+  if (current && current.revision !== evidence.revision && context.sameEvidenceRevision?.(context.byId(evidence.unitId), evidence.revision)) {
+    current.revision = evidence.revision;
+  }
   return current && digest(current) === digest(evidence);
 };
 
@@ -229,9 +246,9 @@ function identityMap(claim, context, partition, actor) {
   const bindings = claim.bindings.map(entry => {
     const { unitId, slot } = entry ?? {};
     const selected = JSON.stringify([unitId, slot]);
-    const unit = context.byId(unitId), base = sourceRoles(unit), binding = base?.roles[slot];
+    const unit = context.byId(unitId), base = sourceRoles(unit, partition.roleMaps), binding = base?.roles[slot];
     if (!['speaker', 'addressee'].includes(slot) || !binding || binding.subject.scope === 'project' || seen.has(selected)
-      || partition.roleMaps.some(map => map.id !== id && map.bindings.some(entry => entry.unitId === unitId && entry.slot === slot))
+      || partition.roleMaps.some(map => map.id !== id && map.bindings?.some(entry => entry.unitId === unitId && entry.slot === slot))
       || context.verifyEvidence && !context.verifyEvidence(unit, { locator: { [slot]: binding.locator } })) fail('人物映射的槽位缺失、重复或已获核准');
     seen.add(selected);
     return { unitId, slot, identityProofHash: binding.proofHash };
@@ -239,6 +256,33 @@ function identityMap(claim, context, partition, actor) {
   const revision = ++partition.revision, map = { id, key: claim.key, bindings, actor, revision };
   partition.roleMaps = [...partition.roleMaps.filter(entry => entry.id !== id), map];
   partition.history = [...partition.history, { id, revision, actor, action: 'mapIdentity', ...(previous ? { previous } : {}), map }];
+}
+
+function putRecordRoleMap(verified, context, partition, actor) {
+  if (!verified) fail('请选择当前记录中已核实的角色列或字段');
+  const { carrier, member } = verified;
+  const id = `voice-record-map-${digest([context.project.id, context.language, carrier, member])}`;
+  const previous = partition.roleMaps.find(map => map.id === id);
+  const revision = ++partition.revision;
+  const map = { ...verified, id, actor, revision };
+  partition.roleMaps = [...partition.roleMaps.filter(entry => entry.id !== id), map];
+  const { records: _previousRecords, ...previousSummary } = previous ?? {};
+  const { records: _records, ...summary } = map;
+  partition.history = [...partition.history, { id, revision, actor, action: 'confirmRoleMap',
+    ...(previous ? { previous: previousSummary } : {}), map: summary }];
+}
+
+export const voiceSourceText = unit => controlsRestored(unit, unit.source);
+
+export function describeVoiceSource(project, unit, targetLanguage) {
+  const { roleMaps } = readVoiceMemory(project, targetLanguage);
+  const context = makeContext(project, targetLanguage, { units: [unit] }, roleMaps);
+  const material = context.materialFor(unit);
+  const scopes = (hasObject, available) => available ? ['record', 'block', 'project'].filter(type =>
+    scopeFor(type, unit, material, hasObject)) : [];
+  return { unitId: unit.id, revision: unit.revision, source: voiceSourceText(unit),
+    translation: acceptedText(context, unit), speaker: material?.speaker.subject, addressee: material?.addressee?.subject,
+    scopes: { speaker: scopes(false, material?.speaker), relationship: scopes(true, material?.addressee && material.boundary.branchKnown) } };
 }
 
 /** Mutations are pure. The service reads and persists the project in its existing transaction. */
@@ -249,6 +293,8 @@ export function changeVoiceMemory(project, { targetLanguage = currentLanguage(pr
   const context = makeContext(project, targetLanguage, options, partition.roleMaps);
   if (action === 'mapIdentity') {
     identityMap(claim, context, partition, actor);
+  } else if (action === 'confirmRoleMap') {
+    putRecordRoleMap(options.verifiedRoleMap, context, partition, actor);
   } else if (action === 'create') {
     const card = prepareCard(claim, context);
     if (partition.cards.some(item => item.id === card.id)) fail('相同人物卡已存在，请查看当前主张');
