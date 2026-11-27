@@ -6,14 +6,17 @@ import { scanTerminology, trackTerminology } from './glossary.mjs';
 import { assertFormatSlotsPreserved } from './provider.mjs';
 import { provenButtonEquivalence } from './semantic-state.mjs';
 import { createRunScope } from './unit-grouping.mjs';
+import { createVersionCarryover } from './version-carryover.mjs';
+import { carryoverConfirmation } from './version-carryover-proof.mjs';
 import { activeWolfDecision, bindWolfRejections, wolfFailure } from './wolf-export.mjs';
 
 export function createServiceEditing({
-  store, getSettings, availableProject, requiredProject, getCachedTextSnapshot, textSnapshot,
+  dataDir, store, getSettings, availableProject, requiredProject, getCachedTextSnapshot, textSnapshot, isBusy,
   buttonOptions, validateTextTranslation, commitUnit, updateProject, workerCall, discardArtifact,
   addIssue, resolveIssues, now, emit, wake,
 }) {
   return {
+    versionCarryover: createVersionCarryover({ dataDir, store, getSettings, availableProject, validateTextTranslation, commitUnit, isBusy, now, emit, wake }),
     async saveText({ projectId, unitId, translation, notes, expectedRevision, action = 'save', checkWolfEncoding = false }) {
       if (!['save', 'confirm'].includes(action)) throw new Error('未知的文字保存动作');
       if (notes !== undefined && typeof notes !== 'string') throw new Error('备注须为文字');
@@ -70,7 +73,9 @@ export function createServiceEditing({
             ...(other.id === unit.id && notes !== undefined && notes !== unit.notes ? { notesOrigin: 'human' } : {}),
             status: confirmed ? 'proofread' : textChanged ? 'translated' : other.status,
             review: confirmed ? undefined : textChanged && other.review?.status !== 'needs_evidence' ? undefined : other.review,
-            ...(confirmed ? { confirmation: { source: 'human', confirmedAt: now() } } : textChanged ? { confirmation: undefined } : {}) }, other.id === unit.id ? expectedRevision : other.revision, { semanticIntent: confirmed });
+            ...(confirmed ? { confirmation: carryoverConfirmation({ ...project, targetLanguage: targetLanguage ?? getSettings().targetLanguage },
+              other, { revision: other.revision + 1, confirmedAt: now(), translation: replacement }) } : textChanged ? { confirmation: undefined } : {}) },
+          other.id === unit.id ? expectedRevision : other.revision, { semanticIntent: confirmed });
           if (textChanged || confirmed) updates.push(updated);
           if (other.id === unit.id) selected = updated;
         }

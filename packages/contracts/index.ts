@@ -4,6 +4,7 @@ export type RunMode = 'all' | 'translation' | 'proofreading' | 'repair' | 'revie
 export type LcfEngine = '2k' | '2k3';
 export interface ProjectImport {
   gameDir: string; name?: string; outputDir?: string; workspaceParent?: string; lcfEngine?: LcfEngine;
+  sourceLanguage?: string;
 }
 export interface VerifiedModelBilling {
   binding?: string;
@@ -105,6 +106,26 @@ export interface IssueQuery {
   offset?: number; limit?: number; unitId?: string; revision?: number; sourceHash?: string; sourceFingerprint?: string;
 }
 export interface IssuePage { issues: Issue[]; total: number; }
+export interface VersionCarryoverBinding {
+  lineageId: string; sourceProjectId: string; targetProjectId: string; method: string; revision: number;
+}
+export interface VersionCarryoverItem {
+  unitId: string; sourceUnitId?: string; sourceProjectId?: string; sourceFingerprint?: string; sourceName?: string; sourceRevision?: number;
+  sourceTranslation?: string; status: 'pending' | 'adopted' | 'rejected' | 'invalid' | 'blocked'; reason?: string; token?: string;
+}
+export interface VersionCarryoverSummary {
+  sourceProjectId: string; sourceFingerprint: string; sourceName: string;
+  pending: number; adopted: number; rejected: number; invalid: number;
+}
+export interface VersionCarryoverPage {
+  binding: VersionCarryoverBinding | null; summaries: VersionCarryoverSummary[];
+  items: VersionCarryoverItem[]; offset: number; total: number;
+}
+export interface VersionCarryoverQuery {
+  projectId: string; offset?: number; limit?: number; sourceProjectId?: string; sourceFingerprint?: string;
+}
+export interface VersionCarryoverDecision { projectId: string; unitId: string; token: string; }
+export interface VersionCarryoverOutcome { status: 'adopted' | 'rejected' | 'blocked'; count: number; reason?: string; }
 export interface Build {
   id: string; path: string; createdAt: string; changed: number;
   launchPath?: string; checks: { name: string; status: string; detail?: string }[];
@@ -322,6 +343,11 @@ export interface DesktopApi {
   reconnectProject(input: { workspaceDir: string }): Promise<ProjectDetail>;
   getProject(input: { projectId: string; summaryOnly?: boolean }): Promise<ProjectDetail>;
   listProjectIssues(input: IssueQuery): Promise<IssuePage>;
+  bindVersionCarryover(input: { projectId: string; sourceProjectId: string | null }): Promise<{ binding: VersionCarryoverBinding | null }>;
+  previewVersionCarryover(input: VersionCarryoverQuery & { unitId?: string }): Promise<VersionCarryoverPage>;
+  applyVersionCarryover(input: VersionCarryoverDecision): Promise<VersionCarryoverOutcome>;
+  rejectVersionCarryover(input: VersionCarryoverDecision): Promise<VersionCarryoverOutcome>;
+  versionCarryoverDetails(input: VersionCarryoverQuery): Promise<VersionCarryoverPage>;
   listText(input: { projectId: string; unitId?: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
   saveSettings(input: Settings): Promise<Settings>;
   testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;

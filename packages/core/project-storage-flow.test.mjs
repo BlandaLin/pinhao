@@ -1,11 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
+import { makeWorker } from '../../apps/desktop/electron/host.mjs';
 import { createService, defaultSettings } from './service.mjs';
 
-const testRoot = path.resolve('local/project-storage-flow-tests');
+const testRoot = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local', 'project-storage-flow-tests');
 await mkdir(testRoot, { recursive: true });
 const units = [
   { id: 'opening:1', kind: 'message', source: 'Welcome to the inn.', tokens: [], context: { file: 'Map001.json', event: 1, page: 1 } },
@@ -317,4 +320,125 @@ test('an externally occupied reserved output stays in place and never becomes a 
     assert.equal(record.buildRepair, undefined);
     assert.notEqual(record.adaptationRequest?.kind, 'build-repair');
   } finally { local.close(); }
+});
+
+test('a native Godot carryover receipt survives reopen and re-extraction and exports a standalone game', { timeout: 90000 }, async t => {
+  const nativeDependencies = [path.resolve('local/dependencies'), path.resolve('../../dependencies')];
+  let dependencyDir, runtime;
+  for (const dir of nativeDependencies) {
+    const candidate = process.env.PINHAO_TEST_GODOT ?? path.join(dir, 'godot', 'Godot_v4.4.1-stable_win64.exe');
+    if (await stat(candidate).then(info => info.isFile(), () => false)
+      && await stat(path.join(dir, 'gdre', 'gdre_tools.exe')).then(info => info.isFile(), () => false)) {
+      dependencyDir = dir; runtime = candidate; break;
+    }
+  }
+  if (!runtime) return t.skip('The pinned Windows Godot 4 runtime and GDRETools are required for native packing');
+  const bundledPython = path.resolve('local/runtime/python/python.exe');
+  const pythonPath = process.env.PINHAO_PYTHON ?? process.env.PINHAO_TEST_PYTHON ??
+    await stat(bundledPython).then(() => bundledPython, () => process.platform === 'win32' ? 'python' : 'python3');
+  const workerPath = path.resolve('adapters/python/worker.py'), toolkitPath = path.resolve('kits/workbench-tutorial/toolkit');
+  const root = await mkdtemp(path.join(testRoot, 'cv-'));
+  const dataDir = path.join(root, 'data');
+  let service, modelRequests = 0, extractions = 0;
+  t.after(async () => { await service?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
+  const open = () => {
+    const codec = makeWorker({ pythonPath, workerPath, toolkitPath, dependencyDir, timeoutMs: 30000 });
+    const worker = (command, input, options) => {
+      if (command === 'extract') extractions++;
+      return codec(command, input, options);
+    };
+    worker.closeExecution = codec.closeExecution;
+    return createService({ dataDir, worker, scriptTools: null, deferCatalog: true,
+      provider: () => { modelRequests++; assert.fail('Reopening or exporting must not request a model'); } });
+  };
+  const run = (args, options = {}) => promisify(execFile)(pythonPath, ['-B', ...args], { windowsHide: true, ...options });
+  const packer = [
+    'import sys',
+    'from pathlib import Path',
+    'sys.path.insert(0, sys.argv[1])',
+    'from test_godot_native import simple_pack',
+    'directory=Path(sys.argv[2])',
+    'simple_pack(directory/"Ferry.pck", {"project.godot": Path(sys.argv[3]).read_bytes(), "main.tscn": Path(sys.argv[4]).read_bytes(), "keep.txt": b"non-target bytes"})',
+  ].join('\n');
+  const sourceText = 'Wait at the ferry.', translation = '请在渡口等候。';
+  const config = 'config_version=5\n[application]\nconfig/name="Neutral"\nrun/main_scene="res://main.tscn"\n';
+  const scene = '[gd_scene format=3]\n\n[node name="Main" type="Control"]\n\n[node name="Sign" type="Label" parent="."]\n';
+  await writeFile(path.join(root, 'project.godot'), config);
+  const install = async (name, shifted) => {
+    const directory = path.join(root, name);
+    await mkdir(directory);
+    const file = path.join(root, 'main.tscn');
+    await writeFile(file, `${scene}${shifted ? '\n\n' : ''}text = "${sourceText}"\n`);
+    await run(['-c', packer, path.dirname(workerPath), directory, path.join(root, 'project.godot'), file]);
+    await copyFile(runtime, path.join(directory, 'Ferry.exe'));
+    return directory;
+  };
+  const sourceDir = await install('old', false), targetDir = await install('new', true);
+  const sourcePack = path.join(sourceDir, 'Ferry.pck'), targetPack = path.join(targetDir, 'Ferry.pck');
+  const originalSource = await readFile(sourcePack), originalTarget = await readFile(targetPack);
+  assert.notDeepEqual(originalSource, originalTarget);
+  service = await open();
+  const prepare = async gameDir => {
+    const { id: projectId } = await service.beginProject({ gameDir, sourceLanguage: 'en' });
+    return eventually(async () => {
+      const project = await service.getProject({ projectId });
+      if (project.status === 'preparing') return false;
+      assert.equal(project.status, 'ready', project.lastError);
+      return project;
+    }, 25000);
+  };
+  const source = await prepare(sourceDir), target = await prepare(targetDir);
+  const find = async projectId => (await service.listText({ projectId })).units.find(unit => unit.source === sourceText);
+  const before = await find(source.id), pending = await find(target.id);
+  assert.ok(before && pending);
+  await service.saveText({ projectId: source.id, unitId: before.id, expectedRevision: before.revision, translation, action: 'confirm' });
+  const projectId = target.id, unitId = pending.id;
+  await service.bindVersionCarryover({ projectId, sourceProjectId: source.id });
+  const preview = (await service.previewVersionCarryover({ projectId, unitId })).items.find(item => item.unitId === unitId);
+  assert.equal(preview.status, 'pending', JSON.stringify(preview));
+  assert.equal((await service.applyVersionCarryover({ projectId, unitId, token: preview.token })).count, 1);
+  const accepted = await find(projectId);
+  await service.close();
+  // Simulate a recorded incomplete preparation so the ordinary restart entry re-extracts.
+  const database = new DatabaseSync(path.join(target.workspaceDir, 'pinhao.sqlite'));
+  const readReceipts = () => database.prepare('SELECT body FROM version_carryover_decisions ORDER BY rowid').all();
+  let receipts;
+  try {
+    receipts = readReceipts();
+    const project = JSON.parse(database.prepare('SELECT body FROM projects WHERE id=?').get(projectId).body);
+    const retry = { ...project, prepared: false, nativePrepared: false, nativeStage: undefined, adaptationRequest: undefined };
+    database.prepare('UPDATE projects SET body=? WHERE id=?').run(JSON.stringify(retry), projectId);
+  } finally { database.close(); }
+  assert.equal(receipts.length, 1);
+  service = await open();
+  assert.deepEqual(await find(projectId), accepted);
+  assert.equal((await service.startProject({ projectId })).status, 'ready');
+  assert.equal(extractions, 3);
+  assert.equal((await find(projectId)).translation, translation);
+  assert.equal((await find(projectId)).revision, 1);
+  await service.bindVersionCarryover({ projectId, sourceProjectId: null });
+  assert.equal((await find(projectId)).translation, translation);
+  const receiptStore = new DatabaseSync(path.join(target.workspaceDir, 'pinhao.sqlite'), { readOnly: true });
+  try { assert.deepEqual(receiptStore.prepare('SELECT body FROM version_carryover_decisions ORDER BY rowid').all(), receipts); }
+  finally { receiptStore.close(); }
+  const product = await service.buildProject({ projectId, outputDir: path.join(root, 'standalone') });
+  assert.equal(path.dirname(product.launchPath), product.path);
+  const decode = [
+    'import sys, json',
+    'from pathlib import Path',
+    'sys.path.insert(0, sys.argv[1])',
+    'sys.path.insert(0, sys.argv[3])',
+    'from godot_native import pack_index',
+    'path=Path(sys.argv[2])',
+    'raw=path.read_bytes()',
+    'print(json.dumps({member["file"]: raw[member["offset"]:member["offset"]+member["bytes"]].decode("utf-8") for member in pack_index(path)["entries"] if member["file"] in ["main.tscn", "keep.txt"]}))',
+  ].join('\n');
+  const { stdout } = await run(['-c', decode, path.dirname(workerPath), path.join(product.path, 'Ferry.pck'), toolkitPath]);
+  const members = JSON.parse(stdout);
+  assert.match(members['main.tscn'], /请在渡口等候。/u);
+  assert.equal(members['main.tscn'].includes(sourceText), false);
+  assert.equal(members['keep.txt'], 'non-target bytes');
+  assert.deepEqual(await readFile(sourcePack), originalSource);
+  assert.deepEqual(await readFile(targetPack), originalTarget);
+  assert.equal(modelRequests, 0);
 });

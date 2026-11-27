@@ -60,6 +60,7 @@ const projectParts = value => [false, true].map(resources => Object.fromEntries(
   Object.entries(value).filter(([key]) => resourceKeys.has(key) === resources)));
 const projectSelect = 'SELECT p.body,r.body AS resources FROM projects p LEFT JOIN project_resources r ON r.id=p.id';
 const projectRecord = row => row && ({ ...JSON.parse(row.body), ...JSON.parse(row.resources ?? '{}') });
+export const readProjectRecord = (db, id) => projectRecord(db.prepare(`${projectSelect} WHERE p.id=?`).get(id));
 
 function runtimeStats(rows) {
   const timing = { translation: { unitIds: [], intervals: [], creditIncomplete: false }, proofreading: { unitIds: [], intervals: [] } };
@@ -162,6 +163,11 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     CREATE INDEX IF NOT EXISTS acceptance_pending ON acceptance_receipts(project_id,json_extract(body,'$.status'));
   `);
   if (fileName === 'pinhao.sqlite') db.exec(`
+    CREATE TABLE IF NOT EXISTS version_carryover_decisions (
+      project_id TEXT NOT NULL, unit_id TEXT NOT NULL, id TEXT NOT NULL, body TEXT NOT NULL,
+      PRIMARY KEY(project_id, id)
+    );
+    CREATE INDEX IF NOT EXISTS version_carryover_decisions_unit ON version_carryover_decisions(project_id, unit_id);
     CREATE TABLE IF NOT EXISTS text_request_ledger (
       project_id TEXT NOT NULL, request_id TEXT NOT NULL, logical_id TEXT, body TEXT NOT NULL,
       PRIMARY KEY(project_id, request_id)
@@ -405,6 +411,13 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
   const textEvidenceQuality = new Map();
   return {
     db, one, put, patchProject, counts,
+    carryoverDecisions(projectId, unitId) {
+      return parse(unitId === undefined
+        ? prepare('SELECT body FROM version_carryover_decisions WHERE project_id=? ORDER BY rowid').all(projectId)
+        : prepare('SELECT body FROM version_carryover_decisions WHERE project_id=? AND unit_id=? ORDER BY rowid').all(projectId, unitId));
+    },
+    putCarryoverDecision: (projectId, decision) => prepare('INSERT INTO version_carryover_decisions(project_id,unit_id,id,body) VALUES(?,?,?,?)')
+      .run(projectId, decision.unitId, decision.id, JSON.stringify(decision)),
     reserveTextSend(projectId, { budget, reservation, ...intent }) {
       return projectWrite(() => {
         const { requestId, logicalStepId } = intent;
@@ -453,7 +466,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     removeProject: (projectId) => {
       syncExternal();
       for (const table of ['units', 'revisions', 'tasks', 'issues', 'builds', 'imports', 'acceptance_receipts']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
-      if (fileName === 'pinhao.sqlite') prepare('DELETE FROM text_request_ledger WHERE project_id=?').run(projectId);
+      if (fileName === 'pinhao.sqlite') for (const table of ['text_request_ledger', 'version_carryover_decisions']) prepare(`DELETE FROM ${table} WHERE project_id=?`).run(projectId);
       textEvidenceQuality.delete(projectId);
       prepare('DELETE FROM projects WHERE id=?').run(projectId);
       countCache.delete(projectId);
@@ -602,7 +615,8 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       return result;
     },
     revision: (projectId, id, revision) => { const row = prepare('SELECT body FROM revisions WHERE project_id=? AND unit_id=? AND revision=?').get(projectId, id, revision); return row ? JSON.parse(row.body) : undefined; },
-    addRevision: (projectId, unit) => prepare('INSERT INTO revisions(project_id,unit_id,revision,body) VALUES(?,?,?,?)').run(projectId, unit.id, unit.revision, JSON.stringify({ translation: unit.translation, notes: unit.notes, sourceHash: unit.sourceHash })),
+    addRevision: (projectId, unit) => prepare('INSERT INTO revisions(project_id,unit_id,revision,body) VALUES(?,?,?,?)').run(projectId, unit.id, unit.revision,
+      JSON.stringify({ translation: unit.translation, notes: unit.notes, sourceHash: unit.sourceHash, confirmation: unit.confirmation?.carryover })),
     putTask: (projectId, task) => {
       syncExternal();
       const result = prepare('INSERT INTO tasks(id,project_id,fingerprint,body) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint,body=excluded.body').run(task.id, projectId, task.fingerprint, JSON.stringify(task));

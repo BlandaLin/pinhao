@@ -5,7 +5,12 @@ import type {
   DesktopApi,
   Issue,
   ProjectDetail,
+  ProjectSummary,
   TextUnit,
+  VersionCarryoverBinding,
+  VersionCarryoverItem,
+  VersionCarryoverOutcome,
+  VersionCarryoverPage,
   VoiceCard,
   VoiceEvidence,
   VoiceMemory,
@@ -57,7 +62,57 @@ let voiceSourceReads: Parameters<DesktopApi["readVoiceSource"]>[0][] = [];
 let voiceEvidenceReads: Parameters<DesktopApi["readVoiceEvidence"]>[0][] = [];
 let roleMap: VoiceRecordRoleMapStatus | undefined;
 let staleEvidence = false;
+const oldVersion = { id: "older-project", name: "Older Edition", gameDir: "C:\\fixture\\older-edition", textVersion: 1 } as ProjectSummary;
+const oldFingerprint = "abc123def456abc123def456";
+const oldTranslation = "人工核对过的旧版译文";
+const sourceItem: VersionCarryoverItem = { unitId: rows[0].id, sourceName: oldVersion.name, sourceFingerprint: oldFingerprint,
+  sourceUnitId: "old-unit", sourceRevision: 3, sourceTranslation: oldTranslation, status: "pending", token: "preview-token" };
+let carryoverBinding: VersionCarryoverBinding | null = null;
+let carryoverItem: VersionCarryoverItem | undefined;
+let carryoverItems: VersionCarryoverItem[] = [];
+let bindInputs: Parameters<DesktopApi["bindVersionCarryover"]>[0][] = [];
+let previewInputs: Parameters<DesktopApi["previewVersionCarryover"]>[0][] = [];
+let detailInputs: Parameters<DesktopApi["versionCarryoverDetails"]>[0][] = [];
+let applyInputs: Parameters<DesktopApi["applyVersionCarryover"]>[0][] = [];
+let rejectInputs: Parameters<DesktopApi["rejectVersionCarryover"]>[0][] = [];
+let blockedApply: VersionCarryoverOutcome | undefined;
+let deferPreview = false;
+let releasePreview: (() => void) | undefined;
+
 window.pinhao = {
+  bindVersionCarryover: async input => {
+    bindInputs.push(input);
+    carryoverBinding = input.sourceProjectId ? { lineageId: "fixture-lineage", sourceProjectId: input.sourceProjectId,
+      targetProjectId: input.projectId, method: "explicit", revision: 1 } : null;
+    if (carryoverBinding) carryoverItem = { ...sourceItem };
+    return { binding: carryoverBinding };
+  },
+  previewVersionCarryover: input => {
+    previewInputs.push(input);
+    const items = carryoverItem && carryoverItem.unitId === input.unitId ? [carryoverItem] : [];
+    const page: VersionCarryoverPage = { binding: carryoverBinding, summaries: [], items, offset: 0, total: items.length };
+    return deferPreview ? new Promise(resolve => { releasePreview = () => resolve(page); }) : Promise.resolve(page);
+  },
+  versionCarryoverDetails: async input => {
+    detailInputs.push(input);
+    const offset = input.offset ?? 0;
+    const summaries = carryoverItems.length ? [{ sourceProjectId: oldVersion.id, sourceFingerprint: oldFingerprint, sourceName: oldVersion.name,
+      pending: 8, adopted: 1, rejected: 1, invalid: 1 }] : [];
+    const items = carryoverItems.slice(offset, offset + (input.limit ?? 10));
+    return { binding: carryoverBinding, summaries, items, offset, total: carryoverItems.length };
+  },
+  applyVersionCarryover: async input => {
+    applyInputs.push(input);
+    if (blockedApply) return blockedApply;
+    carryoverItem = { ...sourceItem, status: "adopted", token: undefined };
+    currentRows = currentRows.map(row => row.id === input.unitId ? { ...row, status: "translated", translation: oldTranslation, revision: row.revision + 1 } : row);
+    return { status: "adopted", count: 1 };
+  },
+  rejectVersionCarryover: async input => {
+    rejectInputs.push(input);
+    carryoverItem = { ...sourceItem, status: "rejected", token: undefined };
+    return { status: "rejected", count: 1 };
+  },
   listProjectIssues: async input => {
     issueReads.push(input);
     const matches = currentIssues.filter(issue =>
@@ -178,6 +233,7 @@ window.pinhao = {
   exportPackage: async input => { exportInputs.push(input); return { path: input.filePath }; },
 } as DesktopApi;
 const { default: Workbench } = await import("../../../src/Workbench");
+const { ProjectVersionCarryover } = await import("../../../src/App");
 const project = {
   id: "neutral-project",
   total: 2,
@@ -195,6 +251,7 @@ function render(next: ProjectDetail, initialLocation?: WolfLocation) {
     root!.render(
       <Workbench
         project={next}
+        registeredProjects={[next, oldVersion]}
         initialLocation={initialLocation}
         onError={(error) => {
           throw error;
@@ -232,6 +289,17 @@ async function mount() {
   voiceEvidenceReads = [];
   roleMap = undefined;
   staleEvidence = false;
+  carryoverBinding = null;
+  carryoverItem = undefined;
+  carryoverItems = [];
+  bindInputs = [];
+  previewInputs = [];
+  detailInputs = [];
+  applyInputs = [];
+  rejectInputs = [];
+  blockedApply = undefined;
+  deferPreview = false;
+  releasePreview = undefined;
   root = createRoot(container);
   render(project);
   await until(
@@ -335,8 +403,141 @@ async function mountReview(open = true) {
   }
 }
 
+async function mountCarryover() {
+  await mount();
+  currentRows = [{ ...rows[0], translation: "", status: "pending" }, rows[1]];
+  render({ ...project, textVersion: 2 });
+  await until(() => editor().value === "");
+}
+
+function carryoverPanel() {
+  return document.querySelector('[aria-label="对照旧版定稿"]');
+}
+
+async function bindOlderProject() {
+  click("指定旧版本");
+  await until(() => document.querySelector<HTMLSelectElement>("dialog select:not(:disabled)"));
+  const select = document.querySelector<HTMLSelectElement>("dialog select")!;
+  if (select.value !== "" || [...select.options].some(option => option.value === project.id))
+    throw new Error("The picker must explicitly choose a different registered project");
+  select.value = oldVersion.id;
+  select.dispatchEvent(new Event("change", { bubbles: true }));
+  click("确认旧版本");
+  await until(() => !document.querySelector("dialog"));
+  if (bindInputs.length !== 1 || bindInputs[0].projectId !== project.id || bindInputs[0].sourceProjectId !== oldVersion.id)
+    throw new Error("Binding must use the explicitly chosen registered project ID");
+}
+
 export async function runEditorChecks() {
   const cases = [
+    [
+      "workbench links an explicit older version and adopts one translation without approving it",
+      async () => {
+        await mountCarryover();
+        click("对照旧版定稿");
+        await until(() => carryoverPanel()?.textContent?.includes("请先指定同一款游戏的旧版工程"));
+        if (bindInputs.length || applyInputs.length) throw new Error("Opening comparison must not bind or write");
+        await bindOlderProject();
+        await until(() => carryoverPanel()?.textContent?.includes(oldTranslation));
+        const comparison = carryoverPanel()?.textContent ?? "";
+        if (!comparison.includes(oldVersion.name) || !comparison.includes(oldFingerprint.slice(0, 12)) || !comparison.includes("旧版定稿修订 3"))
+          throw new Error("Old version identity and approval revision must accompany the translation");
+        await type("Unsaved current draft");
+        click("采纳旧版译文");
+        if (applyInputs.length || editor().value !== "Unsaved current draft") throw new Error("Adoption must respect an unsaved local draft");
+        await type("");
+        click("采纳旧版译文");
+        await until(() => editor().value === oldTranslation && carryoverPanel()?.textContent?.includes("已采纳"));
+        if (applyInputs.length !== 1 || applyInputs[0].token !== sourceItem.token || applyInputs[0].unitId !== rows[0].id
+          || currentRows[0].revision !== 1 || currentRows[0].status !== "translated" || saveInputs.length)
+          throw new Error("Adoption must refresh the translated row once through its own command");
+        carryoverItem = { ...sourceItem, status: "invalid", reason: "source-stale", token: undefined, sourceTranslation: undefined };
+        click("重新核对来源");
+        await until(() => carryoverPanel()?.textContent?.includes("来源已失效"));
+        if (editor().value !== oldTranslation || currentRows[0].revision !== 1) throw new Error("Source review must preserve the adopted translation");
+      },
+    ],
+    [
+      "a rejection is explicit and survives reopening comparison and unlinking",
+      async () => {
+        await mountCarryover();
+        await bindOlderProject();
+        click("对照旧版定稿");
+        await until(() => carryoverPanel()?.textContent?.includes(oldTranslation));
+        click("拒绝承接");
+        await until(() => carryoverPanel()?.textContent?.includes("已拒绝"));
+        click("对照旧版定稿");
+        await until(() => !carryoverPanel());
+        click("对照旧版定稿");
+        await until(() => carryoverPanel()?.textContent?.includes("已拒绝"));
+        click("指定旧版本");
+        await until(() => document.querySelector("dialog select:not(:disabled)"));
+        click("取消旧版绑定");
+        await until(() => bindInputs.length === 2 && !document.querySelector("dialog"));
+        if (bindInputs[1].sourceProjectId !== null || rejectInputs.length !== 1 || rejectInputs[0].token !== sourceItem.token
+          || applyInputs.length || editor().value || currentRows[0].revision) throw new Error("Only the explicit rejection or unlink may be stored");
+      },
+    ],
+    [
+      "comparison shows six blocked reasons and a stale apply leaves the current text untouched",
+      async () => {
+        await mountCarryover();
+        await bindOlderProject();
+        click("对照旧版定稿");
+        await until(() => carryoverPanel()?.textContent?.includes(oldTranslation));
+        blockedApply = { status: "blocked", reason: "source-stale", count: 0 };
+        carryoverItem = { ...sourceItem, status: "blocked", reason: "source-stale", token: undefined, sourceTranslation: undefined };
+        click("采纳旧版译文");
+        await until(() => carryoverPanel()?.querySelector('[role="alert"]')?.textContent?.includes("旧版定稿或来源证据已变化"));
+        for (const [reason, copy] of [
+          ["source-unavailable", "暂时无法读取旧版工程"], ["source-stale", "旧版定稿或来源证据已变化"],
+          ["semantic-mismatch", "文字用途、角色、分支或上下文不同"], ["binding-mismatch", "控制符或格式参数无法逐项对应"],
+          ["target-edited", "已有编辑、锁定或定稿记录"], ["terminology-conflict", "适用术语或锁定名称冲突"],
+        ]) {
+          carryoverItem = { ...sourceItem, status: "blocked", reason, sourceTranslation: undefined, token: undefined };
+          click("重新核对来源");
+          await until(() => carryoverPanel()?.textContent?.includes(copy) && !carryoverPanel()?.textContent?.includes("采纳旧版译文"));
+        }
+        if (applyInputs.length !== 1 || rejectInputs.length || saveInputs.length || currentRows[0].revision || editor().value)
+          throw new Error("Blocked comparison and stale apply must not edit the target or record a rejection");
+      },
+    ],
+    [
+      "the overview only fetches item pages after expanding a source version",
+      async () => {
+        await mount();
+        carryoverItems = Array.from({ length: 11 }, (_, index) => ({ ...sourceItem, unitId: `candidate-${index}`,
+          status: index === 10 ? "invalid" : index === 9 ? "rejected" : index === 8 ? "adopted" : "pending" }));
+        let located: string | undefined;
+        flushSync(() => root!.render(<ProjectVersionCarryover project={project} registeredProjects={[project, oldVersion]} onLocate={id => { located = id; }} />));
+        await until(() => document.querySelector("details summary")?.textContent?.includes("待审 8 · 已采纳 1 · 已拒绝 1 · 失效 1"));
+        if (detailInputs.length !== 1 || detailInputs[0].limit !== 0 || container.textContent?.includes(oldTranslation))
+          throw new Error("Collapsed overview must only fetch grouped counts");
+        document.querySelector<HTMLElement>("details summary")!.click();
+        await until(() => container.textContent?.includes("candidate-9"));
+        if (detailInputs[1]?.sourceFingerprint !== oldFingerprint || detailInputs[1]?.sourceProjectId !== oldVersion.id
+          || detailInputs[1]?.limit !== 10 || container.textContent?.includes("candidate-10"))
+          throw new Error("Expanded details must load the current source page only");
+        click("下一页");
+        await until(() => container.textContent?.includes("candidate-10") && container.textContent?.includes("来源已失效"));
+        click("candidate-10");
+        if (located !== "candidate-10" || detailInputs.at(-1)?.offset !== 10) throw new Error("Page two must locate the selected target unit");
+      },
+    ],
+    [
+      "a late old-version comparison cannot appear in another project with the same unit ID",
+      async () => {
+        await mountCarryover();
+        await bindOlderProject();
+        deferPreview = true;
+        click("对照旧版定稿");
+        await until(() => releasePreview);
+        render({ ...project, id: "different-project" });
+        releasePreview!();
+        await wait();
+        if (carryoverPanel() || container.textContent?.includes(oldTranslation) || applyInputs.length) throw new Error("Old comparison leaked across the project switch");
+      },
+    ],
     [
       "voice cards use selected source, retain drafts, and keep human translation confirmation separate",
       async () => {

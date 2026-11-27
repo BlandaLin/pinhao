@@ -33,7 +33,10 @@ import type {
   LcfEngine,
   ProjectDetail,
   ProjectImport,
+  ProjectSummary,
   Snapshot,
+  VersionCarryoverPage,
+  VersionCarryoverSummary,
 } from "../../../packages/contracts/index";
 import { api, errorMessage, nativeDesktop } from "./api";
 import {
@@ -46,7 +49,7 @@ import {
   Progress,
   Status,
 } from "./components";
-import Workbench, { IssuePages, ProjectWolfEncodingIssues } from "./Workbench";
+import Workbench, { CarryoverItemText, carryoverSourceLabel, IssuePages, ProjectWolfEncodingIssues } from "./Workbench";
 import type { WolfLocation } from "./WolfEncodingIssues";
 import {
   CompletionCard,
@@ -599,6 +602,7 @@ export default function App() {
           ) : page === "workbench" ? (
             <Workbench
               project={project}
+              registeredProjects={snapshot?.projects}
               initialLocation={workbenchTarget?.projectId === project.id ? workbenchTarget.location : undefined}
               onError={(failure) => setError(errorMessage(failure))}
               onNotice={setNotice}
@@ -898,6 +902,8 @@ export default function App() {
                   <small>{tr("在“成品与导出”查看")}</small>
                 </div>
               </section>
+              <ProjectVersionCarryover key={project.id} project={project} registeredProjects={snapshot?.projects ?? []}
+                onLocate={unitId => setPage("workbench", { unitId })} />
               <div className="overview-columns">
                 <section className="panel">
                   <div className="panel-heading">
@@ -1162,6 +1168,7 @@ function CreateProject({
   const [gameDir, setGameDir] = useState(initialGameDir);
   const [lcfEngine, setLcfEngine] = useState<LcfEngine | "">("");
   const [name, setName] = useState("");
+  const [sourceLanguage, setSourceLanguage] = useState("");
   const [outputDir, setOutputDir] = useState("");
   function changeGameDir(value: string) {
     setGameDir(value);
@@ -1170,11 +1177,20 @@ function CreateProject({
   useEffect(() => { if (initialGameDir) changeGameDir(initialGameDir); }, [initialGameDir, dropRevision]);
   function submit(event: FormEvent) {
     event.preventDefault();
+    let language: string | undefined;
+    try {
+      const entered = sourceLanguage.trim();
+      if (entered) [language] = Intl.getCanonicalLocales(entered.replaceAll("_", "-"));
+    } catch {
+      onError(new Error(tr("请输入原文语言代码，例如 en 或 ja。")));
+      return;
+    }
     if (gameDir.trim())
       void onCreate({
         gameDir: gameDir.trim(),
         name: name.trim() || undefined,
         outputDir: outputDir.trim() || undefined,
+        ...(language ? { sourceLanguage: language } : {}),
         ...(lcfEngine ? { lcfEngine } : {}),
       });
   }
@@ -1207,6 +1223,11 @@ function CreateProject({
             onChange={(event) => setName(event.target.value)}
             placeholder={tr("使用游戏目录名")}
           />
+        </label>
+        <label className="field">
+          <span>{tr("原文语言")} <small>{tr("可选")}</small></span>
+          <input value={sourceLanguage} onChange={event => setSourceLanguage(event.target.value)}
+            placeholder={tr("例如 en 或 ja")} autoComplete="off" spellCheck={false} />
         </label>
         <PathField
           label={tr("成品保存文件夹（可选）")}
@@ -1662,6 +1683,100 @@ function WolfDecisionReceipt({ build, onLocate }: { build: Build; onLocate: (loc
       <Button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>{tr("下一页")}</Button>
     </div>}
   </details>;
+}
+
+export function ProjectVersionCarryover({ project, registeredProjects, onLocate }: {
+  project: ProjectDetail;
+  registeredProjects: ProjectSummary[];
+  onLocate: (unitId: string) => void;
+}) {
+  const [summary, setSummary] = useState<VersionCarryoverPage>();
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const projectId = project.id;
+  const versions = JSON.stringify([project.textVersion ?? project.updatedAt,
+    registeredProjects.filter(item => item.id !== projectId).map(item => [item.id, item.textVersion ?? item.updatedAt]), refresh]);
+
+  useEffect(() => {
+    if (typeof api.versionCarryoverDetails !== "function") return;
+    let active = true;
+    void api.versionCarryoverDetails({ projectId, limit: 0 }).then(result => {
+      if (active) { setSummary(result); setError(""); }
+    }, failure => { if (active) setError(errorMessage(failure)); });
+    return () => { active = false; };
+  }, [projectId, versions]);
+
+  if (!summary?.binding && !summary?.summaries.length && !error) return null;
+  return <section className="panel">
+    <div className="panel-heading">
+      <h2>{tr("跨版本承接")}</h2>
+      <Button variant="ghost" onClick={() => setRefresh(value => value + 1)}>{tr("重新核对来源")}</Button>
+    </div>
+    {error && <p role="alert">{error}</p>}
+    {summary?.summaries.map(source => <CarryoverSourceDetails key={`${source.sourceProjectId}:${source.sourceFingerprint}`}
+      projectId={projectId} source={source} versions={versions} onLocate={onLocate} />)}
+    {summary?.binding && !summary.summaries.length && <p>{tr("暂无跨版本承接记录。")}</p>}
+  </section>;
+}
+
+function CarryoverSourceDetails({ projectId, source, versions, onLocate }: {
+  projectId: string;
+  source: VersionCarryoverSummary;
+  versions: string;
+  onLocate: (unitId: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const { sourceProjectId, sourceFingerprint } = source;
+  return <details className="checks" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary title={sourceFingerprint}>
+      {carryoverSourceLabel(source.sourceName, sourceFingerprint)}
+      <span>{tr`待审 ${source.pending} · 已采纳 ${source.adopted} · 已拒绝 ${source.rejected} · 失效 ${source.invalid}`}</span>
+    </summary>
+    {open && <CarryoverSourcePage projectId={projectId} sourceProjectId={sourceProjectId}
+      sourceFingerprint={sourceFingerprint} versions={versions} onLocate={onLocate} />}
+  </details>;
+}
+
+const carryoverPageSize = 10;
+
+function CarryoverSourcePage({ projectId, sourceProjectId, sourceFingerprint, versions, onLocate }: {
+  projectId: string;
+  sourceProjectId: string;
+  sourceFingerprint: string;
+  versions: string;
+  onLocate: (unitId: string) => void;
+}) {
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<VersionCarryoverPage>();
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    setPage(undefined);
+    setError("");
+    void api.versionCarryoverDetails({ projectId, sourceProjectId, sourceFingerprint, offset, limit: carryoverPageSize }).then(result => {
+      if (!active) return;
+      const lastOffset = Math.max(0, Math.ceil(result.total / carryoverPageSize) - 1) * carryoverPageSize;
+      if (offset > lastOffset) setOffset(lastOffset);
+      else setPage(result);
+    }, failure => { if (active) setError(errorMessage(failure)); });
+    return () => { active = false; };
+  }, [projectId, sourceProjectId, sourceFingerprint, versions, offset]);
+
+  if (error) return <p role="alert">{error}</p>;
+  if (!page) return <p role="status">{tr("正在读取承接详情…")}</p>;
+  if (!page.items.length) return <p>{tr("暂无跨版本承接记录。")}</p>;
+  return <>
+    <ul>{page.items.map(item => <li key={`${item.unitId}:${item.sourceUnitId ?? ""}:${item.sourceRevision ?? ""}:${item.status}`}>
+      <Button variant="ghost" onClick={() => onLocate(item.unitId)}>{item.unitId}</Button>
+      <CarryoverItemText item={item} />
+    </li>)}</ul>
+    {page.total > carryoverPageSize && <div className="button-row">
+      <Button disabled={!offset} onClick={() => setOffset(offset - carryoverPageSize)}>{tr("上一页")}</Button>
+      <span aria-live="polite">{Math.floor(offset / carryoverPageSize) + 1} / {Math.ceil(page.total / carryoverPageSize)}</span>
+      <Button disabled={offset + carryoverPageSize >= page.total} onClick={() => setOffset(offset + carryoverPageSize)}>{tr("下一页")}</Button>
+    </div>}
+  </>;
 }
 
 function IssueHistory({ project, filter }: { project: ProjectDetail; filter: "information" | "resolved" }) {

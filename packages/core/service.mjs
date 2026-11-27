@@ -3809,9 +3809,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     validateTextTranslation, assistanceProjection, storageFailure, storageFailureMessage,
     addIssue, resolveIssues, errorMessage, now, emit,
   });
-  const { saveText, setWolfExportDecision, exportPackage, importPackage } = createServiceEditing({
-    store: { unit: store.unit, unitsInSyncGroup: store.unitsInSyncGroup, transaction: store.transaction,
-      unitVersion: store.unitVersion, all: store.all, putUnit: store.putUnit, units: store.units, revision: store.revision, put: store.put },
+  const { saveText, setWolfExportDecision, exportPackage, importPackage, versionCarryover } = createServiceEditing({
+    dataDir, store, isBusy: id => preparing.has(id) || building.has(id) || cleaning.has(id),
     getSettings: () => settings, availableProject, requiredProject, getCachedTextSnapshot: id => textSnapshots.get(id), textSnapshot,
     buttonOptions, validateTextTranslation, commitUnit, updateProject, workerCall, discardArtifact,
     addIssue, resolveIssues, now, emit, wake,
@@ -4403,6 +4402,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           return relative === '' || relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
         });
         // Close the project database before filesystem cleanup; removing an index entry alone keeps its data.
+        versionCarryover.removeProject(projectId);
         store.removeProject(projectId);
         progressSnapshots.delete(projectId);
         fontCoverage.delete(projectId);
@@ -4417,6 +4417,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return { deleted: true, retainedPaths: [...retained] };
       } finally { cleaning.delete(projectId); }
     },
+    ...versionCarryover.commands,
     saveText,
     setWolfExportDecision,
     exportPackage,
@@ -4475,6 +4476,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       fontCoverage.clear();
       reviewWrites.clear();
       nativeTools.release();
+      versionCarryover.close();
       store.close();
     },
   };

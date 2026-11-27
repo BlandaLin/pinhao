@@ -17,8 +17,11 @@ import type {
   IssuePage,
   IssueQuery,
   ProjectDetail,
+  ProjectSummary,
   TextPage,
   TextUnit,
+  VersionCarryoverBinding,
+  VersionCarryoverItem,
 } from "../../../packages/contracts/index";
 import { api, errorMessage } from "./api";
 import { Button, Empty, Heading, LoadingState, Modal, PathField } from "./components";
@@ -134,6 +137,7 @@ async function hasEncodingIssue(query: IssueQuery) {
 
 export default function Workbench({
   project,
+  registeredProjects = [],
   initialLocation,
   onError,
   onNotice,
@@ -141,6 +145,7 @@ export default function Workbench({
   onDirtyChange,
 }: {
   project: ProjectDetail;
+  registeredProjects?: ProjectSummary[];
   initialLocation?: WolfLocation;
   onError: (error: unknown) => void;
   onNotice: (notice: string) => void;
@@ -163,6 +168,9 @@ export default function Workbench({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [voicePanel, setVoicePanel] = useState<{ projectId: string; unitId?: string; create?: boolean }>();
+  const [carryoverPicker, setCarryoverPicker] = useState<string>();
+  const [carryoverView, setCarryoverView] = useState<{ projectId: string; unitId: string }>();
+  const [carryoverCheck, setCarryoverCheck] = useState(0);
   const [exchange, setExchange] = useState<"export" | "import" | null>(null);
   const [mobileEditor, setMobileEditor] = useState(false);
   const [pendingUnit, setPendingUnit] = useState<TextUnit | null>(null);
@@ -478,12 +486,15 @@ export default function Workbench({
 
   const progress = readProgress(project);
   const selectedCoverage = selected && !viewingReview ? reviewCoverageLabel(selected) : "";
+  const carryoverAvailable = typeof api.versionCarryoverDetails === "function";
+  const comparingCarryover = !viewingReview && carryoverView?.projectId === projectId && carryoverView.unitId === selected?.id;
   return (
     <>
       <Heading
         title={tr("文字工作台")}
         description={tr("查看上下文，编辑译文，导入或导出文字工作包。")}
       >
+        {carryoverAvailable && <Button onClick={() => setCarryoverPicker(projectId)}>{tr("指定旧版本")}</Button>}
         <Button onClick={() => setVoicePanel({ projectId, unitId: viewingReview || loading ? undefined : selected?.id })}>
           {tr("人物用语卡")}
         </Button>
@@ -641,6 +652,10 @@ export default function Workbench({
                       {kindNames[selected.kind] || tr("其他游戏文字")}
                     </span>
                     <small>{tr("版本")} {selected.revision}</small>
+                    {carryoverAvailable && !viewingReview && <Button variant="ghost" aria-expanded={comparingCarryover}
+                      onClick={() => setCarryoverView(comparingCarryover ? undefined : { projectId, unitId: selected.id })}>
+                      {tr("对照旧版定稿")}
+                    </Button>}
                     {selected.review?.status !== "needs_evidence" && selectedCoverage && <small>{selectedCoverage}</small>}
                     {!viewingReview && selected.review?.status === "needs_evidence" && <small>{tr("此条有疑点。请修改后确认，或到总览重审疑点。")}</small>}
                   </div>
@@ -661,6 +676,16 @@ export default function Workbench({
                     {tr("确认此条已核对")}
                   </Button>}
                 </div>
+                {comparingCarryover && <CarryoverComparison key={`${projectId}:${selected.id}`}
+                  projectId={projectId} unitId={selected.id} targetVersion={textVersion} check={carryoverCheck}
+                  registeredProjects={registeredProjects} disabled={dirty || saving || loading}
+                  onDecided={async status => {
+                    if (projectRef.current !== projectId) return;
+                    if (status === "adopted") setReload(value => value + 1);
+                    onNotice(status === "adopted" ? tr("已承接为本版译文，核对后可定稿。") : tr("已记录拒绝承接的决定。"));
+                    await onRefresh();
+                  }}
+                />}
                 {!viewingReview && <Button
                   variant="ghost"
                   title={tr("将此条译文和备注更新为已保存的最新版本")}
@@ -754,6 +779,10 @@ export default function Workbench({
           </section>
         </div>
       )}
+      {carryoverPicker === projectId && <CarryoverPicker key={projectId}
+        projectId={projectId} registeredProjects={registeredProjects} onClose={() => setCarryoverPicker(undefined)}
+        onBound={() => { setCarryoverPicker(undefined); setCarryoverCheck(value => value + 1); void onRefresh(); }}
+      />}
       {voicePanel?.projectId === projectId && <VoiceMemoryPanel
         key={projectId}
         projectId={projectId}
@@ -823,6 +852,177 @@ export default function Workbench({
       )}
     </>
   );
+}
+
+function CarryoverPicker({ projectId, registeredProjects, onClose, onBound }: {
+  projectId: string;
+  registeredProjects: ProjectSummary[];
+  onClose: () => void;
+  onBound: () => void;
+}) {
+  const [binding, setBinding] = useState<VersionCarryoverBinding | null>();
+  const [sourceId, setSourceId] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const mounted = useRef(false);
+  const sources = registeredProjects.filter(item => item.id !== projectId);
+
+  useEffect(() => {
+    mounted.current = true;
+    void api.versionCarryoverDetails({ projectId, limit: 0 }).then(result => {
+      if (!mounted.current) return;
+      setBinding(result.binding);
+      setSourceId(result.binding?.sourceProjectId ?? "");
+    }, failure => { if (mounted.current) setError(errorMessage(failure)); });
+    return () => { mounted.current = false; };
+  }, [projectId]);
+
+  async function bind(sourceProjectId: string | null) {
+    setBusy(true);
+    setError("");
+    try {
+      await api.bindVersionCarryover({ projectId, sourceProjectId });
+      if (mounted.current) onBound();
+    } catch (failure) {
+      if (!mounted.current) return;
+      const code = (failure as { code?: string } | null)?.code;
+      setError(code === "INVALID_CARRYOVER_BINDING" ? tr("请选择不同且仍可访问的已登记旧版本工程。")
+        : code === "CARRYOVER_WORKSPACE_IDENTITY" ? tr("工程位置或数据库身份已改变，请重新连接工程。") : errorMessage(failure));
+    } finally {
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  return <Modal title={tr("指定旧版本")} busy={busy} error={error} onClose={onClose}>
+    <p>{tr("请选择同一款游戏的旧版工程。确认后可逐条对照和承接人工定稿。")}</p>
+    <label className="field">
+      <span>{tr("旧版本工程")}</span>
+      <select value={sourceId} disabled={busy || binding === undefined} onChange={event => setSourceId(event.target.value)}>
+        <option value="">{tr("选择已登记的工程")}</option>
+        {binding && !sources.some(item => item.id === binding.sourceProjectId) &&
+          <option value={binding.sourceProjectId} disabled>{tr("已绑定的旧版工程无法访问")}</option>}
+        {sources.map(item => <option value={item.id} key={item.id}>{item.name} · {item.gameDir}</option>)}
+      </select>
+    </label>
+    <div className="button-row">
+      <Button variant="primary" busy={busy} disabled={binding === undefined || !sources.some(item => item.id === sourceId)
+        || sourceId === binding?.sourceProjectId} onClick={() => void bind(sourceId)}>{tr("确认旧版本")}</Button>
+      {binding && <Button disabled={busy} onClick={() => void bind(null)}>{tr("取消旧版绑定")}</Button>}
+    </div>
+  </Modal>;
+}
+
+const carryoverReasons: Record<string, string> = {
+  unbound: tr("请先指定同一款游戏的旧版工程。"),
+  'source-unavailable': tr("暂时无法读取旧版工程。"),
+  'source-stale': tr("旧版定稿或来源证据已变化，请重新核对。"),
+  'no-source': tr("没有找到证据完整的旧版人工定稿。"),
+  'source-missing': tr("没有找到证据完整的旧版人工定稿。"),
+  'semantic-mismatch': tr("两版的文字用途、角色、分支或上下文不同，或缺少对应证据。"),
+  'binding-mismatch': tr("两版的控制符或格式参数无法逐项对应。"),
+  'target-ineligible': tr("本版文字已有编辑、锁定或定稿记录。"),
+  'target-edited': tr("本版文字已有编辑、锁定或定稿记录。"),
+  'target-busy': tr("本版文字正在处理或等待补充证据。"),
+  'terminology-conflict': tr("旧版译文与本版适用术语或锁定名称冲突。"),
+  ambiguous: tr("找到多条旧版候选，需要人工核对。"),
+  'sync-group': tr("关联位置中有文字无法承接，需一起核对。"),
+  'target-changed': tr("本版文字已变化，请重新对照。"),
+  'target-unavailable': tr("暂时无法写入本版工程。"),
+};
+
+export function carryoverReason(reason?: string) {
+  return (reason && carryoverReasons[reason]) || tr("当前证据不足，无法承接。");
+}
+
+export function carryoverSourceLabel(name?: string, fingerprint?: string) {
+  const label = name || tr("旧版本");
+  return fingerprint ? `${label} · ${fingerprint.slice(0, 12)}` : label;
+}
+
+export function CarryoverItemText({ item }: { item: VersionCarryoverItem }) {
+  const status = {
+    pending: tr("待审"),
+    adopted: tr("已采纳"),
+    rejected: tr("已拒绝"),
+    invalid: tr("来源已失效"),
+    blocked: tr("无法承接"),
+  }[item.status];
+  return <>
+    <p><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName, item.sourceFingerprint)}</>}
+      {item.sourceRevision !== undefined && <> · {tr`旧版定稿修订 ${item.sourceRevision}`}</>}
+    </p>
+    {item.sourceTranslation !== undefined && <div className="source-block">
+      <h2>{tr("旧版译文")}</h2><p>{item.sourceTranslation}</p>
+    </div>}
+    {item.status === "invalid" && <p>{tr("本版已承接的译文仍然保留。")}</p>}
+    {(item.reason || item.status === "blocked") && <p>{carryoverReason(item.reason)}</p>}
+  </>;
+}
+
+function CarryoverComparison({ projectId, unitId, targetVersion, check, registeredProjects, disabled, onDecided }: {
+  projectId: string;
+  unitId: string;
+  targetVersion: number | string;
+  check: number;
+  registeredProjects: ProjectSummary[];
+  disabled: boolean;
+  onDecided: (status: "adopted" | "rejected") => Promise<void>;
+}) {
+  const [preview, setPreview] = useState<{ item?: VersionCarryoverItem; bound: boolean }>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const mounted = useRef(false);
+  const otherVersions = registeredProjects.filter(item => item.id !== projectId)
+    .map(item => `${item.id}:${item.textVersion ?? item.updatedAt}`).join("|");
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    setPreview(undefined);
+    void api.previewVersionCarryover({ projectId, unitId, limit: 1 }).then(result => {
+      if (active) setPreview({ item: result.items[0], bound: !!result.binding });
+    }, failure => { if (active) setError(errorMessage(failure)); });
+    return () => { active = false; };
+  }, [projectId, unitId, targetVersion, otherVersions, check, refresh]);
+
+  async function decide(action: "apply" | "reject") {
+    const token = preview?.item?.token;
+    if (!token || disabled || busy) return;
+    setBusy(true);
+    setError("");
+    const input = { projectId, unitId, token };
+    try {
+      const result = await (action === "apply" ? api.applyVersionCarryover(input) : api.rejectVersionCarryover(input));
+      if (result.status !== "blocked") await onDecided(result.status);
+      else if (mounted.current) setError(carryoverReason(result.reason));
+    } catch (failure) {
+      if (mounted.current) setError(errorMessage(failure));
+    } finally {
+      if (mounted.current) { setBusy(false); setRefresh(value => value + 1); }
+    }
+  }
+
+  return <section className="wolf-export-decision" aria-label={tr("对照旧版定稿")}>
+    {error && <p role="alert">{error}</p>}
+    <div aria-live="polite">
+      {preview?.item ? <CarryoverItemText item={preview.item} /> : preview ?
+        <p>{carryoverReason(preview.bound ? "no-source" : "unbound")}</p> : !error && <p>{tr("正在核对旧版定稿…")}</p>}
+    </div>
+    <div className="button-row">
+      {preview?.item?.status === "pending" && preview.item.token && <>
+        <Button variant="primary" disabled={disabled} busy={busy} onClick={() => void decide("apply")}>{tr("采纳旧版译文")}</Button>
+        <Button disabled={disabled || busy} onClick={() => void decide("reject")}>{tr("拒绝承接")}</Button>
+      </>}
+      <Button variant="ghost" disabled={busy} onClick={() => { setError(""); setRefresh(value => value + 1); }}>
+        {tr("重新核对来源")}
+      </Button>
+    </div>
+  </section>;
 }
 
 function Context({ value }: { value: Record<string, unknown> }) {
