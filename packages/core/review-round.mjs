@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
-import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, lockedNameMismatches, samplingTerminologyRiskIds } from './glossary.mjs';
-import { promptContext, glossaryPromptProjection, glossaryPromptRows, REQUEST_BATCH_LIMITS } from './provider.mjs';
+import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, lockedNameMismatches, samplingTerminologyRiskIds, isNameField, terminologyHints } from './glossary.mjs';
+import { promptContext, glossaryPromptProjection, glossaryPromptRows, REQUEST_BATCH_LIMITS, countPlannedTextPages } from './provider.mjs';
 import { isAutomationProtected } from './review-contract.mjs';
 import { createSemanticContext, provenButtonEquivalence, voiceBindingFresh } from './semantic-state.mjs';
+import { createReviewQuestionReader, preparedRequestBatch } from './request-batches.mjs';
+import { confirmedSourceFact } from '../exchange/source-context.mjs';
+import { readVoiceMemory, voiceSourceContext } from './voice-memory.mjs';
 
 export const REVIEW_ROUND_VERSION = 'pinhao-review-round-1';
 export const REVIEW_COVERAGE_VERSION = 'pinhao-menu-review-1';
@@ -18,6 +21,162 @@ const identityVersion = unit => { let version = identityVersions.get(unit); if (
 const changed = (record, unit) => record.translation !== unit.translation || (record.notes ?? '') !== (unit.notes ?? '');
 const terminal = task => ['succeeded', 'skipped'].includes(task.status);
 const scopeTransport = () => ({ maxUnits: REQUEST_BATCH_LIMITS.maxUnits, pinned: { scene: [], consistency: [] } });
+
+/** The original scene owns the durable layout and budget; only its page tasks can run. */
+export function partitionReviewScene(store, task, remaining, accepted, nextPage, concurrency, budget) {
+  if (task.reviewStage !== 'scene' || task.reviewPage || concurrency < 2 || remaining.length <= REQUEST_BATCH_LIMITS.maxUnits
+      || accepted.size || task.requestCount || task.attempts !== 1 || task.reviewScenePages) return false;
+  const pages = [];
+  countPlannedTextPages(remaining, accepted, units => {
+    const page = nextPage(units);
+    pages.push({ unitIds: page.map(unit => unit.id), readIds: preparedRequestBatch(page)?.prompt.material.referenceIds ?? [] });
+    return page;
+  });
+  if (pages.length < 2) return false;
+  store.transaction(task.projectId, () => {
+    if (task.textBudgetVersion) store.freezeTextSendBudget(task.projectId, task, () => pages.length, budget?.maxEvidenceContinuations);
+    store.putTask(task.projectId, { ...task, status: 'stale', reviewScenePages: pages });
+  });
+  return true;
+}
+
+function scenePageScopes(scope, layout, byId) {
+  if (!layout) return [scope];
+  const positions = new Map(layout.reviewScenePages.flatMap(({ unitIds }, index) => unitIds.map(id => [id, index])));
+  const groups = new Map(), targets = layout.reviewScenePages.map(() => []);
+  for (const id of scope.unitIds) {
+    const group = byId.get(id)?.context?.syncGroup;
+    if (group) groups.set(group, Math.min(positions.get(id) ?? 0, groups.get(group) ?? Infinity));
+  }
+  // Keep the original group order unless the source structure adds or relinks a target.
+  const owned = new Set(scope.unitIds);
+  for (const id of new Set([...positions.keys(), ...scope.unitIds])) if (owned.has(id)) {
+    targets[groups.get(byId.get(id)?.context?.syncGroup) ?? positions.get(id) ?? 0].push(id);
+  }
+  return layout.reviewScenePages.map(({ readIds }, index) => ({ ...scope,
+    id: `${scope.id}-page-${index + 1}`, unitIds: targets[index], readIds: [...new Set([...readIds,
+      ...scope.readIds.filter(id => groups.get(byId.get(id)?.context?.syncGroup) === index && !owned.has(id))])],
+    reviewPage: { sceneId: scope.id, index, readCount: scope.readIds.length, logicalStepId: layout.logicalStepId, auto: Boolean(layout.textBudgetVersion) } }));
+}
+
+export function reviewPageTaskFields(scope, prior, id) {
+  const page = scope.reviewPage;
+  return page ? { reviewPage: page, logicalStepId: page.auto ? prior?.logicalStepId ?? prior?.id ?? id : page.logicalStepId,
+    parentLogicalStepId: page.auto ? page.logicalStepId : undefined, textBudgetVersion: undefined }
+    : { logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, parentLogicalStepId: prior?.parentLogicalStepId };
+}
+
+function reviewPageWrites(project, units) {
+  const { roleMaps, cards } = readVoiceMemory(project);
+  const voiceEvidence = new Set(cards.filter(card => ['candidate', 'confirmed', 'locked'].includes(card.state)).flatMap(card => card.evidence.map(item => item.unitId)));
+  return units.some(unit => voiceEvidence.has(unit.id) || isNameField(unit) || unit.kind === 'database_name' || unit.termChoices?.length
+    || confirmedSourceFact(voiceSourceContext(unit, roleMaps), 'speaker'))
+    || samplingTerminologyRiskIds(units, project.nameGlossary).size > 0;
+}
+
+/** A write page is a fence for its scene. Independent siblings buffer their commits in page order. */
+export function createReviewPageLanes() {
+  const active = new Map();
+  const earlier = (left, right) => left.projectId === right.projectId && left.reviewRoundId === right.reviewRoundId
+    && left.reviewPage?.sceneId === right.reviewPage.sceneId && left.reviewPage.index < right.reviewPage.index;
+  return {
+    start(task, queued, project, unitById) {
+      if (!task.reviewPage) return true;
+      if (queued.some(peer => earlier(peer, task) && !active.has(peer.id))) return false;
+      const peers = [...active.values()].filter(peer => peer.task.projectId === task.projectId && peer.task.reviewRoundId === task.reviewRoundId);
+      const siblings = peers.filter(peer => peer.task.reviewPage.sceneId === task.reviewPage.sceneId);
+      const serial = reviewPageWrites(project, task.unitIds.map(unitById).filter(Boolean));
+      const targets = new Set(task.unitIds);
+      if (siblings.length >= 2 || siblings.some(peer => peer.task.reviewPage.index === task.reviewPage.index)
+          || peers.some(peer => peer.serial || peer.task.unitIds.some(id => targets.has(id))) || serial && peers.length) return false;
+      const { promise, resolve } = Promise.withResolvers();
+      active.set(task.id, { task, serial, promise, resolve });
+      return true;
+    },
+    release(task) { active.get(task.id)?.resolve(); active.delete(task.id); },
+    wait(task) {
+      return Promise.all([...active.values()].filter(peer => earlier(peer.task, task)).map(peer => peer.promise));
+    },
+  };
+}
+
+const decisionVersions = entries => entries.map(({ id, revision, evidenceHash, lockRevision }) => [id, revision, evidenceHash, lockRevision]);
+
+/** The current scene may have advanced to a new snapshot while an unaffected page was running. */
+export function reviewPageFreshness(round, scope, byId, store) {
+  if (!scope.reviewPage) return;
+  const { projectId } = round;
+  const expected = reviewScopeVersion(round, scope, [], 'scene', byId);
+  const targetUnits = scope.unitIds.map(id => byId.get(id));
+  const targetGroups = new Set(targetUnits.map(unit => unit.context?.syncGroup).filter(Boolean));
+  const groupMembers = new Map();
+  for (const id of [...scope.unitIds, ...scope.readIds, ...scope.protectedTargetIds ?? []]) {
+    const group = byId.get(id)?.context?.syncGroup;
+    if (targetGroups.has(group)) {
+      const members = groupMembers.get(group) ?? new Set(); members.add(id); groupMembers.set(group, members);
+    }
+  }
+  const ids = new Set([...scope.unitIds, ...scope.readIds]);
+  const questions = () => createReviewQuestionReader(() => store.all('issues', projectId));
+  const originalQuestions = sha256(questions()(targetUnits));
+  return () => {
+    const project = store.one('projects', projectId);
+    const live = new Map([...ids].flatMap(id => {
+      const before = byId.get(id), unit = store.unit(projectId, id);
+      return unit ? [[id, isRoundSelfCommit(round, before, unit) ? before : unit]] : [];
+    }));
+    if (project?.textRound?.id !== round.id || project.textRound.phase !== 'scene'
+        || scope.unitIds.some(id => isAutomationProtected(live.get(id)))
+        || [...groupMembers].some(([group, members]) => store.unitsInSyncGroup(projectId, group).some(unit => !members.has(unit.id)))
+        || reviewScopeVersion({ ...round, glossary: project.nameGlossary }, scope, [], 'scene', live) !== expected
+        || sha256(questions()(scope.unitIds.map(id => live.get(id)))) !== originalQuestions) {
+      throw Object.assign(new Error('校对页目标或所用依据已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
+    }
+  };
+}
+
+export function assertReviewPageCommit(task, assertTargetsFresh, units, receipts) {
+  if (!task.reviewPage) return;
+  assertTargetsFresh();
+  if (receipts.length && !receipts.every(createSemanticContext(units()).receiptFresh)) {
+    throw Object.assign(new Error('校对页补查依据已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
+  }
+}
+
+function earlierSceneReading(task, units, tasks) {
+  if (!task.reviewPage || task.evidenceReplies?.length || task.pendingEvidencePage) return;
+  const context = createSemanticContext(units);
+  return tasks().filter(peer => peer.status === 'succeeded' && peer.reviewPage?.sceneId === task.reviewPage.sceneId && peer.reviewPage.index < task.reviewPage.index
+      && typeof peer.readingNotes === 'string' && peer.readingNotes.trim()
+      && !peer.candidateRecords?.some(({ translation }) => translation && peer.readingNotes.includes(translation))
+      && peer.evidenceReplies?.length && peer.evidenceReplies.every(({ query }) => query.term || query.story && !query.story.mode)
+      && peer.evidenceReadReceipts?.length && peer.evidenceReadReceipts.every(context.receiptFresh))
+    .sort((a, b) => b.evidenceReplies.length - a.evidenceReplies.length)[0];
+}
+
+/** A sibling can reuse verified, frozen reading receipts without reopening a completed cursor. */
+export function inheritSceneReading(task, units, tasks) {
+  const prior = earlierSceneReading(task, units, () => tasks);
+  if (!prior) return task;
+  const { readingCheckpoint, readingNotes, readMaterialHashes, evidenceReplies, evidenceReadReceipts } = prior;
+  return { ...task, readingCheckpoint: readingCheckpoint && { scopes: readingCheckpoint.scopes }, readingNotes, readMaterialHashes, evidenceReplies, evidenceReadReceipts };
+}
+
+export function reuseSceneReading(task, store, units, page) {
+  if (!page.answers.length) return page;
+  const prior = earlierSceneReading(task, units, () => store.tasks(task.projectId, { reviewRoundId: task.reviewRoundId, statuses: ['succeeded'] }));
+  if (!prior) return page;
+  const queryKey = ({ offset, limit, ...query }) => sha256(query);
+  const complete = new Set(prior.evidenceReplies.filter(answer => answer.nextOffset === null)
+    .map(answer => sha256([queryKey(answer.query), answer.dependencyVersion])));
+  if (!page.answers.every(answer => !answer.deferred && complete.has(sha256([queryKey(answer.query), answer.dependencyVersion])))) return page;
+  const reused = new Set(page.answers.map(answer => queryKey(answer.query)));
+  return { ...page, answers: page.answers.map(answer => ({ ...answer, nextOffset: null })), readingNotes: prior.readingNotes,
+    nextQueries: page.nextQueries.filter(query => !reused.has(queryKey(query))),
+    receipts: [...new Map([...prior.evidenceReadReceipts, ...page.receipts].map(receipt => [sha256(receipt), receipt])).values()],
+    checkpoint: { ...page.checkpoint, scopes: { ...page.checkpoint.scopes, ...prior.readingCheckpoint?.scopes } },
+    readMaterialHashes: [...new Set([...page.readMaterialHashes, ...prior.readMaterialHashes ?? []])] };
+}
 
 const riskFields = new Set([
   'risk', 'riskflags', 'riskmarkers', 'risklevel', 'reviewrisk', 'needsreview', 'uncertain', 'ambiguous', 'ambiguity', 'doubt',
@@ -181,7 +340,7 @@ export function refreshReviewRound(round, currentUnits, story = round.story, glo
     const material = units.filter(unit => usedIds.has(unit.id));
     const projection = value => {
       const relevant = relevantGlossary(value, material);
-      return { wireBasis: glossaryPromptProjection(relevant), decisions: relevant.map(({ id, revision, evidenceHash }) => ({ id, revision, evidenceHash })),
+      return { wireBasis: glossaryPromptProjection(relevant), decisions: decisionVersions(relevant), hints: terminologyHints(value, material),
         nameChecks: lockedNameMismatches(units, value, round.targetLanguage, round).map(check => check.stamp),
         menuRisks: round.menuReview ? [...samplingTerminologyRiskIds(material, value)] : undefined,
         associations: (value?.entries ?? []).filter(entry => entry.unitIds?.some(id => usedIds.has(id))).map(({ id, unitIds }) => ({ id, unitIds })) };
@@ -199,7 +358,7 @@ export function refreshReviewRound(round, currentUnits, story = round.story, glo
     ...(basisChanged ? { menuReview: { ...round.menuReview, buttonBasis: structuredClone(buttonBasis) } } : {}) } };
 }
 
-function sceneScopes(round) {
+function sceneScopes(round, layouts) {
   const targets = new Set(round.targetIds), assigned = new Set(), scopes = [];
   for (const group of round.menuReview?.groups ?? []) for (const { id } of group.members) {
     if (!group.selected || id !== group.representativeId) targets.delete(id);
@@ -222,16 +381,22 @@ function sceneScopes(round) {
   for (const unit of round.units) if (unit.context?.syncGroup) {
     const ids = sync.get(unit.context.syncGroup) ?? []; ids.push(unit.id); sync.set(unit.context.syncGroup, ids);
   }
-  const ownerById = new Map(scopes.flatMap(scope => scope.unitIds.map(id => [id, scope]))), activeScopes = new Set(scopes);
-  for (const ids of sync.values()) {
+  const ownerById = new Map(scopes.flatMap(scope => scope.unitIds.map(id => [id, scope]))), activeScopes = new Set(scopes), pinned = new Set();
+  const mergeOwners = (ids, layoutId) => {
     const owners = [...new Set(ids.map(id => ownerById.get(id)).filter(Boolean))];
-    if (!owners.length) continue;
-    const merged = owners[0];
+    if (!owners.length) return;
+    const merged = owners.find(scope => pinned.has(scope.id)) ?? owners[0];
+    if (layoutId && !pinned.has(merged.id)) { merged.id = layoutId; pinned.add(layoutId); }
     merged.unitIds = [...new Set(owners.flatMap(scope => scope.unitIds))];
     merged.readIds = [...new Set([...owners.flatMap(scope => scope.readIds), ...ids])];
     for (const id of merged.unitIds) ownerById.set(id, merged);
-    for (const owner of owners.slice(1)) activeScopes.delete(owner);
+    for (const owner of owners) if (owner !== merged) activeScopes.delete(owner);
+  };
+  // A refreshed native scope or a new cross-scene link still inherits its existing page owner.
+  for (const [id, layout] of layouts ?? []) {
+    mergeOwners([...(scopes.find(scope => scope.id === id)?.unitIds ?? []), ...layout.reviewScenePages.flatMap(page => page.unitIds)], id);
   }
+  for (const ids of sync.values()) mergeOwners(ids);
   return [...activeScopes];
 }
 
@@ -251,7 +416,7 @@ function transportScopes(round, scopes, stage) {
     members.length = 0; size = 0;
   };
   for (const scope of scopes) {
-    if (retained.has(scope.id) || scope.unitIds.length > maxUnits) { flush(); batches.push(scope); continue; }
+    if (retained.has(scope.id) || scope.reviewPage || scope.unitIds.length > maxUnits) { flush(); batches.push(scope); continue; }
     if (size + scope.unitIds.length > maxUnits) flush();
     members.push(scope); size += scope.unitIds.length;
   }
@@ -301,7 +466,10 @@ function menuCoverage(round, units, tasks, glossary, termRiskIds) {
 export function reviewScopes(round, stage = round.stage, tasks = []) {
   if (stage === 'scene') {
     const protectedIds = new Set(round.units.filter(isAutomationProtected).map(unit => unit.id));
-    return transportScopes(round, sceneScopes(round), stage).map(scope => {
+    const layouts = new Map(tasks.filter(task => task.reviewRoundId === round.id && task.reviewScenePages).map(task => [task.reviewScopeId, task]));
+    const byId = layouts.size && new Map(round.units.map(unit => [unit.id, unit]));
+    const scopes = sceneScopes(round, layouts);
+    return transportScopes(round, scopes.flatMap(scope => scenePageScopes(scope, layouts.get(scope.id), byId)), stage).map(scope => {
       const protectedTargetIds = scope.unitIds.filter(id => protectedIds.has(id));
       return protectedTargetIds.length ? { ...scope, protectedTargetIds, unitIds: scope.unitIds.filter(id => !protectedIds.has(id)) } : scope;
     }).filter(scope => scope.unitIds.length);
@@ -416,9 +584,11 @@ export function reviewVoiceScopeVersion(baseVersion, voiceBinding) {
 export function reviewScopeVersion(round, scope, tasks, stage, byId, voiceBinding) {
   byId ??= new Map(reviewView(round, tasks, stage).units.map(unit => [unit.id, unit]));
   const ids = [...new Set([...scope.unitIds, ...scope.readIds])], material = ids.map(id => byId.get(id)).filter(Boolean);
+  const terms = relevantGlossary(round.glossary, material);
   const baseVersion = sha256([scope.id, stage, scope.alternatives ?? null,
     ids.map(id => byId.has(id) ? [id, identityVersion(byId.get(id))] : [id, 'missing']),
-    glossaryPromptProjection(relevantGlossary(round.glossary, material)),
+    glossaryPromptProjection(terms),
+    ...(scope.reviewPage ? [decisionVersions(terms), terminologyHints(round.glossary, material)] : []),
     ...(scope.lockedNameChecks?.length ? [scope.lockedNameChecks.map(({ stamp, sourceSegment, canonical, approvedAliases }) =>
       [stamp, sourceSegment, canonical, approvedAliases])] : []),
     ...(scope.protectedTargetIds?.length ? [scope.protectedTargetIds] : [])]);
@@ -430,8 +600,11 @@ export function currentReviewTasks(round, tasks, stage) {
   const byId = new Map(reviewView(round, tasks, stage).units.map(unit => [unit.id, unit]));
   const versions = new Map(scopes.map(scope => [scope.id, reviewScopeVersion(round, scope, tasks, stage, byId)]));
   const paid = new Set(stage === 'consistency' ? paidConsistencyTasks(round, tasks).map(task => task.id) : []);
-  return tasks.filter(task => task.reviewRoundId === round.id && task.reviewStage === stage
+  const current = tasks.filter(task => task.reviewRoundId === round.id && task.reviewStage === stage
     && (paid.has(task.id) || task.reviewScopeVersion === versions.get(task.reviewScopeId)));
+  if (!current.some(task => task.reviewPage)) return current;
+  const order = new Map(scopes.map((scope, index) => [scope.id, index]));
+  return current.sort((a, b) => order.get(a.reviewScopeId) - order.get(b.reviewScopeId));
 }
 
 /** Preserve validated paid work without retaining the obsolete full-review scheduler. */
@@ -560,7 +733,7 @@ export function savedReviewIds(task, owned) {
 
 /** A read-only scene result view uses the same validated page receipts as progress. */
 export function savedSceneReviewUnits(round, tasks) {
-  const scopes = new Map(reviewScopes(round, 'scene').map(scope => [scope.id, new Set(scope.unitIds)]));
+  const scopes = new Map(reviewScopes(round, 'scene', tasks).map(scope => [scope.id, new Set(scope.unitIds)]));
   const records = new Map();
   for (const task of currentReviewTasks(round, tasks, 'scene')) {
     const owned = new Set((task.unitIds ?? []).filter(id => scopes.get(task.reviewScopeId)?.has(id)));
@@ -731,11 +904,11 @@ export function reviewResolutionScopes(round, tasks) {
 
 export function reviewOutcome(round, tasks) {
   const scenes = currentReviewTasks(round, tasks, 'scene'), consistency = currentReviewTasks(round, tasks, 'consistency');
-  const { units, alternatives } = reviewView(round, [...scenes, ...consistency], 'resolve');
+  const { units, alternatives } = reviewView(round, tasks, 'resolve');
   const byId = new Map(units.map(unit => [unit.id, unit]));
   const unresolved = [], acceptedResolutions = [];
   for (const scope of reviewResolutionScopes(round, tasks)) {
-    const version = reviewScopeVersion(round, scope, [...scenes, ...consistency], 'resolve');
+    const version = reviewScopeVersion(round, scope, tasks, 'resolve');
     const task = tasks.findLast(task => task.reviewRoundId === round.id && task.reviewStage === 'resolve' && task.reviewScopeId === scope.id
       && task.reviewScopeVersion === version && terminal(task));
     if (!task) { unresolved.push(scope); continue; }
@@ -763,7 +936,7 @@ export function reviewOutcome(round, tasks) {
   const groupsById = new Map((round.menuReview?.groups ?? []).flatMap(group => group.members.map(({ id }) => [id, group])));
   const menuReceipts = groupsById.size ? menuReviewReceipts([...scenes, ...consistency, ...acceptedResolutions]) : undefined;
   if (round.menuReview) {
-    const sceneView = reviewView(round, scenes, 'consistency').units;
+    const sceneView = reviewView(round, tasks, 'consistency').units;
     const glossary = scanTerminology(sceneView, round.glossary ?? { entries: [] }, round.targetLanguage);
     const risks = samplingTerminologyRiskIds(sceneView, glossary);
     for (const check of lockedNameMismatches(sceneView, glossary, round.targetLanguage, round)) risks.add(check.unitId);

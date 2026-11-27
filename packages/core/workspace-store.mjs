@@ -274,7 +274,7 @@ export function createStore(dataDir) {
     },
     addRevision: (id, unit) => writable(id).addRevision(id, unit),
     putTask(id, task) { remember('tasks', id, task); return writable(id).putTask(id, task); },
-    putReviewPage(id, task, receipt) { return writable(id).putReviewPage(id, task, receipt); },
+    putReviewPage(id, ...args) { return writable(id).putReviewPage(id, ...args); },
     freezeTextSendBudget: (id, ...args) => writable(id).freezeTextSendBudget(id, ...args),
     reserveTextSend: (id, intent) => writable(id).reserveTextSend(id, intent),
     observeTextRequest: (id, patch) => writable(id).observeTextRequest(id, patch),

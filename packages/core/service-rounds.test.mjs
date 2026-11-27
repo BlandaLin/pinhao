@@ -381,7 +381,8 @@ test('a 137-unit scene retains older page history and meters every reading round
 });
 
 test('compact terminology evidence can read beyond four pages through the normal review service', async t => {
-  const offsets = [], units = rows(170, 170).map((unit, index) => ({ ...unit, source: `Mina greets the traveler in room ${index}.` }));
+  const offsets = [], summary = 'The named traveler evidence is being read by exact cursor.';
+  const units = rows(170, 170).map((unit, index) => ({ ...unit, source: `Mina greets the traveler in room ${index}.` }));
   const f = await fixture(t, { units, capacity: { maxOutputTokens: 900 }, provider: async ({ role, wire }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `米娜向旅人问好。${unit.source.match(/\d+/)[0]}` })) };
@@ -390,9 +391,10 @@ test('compact terminology evidence can read beyond four pages through the normal
       const offset = replies.length ? replies.at(-1).nextOffset : 0;
       if (offset !== null) {
         offsets.push(offset);
-        return { readingNotes: 'The named traveler evidence is being read by exact cursor.',
+        return { readingNotes: summary,
           evidenceRequests: [{ query: { term: 'Mina', offset, limit: 32 }, reason: '疑问' }] };
       }
+      assert.equal(payload.readingNotes, summary, 'The frozen summary arrives with the completed cursor');
     }
     return review(payload);
   } });
@@ -401,12 +403,13 @@ test('compact terminology evidence can read beyond four pages through the normal
   await until(async () => { const value = await f.service.getProject({ projectId: project.id });
     if (value.status === 'paused') throw new Error(`Unexpected term-reading pause: ${value.lastError}`);
     return value.status === 'completed'; }, 'Term evidence did not complete its full cursor');
-  assert.deepEqual(offsets, [0, 32, 64, 96, 128, 160]);
+  assert.deepEqual([...new Set(offsets)], [0, 32, 64, 96, 128, 160]);
+  assert.ok(offsets.length <= 7, 'Only the sibling already in flight may ask for an earlier cursor');
   const store = createStore(path.join(f.root, 'data'));
   try {
-    const task = store.tasks(project.id).find(task => task.reviewStage === 'scene');
-    assert.equal(task.evidenceRounds, 6);
-    assert.equal(new Set(task.evidenceReplies.flatMap(answer => answer.returnedIds)).size, 170);
+    const scene = store.tasks(project.id).filter(task => task.reviewStage === 'scene' && task.status === 'succeeded');
+    assert.equal(scene.reduce((sum, task) => sum + (task.evidenceRounds ?? 0), 0), offsets.length);
+    assert.equal(new Set(scene.flatMap(task => (task.evidenceReplies ?? []).flatMap(answer => answer.returnedIds))).size, 170);
     assert.equal(store.units(project.id).every(unit => unit.status === 'proofread'), true);
   } finally { store.close(); }
 });
@@ -1056,15 +1059,15 @@ test('continuation preserves paid partial consistency results without dispatchin
   } finally { inspect.close(); }
 });
 
-test('137-target review resumes one scope after process restart and commits both early and final page candidates', async t => {
+test('137-target review resumes its scene after process restart and commits both early and final page candidates', async t => {
   const units = rows(137, 137), resumedTargets = [], acceptedBeforePause = new Set();
-  let gateEntered = false, resumed = false, sceneRequests = 0;
+  let gateEntered = false, resumed = false;
   const provider = async ({ role, wire, signal }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `已翻译 ${unit.source}`, notes: '' })) };
     if (payload.reviewScope?.stage === 'scene') {
       if (resumed) resumedTargets.push(...payload.units.map(unit => unit.id));
-      if (!resumed && ++sceneRequests === 2) {
+      if (!resumed && !gateEntered && !payload.units.some(unit => unit.source === 'Neutral line 0.')) {
         gateEntered = true;
         return new Promise((_resolve, reject) => { const abort = () => reject(signal.reason); signal.addEventListener('abort', abort, { once: true }); if (signal.aborted) abort(); });
       }
@@ -1075,11 +1078,13 @@ test('137-target review resumes one scope after process restart and commits both
   };
   const f = await fixture(t, { units, provider, capacity: { maxOutputTokens: 1800 } }), project = await f.service.createProject({ gameDir: f.gameDir });
   await f.service.startProject({ projectId: project.id }); await until(() => gateEntered, 'The second transport page did not start');
+  await until(async () => (await f.service.listText({ projectId: project.id, filter: 'reviewed' })).total, 'No receipt was saved before pause');
   const inspect = createStore(path.join(f.root, 'data'));
   try {
-    const scene = inspect.tasks(project.id).find(task => task.reviewStage === 'scene');
-    assert.ok(scene.candidateRecords.length > 0 && scene.candidateRecords.length < units.length);
-    scene.candidateRecords.forEach(record => acceptedBeforePause.add(record.id));
+    const scene = inspect.tasks(project.id).filter(task => task.reviewStage === 'scene');
+    const candidates = scene.flatMap(task => task.candidateRecords ?? []);
+    assert.ok(candidates.length > 0 && candidates.length < units.length);
+    candidates.forEach(record => acceptedBeforePause.add(record.id));
   } finally { inspect.close(); }
   assert.ok((await f.service.listText({ projectId: project.id })).units.every(unit => unit.translation.startsWith('已翻译')));
   await f.service.pauseProject({ projectId: project.id }); await f.service.close();

@@ -45,7 +45,8 @@ import { prepareEvidencePages, projectEvidenceReplies } from './semantic-tools.m
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewProgressProjection, sceneReviewView, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
   isReviewCovered, reviewVoiceScopeVersion, bindReviewPage, reviewPageTask, restorePageCandidates, savedReviewIds,
-  finalizeIndependentReview, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, reviewedIdsForCarry } from './review-round.mjs';
+  finalizeIndependentReview, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, reviewedIdsForCarry,
+  partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
@@ -291,7 +292,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const diagnostics = await stat(path.join(dataDir, 'diagnostics.on')).then(info => info.isFile(), () => false);
   const projectSnapshots = new Map(), textSnapshots = new Map();
   const storyCache = new Map(), roundCache = new Map(), roundChecks = new Map(), lockedNameScans = new Map(), planning = new Map();
-  const reviewViews = new WeakMap();
+  const reviewViews = new WeakMap(), reviewPageLanes = createReviewPageLanes();
   const textSnapshot = id => {
     const version = store.unitVersion(id);
     let snapshot = textSnapshots.get(id);
@@ -1089,7 +1090,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         pageReads: page.pageReads + next.pageReads, pageHits: page.pageHits + next.pageHits,
         storyReceipts: [...page.storyReceipts, ...next.storyReceipts], localReceipts: [...page.localReceipts, ...next.localReceipts] };
     }
-    return page;
+    return reuseSceneReading(task, store, allUnits, page);
   }
   function currentEvidenceUnits(task, allUnits) {
     const snapshot = textSnapshot(task.projectId);
@@ -1346,9 +1347,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       }
       const { textRequestBudget, targetLanguage } = requiredProject(projectId).runConfig;
       const task = { readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected),
-        id, logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
-        parentLogicalStepId: prior?.parentLogicalStepId,
+        id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
         textBudgetVersion: prior ? prior.textBudgetVersion : round.stage === 'scene' && textRequestBudget?.maxActualSends === undefined ? textRequestBudget?.autoVersion : undefined,
+        ...reviewPageTaskFields(scope, prior, id),
         reviewRoundId: round.id, reviewStage: round.stage, reviewScopeId: scope.id, reviewScopeVersion: version,
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
@@ -1683,11 +1684,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     for (const task of tasks) {
       if (active.has(task.id)) continue;
       if (active.size >= settings.concurrency) break;
+      if (task.reviewPage && !reviewPageLanes.start(task, tasks, project, textSnapshot(projectId).context.unitById)) continue;
       const controller = new AbortController();
       active.set(task.id, { controller, projectId });
       updateProject(projectId, { executionLanes: { ...requiredProject(projectId).executionLanes, lastServed: task.kind === 'adaptation' ? 'technical' : 'text' } });
       if (closing || closed || controller.signal.aborted || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) {
-        active.delete(task.id); break;
+        reviewPageLanes.release(task); active.delete(task.id); break;
       }
       void executeTask(task, controller.signal).catch((error) => {
         if (!closed) {
@@ -1695,7 +1697,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           store.putTask(projectId, { ...current, status: 'paused', error: errorMessage(error) });
           addIssue(projectId, 'execution', errorMessage(error), undefined, 'error'); updateProject(projectId, { status: 'paused', stage: '等待继续', lastError: errorMessage(error) });
         }
-      }).finally(() => { active.delete(task.id); wake(); });
+      }).finally(() => { reviewPageLanes.release(task); active.delete(task.id); wake(); });
     }
     return tasks;
   }
@@ -1779,7 +1781,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     for (const unit of pending) accepted.delete(unit.id);
     const last = task.requestHistory?.at(-1);
     let staged = task.pendingEvidencePage;
-    const currentUnits = currentEvidenceUnits(task, allUnits);
+    const currentUnits = task.reviewPage ? allUnits : currentEvidenceUnits(task, allUnits);
     const previousTranslations = new Set(currentUnits.filter(unit => accepted.has(unit.id) && unit.translation !== unit.source)
       .map(unit => candidates.get(unit.id)?.translation ?? unit.translation).filter(Boolean));
     let readingNotes = task.readingNotes && ![...previousTranslations].some(value => task.readingNotes.includes(value))
@@ -1876,8 +1878,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const previous = (replay ? task.requestHistory.slice(0, -1) : task.requestHistory ?? []).slice(-19);
     const save = (patch, quiet = false) => {
       const next = { ...task, ...patch, requestHistory: [...previous, { ...request }] }, receipt = bindReviewPage(next, pending, request.id, patch.reviewCandidate);
-      if (receipt) { task = store.putReviewPage(task.projectId, next, receipt); restorePageCandidates(task, candidates); trackReviewWrite(task.projectId, task.reviewStage); }
-      else { task = next; store.putTask(task.projectId, task); } onTask(task);
+      if (receipt) {
+        task = store.putReviewPage(task.projectId, next, receipt, () => assertReviewPageCommit(task, assertTargetsFresh,
+          () => currentEvidenceUnits(task, allUnits), next.candidateReadBindings[request.id].evidence));
+        restorePageCandidates(task, candidates); trackReviewWrite(task.projectId, task.reviewStage);
+      } else { task = next; store.putTask(task.projectId, task); } onTask(task);
       if (!quiet) emit();
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
@@ -2003,6 +2008,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           } }); }
         finally { await finishSimulation(); }
       }
+      if (task.reviewPage) await reviewPageLanes.wait(task);
       // A paid response keeps its accounting even when the host rejects its text afterwards.
       Object.assign(request, providerFailure(response));
       if (voiceBinding?.cards.length) await refreshProjectVoice(task.projectId, task.targetLanguage);
@@ -2015,7 +2021,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // A request for more evidence is provisional; earlier independent candidates stay saved.
         for (const unit of pending) candidates.delete(unit.id);
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now(), evidenceQuery: true });
-        const actualUnits = currentEvidenceUnits(task, allUnits);
+        const actualUnits = task.reviewPage ? allUnits : currentEvidenceUnits(task, allUnits);
         const resolved = evidencePage(response.evidenceRequests, task, pending, actualUnits, requestContext, connection, accepted,
           response.readingNotes ?? task.readingNotes);
         const counts = { evidenceRounds: 1, evidenceQueries: response.evidenceRequests.length, localPages: resolved.pageReads, pageHits: resolved.pageHits };
@@ -2034,7 +2040,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           save({ dependencies, dependencyHash: dependencyHash(dependencies),
             ...(resolved.progress ? { windowAttempts: 0 } : {}),
             evidenceRounds: (task.evidenceRounds ?? 0) + 1, readNoProgress,
-            ...(typeof response.readingNotes === 'string' && response.readingNotes.trim() ? { readingNotes: response.readingNotes } : {}),
+            ...(resolved.readingNotes || typeof response.readingNotes === 'string' && response.readingNotes.trim() ? { readingNotes: resolved.readingNotes ?? response.readingNotes } : {}),
             ...(answers.length ? { pendingEvidencePage: { answers, units, storyReceipts, checkpoint: readingCheckpoint, readMaterialHashes, localReceipts,
               requests: clone(response.evidenceRequests), receipts: combineReceipts(task.evidenceReadReceipts ?? [], resolved.receipts) } }
               : { readingCheckpoint }),
@@ -2076,6 +2082,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
           inputRevisions: pending.map(unit => ({ id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash })) } : undefined;
         store.transaction(task.projectId, () => {
+          if (!review) assertReviewPageCommit(task, assertTargetsFresh, () => currentEvidenceUnits(task, allUnits), staged?.receipts ?? task.evidenceReadReceipts ?? []);
           observeLedger({ locallyResolved: true });
           save({ candidateRecords: [...candidates.values()], ...candidateBindings(), textStop: undefined,
             responseSummary: { requested: pending.length, returned: request.returned, accepted: candidates.size, finishReason: response.finishReason },
@@ -2091,7 +2098,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return [...checkpoint.errors, ...(review?.errors ?? []).map(error => error.message)];
       }
     } catch (error) {
-      if (error.completedRecords?.length) {
+      if (error.completedRecords?.length && (!task.reviewPage || error.partialReview)) {
         admitTerminal(error.completedRecords);
         bindNameReviews(undefined, false);
       }
@@ -2107,6 +2114,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
       let staleReview;
       if (task.reviewRoundId && error.partialReview) {
+        if (task.reviewPage) await reviewPageLanes.wait(task);
         const captured = new Map(pending.map(unit => [unit.id, unit.revision]));
         const partial = materializePartialReviewResponse({ ...error.partialReview,
           edits: error.partialReview.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit.id),
@@ -2138,9 +2146,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         candidateRecords: [...candidates.values()], ...candidateBindings(), error: errorMessage(error), lastFailure: failureDetails(error, request),
         ...(durableTextStop(error) ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason,
           ...(requiresBudgetReconfiguration(error.stopReason) ? { budgetBinding } : {}) } } : {}) });
-      if (signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.category === 'cancelled')) {
-        // An explicit local pause ends this receive window. The send and its unknown fee stay charged
-        // to the task, and only the still-unaccepted targets can be resumed by the user.
+      if (signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.category === 'cancelled')
+          || task.reviewPage && response && error.code === 'PRESEND_STALE') {
+        // A locally closed receive window keeps its send charge and releases only the target lock.
         await artifact.observe({ type: 'locally-resolved' });
       }
       request.artifact = await artifact.fail(error, response);
@@ -2184,6 +2192,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       reviewViews.set(round, snapshot);
     }
     const { view, byId } = snapshot;
+    task = inheritSceneReading(task, view.units, tasks);
     if (reviewScopeVersion(round, scope, tasks, stage, byId) !== task.reviewScopeVersion) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
     const reviewTerms = task.reviewStage === 'scene' ? round.glossary : reviewGlossary(round, tasks);
     const scopeUnits = task.unitIds.map(id => byId.get(id)).filter(Boolean), targets = new Set(task.unitIds);
@@ -2191,7 +2200,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const linkedReferences = linkedGroups.size ? view.units.filter(unit => !targets.has(unit.id) && linkedGroups.has(unit.context?.syncGroup)) : [];
     const readOnlyPeers = requiredProject(projectId).runConfig.mode === 'review-issues' || scope.lockedNameChecks?.length;
     const readOnlyUnitIds = new Set(linkedReferences.filter(unit => readOnlyPeers || isAutomationProtected(unit)).map(unit => unit.id));
-    const references = [...new Set([...readOnlyUnitIds, ...scope.readIds])].filter(id => !targets.has(id)).slice(0, 32).map(id => byId.get(id)).filter(Boolean);
+    const references = [...new Set([...readOnlyUnitIds, ...scope.readIds])].filter(id => !targets.has(id)).slice(0, task.reviewPage ? Infinity : 32).map(id => byId.get(id)).filter(Boolean);
     const reviewedUnitIds = new Set(task.reviewPageReceipts ? savedReviewIds(task, targets) : task.reviewedUnitIds ?? task.reviewCandidate?.reviewedIds);
     const candidates = new Map(verifiedCandidates(task).filter(record => reviewedUnitIds.has(record.id)).map(record => [record.id, record]));
     retainFreshCandidates(task, view.units, candidates);
@@ -2200,7 +2209,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const validate = (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
     function saveReviewPage(complete) {
       store.putTask(projectId, reviewPageTask(task, candidates, reviewedUnitIds, scopeUnits, complete, now()));
-      saveReviewProgress(projectId, round); emit();
+      saveReviewProgress(projectId, roundCache.get(projectId)?.round ?? round); emit();
     }
     while ((task.windowAttempts ?? 0) < textWindowLimit) {
       const attempt = task.windowAttempts ?? 0;
@@ -2216,15 +2225,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
         const issueVersion = reviewWrites.get(projectId)?.get('issues');
-        const assertFresh = () => {
+        const assertFresh = reviewPageFreshness(round, scope, byId, store) ?? (() => {
           if (!viewIsCurrent() || reviewWrites.get(projectId)?.get('issues') !== issueVersion) {
             throw Object.assign(new Error('校对参考或历史疑点在发送前已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
           }
-        };
+        });
         assertFresh();
         const referencesForUnits = batch => {
           const ids = new Set(batch.map(unit => unit.id));
-          return [...new Map([...snapshot.selectReferences([batch]), ...references].map(unit => [unit.id, unit])).values()]
+          return [...new Map([...(task.reviewPage ? [] : snapshot.selectReferences([batch])), ...references].map(unit => [unit.id, unit])).values()]
             .filter(unit => !ids.has(unit.id) && !accepted.has(unit.id));
         };
         const priorQuestions = createReviewQuestionReader(() => store.all('issues', projectId));
@@ -2232,8 +2241,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           const reason = [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；');
           return { reviewProtocol: true, maxCharacters: limits.maxCharacters,
             ...voicePromptOptions(requiredProject(projectId), batch, task.targetLanguage),
-            reviewScope: { id: scope.id, stage, version: task.reviewScopeVersion, title: scope.title,
-              readCount: scope.readIds.length, ...(reason ? { reason } : {}),
+            reviewScope: { id: scope.reviewPage?.sceneId ?? scope.id, stage, version: task.reviewScopeVersion, title: scope.title,
+              readCount: scope.reviewPage?.readCount ?? scope.readIds.length, ...(reason ? { reason } : {}),
               alternatives: Object.fromEntries(Object.entries(scope.alternatives ?? view.alternatives ?? {}).filter(([id]) => !accepted.has(id))),
               ...(scope.lockedNameChecks?.length ? { lockedNameChecks: scope.lockedNameChecks.filter(check => batch.some(unit => unit.id === check.unitId)) } : {}) },
             story: storyMaterialEntrypoints(story, batch.map(unit => unit.id)),
@@ -2244,6 +2253,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           story, connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
           promptOptions: optionsForUnits, maxBatches: 1 })[0] ?? [];
+        if (partitionReviewScene(store, task, remaining, accepted, nextPage, settings.concurrency, requiredProject(projectId).runConfig.textRequestBudget)) return;
         if (remaining.length && task.textBudgetVersion) store.freezeTextSendBudget(projectId, task,
           () => countPlannedTextPages(remaining, accepted, nextPage), requiredProject(projectId).runConfig.textRequestBudget?.maxEvidenceContinuations);
         const units = nextPage(remaining);

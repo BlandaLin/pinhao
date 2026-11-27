@@ -9,7 +9,7 @@ import { isAutomationProtected } from './review-contract.mjs';
 import { mergeReviewPage } from './review-round.mjs';
 
 const sceneReceiptFields = ['input', 'reviewReadIds', 'reviewPageReceipts', 'legacyReviewedUnitIds',
-  'promptVersion', 'targetLanguage', 'candidateReadBindings'];
+  'promptVersion', 'targetLanguage', 'candidateReadBindings', 'reviewScenePages', 'reviewPage', 'logicalStepId', 'textBudgetVersion'];
 
 // 这些表达式文本必须与 units_projection 索引定义逐字一致，SQLite 才能把它们当作索引列求值
 // （表达式索引按 SQL 文本匹配），从而把状态筛选、计数和轻量投影变成只读索引的覆盖扫描。
@@ -686,7 +686,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       }
       return result;
     },
-    putReviewPage(projectId, task, receipt) {
+    putReviewPage(projectId, task, receipt, assertFresh) {
       const write = () => {
         const previous = this.one('tasks', task.id);
         const pointer = this.one('projects', projectId)?.textRound;
@@ -698,6 +698,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         if (merged === previous) return previous;
         if (['stale', 'cancelled'].includes(previous.status) || pointer?.id !== receipt.roundId || pointer.phase !== previous.reviewStage)
           throw Object.assign(new Error('校对页所属范围已更新'), { code: 'PRESEND_STALE' });
+        assertFresh?.();
         if (receipt.targets.some(({ id, sourceHash, revision }) => {
           const unit = this.unit(projectId, id);
           return !unit || unit.sourceHash !== sourceHash || unit.revision !== revision || isAutomationProtected(unit);

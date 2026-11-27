@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { textBudgetStop } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
@@ -14,7 +15,7 @@ const line = index => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
   source: `Nobody crossed the empty platform after the lanterns went out and the rain stopped ${String(index).padStart(3, '0')}.`,
   context: { file: 'dialogue.json', event: 1, page: 0 } });
 
-async function fixture(t, { count, failSceneSend = () => false, sceneTransport, legacyBudget } = {}) {
+async function fixture(t, { count, concurrency = 1, failSceneSend = () => false, sceneTransport, legacyBudget } = {}) {
   const units = Array.from({ length: count }, (_, index) => line(index));
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-scene-budget-'));
   const gameDir = path.join(root, 'original'), dataDir = path.join(root, 'data');
@@ -45,20 +46,24 @@ async function fixture(t, { count, failSceneSend = () => false, sceneTransport, 
     try { return read(store); } finally { store.close(); }
   };
   const sceneTasks = () => inspect(store => store.tasks(projectId).filter(task => task.reviewStage === 'scene'));
-  const planFor = logicalStepId => inspect(store => {
+  const inspectWorkspace = read => inspect(store => {
     const { workspaceDir } = store.one('projects', projectId);
     const db = new DatabaseSync(path.join(workspaceDir, 'pinhao.sqlite'), { readOnly: true });
-    try {
-      const row = db.prepare('SELECT body FROM text_send_budgets WHERE project_id=? AND logical_id=?').get(projectId, logicalStepId);
-      return row && JSON.parse(row.body);
-    } finally { db.close(); }
+    try { return read(db); } finally { db.close(); }
+  });
+  const planFor = logicalStepId => inspectWorkspace(db => {
+    const row = db.prepare('SELECT body FROM text_send_budgets WHERE project_id=? AND logical_id=?').get(projectId, logicalStepId);
+    return row && JSON.parse(row.body);
   });
   const open = () => createService({ dataDir, worker, scriptTools: null, provider: async ({ role, wire, ...transport }) => {
     assert.equal(role, 'proofreading');
     const targetIds = wire.payload.units.map(unit => unit.id);
     if (wire.payload.reviewScope.stage === 'scene') {
       sceneSends.push(targetIds);
-      if (sceneSends.length === 1 && !legacyBudget) firstPlan = planFor(sceneTasks()[0].logicalStepId);
+      if (sceneSends.length === 1 && !legacyBudget) {
+        const parent = sceneTasks()[0];
+        firstPlan = planFor(parent.parentLogicalStepId ?? parent.logicalStepId);
+      }
       if (failSceneSend(sceneSends.length)) {
         throw Object.assign(new Error('Synthetic malformed review result'), { code: 'INVALID_RESPONSE', category: 'response_structure' });
       }
@@ -67,7 +72,7 @@ async function fixture(t, { count, failSceneSend = () => false, sceneTransport, 
     return { review: { protocol: 'pinhao-review-1', reviewedIds: targetIds, edits: [], issues: [] } };
   } });
   const settings = defaultSettings();
-  settings.concurrency = 1;
+  settings.concurrency = concurrency;
   settings.connection = { ...settings.connection, baseUrl: 'http://localhost:1/v1', model: 'local-scene-budget', maxOutputTokens: 1400 };
   if (legacyBudget) inspect(store => store.put('settings', { id: 'global', ...settings, textRequestBudget: legacyBudget }));
   service = await open();
@@ -92,7 +97,7 @@ async function fixture(t, { count, failSceneSend = () => false, sceneTransport, 
       store.addRevision(projectId, translated);
     }
   }));
-  return { projectId, originalPath, sceneSends, sceneTasks, inspect, settings, planFor, get firstPlan() { return firstPlan; },
+  return { projectId, originalPath, sceneSends, sceneTasks, inspect, inspectWorkspace, settings, planFor, get firstPlan() { return firstPlan; },
     start: () => service.startProject({ projectId, mode: 'proofreading' }),
     run: () => wait('completed', 'paused', 'failed'),
     saveSettings: value => service.saveSettings(value),
@@ -124,6 +129,67 @@ test('automatic budget completes a 711-line scene with capacity-driven pages and
   });
   assert.equal(await readFile(f.originalPath, 'utf8'), original);
   t.diagnostic(`711 scene lines covered in ${successfulPages.length} pages with one structure retry and ${f.firstPlan.retrySends} reserved retry sends`);
+});
+
+test('parallel scene pages share the last parent retry reservation and reopening grants no extra sends', async t => {
+  let arrivals = 0, retryReady = 0, releaseRetries;
+  const retryGate = new Promise(resolve => { releaseRetries = resolve; });
+  const admissions = [];
+  const f = await fixture(t, { count: 25, concurrency: 2, sceneTransport: async ({ reserveSend, onDispatched, onTransport }) => {
+    const lane = arrivals++;
+    assert.ok(lane < 2, 'a spent parent must stop before another provider call');
+    const send = async (index, statusCode) => {
+      const admission = reserveSend({ index });
+      if (admission.ok) {
+        onDispatched({ index });
+        await onTransport({ type: 'send', index, dispatched: true });
+        await onTransport({ type: 'headers', index, statusCode });
+      }
+      return admission;
+    };
+    // Both pages get an HTTP rejection. One compatibility fallback spends the first retry.
+    assert.deepEqual(await send(1, 400), { ok: true });
+    if (lane === 0) assert.deepEqual(await send(2, 400), { ok: true });
+    if (++retryReady === 2) releaseRetries(true);
+    assert.equal(await Promise.race([retryGate, delay(5000, false, { ref: false })]), true, 'both pages must reach the last retry together');
+    const admission = await send(lane === 0 ? 3 : 2, 200);
+    admissions.push(admission);
+    if (!admission.ok) throw textBudgetStop(admission.reason);
+  } });
+  const ledger = () => f.inspectWorkspace(db => db.prepare(`SELECT body FROM text_request_ledger WHERE project_id=?
+    AND json_extract(body,'$.stage')='scene' ORDER BY rowid`).all(f.projectId).map(row => JSON.parse(row.body)));
+  await f.start();
+  const stopped = await f.run();
+  assert.equal(stopped.status, 'paused', stopped.lastError);
+  assert.equal(arrivals, 2, stopped.lastError);
+  assert.equal(admissions.length, 2);
+  assert.equal(admissions.filter(result => result.ok).length, 1);
+  assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: 'text-retry-limit' });
+  const sent = ledger().filter(entry => Object.values(entry.sends).some(send => send.dispatched));
+  assert.equal(sent.length, 2);
+  assert.equal(new Set(sent.map(entry => entry.taskId)).size, 2);
+  assert.deepEqual(sent[0].targetUnitIds.filter(id => sent[1].targetUnitIds.includes(id)), []);
+  const owner = entry => entry.parentLogicalStepId ?? entry.logicalStepId;
+  const parent = owner(sent[0]);
+  assert.ok(parent);
+  assert.equal(owner(sent[1]), parent);
+  const plan = f.planFor(parent);
+  assert.deepEqual(plan, f.firstPlan);
+  assert.equal(plan.firstSends, 2);
+  assert.equal(plan.retrySends, 2);
+  assert.deepEqual(sent.flatMap(entry => Object.values(entry.sends).filter(send => send.dispatched).map(send => send.budgetCharge)).sort(),
+    ['first', 'first', 'retry', 'retry']);
+  assert.equal(f.usage(parent), 4);
+  assert.equal(f.usage(), 4);
+
+  await f.reopen();
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  assert.equal(arrivals, 2);
+  assert.equal(f.usage(parent), 4);
+  assert.equal(f.usage(), 4);
+  assert.deepEqual(f.planFor(parent), plan);
+  t.diagnostic('Both scene pages reached the final retry reservation with one seat left. Only four attempts were dispatched across both pages and reopening.');
 });
 
 test('an explicit zero send limit blocks the scene before invoking the provider', async t => {
