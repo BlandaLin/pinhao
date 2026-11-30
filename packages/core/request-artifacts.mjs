@@ -78,7 +78,7 @@ export async function readRequestArtifact({ directory, contentDirectory = path.j
 }
 
 /** Read one caller-bound unfinished attempt, never infer a normal stop after a crash. */
-export async function readUnfinishedTextArtifact({ directory, expectedRequestHash, maxBytes = 32 * 1024 * 1024 }) {
+export async function readUnfinishedTextArtifact({ directory, expectedRequestHash, includeRequest = false, allowInterruptedResult = false, maxBytes = 32 * 1024 * 1024 }) {
   if (!/^[a-f0-9]{64}$/.test(expectedRequestHash ?? '')) return;
   const read = async name => {
     const file = path.join(directory, name), info = await lstat(file);
@@ -88,7 +88,13 @@ export async function readUnfinishedTextArtifact({ directory, expectedRequestHas
   try {
     const root = await lstat(directory);
     if (!root.isDirectory() || root.isSymbolicLink()) return;
-    try { await lstat(path.join(directory, 'result.json')); return; } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    let interruptedResult;
+    try {
+      await lstat(path.join(directory, 'result.json'));
+      if (!allowInterruptedResult) return;
+      interruptedResult = JSON.parse(await read('result.json'));
+      if (interruptedResult.status !== 'failed' || interruptedResult.id !== path.basename(directory)) return;
+    } catch (error) { if (error.code !== 'ENOENT') throw error; }
     const requestText = await read('request.json'), capture = JSON.parse(await read('capture.json'));
     if (capture.schema !== 'pinhao-text-capture-1' || capture.exact !== true || capture.requestDigest !== contentHash(requestText)
         || !Number.isSafeInteger(capture.bytes) || capture.bytes < 1 || capture.bytes > maxBytes) return;
@@ -99,11 +105,74 @@ export async function readUnfinishedTextArtifact({ directory, expectedRequestHas
     if (contentHash(prefix) !== capture.digest) return;
     const text = new TextDecoder('utf-8', { fatal: true }).decode(prefix);
     const complete = body.length === capture.bytes && typeof capture.parsedFinishReason === 'string' && capture.parsedFinishReason.length > 0;
-    return { text, finishReason: complete ? capture.parsedFinishReason : 'interrupted', exact: true, tailMayBeMissing: !complete };
+    if (interruptedResult && !complete) return;
+    let index = capture.parsedIndex;
+    if (includeRequest && complete && index === undefined) {
+      // Before captures recorded the index, the parser journal recorded the number of actual sends.
+      const events = await read('events.jsonl');
+      const line = events.toString('utf8').split('\n').findLast(record => record.startsWith('{"type":"parsed",'));
+      const parsed = line && JSON.parse(line);
+      if (parsed?.finishReason === capture.parsedFinishReason) index = parsed.index ?? parsed.transportRequests;
+    }
+    return { text, finishReason: complete ? capture.parsedFinishReason : 'interrupted', exact: true, tailMayBeMissing: !complete,
+      ...(includeRequest ? { request: JSON.parse(requestText), index: Number.isSafeInteger(index) && index > 0 ? index : undefined } : {}) };
   } catch (error) {
     if (['ENOENT', 'ENOTDIR'].includes(error.code) || error instanceof SyntaxError || error instanceof TypeError) return;
     throw error;
   }
+}
+
+export function textReplayContext(wire, voiceBinding, evidence, semanticReceipts) {
+  const context = { voiceBinding, evidence, semanticReceipts };
+  if (!wire) return context;
+  const { readingNotes, evidenceHistory, evidenceResults, ...material } = wire.payload;
+  const { version, state, targetIds, review, voiceEntries } = wire;
+  const { units, lockedNameChecks, preparation } = material;
+  return { ...context, materialHash: textRequestBindingHash(material),
+    wire: { version, state, targetIds, review, voiceEntries, payload: { units: units.map(({ id, source }) => ({ id, source })), lockedNameChecks, preparation } } };
+}
+
+const hasRenderedEvidence = prompt => /^【(?:本次补充材料|已读页面收据)】$/m.test(prompt);
+const withoutReadingNotes = prompt => prompt.replace(/^【累计阅读笔记】\n(?:(?!\n\n【)[\s\S])*\n\n(?=【(?:参考文字，只读|本批人物用语依据，只读|待处理文字)】)/m, '');
+const withoutRenderedEvidence = prompt => prompt.replace(/^【(?:本次补充材料|已读页面收据)】\n\[[^\r\n]*\]\n\n/gm, '');
+
+/** A new prompt is only used to verify the task. Decode with the original aliases and read receipts. */
+export async function recoverTextRequest({ last, requestsDirectory, current, dependenciesFresh, evidenceFresh }) {
+  if (!['receiving', 'cancelled'].includes(last?.status) || last.replayConsumed || !/^[\w-]+$/.test(last.id ?? '')
+      || last.artifact?.directory !== path.join(requestsDirectory, last.id)) return;
+  const capture = await readUnfinishedTextArtifact({ directory: last.artifact.directory, expectedRequestHash: last.recoveryBindingHash,
+    includeRequest: true, allowInterruptedResult: last.status === 'cancelled' });
+  if (!capture) return;
+  const { schema, capturedAt, ...original } = capture.request;
+  if (schema !== 'pinhao-request-artifact-1' || textRequestBindingHash(original) !== last.recoveryBindingHash) return;
+  const { recoveryBinding: sent } = original, { recoveryBinding: next } = current;
+  if (!sent || ['projectId', 'taskId', 'logicalStepId', 'stage', 'role', 'evidenceContinuation'].some(key => original[key] !== current[key])
+      || ['projectId', 'taskId', 'role', 'system', 'promptVersion', 'targetLanguage', 'dependencyHash', 'reviewScopeVersion'].some(key => sent[key] !== next[key])
+      || !Array.isArray(sent.targets) || textRequestBindingHash(sent.targets) !== textRequestBindingHash(next.targets) || !dependenciesFresh()) return;
+  let context = sent.replayContext;
+  if (!context) {
+    // Old bindings have aliases but no decoder snapshot. Only rendered reading sections may differ.
+    if (textRequestBindingHash(sent.wire ?? null) !== textRequestBindingHash(next.wire ?? null)) return;
+    const sentEvidence = hasRenderedEvidence(original.prompt);
+    const nextMaterial = sentEvidence ? current.prompt : withoutRenderedEvidence(current.prompt);
+    if (sent.prompt !== next.prompt && withoutReadingNotes(original.prompt) !== withoutReadingNotes(nextMaterial)) return;
+    context = sentEvidence ? next.replayContext : { ...next.replayContext, evidence: [] };
+  } else if (context.materialHash !== next.replayContext.materialHash) {
+    return;
+  }
+  if (capture.tailMayBeMissing && sent.prompt !== next.prompt) return;
+  if (original.evidenceContinuation && textRequestBindingHash(context.evidence) !== textRequestBindingHash(next.replayContext.evidence)) return;
+  if (!context.evidence.every(evidenceFresh)) return;
+  return { text: capture.text, finishReason: capture.finishReason, complete: !capture.tailMayBeMissing, index: capture.index, ...context };
+}
+
+/** A complete capture supplies a terminal receipt only for its positively identified HTTP send. */
+export function textReplaySettlement(replay, entry) {
+  if (!replay?.complete || !entry) return {};
+  const occupied = Object.entries(entry.sends ?? {}).filter(([, send]) => send.dispatched || send.headers || send.intent && !send.cancelledBeforeSend);
+  const index = replay.index ?? (occupied.length === 1 ? Number(occupied[0][0]) : undefined);
+  const send = entry.sends?.[index];
+  return send?.dispatched || send?.headers ? { index, sendTerminal: 'response', resolvedSendIndex: index } : {};
 }
 
 async function loadRequestEvidence(directory, { roles } = {}) {
@@ -234,12 +303,13 @@ function responseSummary(value, secrets, observedFailure) {
 
 function eventSummary(value, secrets) {
   const summary = responseSummary(value, secrets);
-  for (const key of ['index', 'phase', 'code', 'category', 'retryAfterMs', 'until']) {
+  for (const key of ['index', 'phase', 'code', 'category', 'retryAfterMs', 'until', 'terminal']) {
     if (typeof value?.[key] === 'number') summary[key] = value[key];
     else if (typeof value?.[key] === 'string') summary[key] = redactRequestMaterial(value[key], secrets).slice(0, 1024);
   }
   if (value.error) summary.error = errorSummary(value.error, secrets);
   if (value.dispatched === true) summary.dispatched = true;
+  if (value.simulated === true) summary.simulated = true;
   for (const key of ['evidenceRounds', 'evidenceQueries', 'localPages', 'pageHits']) {
     if (Number.isSafeInteger(value[key]) && value[key] >= 0) summary[key] = value[key];
   }
@@ -254,7 +324,7 @@ function eventSummary(value, secrets) {
 
 function errorSummary(error, secrets) {
   return Object.fromEntries(['name', 'code', 'message', 'category', 'phase', 'statusCode', 'finishReason'].flatMap(key => {
-    const value = error?.[key];
+    const value = key === 'category' && error?.name === 'AbortError' ? error.category ?? 'cancelled' : error?.[key];
     return typeof value === 'string' ? [[key, redactRequestMaterial(value, secrets).slice(0, key === 'message' ? 4096 : 256)]] : typeof value === 'number' ? [[key, value]] : [];
   }));
 }
@@ -277,13 +347,13 @@ export async function createRequestArtifact({ directory, contentDirectory = path
   const requestDigest = contentHash(await readFile(path.join(root, 'request.json'), 'utf8'));
   const captureHash = createHash('sha256');
   const bindingHash = textRequestBindingHash(request);
-  let captureBytes = 0, captureExact = true, publishedBytes = 0, publishedAt = 0, parsedFinishReason;
+  let captureBytes = 0, captureExact = true, publishedBytes = 0, publishedAt = 0, parsedFinishReason, parsedIndex;
   const captured = async ({ text, redacted, flush }) => {
     if (redacted) captureExact = false;
     if (text !== undefined) { captureHash.update(text); captureBytes += Buffer.byteLength(text); }
     if (!redacted && !flush && captureBytes - publishedBytes < 65536 && Date.now() - publishedAt < 250) return;
     await json('capture.json', { schema: 'pinhao-text-capture-1', requestDigest, bindingHash, bytes: captureBytes,
-      digest: captureHash.copy().digest('hex'), exact: captureExact, parsedFinishReason });
+      digest: captureHash.copy().digest('hex'), exact: captureExact, parsedFinishReason, parsedIndex });
     if (!files.includes('capture.json')) files.push('capture.json');
     publishedBytes = captureBytes; publishedAt = Date.now();
   };
@@ -323,21 +393,27 @@ export async function createRequestArtifact({ directory, contentDirectory = path
       if (type === 'parsed' && finalBodyCaptured && typeof summary.finishReason === 'string') {
         // Seal the last buffered text token before asserting local recovery has a complete response.
         parsedFinishReason = summary.finishReason;
+        parsedIndex = summary.index ?? (summary.transportRequests > 0 ? summary.transportRequests : undefined);
         await sinks.get('final.txt')('', true);
       }
       const record = clean({ type, at, ...summary, ...(diagnostics ? details : {}) });
       await appendFile(path.join(root, 'events.jsonl'), `${JSON.stringify(diagnostics ? await storeRequestMaterial(record, contentStore) : record)}\n`, 'utf8');
       const index = summary.index ?? 1;
       if (type === 'queued') await onLedger?.({});
-      if (type === 'send') await onLedger?.({ index, intent: true, dispatched: summary.dispatched });
+      if (type === 'send') await onLedger?.({ index, intent: true, dispatched: summary.dispatched,
+        ...(summary.simulated ? { sendTerminal: 'response' } : {}) });
       if (type === 'headers') await onLedger?.({ index, headers: true, sendStatusCode: summary.statusCode });
+      if (type === 'send-terminal') await onLedger?.({ index, dispatched: true, sendTerminal: summary.terminal ?? 'response',
+        sendUsage: summary.usage, sendCostCurrency: summary.costCurrency });
+      if (type === 'send-cancelled-before-dispatch') await onLedger?.({ index, cancelledBeforeSend: true });
       if (type === 'parsed' || type === 'failure') {
         const { usage, transportRequests, fetchStarted, statusCode, costCurrency } = summary;
         await onLedger?.({ usage, transportRequests, fetchStarted, statusCode, costCurrency, artifactFinalized: false,
-          ...(type === 'failure' ? { status: 'failed', errorCategory: summary.category } : { transportCompleted: true }) });
+          ...(type === 'failure' ? { status: 'failed', errorCategory: summary.category }
+            : { transportCompleted: true, parsedSendIndex: summary.index ?? transportRequests }) });
       }
       if (type === 'evidence-processed') await onLedger?.(summary);
-      if (type === 'locally-resolved') await onLedger?.({ locallyResolved: true });
+      if (type === 'locally-resolved') await onLedger?.({ locallyResolved: true, resolvedSendIndex: summary.index });
     }
   });
   const complete = (status, value, responseMetadata = {}) => serial(async () => {

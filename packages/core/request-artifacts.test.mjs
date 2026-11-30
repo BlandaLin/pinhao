@@ -7,9 +7,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, textRequestBindingHash, loadRequestUsageSummary, loadTextRequestLedger } from './request-artifacts.mjs';
+import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, recoverTextRequest, textReplayContext, textRequestBindingHash, loadRequestUsageSummary, loadTextRequestLedger } from './request-artifacts.mjs';
 import { createStore } from './store.mjs';
-import { sdkProvider } from './provider.mjs';
+import { receiveTextResponse, sdkProvider } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { mergeTextRequest, resetUsage, textRequestAwaiting, usageEntries, usageSummary } from './usage.mjs';
 
@@ -60,6 +60,62 @@ test('parsed response seals the exact buffered tail and awaits terminal receipt 
   await artifact.finish({ transportRequests: 1, usage: { inputTokens: 10 } });
   assert.equal(textRequestAwaiting(ledger), false);
   assert.equal(await replay(), undefined);
+});
+
+test('capture replay uses sent aliases and receipts and rejects changed binding or stale reads', async t => {
+  const requestsDirectory = await mkdtemp(path.join(tmpdir(), 'pinhao-bound-replay-'));
+  t.after(() => rm(requestsDirectory, { recursive: true, force: true }));
+  const evidence = [{ kind: 'query', id: 'old-evidence' }];
+  const makeRequest = (prompt, alias, receipts = evidence) => {
+    const wire = { version: 'pinhao-text-1', state: { entries: [[alias, 'unit']], unitIds: ['unit'], markerDepth: 1 },
+      targetIds: ['unit'], review: false, payload: { units: [{ id: 'unit', source: 'Original' }] } };
+    return { role: 'translation', projectId: 'project', taskId: 'task', logicalStepId: 'step', stage: 'translation', prompt,
+      recoveryBinding: { projectId: 'project', taskId: 'task', role: 'translation', targets: [{ id: 'unit', sourceHash: 'original', revision: 2 }],
+        system: 'same-system', prompt, dependencyHash: 'original-dependencies', wire: wire.state, replayContext: textReplayContext(wire, undefined, receipts, []) } };
+  };
+  const request = makeRequest('original-prompt', 'u1');
+  const artifact = await createRequestArtifact({ directory: requestsDirectory, requestId: 'original-send', request });
+  await artifact.observe({ type: 'text-delta', text: '[u1]\n恢复译文\n[完成]' });
+  await artifact.observe({ type: 'parsed', index: 2, finishReason: 'stop' });
+  await artifact.fail(new DOMException('Stopped before commit', 'AbortError'));
+  const args = { last: { id: 'original-send', status: 'cancelled', artifact: artifact.reference(), recoveryBindingHash: textRequestBindingHash(request) },
+    requestsDirectory, current: makeRequest('updated-prompt', 'u2', [{ kind: 'query', id: 'other-evidence' }]),
+    dependenciesFresh: () => true, evidenceFresh: receipt => receipt.id === 'old-evidence' };
+  const replay = await recoverTextRequest(args);
+  assert.equal(replay.index, 2);
+  assert.deepEqual(replay.evidence, evidence);
+  assert.deepEqual(receiveTextResponse(replay.text, replay).records, [{ id: 'unit', translation: '恢复译文', notes: '' }]);
+  assert.equal(await recoverTextRequest({ ...args, evidenceFresh: () => false }), undefined);
+  assert.equal(await recoverTextRequest({ ...args, dependenciesFresh: () => false }), undefined);
+  const current = { ...args.current, recoveryBinding: { ...args.current.recoveryBinding, targets: [{ id: 'unit', sourceHash: 'original', revision: 3 }] } };
+  assert.equal(await recoverTextRequest({ ...args, current }), undefined);
+  assert.equal(await recoverTextRequest({ ...args, last: { ...args.last, replayConsumed: true } }), undefined);
+});
+
+test('legacy complete captures use journal indexes when reading notes and history change', async t => {
+  const requestsDirectory = await mkdtemp(path.join(tmpdir(), 'pinhao-legacy-bound-replay-'));
+  t.after(() => rm(requestsDirectory, { recursive: true, force: true }));
+  const wire = { state: { entries: [['u1', 'unit']], unitIds: ['unit'], markerDepth: 1 }, targetIds: ['unit'],
+    review: true, payload: { units: [{ id: 'unit', source: 'Original' }], readingNotes: 'New reading note' } };
+  const recoveryBinding = { targets: [{ id: 'unit', sourceHash: 'original', revision: 2 }], wire: wire.state, prompt: 'old' };
+  const request = { role: 'proofreading', projectId: 'project', taskId: 'task', logicalStepId: 'step', stage: 'scene',
+    prompt: 'Review\n【累计阅读笔记】\nPrevious reading note\n\n【待处理文字】\n[u1]\nOriginal', recoveryBinding };
+  const artifact = await createRequestArtifact({ directory: requestsDirectory, requestId: 'legacy-send', request });
+  await artifact.observe({ type: 'text-delta', text: '[完成]' });
+  await artifact.observe({ type: 'parsed', transportRequests: 2, finishReason: 'stop' });
+  const captureFile = path.join(artifact.reference().directory, 'capture.json');
+  const { parsedIndex, ...legacyCapture } = JSON.parse(await readFile(captureFile, 'utf8'));
+  await writeFile(captureFile, JSON.stringify(legacyCapture));
+  assert.equal(parsedIndex, 2);
+  const current = { ...request, prompt: 'Review\n【已读页面收据】\n[{"id":"new"}]\n\n【累计阅读笔记】\nNew reading note\n\n【待处理文字】\n[u1]\nOriginal',
+    recoveryBinding: { ...recoveryBinding, prompt: 'new', replayContext: textReplayContext(wire, undefined, [{ id: 'new' }], []) } };
+  const last = { id: 'legacy-send', status: 'receiving', artifact: artifact.reference(), recoveryBindingHash: textRequestBindingHash(request) };
+  const args = { last, requestsDirectory, current, dependenciesFresh: () => true, evidenceFresh: () => false };
+  const replay = await recoverTextRequest(args);
+  assert.equal(replay.index, 2);
+  assert.deepEqual(replay.evidence, []);
+  assert.deepEqual(receiveTextResponse(replay.text, replay).review.reviewedIds, ['unit']);
+  assert.equal(await recoverTextRequest({ ...args, current: { ...current, prompt: current.prompt.replace('Original', 'Different original') } }), undefined);
 });
 
 test('default evidence retains the final answer once, without raw transport, reasoning or repeated request bodies', async t => {
@@ -384,6 +440,7 @@ test('21 text artifacts rebuild the live ledger and its old database migration a
       assert.deepEqual(store.reserveTextSend(projectId, { ...binding, index }), { ok: true });
       await artifact.observe({ type: 'send', index, dispatched: true });
       if (i < 20) await artifact.observe({ type: 'headers', index, statusCode: i === 1 && index === 1 ? 400 : 200 });
+      if (i === 1 && index === 1) await artifact.observe({ type: 'send-terminal', index, terminal: 'rejection' });
     }
     if (i === 20) continue;
     if (i === 0) {

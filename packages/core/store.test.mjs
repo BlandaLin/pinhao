@@ -25,8 +25,10 @@ const settleSceneSend = (store, requestId, failed = false) => store.observeTextR
   artifactFinalized: true, transportCompleted: true, status: failed ? 'failed' : 'received',
   ...(failed ? { errorCategory: 'response_structure' } : {}) });
 
-test('two SQLite writers can reserve only one remaining auto scene first send', { timeout: 15000 }, async t => {
+const raceLimits = [['auto scene first send', 'text-first-send-limit'], ['explicit hard send', 'text-send-limit']];
+for (const [limit, stopReason] of raceLimits) test(`two SQLite writers can reserve only one remaining ${limit}`, { timeout: 15000 }, async t => {
   const directory = await fixture(t), store = createStore(directory), workers = [];
+  const hard = limit === 'explicit hard send';
   const gate = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
   const source = new URL(`data:text/javascript,${encodeURIComponent(`
     import { parentPort, workerData } from 'node:worker_threads';
@@ -41,15 +43,15 @@ test('two SQLite writers can reserve only one remaining auto scene first send', 
   `)}`);
   try {
     const parent = autoSceneTask('parent', { unitIds: ['warmup', 'a', 'b'] });
-    store.put('projects', { id: 'project' });
+    store.put('projects', { id: 'project', ...(hard && { runConfig: { textRequestBudget: { maxActualSends: 2 } } }) });
     store.putTask('project', parent);
-    store.freezeTextSendBudget('project', parent, () => 2);
+    store.freezeTextSendBudget('project', parent, () => hard ? 3 : 2);
     assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'warmup', ['warmup'])), { ok: true });
     settleSceneSend(store, 'warmup');
     const children = ['a', 'b'].map(id => autoSceneTask(id, { parentLogicalStepId: parent.logicalStepId, unitIds: [id] }));
     for (const child of children) store.putTask('project', child);
     for (const child of children) workers.push(new Worker(source, { workerData: { directory, gate: gate.buffer,
-      intent: sceneSend(child, `send-${child.id}`, child.unitIds) } }));
+      intent: { ...sceneSend(child, `send-${child.id}`, child.unitIds), ...(hard && { budget: { maxActualSends: 64 } }) } } }));
     assert.deepEqual(await Promise.all(workers.map(async worker => (await once(worker, 'message'))[0])), ['ready', 'ready']);
     const results = Promise.all(workers.map(async worker => (await once(worker, 'message'))[0]));
     const releaseWriter = async () => {
@@ -64,12 +66,43 @@ test('two SQLite writers can reserve only one remaining auto scene first send', 
     };
     const [admissions] = await Promise.all([results, releaseWriter()]);
     assert.equal(admissions.filter(result => result.ok).length, 1);
-    assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: 'text-first-send-limit' });
+    assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: stopReason });
     assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
   } finally {
     await Promise.all(workers.map(worker => worker.terminate()));
     store.close();
   }
+});
+
+test('reservation validates saved caps even when the caller omits or relaxes them', async t => {
+  const store = createStore(await fixture(t)), task = autoSceneTask('legacy', { textBudgetVersion: undefined });
+  const intent = sceneSend(task, 'legacy-request', ['legacy']);
+  try {
+    store.put('projects', { id: 'project' });
+    store.putTask('project', task);
+    const cases = [
+      [{ maxActualSends: 0 }, { budget: { maxActualSends: 64 } }, 'text-send-limit'],
+      [{ maxEvidenceContinuations: 0 }, { evidenceContinuation: true }, 'text-evidence-limit'],
+      [{ maxTokens: 0 }, {}, 'text-token-bound-unavailable'],
+      [{ maxTokens: 0 }, { reservation: { tokens: 1 } }, 'text-token-limit'],
+      [{ maxCost: 0, currency: 'USD' }, { reservation: { cost: 0, currency: 'EUR' } }, 'text-cost-bound-unavailable'],
+      [{ maxCost: 0, currency: 'USD' }, { reservation: { cost: 0.01, currency: 'USD' } }, 'text-cost-limit'],
+      [{ maxCost: 0, currency: 'USD' }, { budget: { maxCost: 2, currency: 'EUR' } }, 'text-cost-currency-conflict'],
+      [{ autoVersion: 2 }, { budget: { maxActualSends: 64 } }, 'text-budget-invalid'],
+    ];
+    for (const [textRequestBudget, call, reason] of cases) {
+      store.patchProject('project', { runConfig: { textRequestBudget } });
+      assert.deepEqual(store.reserveTextSend('project', { ...intent, ...call }), { ok: false, reason });
+    }
+    assert.equal(store.textRequestUsage('project').total.requests, 0);
+    store.patchProject('project', { runConfig: { textRequestBudget: { maxActualSends: 1 } } });
+    assert.deepEqual(store.reserveTextSend('project', intent), { ok: true });
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(task, 'second-request', ['different-target'])),
+      { ok: false, reason: 'text-send-limit' });
+    const other = autoSceneTask('independent-step', { textBudgetVersion: undefined });
+    store.putTask('project', other);
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(other, 'independent-request', ['independent-target'])), { ok: true });
+  } finally { store.close(); }
 });
 
 test('reopening an unreceipted auto scene send blocks duplicate targets and keeps the original parent allowance', async t => {

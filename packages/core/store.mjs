@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { mkdirSync } from 'node:fs';
 import { translationTaskCredit } from './progress.mjs';
+import { runTextRequestBudget } from './provider.mjs';
 import { createTextSendPlan, emptyTextEvidenceQuality, mergeTextRequest, summarizeTextRequests, textRequestAwaiting,
   textSendPlanAdmission, textSendScopeStopReason, textSendStopReason, validTextSendPlan } from './usage.mjs';
 import { summarizeReviewCoverage } from './completion-report.mjs';
@@ -411,10 +412,12 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     if (!targetUnitIds?.length || !(stage ?? role)) return false;
     const rows = prepare(`SELECT ledger.body FROM text_request_ledger ledger
       WHERE project_id=? AND request_id<>?
-        AND COALESCE(json_extract(body,'$.stage'),json_extract(body,'$.role'))=?
-        AND json_extract(body,'$.locallyResolved') IS NOT 1
-        AND EXISTS (SELECT 1 FROM json_each(ledger.body,'$.targetUnitIds') owned
-          JOIN json_each(?) requested ON owned.value=requested.value)`).all(projectId, requestId, stage ?? role, JSON.stringify(targetUnitIds));
+        AND (json_extract(body,'$.stage')=? OR json_extract(body,'$.stage') IS NULL
+          AND (json_extract(body,'$.role') IS NULL OR json_extract(body,'$.role')=?))
+        AND (COALESCE(json_array_length(body,'$.targetUnitIds'),0)=0
+          OR EXISTS (SELECT 1 FROM json_each(ledger.body,'$.targetUnitIds') owned
+            JOIN json_each(?) requested ON owned.value=requested.value))`).all(projectId, requestId, stage ?? role,
+      role ?? stage, JSON.stringify(targetUnitIds));
     return parse(rows).some(textRequestAwaiting);
   };
   const writeTextRequest = (projectId, entry) => prepare(`INSERT INTO text_request_ledger(project_id,request_id,logical_id,body)
@@ -466,8 +469,12 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         if (plan ? !validTextSendPlan(plan, task?.reviewRoundId) : task?.parentLogicalStepId || task?.textBudgetVersion) {
           return { ok: false, reason: 'text-request-binding-mismatch' };
         }
+        const saved = prepare("SELECT body->'$.runConfig.textRequestBudget' AS budget FROM projects WHERE id=?").get(projectId)?.budget;
+        let configured;
+        try { configured = runTextRequestBudget(budget, saved == null ? undefined : JSON.parse(saved)); }
+        catch (error) { return { ok: false, reason: error.stopReason ?? 'text-budget-invalid' }; }
         const rows = textRequestRows(projectId, owner);
-        const limits = plan ? { ...budget, maxActualSends: budget?.maxActualSends ?? Number.MAX_SAFE_INTEGER } : budget;
+        const limits = plan ? { ...configured, maxActualSends: configured.maxActualSends ?? Number.MAX_SAFE_INTEGER } : configured;
         const targets = new Set(intent.targetUnitIds);
         const reason = overlappingTextSend(projectId, intent) || rows.some(entry => entry.requestId !== requestId
           && (!entry.targetUnitIds?.length || !targets.size || entry.targetUnitIds.some(id => targets.has(id)))
@@ -475,7 +482,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
           : textSendStopReason(rows, prior, { ...intent, budget: limits, reservation })
             ?? (prior && textRequestAwaiting(prior) ? 'text-target-awaiting' : undefined);
         if (reason) return { ok: false, reason };
-        if (plan || budget?.autoVersion || prepare('SELECT 1 FROM text_send_budgets WHERE project_id=? LIMIT 1').get(projectId)) {
+        if (plan || configured.autoVersion || prepare('SELECT 1 FROM text_send_budgets WHERE project_id=? LIMIT 1').get(projectId)) {
           const stop = textSendScopeStopReason(textRequestRows(projectId), task?.reviewRoundId);
           if (stop) return { ok: false, reason: stop };
         }

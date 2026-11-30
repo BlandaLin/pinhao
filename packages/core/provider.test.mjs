@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
-import { compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling } from './provider.mjs';
+import { compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
 import { usageEntries } from './usage.mjs';
@@ -426,6 +426,37 @@ for (const [name, message] of [['output ceiling', 'Unsupported parameter: max_to
   });
 }
 
+test('continuing a saved run carries every zero and legacy hard cap across global budget changes', () => {
+  const automatic = normalizeTextRequestBudget({}, { auto: true });
+  const raised = normalizeTextRequestBudget({
+    maxActualSends: 64, maxTokens: 10000, maxCost: 3, currency: 'USD', maxEvidenceContinuations: 48,
+  }, { auto: true });
+  const zero = { maxActualSends: 0, maxTokens: 0, maxCost: 0, currency: 'USD', maxEvidenceContinuations: 0 };
+  const legacy = { maxActualSends: 32, maxTokens: 5000, maxCost: 2, currency: 'USD', maxEvidenceContinuations: 12 };
+  for (const saved of [zero, legacy]) for (const configured of [automatic, raised]) {
+    assert.deepEqual(runTextRequestBudget(configured, saved), saved);
+  }
+  const stricter = { ...legacy, maxActualSends: 31, maxTokens: 2000, maxCost: 1, maxEvidenceContinuations: 5 };
+  assert.deepEqual(runTextRequestBudget(stricter, legacy), stricter);
+  assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: true }), zero);
+  assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: ['maxActualSends'] }), { ...zero, maxActualSends: 64 });
+  assert.deepEqual(runTextRequestBudget(automatic, legacy, { allowIncrease: ['maxActualSends', 'maxCost'] }), legacy);
+  assert.deepEqual(runTextRequestBudget(raised, { ...automatic, maxTokens: 500 }), {
+    ...raised, autoVersion: automatic.autoVersion, maxTokens: 500, maxEvidenceContinuations: automatic.maxEvidenceContinuations,
+  });
+});
+
+test('an invalid saved hard limit or conflicting currency stops budget inheritance', () => {
+  const configured = normalizeTextRequestBudget({ maxCost: 2, currency: 'USD' }, { auto: true });
+  for (const invalid of [{ autoVersion: 2 }, { maxActualSends: '32' }, { maxTokens: -1 },
+    { maxEvidenceContinuations: 1.5 }, { maxCost: 0 }, { maxCost: -1, currency: 'USD' }]) {
+    assert.throws(() => runTextRequestBudget(configured, invalid));
+  }
+  assert.throws(() => runTextRequestBudget(configured, { maxCost: 0, currency: 'EUR' }, { allowIncrease: ['maxCost'] }),
+    { code: 'TEXT_REQUEST_BUDGET_STOP', stopReason: 'text-cost-currency-conflict' });
+  assert.equal(runTextRequestBudget(configured, { maxCost: 0, currency: ' usd ' }).maxCost, 0);
+});
+
 test('hard text cost reserves full verified input and capped output in the same currency', async t => {
   const { connection, requests } = await localEndpoint(t, response => {
     response.setHeader('content-type', 'application/json');
@@ -491,6 +522,32 @@ test('a ledgered request prepares its journal before reserving and never dispatc
     onTransport: event => { if (event.type === 'send-intent') throw disk; },
   }), error => error.code === 'ENOSPC' && error.transportRequests === 0);
   assert.equal(requests.length, 0);
+});
+
+test('aborting a ledgered send at admission records explicit pre-dispatch evidence', async t => {
+  const { connection, requests } = await localEndpoint(t, response => response.end());
+  const user = new AbortController(), events = [];
+  await assert.rejects(sdkProvider({ connection, ...request, signal: user.signal, onTransport: event => events.push(event),
+    reserveSend: () => { user.abort(); return { ok: true }; },
+  }), error => error.category === 'cancelled' && error.transportRequests === 0);
+  assert.equal(requests.length, 0);
+  assert.deepEqual(events.filter(event => event.type === 'send-cancelled-before-dispatch').map(event => event.index), [1]);
+  assert.equal(events.some(event => event.type === 'send' || event.type === 'send-terminal'), false);
+});
+
+test('aborting a ledgered POST after rejection headers records no terminal receipt', async t => {
+  const { connection, requests } = await localEndpoint(t, response => {
+    response.writeHead(400, { 'content-type': 'application/json' }).flushHeaders();
+    response.write('{"error":');
+  });
+  const user = new AbortController(), events = [];
+  await assert.rejects(sdkProvider({ connection, ...request, signal: user.signal, reserveSend: () => ({ ok: true }),
+    onTransport: event => { events.push(event); if (event.type === 'headers') user.abort(); },
+  }), error => error.category === 'cancelled' && error.transportRequests === 1);
+  assert.equal(requests.length, 1);
+  assert.equal(events.some(event => event.type === 'send' && event.dispatched), true);
+  assert.equal(events.some(event => event.type === 'headers' && event.statusCode === 400), true);
+  assert.equal(events.some(event => event.type === 'send-terminal' || event.type === 'send-cancelled-before-dispatch'), false);
 });
 
 test('ledgered fetch does not follow a redirect to a second unreserved endpoint', async t => {

@@ -4,8 +4,9 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
-import { textBudgetStop } from './provider.mjs';
+import { sdkProvider, textBudgetStop } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
@@ -15,7 +16,7 @@ const line = index => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
   source: `Nobody crossed the empty platform after the lanterns went out and the rain stopped ${String(index).padStart(3, '0')}.`,
   context: { file: 'dialogue.json', event: 1, page: 0 } });
 
-async function fixture(t, { count, concurrency = 1, failSceneSend = () => false, sceneTransport, legacyBudget } = {}) {
+async function fixture(t, { count, concurrency = 1, failSceneSend = () => false, sceneTransport, legacyBudget, baseUrl } = {}) {
   const units = Array.from({ length: count }, (_, index) => line(index));
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-scene-budget-'));
   const gameDir = path.join(root, 'original'), dataDir = path.join(root, 'data');
@@ -67,13 +68,14 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
       if (failSceneSend(sceneSends.length)) {
         throw Object.assign(new Error('Synthetic malformed review result'), { code: 'INVALID_RESPONSE', category: 'response_structure' });
       }
-      await sceneTransport?.(transport);
+      const response = await sceneTransport?.({ role, wire, ...transport });
+      if (response) return response;
     }
     return { review: { protocol: 'pinhao-review-1', reviewedIds: targetIds, edits: [], issues: [] } };
   } });
   const settings = defaultSettings();
   settings.concurrency = concurrency;
-  settings.connection = { ...settings.connection, baseUrl: 'http://localhost:1/v1', model: 'local-scene-budget', maxOutputTokens: 1400 };
+  settings.connection = { ...settings.connection, baseUrl: baseUrl ?? 'http://localhost:1/v1', model: 'local-scene-budget', maxOutputTokens: 1400 };
   if (legacyBudget) inspect(store => store.put('settings', { id: 'global', ...settings, textRequestBudget: legacyBudget }));
   service = await open();
   if (!legacyBudget) await service.saveSettings(settings);
@@ -99,9 +101,11 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
   }));
   return { projectId, originalPath, sceneSends, sceneTasks, inspect, inspectWorkspace, settings, planFor, get firstPlan() { return firstPlan; },
     start: () => service.startProject({ projectId, mode: 'proofreading' }),
+    pause: () => service.pauseProject({ projectId }),
+    cancel: () => service.cancelProject({ projectId }),
     run: () => wait('completed', 'paused', 'failed'),
     saveSettings: value => service.saveSettings(value),
-    async reopen() { await service.close(); service = await open(); },
+    async reopen(beforeOpen) { await service.close(); await beforeOpen?.(); service = await open(); },
     usage: logicalStepId => inspect(store => store.textRequestUsage(projectId, logicalStepId).total.httpAttempts) };
 }
 
@@ -144,6 +148,7 @@ test('parallel scene pages share the last parent retry reservation and reopening
         onDispatched({ index });
         await onTransport({ type: 'send', index, dispatched: true });
         await onTransport({ type: 'headers', index, statusCode });
+        await onTransport({ type: 'send-terminal', index, terminal: statusCode >= 300 ? 'rejection' : 'response' });
       }
       return admission;
     };
@@ -262,7 +267,7 @@ test('a dispatched scene page without a receipt blocks its smaller overlapping p
   assert.equal(f.usage(after.logicalStepId), 1);
 });
 
-test('an unversioned saved 32-send cap stops the large scene and remains spent after reopening', async t => {
+test('an unversioned saved 32-send cap remains spent with automatic and higher explicit settings', async t => {
   const f = await fixture(t, { count: 711, legacyBudget: { maxActualSends: 32, maxEvidenceContinuations: 24 } });
   await f.start();
   assert.equal((await f.run()).status, 'paused');
@@ -272,15 +277,137 @@ test('an unversioned saved 32-send cap stops the large scene and remains spent a
   assert.equal(f.sceneSends.length, 32);
   assert.equal(f.usage(before.logicalStepId), 32);
   assert.ok(before.reviewedUnitIds.length < 711);
-  await f.reopen();
-  await f.saveSettings(f.settings);
+  for (const budget of [f.settings.textRequestBudget, { maxActualSends: 64, maxEvidenceContinuations: 64 }]) {
+    await f.reopen();
+    await f.saveSettings({ ...f.settings, textRequestBudget: budget });
+    await f.start();
+    assert.equal((await f.run()).status, 'paused');
+    const [after] = f.sceneTasks();
+    assert.equal(after.textBudgetVersion, undefined);
+    assert.equal(after.logicalStepId, before.logicalStepId);
+    assert.equal(after.textStop.reason, 'text-send-limit');
+    assert.deepEqual(after.reviewedUnitIds, before.reviewedUnitIds);
+    assert.equal(f.sceneSends.length, 32);
+    assert.equal(f.usage(after.logicalStepId), 32);
+  }
+});
+
+test('saved zero limits survive an automatic or higher global budget on reopen', async t => {
+  const legacyBudget = { maxActualSends: 0, maxTokens: 0, maxCost: 0, currency: 'USD', maxEvidenceContinuations: 0 };
+  const f = await fixture(t, { count: 1, legacyBudget });
   await f.start();
   assert.equal((await f.run()).status, 'paused');
-  const [after] = f.sceneTasks();
-  assert.equal(after.textBudgetVersion, undefined);
-  assert.equal(after.logicalStepId, before.logicalStepId);
-  assert.equal(after.textStop.reason, 'text-send-limit');
-  assert.deepEqual(after.reviewedUnitIds, before.reviewedUnitIds);
-  assert.equal(f.sceneSends.length, 32);
-  assert.equal(f.usage(after.logicalStepId), 32);
+  for (const budget of [f.settings.textRequestBudget,
+    { maxActualSends: 64, maxTokens: 100000, maxCost: 100, currency: 'USD', maxEvidenceContinuations: 64 }]) {
+    await f.reopen();
+    await f.saveSettings({ ...f.settings, textRequestBudget: budget });
+    await f.start();
+    assert.equal((await f.run()).status, 'paused');
+    const saved = f.inspect(store => store.one('projects', f.projectId).runConfig.textRequestBudget);
+    assert.deepEqual(saved, legacyBudget);
+    assert.equal(f.sceneSends.length, 0);
+    assert.equal(f.usage(), 0);
+  }
+});
+
+async function serveText(t, respond) {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let body = '';
+    for await (const chunk of request) body += chunk;
+    const input = JSON.parse(body);
+    requests.push({ method: request.method, input });
+    respond(response, input);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise(resolve => server.close(resolve));
+  });
+  return { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, requests };
+}
+
+for (const action of ['pause', 'cancel']) test(`manual ${action} retains a POST without a terminal receipt through reopen and continue`, async t => {
+  const received = Promise.withResolvers();
+  const http = await serveText(t, () => received.resolve(true));
+  const f = await fixture(t, { count: 1, baseUrl: http.baseUrl, sceneTransport: sdkProvider });
+  await f.start();
+  assert.equal(await Promise.race([received.promise, delay(5000, false, { ref: false })]), true, 'the server read the POST body');
+  await f[action]();
+  assert.equal((await f.run()).status, 'paused');
+  const [before] = f.sceneTasks();
+  const awaiting = () => f.inspect(store => store.textRequestAwaiting(f.projectId, before.parentLogicalStepId ?? before.logicalStepId));
+  const [originalSend] = awaiting();
+  assert.deepEqual(originalSend.targetUnitIds, f.sceneSends[0]);
+  assert.equal(f.usage(), 1);
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  assert.equal(f.sceneTasks()[0].textStop.code, 'TEXT_REQUEST_AWAITING');
+  assert.equal(http.requests.length, 1);
+  await f.reopen();
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  assert.equal(f.sceneTasks()[0].textStop.code, 'TEXT_REQUEST_AWAITING');
+  assert.deepEqual(awaiting().map(request => request.requestId), [originalSend.requestId]);
+  assert.deepEqual(http.requests.map(request => request.method), ['POST']);
+  assert.equal(f.usage(), 1);
+});
+
+test('reopening paused and interrupted review pages replays their original responses after the notes change', async t => {
+  const parsed = Promise.withResolvers();
+  const http = await serveText(t, (response, input) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({ id: 'synthetic-capture', object: 'chat.completion', created: 1, model: input.model,
+      choices: [{ index: 0, message: { role: 'assistant', content: '[完成]' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 11, completion_tokens: 1, total_tokens: 12 } }));
+  });
+  const f = await fixture(t, { count: 25, concurrency: 2, baseUrl: http.baseUrl, sceneTransport: async input => {
+    const firstPage = input.wire.payload.units.some(unit => unit.id === 'line-0');
+    const response = await sdkProvider(input);
+    if (!firstPage) {
+      parsed.resolve(true);
+      return response;
+    }
+    // Keep page 1 in its lane so page 2 has a verified capture but no committed receipt.
+    await new Promise(resolve => {
+      if (input.signal.aborted) resolve();
+      else input.signal.addEventListener('abort', resolve, { once: true });
+    });
+    input.signal.throwIfAborted();
+  } });
+  await f.start();
+  assert.equal(await Promise.race([parsed.promise, delay(5000, false, { ref: false })]), true, 'page 2 has parsed its terminal response');
+  await f.pause();
+  assert.equal((await f.run()).status, 'paused');
+  const pages = f.sceneTasks().filter(task => task.reviewPage);
+  assert.equal(pages.length, 2);
+  assert.ok(pages.every(task => !task.reviewPageReceipts?.length && task.requestHistory.at(-1).status === 'cancelled'));
+  const originalRequests = pages.map(task => task.requestHistory.at(-1));
+  assert.equal(f.usage(), 2);
+  const interrupted = pages.find(page => page.reviewPage.index === 1);
+  const interruptedRequest = interrupted.requestHistory.at(-1);
+  await f.reopen(async () => {
+    // Recreate the process-termination checkpoint for the second page, which never reached result.json.
+    await rm(path.join(interruptedRequest.artifact.directory, 'result.json'));
+    f.inspect(store => store.transaction(f.projectId, () => {
+      for (const page of pages) store.putTask(f.projectId, { ...page, readingNotes: 'A new local note without new evidence.',
+        ...(page === interrupted && { status: 'running', error: undefined, requestHistory: [{ ...interruptedRequest, status: 'receiving' }] }) });
+    }));
+  });
+  assert.equal(f.sceneTasks().find(page => page.id === interrupted.id).requestHistory.at(-1).status, 'receiving');
+  await f.start();
+  const completed = await f.run();
+  assert.equal(completed.status, 'completed', completed.lastError);
+  assert.equal(completed.proofread, 25);
+  assert.equal(http.requests.length, 2);
+  assert.equal(f.usage(), 2);
+  const ledger = f.inspect(store => store.textRequestUsage(f.projectId).total);
+  assert.equal(ledger.totalTokens, 24);
+  for (const page of f.sceneTasks().filter(task => task.reviewPage)) {
+    const request = page.requestHistory.at(-1);
+    assert.ok(originalRequests.some(originalRequest => originalRequest.id === request.id));
+    assert.equal(request.replayConsumed, true);
+    assert.equal(request.status, 'received');
+    assert.deepEqual(f.inspect(store => store.textRequestAwaiting(f.projectId, page.parentLogicalStepId)), []);
+  }
 });

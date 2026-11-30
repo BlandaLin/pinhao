@@ -49,7 +49,7 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
   partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
-import { createRequestArtifact, readUnfinishedTextArtifact, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
+import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
 import { groupUnits, createRunScope, truncatedBatchLimit, retainTaskUnits } from './unit-grouping.mjs';
@@ -803,7 +803,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     for (const task of store.tasks(projectId)) if (isTextTask(task) && !task.logicalStepId) {
       store.putTask(task.projectId, { readNoProgress: 0, ...task, logicalStepId: task.id });
     }
-    for (const task of store.tasks(projectId, { statuses: ['running', 'queued'] })) store.putTask(task.projectId, { ...task, status: 'paused', error: task.status === 'running' ? '上次进程已结束；可从已提交批次继续' : undefined });
+    for (const task of store.tasks(projectId, { statuses: ['running', 'queued'] })) store.putTask(task.projectId, { ...task, status: 'paused', error: task.requestHistory?.at(-1)?.status === 'receiving' ? task.error : task.status === 'running' ? '上次进程已结束；可从已提交批次继续' : undefined });
     for (const project of projectId ? [requiredProject(projectId)] : projects()) if (project.status === 'running' || project.status === 'preparing') store.put('projects', { ...project, status: 'paused', stage: '等待继续', updatedAt: now() });
   }
   async function backfillTextEvidence(project) {
@@ -1480,7 +1480,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (!project.prepared || !project.workbenchDir || project.roundtripError || project.acceptance?.pendingIntegration) return;
     }
     if (project.runConfig?.extractionOnly) {
-      if (!adapting && project.status === 'running') updateProject(projectId, { status: 'ready', stage: '文字工作台就绪', runConfig: undefined });
+      if (!adapting && project.status === 'running') updateProject(projectId, { status: 'ready', stage: '文字工作台就绪', runConfig: project.runConfig.textRequestBudget && { textRequestBudget: project.runConfig.textRequestBudget, connections: {} } });
       return;
     }
     if (['all', 'translation'].includes(project.runConfig?.mode ?? 'all') && (project.runConfig?.processImages ?? settings.processImages) && !project.imagesPrepared) { queueImages(projectId); return; }
@@ -1761,6 +1761,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (!voiceBindingFresh(voiceBinding, selectVoice)) {
         throw Object.assign(new Error('本批人物用语依据已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
       }
+      if (replay && (!taskDependenciesFresh(task) || !readReceipts.every(createSemanticContext(currentEvidenceUnits(task, allUnits)).receiptFresh))) {
+        throw Object.assign(new Error('原回复所用资料已更新，已保留请求与账目'), { code: 'PRESEND_STALE' });
+      }
       if (pending.some(unit => {
         const current = store.unit(task.projectId, unit.id);
         return !current || isAutomationProtected(current) || current.revision !== unit.revision || current.sourceHash !== unit.sourceHash;
@@ -1774,9 +1777,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
     const budget = normalizeTextRequestBudget(requiredProject(task.projectId).runConfig?.textRequestBudget ?? settings.textRequestBudget);
     const budgetBinding = sha256([budget, connectionKey(connection), connection.maxOutputTokens, connection.verifiedBilling]);
-    if (requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
-      throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
-    }
     const accepted = acceptedTextIds(task, candidates);
     for (const unit of pending) accepted.delete(unit.id);
     const last = task.requestHistory?.at(-1);
@@ -1844,7 +1844,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       targets: pending.map(({ id, sourceHash, revision }) => ({ id, sourceHash, revision })), wire: prompt.wire?.state,
       dependencyHash: task.dependencyHash, reviewScopeVersion: task.reviewRoundId ? reviewVoiceScopeVersion(task.reviewScopeVersion, voiceBinding) : task.reviewScopeVersion,
       targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model, reasoning: connection.reasoning },
-      system: sha256(prompt.system), prompt: sha256(prompt.prompt) };
+      system: sha256(prompt.system), prompt: sha256(prompt.prompt),
+      replayContext: textReplayContext(prompt.wire, voiceBinding, staged?.receipts ?? task.evidenceReadReceipts ?? [], semanticReceipts) };
     const logicalStepId = task.logicalStepId ?? task.id;
     const stage = task.reviewStage ?? task.role;
     const requestMaterial = { system: prompt.system, prompt: prompt.prompt, role: task.role, model: connection.model, baseUrl: connection.baseUrl,
@@ -1852,17 +1853,19 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       requestContext: { projectId: task.projectId, taskId: task.id, purpose: task.role } };
     const bindingHash = textRequestBindingHash(requestMaterial);
     const requestsDirectory = path.join(requiredProject(task.projectId).workspaceDir, 'requests');
-    let replay;
-    if (last?.status === 'receiving' && !last.replayConsumed && last.recoveryBindingHash === bindingHash
-        && last.artifact?.directory === path.join(requestsDirectory, last.id) && taskDependenciesFresh(task)) {
-      replay = await readUnfinishedTextArtifact({ directory: last.artifact.directory, expectedRequestHash: bindingHash });
-    }
+    const replay = await recoverTextRequest({ last, requestsDirectory, current: requestMaterial,
+      dependenciesFresh: () => taskDependenciesFresh(task), evidenceFresh: evidenceIsFresh });
+    if (replay) { voiceBinding = replay.voiceBinding; semanticReceipts = replay.semanticReceipts; }
+    const readReceipts = replay?.evidence ?? recoveryBinding.replayContext.evidence;
     const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId).filter(record => !record.targetUnitIds?.length
       || pending.some(unit => record.targetUnitIds.includes(unit.id)));
     if (awaiting.some(record => !replay || record.requestId !== last.id)) {
       throw textStopError('TEXT_REQUEST_AWAITING', '上次发送缺少可核对的回执，已保留账目与未完成目标。', 'unconfirmed-send');
     }
-    const started = Date.now();
+    if (!replay && requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
+      throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
+    }
+    const started = Date.now(), replaySettlement = replay ? textReplaySettlement(replay, awaiting.find(record => record.requestId === last.id)) : {};
     let lastProgress = started;
     const request = replay ? { ...last, replayConsumed: true } : { id: randomUUID(), startedAt: now(), requested: pending.length, recoveryBindingHash: bindingHash,
       inputCharacters: requestPromptCharacters(prompt), status: 'receiving',
@@ -1886,7 +1889,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (!quiet) emit();
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
-    else save({});
     let simulatedReservation, managedTransport = false;
     const reserveSend = ({ index, reservation }) => {
       assertTargetsFresh();
@@ -1931,7 +1933,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     };
     const candidateBindings = () => pending.some(unit => candidates.get(unit.id)?.requestId === request.id) ? {
       candidateReadBindings: { ...task.candidateReadBindings, [request.id]: {
-        targets: recoveryBinding.targets, evidence: staged?.receipts ?? task.evidenceReadReceipts ?? [],
+        targets: recoveryBinding.targets, evidence: readReceipts,
         ...(voiceBinding ? { voiceBinding } : {}),
         ...(voiceBinding?.cards.length && task.reviewRoundId ? { reviewScopeVersion: recoveryBinding.reviewScopeVersion } : {}),
       } },
@@ -1965,8 +1967,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     try {
       assertTargetsFresh();
       if (replay) {
-        response = { ...receiveTextResponse(replay.text, { wire: prompt.wire, finishReason: replay.finishReason ?? 'interrupted' }),
-          finishReason: replay.finishReason ?? 'interrupted' };
+        response = { ...receiveTextResponse(replay.text, replay), finishReason: replay.finishReason };
       } else {
         await artifact.observe({ type: 'cooldown' });
         await cooldown.wait(connectionKey(connection), queueSignal);
@@ -2009,9 +2010,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         finally { await finishSimulation(); }
       }
       if (task.reviewPage) await reviewPageLanes.wait(task);
+      signal.throwIfAborted();
       // A paid response keeps its accounting even when the host rejects its text afterwards.
       Object.assign(request, providerFailure(response));
       if (voiceBinding?.cards.length) await refreshProjectVoice(task.projectId, task.targetLanguage);
+      if (replay) assertTargetsFresh();
       task = { ...task, ...deliverStaged() };
       if (response?.evidenceRequests?.length && requestContext) {
         if (!voiceBindingFresh(voiceBinding, selectVoice)) {
@@ -2036,7 +2039,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         const { answers, units, storyReceipts, checkpoint: readingCheckpoint, readMaterialHashes, localReceipts } = resolved;
         store.transaction(task.projectId, () => {
-          observeLedger({ ...counts, locallyResolved: true });
+          observeLedger({ ...counts, locallyResolved: true, ...replaySettlement });
           save({ dependencies, dependencyHash: dependencyHash(dependencies),
             ...(resolved.progress ? { windowAttempts: 0 } : {}),
             evidenceRounds: (task.evidenceRounds ?? 0) + 1, readNoProgress,
@@ -2082,8 +2085,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           decisions: clone(response.semanticDecisions), receipts: clone(semanticReceipts),
           inputRevisions: pending.map(unit => ({ id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash })) } : undefined;
         store.transaction(task.projectId, () => {
-          if (!review) assertReviewPageCommit(task, assertTargetsFresh, () => currentEvidenceUnits(task, allUnits), staged?.receipts ?? task.evidenceReadReceipts ?? []);
-          observeLedger({ locallyResolved: true });
+          if (!review) assertReviewPageCommit(task, assertTargetsFresh, () => currentEvidenceUnits(task, allUnits), readReceipts);
+          observeLedger({ locallyResolved: true, ...replaySettlement });
           save({ candidateRecords: [...candidates.values()], ...candidateBindings(), textStop: undefined,
             responseSummary: { requested: pending.length, returned: request.returned, accepted: candidates.size, finishReason: response.finishReason },
             ...(request.newValidIds?.length ? { windowAttempts: 0, readNoProgress: 0 } : {}),
@@ -2098,6 +2101,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return [...checkpoint.errors, ...(review?.errors ?? []).map(error => error.message)];
       }
     } catch (error) {
+      if (replay && signal.aborted) throw error;
       if (error.completedRecords?.length && (!task.reviewPage || error.partialReview)) {
         admitTerminal(error.completedRecords);
         bindNameReviews(undefined, false);
@@ -2146,11 +2150,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         candidateRecords: [...candidates.values()], ...candidateBindings(), error: errorMessage(error), lastFailure: failureDetails(error, request),
         ...(durableTextStop(error) ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason,
           ...(requiresBudgetReconfiguration(error.stopReason) ? { budgetBinding } : {}) } } : {}) });
-      if (signal.aborted && (error === signal.reason || error?.name === 'AbortError' || error?.category === 'cancelled')
-          || task.reviewPage && response && error.code === 'PRESEND_STALE') {
-        // A locally closed receive window keeps its send charge and releases only the target lock.
-        await artifact.observe({ type: 'locally-resolved' });
-      }
+      if (task.reviewPage && response && error.code === 'PRESEND_STALE') await artifact.observe({ type: 'locally-resolved' });
       request.artifact = await artifact.fail(error, response);
       save({});
       if (error.code === 'READ_NO_PROGRESS') addIssue(task.projectId, 'semantic-evidence', errorMessage(error));
@@ -3426,7 +3426,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           technicalPlan: { decision: 'verified-adapter', summary: '技术配方已完成原样回写与改文小样', selectedCandidateIds: [] },
           nameGlossary: scanTerminology(store.units(projectId), current.nameGlossary, current.targetLanguage),
           status: current.status === 'running' ? continueProduction ? 'running' : 'ready' : current.status,
-          runConfig: continueProduction ? current.runConfig : undefined,
+          runConfig: continueProduction ? current.runConfig : current.runConfig?.textRequestBudget && { textRequestBudget: current.runConfig.textRequestBudget, connections: {} },
           stage: current.status === 'running' ? continueProduction ? '适配完成，继续文字制作' : '文字工作台就绪' : current.stage, lastError: undefined,
           inventory: { ...current.inventory, adaptationRecipe: result.recipe?.recipeId },
         });
@@ -4258,7 +4258,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       updateProject(projectId, { adaptationDeferred: false });
       return api.startProject({ projectId, retryAdaptation: true });
     },
-    async startProject({ projectId, mode, retryAdaptation = false }) {
+    async startProject({ projectId, mode, retryAdaptation = false, allowTextBudgetIncrease = [] }) {
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       let project = availableProject(projectId);
       if (preparing.has(projectId)) return detail(projectId);
@@ -4312,7 +4312,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const technical = clone(configuredConnection('technical'));
         await connectionFor('technical', technical);
         updateProject(projectId, { status: 'running', stage: '正在提取文字', lastError: undefined,
-          runConfig: { extractionOnly: true, targetLanguage: settings.targetLanguage, connections: { technical } } });
+          runConfig: { extractionOnly: true, targetLanguage: settings.targetLanguage, textRequestBudget: project.runConfig?.textRequestBudget, connections: { technical } } });
         await plan(projectId); wake(); return detail(projectId);
       }
       const reviewOnly = ['proofreading', 'review-issues'].includes(mode);
@@ -4381,7 +4381,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           textRound: resuming ? project.textRound : undefined,
           nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
-            textRequestBudget: runTextRequestBudget(settings.textRequestBudget, resuming ? project.runConfig?.textRequestBudget : undefined), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
+            textRequestBudget: runTextRequestBudget(settings.textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
       await plan(projectId); wake(); return detail(projectId);

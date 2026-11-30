@@ -533,6 +533,9 @@ test('a compatibility-rejected page stays staged when its replacement cannot res
   assert.equal(f.requests.length, 2);
   await f.service.saveSettings({ ...settings, textRequestBudget: { ...settings.textRequestBudget, maxActualSends: 4 } });
   await f.service.startProject({ projectId: f.project.id });
+  assert.equal((await settled(f)).status, 'paused');
+  assert.equal(f.requests.length, 2);
+  await f.service.startProject({ projectId: f.project.id, allowTextBudgetIncrease: ['maxActualSends'] });
   assert.equal((await settled(f)).status, 'completed');
   assert.equal(f.requests.length, 4);
   assert.deepEqual(delivered, [

@@ -34,30 +34,48 @@ const optionalSetting = value => value == null || value === '' ? undefined : val
 const microUnits = 1_000_000;
 const moneyAmount = value => Number.isFinite(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER / microUnits;
 
-export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
-  const explicitSends = optionalSetting(value?.maxActualSends);
-  const autoVersion = optionalSetting(value?.autoVersion) ?? (auto && explicitSends === undefined ? TEXT_SEND_BUDGET_VERSION : undefined);
+const textCapFields = ['maxActualSends', 'maxEvidenceContinuations', 'maxTokens', 'maxCost'];
+
+function checkedTextRequestBudget(value) {
+  if (value != null && (typeof value !== 'object' || Array.isArray(value))) throw new Error('文字任务预算格式无效。');
+  const limits = Object.fromEntries([...textCapFields, 'autoVersion'].map(key => [key, optionalSetting(value?.[key])])
+    .filter(([, limit]) => limit !== undefined));
+  const { maxActualSends, maxEvidenceContinuations, maxTokens, maxCost, autoVersion } = limits;
   if (autoVersion !== undefined && autoVersion !== TEXT_SEND_BUDGET_VERSION) throw new Error('文字任务自动预算版本不受支持。');
-  const sendLimit = autoVersion && explicitSends === undefined ? { autoVersion }
-    : { maxActualSends: explicitSends ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends };
-  const maxEvidenceContinuations = optionalSetting(value?.maxEvidenceContinuations) ?? DEFAULT_TEXT_REQUEST_BUDGET.maxEvidenceContinuations;
-  const maxTokens = optionalSetting(value?.maxTokens), maxCost = optionalSetting(value?.maxCost);
   const currency = currencyCode(value?.currency);
-  if (![explicitSends ?? 0, maxEvidenceContinuations, maxTokens ?? 0].every(countLimit)) {
+  if (![maxActualSends, maxEvidenceContinuations, maxTokens].every(limit => limit === undefined || countLimit(limit))) {
     throw new Error('文字任务的发送、补查续询和 token 上限须为非负整数。');
   }
   if (maxCost !== undefined && (!moneyAmount(maxCost) || !/^[A-Z]{3}$/.test(currency))) {
     throw new Error('硬金额上限需要非负金额和三位币种代码。');
   }
-  return { ...sendLimit, maxEvidenceContinuations, ...(maxTokens !== undefined ? { maxTokens } : {}),
-    ...(maxCost !== undefined ? { maxCost, currency } : {}) };
+  if (maxCost !== undefined) limits.currency = currency;
+  return limits;
 }
 
-export function runTextRequestBudget(configured, saved) {
-  if (configured.autoVersion && !saved?.autoVersion && saved?.maxActualSends !== undefined) {
-    return normalizeTextRequestBudget({ ...configured, maxActualSends: saved.maxActualSends });
+export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
+  const { autoVersion, maxActualSends, ...limits } = checkedTextRequestBudget(value);
+  const sendLimit = maxActualSends === undefined && (autoVersion || auto) ? { autoVersion: TEXT_SEND_BUDGET_VERSION }
+    : { maxActualSends: maxActualSends ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends };
+  return { ...sendLimit, maxEvidenceContinuations: DEFAULT_TEXT_REQUEST_BUDGET.maxEvidenceContinuations, ...limits };
+}
+
+export function runTextRequestBudget(configured, saved, { allowIncrease = [] } = {}) {
+  const current = checkedTextRequestBudget(configured), previous = checkedTextRequestBudget(saved);
+  if (current.currency && previous.currency && current.currency !== previous.currency) {
+    throw textBudgetStop('text-cost-currency-conflict');
   }
-  return { ...configured, ...(saved?.autoVersion ? { autoVersion: saved.autoVersion } : {}) };
+  for (const key of textCapFields) {
+    const limit = previous[key];
+    if (limit === undefined) continue;
+    if (current[key] === undefined || !Array.isArray(allowIncrease) || !allowIncrease.includes(key)) {
+      current[key] = Math.min(current[key] ?? limit, limit);
+    }
+  }
+  if (previous.currency) current.currency = previous.currency;
+  if (previous.autoVersion) current.autoVersion = previous.autoVersion;
+  else if (current.maxActualSends !== undefined) delete current.autoVersion;
+  return current;
 }
 
 /** Count the pages produced by the same capacity and prompt path used for a successful send. */
@@ -116,6 +134,8 @@ export function textBudgetStop(stopReason) {
     'text-evidence-limit': '文字任务已达到补查续询次数上限，已保存进度。',
     'text-token-limit': '剩余 token 额度不足以预占本次请求，已保存进度。',
     'text-cost-limit': '剩余金额不足以预占本次请求，已保存进度。',
+    'text-budget-invalid': '已保存的文字任务预算无效，已停止发送。',
+    'text-cost-currency-conflict': '已保存的硬金额上限与当前设置币种不同，已停止发送。',
     'unverified-input-bound': '文字任务缺少经核实的输入 token 上限，已停止发送。',
     'unbounded-output': '文字模型缺少可执行的输出 token 上限，已停止发送。',
     'unverified-pricing': '文字模型缺少同币种、经核实的费率，已停止发送。',
@@ -581,6 +601,11 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         if (reserveSend) {
           const admitted = reserveSend({ index, reservation });
           if (!admitted?.ok) throw textBudgetStop(admitted?.reason ?? 'missing-reservation');
+          if (queueSignal?.aborted || requestOptions.signal?.aborted) {
+            await emit({ type: 'send-cancelled-before-dispatch', index });
+            queueSignal?.throwIfAborted();
+            requestOptions.signal?.throwIfAborted();
+          }
         }
         requestId = responseHeaders = statusCode = rawUsage = capacityFailure = undefined;
         transportRequests = index;
@@ -601,6 +626,9 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         requestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? undefined;
         responseHeaders = Object.fromEntries(response.headers); statusCode = response.status;
         await emit({ type: 'headers', index, statusCode, requestId, contentType: response.headers.get('content-type') });
+        const rejected = response.status >= 300;
+        const finishRejection = () => reserveSend && rejected
+          ? emit({ type: 'send-terminal', index, terminal: 'rejection' }) : undefined;
         if (response.body) {
           const decoder = new TextDecoder();
           let receivedBytes = 0;
@@ -614,14 +642,19 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
               }
               await emit({ type: 'raw-chunk', index, text: decoder.decode(chunk, { stream: true }) }); controller.enqueue(chunk);
             },
-            async flush() { const text = decoder.decode(); if (text) await emit({ type: 'raw-chunk', index, text }); await emit({ type: 'body-end', index }); },
+            async flush() {
+              const text = decoder.decode();
+              if (text) await emit({ type: 'raw-chunk', index, text });
+              await emit({ type: 'body-end', index });
+              await finishRejection();
+            },
           }));
           response = new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
-        }
+        } else await finishRejection();
         if (hardLimit && [400, 422].includes(statusCode)) {
           const text = await response.clone().text();
           if (rejectsCeiling(text)) {
-            rememberRejectedUsage(text);
+            await rememberRejectedUsage(text);
             throw textBudgetStop('unbounded-output');
           }
         }
@@ -631,8 +664,10 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         }
         return response;
       };
-      const rememberRejectedUsage = text => {
+      const rememberRejectedUsage = async text => {
         try { rawUsage = JSON.parse(text)?.usage; } catch { /* The rejection may be plain text. */ }
+        if (reserveSend && rawUsage) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'rejection',
+          rawUsage, costCurrency: reportedCostCurrency(rawUsage) });
       };
       // Every attempt (including fallbacks) carries the output fuse, so truncation stays bounded.
       const withBudget = requestOptions => {
@@ -653,7 +688,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         const rejected = prepared.ceiling && rejectsCeiling(text) ? 'ceiling' : undefined;
         if (!rejected) break;
         markFieldRejected(compatibilityKey, rejected);
-        rememberRejectedUsage(text);
+        await rememberRejectedUsage(text);
         prepared = withBudget(options);
         response = await send(prepared.requestOptions);
       }
@@ -662,7 +697,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         const body = JSON.parse(prepared.requestOptions.body);
         if (body.stream === true) {
           body.stream = false; delete body.stream_options;
-          rememberRejectedUsage(streamRejection);
+          await rememberRejectedUsage(streamRejection);
           response = await send({ ...prepared.requestOptions, body: JSON.stringify(body) });
         }
       }
@@ -751,6 +786,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
     const [usage, finishReason, metadata] = await Promise.all([response.usage, response.finishReason, response.response]);
     Object.assign(terminal, { usage, finishReason });
     requestId ??= metadata?.id;
+    const costCurrency = reportedCostCurrency(rawUsage, usage);
+    if (reserveSend) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'response', usage, rawUsage, costCurrency });
     const parsed = parseTerminal(finishReason);
     if (parsed.readingNotes !== undefined && typeof parsed.readingNotes !== 'string') {
       const error = new Error('阅读笔记需要使用字符串并标明证据 ID，请按本阶段协议继续。'); error.code = 'INVALID_RESPONSE'; throw error;
@@ -762,9 +799,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       const error = new Error('校对需要明确的本批完成标记，或可定位的修改与疑点。');
       error.code = 'INVALID_RESPONSE'; throw error;
     }
-    const costCurrency = reportedCostCurrency(rawUsage, usage);
     await emit({ type: 'parsed', finishReason, textCharacters, reasoningCharacters,
-      ...(reserveSend ? { usage, rawUsage, transportRequests, costCurrency } : {}) });
+      ...(reserveSend ? { index: transportRequests, usage, rawUsage, transportRequests, costCurrency } : {}) });
     if (wire && !wire.review && !parsed.evidenceRequests?.length && parsed.records?.length) {
       // Admission happens only after the entire delivery has been diagnosed.
       parsed.records.forEach(record => completedIds.add(record.id));

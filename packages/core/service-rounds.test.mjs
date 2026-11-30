@@ -674,7 +674,7 @@ test('three no-progress readings persist stop, EOF and cursor across service res
 
   settings.textRequestBudget.maxActualSends = 5;
   await reopened.saveSettings(settings);
-  await reopened.startProject({ projectId: project.id, mode: 'translation' });
+  await reopened.startProject({ projectId: project.id, mode: 'translation', allowTextBudgetIncrease: ['maxActualSends'] });
   await until(async () => (await reopened.getProject({ projectId: project.id })).status === 'completed', 'Replacement did not resume', 5000);
   assert.equal(calls, 5);
   const final = (await reopened.listText({ projectId: project.id })).units[0];
@@ -710,7 +710,7 @@ test('same cap restart sends zero and a larger cap delivers the staged page befo
   assert.equal(calls, 1);
   options.connection.model = 'neutral-second-model'; options.textRequestBudget.maxActualSends = 3;
   await reopened.saveSettings(options);
-  await reopened.startProject({ projectId: project.id, mode: 'translation' }); await waitStatus(reopened, 'completed');
+  await reopened.startProject({ projectId: project.id, mode: 'translation', allowTextBudgetIncrease: ['maxActualSends'] }); await waitStatus(reopened, 'completed');
   assert.equal(calls, 3);
   assert.deepEqual(spans, [[0, 2], [2, 4]]);
   assert.equal(inspect.tasks(project.id).find(task => task.status === 'succeeded').logicalStepId, before.logicalStepId);
@@ -768,7 +768,7 @@ test('process termination preserves accepted A and resumes B exactly once withou
   const raised = defaultSettings();
   raised.connection.model = 'neutral-updated-model'; raised.textRequestBudget.maxActualSends = 2;
   await reopened.saveSettings(raised);
-  await reopened.startProject({ projectId: project.id, mode: 'translation' });
+  await reopened.startProject({ projectId: project.id, mode: 'translation', allowTextBudgetIncrease: ['maxActualSends'] });
   await until(async () => (await reopened.getProject({ projectId: project.id })).status === 'completed', 'B did not finish after raising the budget');
   assert.deepEqual(resumedCalls.map(call => call.ids), [[b.id]]);
   assert.equal(resumedCalls[0].references.includes(a.id), false);
@@ -1212,7 +1212,7 @@ for (const earlierPage of [false, true]) test(`resuming review revalidates a sta
   edited = true;
   settings.textRequestBudget.maxActualSends = earlierPage ? 4 : 3;
   await f.service.saveSettings(settings);
-  await f.service.startProject({ projectId: project.id, mode: 'proofreading' });
+  await f.service.startProject({ projectId: project.id, mode: 'proofreading', allowTextBudgetIncrease: ['maxActualSends'] });
   await waitStatus('completed');
   assert.deepEqual(sentEvidence, [newTranslation]);
   if (earlierPage) {

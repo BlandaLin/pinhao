@@ -97,7 +97,7 @@ test('one remaining logical send is reserved once across sibling tasks and two p
   const { root, dataDir } = await fixture(t), first = createStore(dataDir), second = createStore(dataDir);
   try {
     first.put('projects', project(root, 'shared'));
-    const attempt = taskId => ({ requestId: `request-${taskId}`, taskId, logicalStepId: 'phase', role: 'proofreading',
+    const attempt = taskId => ({ requestId: `request-${taskId}`, taskId, logicalStepId: 'phase', role: 'proofreading', stage: 'proofreading',
       index: 1, targetUnitIds: [taskId], budget: { maxActualSends: 1 } });
     const results = await Promise.all([[first, 'a'], [second, 'b']].map(async ([owner, taskId]) => {
       await new Promise(resolve => setImmediate(resolve));
@@ -107,7 +107,8 @@ test('one remaining logical send is reserved once across sibling tasks and two p
     assert.equal(results.find(result => !result.ok).reason, 'text-send-limit');
     const [pending] = second.textRequestAwaiting('shared', 'phase');
     assert.equal(first.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 1);
-    second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, dispatched: true });
+    second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, dispatched: true, locallyResolved: true,
+      status: 'failed', errorCategory: 'cancelled', artifactFinalized: true });
     assert.equal(first.textRequestUsage('shared', 'phase').total.httpAttempts, 1);
     assert.equal(first.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 0);
     assert.deepEqual(second.reserveTextSend('shared', { ...attempt(pending.taskId), index: 2 }), { ok: false, reason: 'text-send-limit' });
@@ -116,6 +117,8 @@ test('one remaining logical send is reserved once across sibling tasks and two p
     assert.deepEqual(second.reserveTextSend('shared', overlap), { ok: false, reason: 'text-target-awaiting' });
     assert.deepEqual(second.reserveTextSend('shared', { ...overlap, stage: 'consistency' }), { ok: true });
     second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, headers: true, sendStatusCode: 400 });
+    assert.deepEqual(second.textRequestAwaiting('shared', 'phase').map(entry => entry.requestId), [pending.requestId]);
+    second.observeTextRequest('shared', { requestId: pending.requestId, index: 1, sendTerminal: 'rejection' });
     first.backfillTextRequests('shared', { entries: [{ projectId: 'shared', requestId: pending.requestId,
       sends: { 1: { headers: true, statusCode: 400 }, 2: { intent: true, journalOnly: true } } }] });
     assert.equal(second.textRequestUsage('shared', 'phase').total.uncertainDispatchAttempts, 0);

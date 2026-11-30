@@ -132,12 +132,20 @@ const costUnits = (value, upper) => {
 };
 
 export function mergeTextRequest(prior = {}, evidence) {
-  const { index, intent, dispatched, headers, sendStatusCode, reservation, budgetCharge,
+  const { index, intent, dispatched, headers, sendStatusCode, sendTerminal, sendUsage, sendCostCurrency,
+    cancelledBeforeSend, resolvedSendIndex, reservation, budgetCharge,
     transportRequests, fetchStarted, sends: observations, usage, costCurrency, evidenceContinuation, artifactFinalized,
     evidenceRounds, evidenceQueries, localPages, pageHits, ...fields } = evidence;
   const sends = { ...prior.sends };
   const mark = (key, value) => {
-    if (sendIndex(Number(key))) sends[key] = { ...sends[key], ...value };
+    if (!sendIndex(Number(key))) return;
+    const previous = sends[key];
+    const conflictingCurrency = previous?.costCurrency === null || value.costCurrency === null
+      || previous?.costCurrency && value.costCurrency && previous.costCurrency !== value.costCurrency;
+    sends[key] = { ...previous, ...value,
+      ...(conflictingCurrency ? { costCurrency: null } : {}),
+      ...(previous?.usage && value.usage ? { usage: mergeUsage(previous.usage, value.usage) } : {}),
+    };
   };
   for (const [key, send] of Object.entries(observations ?? {})) mark(key, send);
   if (index !== undefined) mark(index, {
@@ -145,6 +153,10 @@ export function mergeTextRequest(prior = {}, evidence) {
     ...(dispatched ? { dispatched: true } : {}),
     ...(headers ? { headers: true } : {}),
     ...(count(sendStatusCode) !== undefined ? { statusCode: sendStatusCode } : {}),
+    ...(sendTerminal ? { terminal: sendTerminal } : {}),
+    ...(sendUsage ? { usage: sendUsage } : {}),
+    ...(sendCostCurrency !== undefined ? { costCurrency: sendCostCurrency } : {}),
+    ...(cancelledBeforeSend ? { cancelledBeforeSend: true } : {}),
     ...(reservation ? { reservation } : {}),
     ...(budgetCharge ? { budgetCharge } : {}),
   });
@@ -152,13 +164,18 @@ export function mergeTextRequest(prior = {}, evidence) {
   if (declared !== undefined) {
     // Indexed observations take precedence. Older terminal summaries can supply the missing indexes.
     let missing = declared - Object.values(sends).filter(actuallySent).length;
-    for (const key of Object.keys(sends).filter(key => !actuallySent(sends[key]))) {
+    for (const key of Object.keys(sends).filter(key => !actuallySent(sends[key]) && !sends[key].cancelledBeforeSend)) {
       if (missing > 0) { mark(key, { dispatched: true, journalOnly: false }); missing--; }
-      else mark(key, { cancelledBeforeSend: true });
+      // A durable reservation needs its own proof that fetch was never invoked.
+      else if (sends[key].journalOnly) mark(key, { cancelledBeforeSend: true });
     }
     for (let key = 1; missing > 0; key++) {
       if (!sends[key]) { mark(key, { dispatched: true }); missing--; }
     }
+  }
+  const resolved = sends[resolvedSendIndex];
+  if (resolved && actuallySent(resolved) && hasTextSendReceipt({ ...prior, ...fields }, String(resolvedSendIndex), resolved, lastActualSend({ sends }))) {
+    mark(resolvedSendIndex, { locallyResolved: true });
   }
   // A currency belongs to its amount. Duplicate receipts with conflicting currencies cannot
   // release a reservation, even when either amount is individually usable for the report.
@@ -183,18 +200,40 @@ function lastActualSend(entry) {
   return Object.entries(entry.sends ?? {}).findLast(([, send]) => actuallySent(send))?.[0];
 }
 
-export function textRequestAwaiting(entry) {
-  if (entry.locallyResolved) return false;
-  const interrupted = ['transport', 'timeout', 'cancelled'].includes(entry.errorCategory)
-    || entry.status === 'failed' && !entry.errorCategory;
+const interruptedTextRequest = entry => ['transport', 'timeout', 'cancelled'].includes(entry.errorCategory)
+  || entry.status === 'cancelled' || entry.status === 'failed' && !entry.errorCategory;
+const reportedSendIndex = (entry, last) => entry.parsedSendIndex === undefined ? last
+  : sendIndex(entry.parsedSendIndex) ? String(entry.parsedSendIndex) : undefined;
+
+function hasTextSendReceipt(entry, index, send, last) {
+  return ['response', 'rejection'].includes(send.terminal) || index === reportedSendIndex(entry, last) && (entry.transportCompleted || entry.status === 'received'
+    || entry.status === 'failed' && !interruptedTextRequest(entry) && entry.usage);
+}
+
+function textSendReceipt(entry, index, send, last) {
+  if (!hasTextSendReceipt(entry, index, send, last)) return {};
+  const requestUsage = index === reportedSendIndex(entry, last) ? entry.usage : undefined;
+  const requestCurrency = requestUsage ? entry.costCurrency : undefined;
+  const currency = send.costCurrency === null || requestCurrency === null
+    || send.costCurrency && requestCurrency && send.costCurrency !== requestCurrency ? null : send.costCurrency ?? requestCurrency;
+  return { usage: send.usage && requestUsage ? mergeUsage(send.usage, requestUsage) : send.usage ?? requestUsage, currency };
+}
+
+export function awaitingTextSendIndexes(entry) {
   const last = lastActualSend(entry);
-  return Object.entries(entry.sends ?? {}).some(([index, send]) => {
+  return Object.entries(entry.sends ?? {}).filter(([index, send]) => {
     if (!occupied(send)) return false;
-    if (!actuallySent(send)) return true;
-    const statusCode = send.statusCode ?? (index === last ? entry.statusCode : undefined);
-    if (statusCode >= 300) return false;
-    return !entry.status || entry.artifactFinalized === false || interrupted && !entry.transportCompleted && !entry.usage;
-  });
+    if (!actuallySent(send) || !hasTextSendReceipt(entry, index, send, last)) return true;
+    if (send.terminal === 'rejection' || send.locallyResolved) return false;
+    // Legacy cancellation could mark the whole request locally resolved before the provider replied.
+    if (entry.locallyResolved && !interruptedTextRequest(entry)) return false;
+    return !entry.status || entry.artifactFinalized === false
+      || entry.transportCompleted && ['cancelled', 'timeout', 'transport'].includes(entry.errorCategory);
+  }).map(([index]) => Number(index));
+}
+
+export function textRequestAwaiting(entry) {
+  return awaitingTextSendIndexes(entry).length > 0;
 }
 
 export function createTextSendPlan(version, roundId, pages, maxEvidenceContinuations = 24) {
@@ -259,6 +298,9 @@ export function summarizeTextRequests(entries, { basis = 'persistent-text-reques
     const { projectId = 'unknown', taskId = 'unknown', status, errorCategory, usage } = entry;
     const sends = Object.values(entry.sends ?? {});
     const attempts = sends.filter(actuallySent).length, exposed = sends.filter(occupied).length;
+    const reportedIndex = reportedSendIndex(entry, lastActualSend(entry));
+    const reports = Object.entries(entry.sends ?? {}).filter(([, send]) => actuallySent(send))
+      .map(([index, send]) => send.usage ?? (index === reportedIndex ? usage : undefined)).filter(Boolean);
     const groups = [total, byProject[projectId] ??= emptyTextTotals(), byTask[JSON.stringify([projectId, taskId])] ??= emptyTextTotals()];
     for (const group of groups) {
       group.requests++; group.httpAttempts += attempts;
@@ -277,15 +319,15 @@ export function summarizeTextRequests(entries, { basis = 'persistent-text-reques
       group.evidenceQueries += entry.evidenceQueries ?? 0;
       group.localPages += entry.localPages ?? 0;
       group.pageHits += entry.pageHits ?? 0;
-      const reported = attempts > 0 && usage ? 1 : 0;
-      const unknownUsage = exposed - (reported && TOKEN_KEYS.some(key => usage[key] !== null) ? 1 : 0);
-      const unknownCost = exposed - (reported && usage.cost !== null ? 1 : 0);
+      const unknownUsage = exposed - reports.filter(report => TOKEN_KEYS.some(key => report[key] !== null)).length;
+      const unknownCost = exposed - reports.filter(report => report.cost !== null).length;
       group.unknownUsageAttempts += unknownUsage; group.unknownCostAttempts += unknownCost;
       if (unknownUsage) group.unknownUsageRequests++;
       if (unknownCost) group.unknownCostRequests++;
-      if (!reported) continue;
-      if (usage.cost !== null) group.knownCost = (group.knownCost ?? 0) + usage.cost;
-      for (const key of TOKEN_KEYS) if (usage[key] !== null) group[key] = (group[key] ?? 0) + usage[key];
+      for (const report of reports) {
+        if (report.cost !== null) group.knownCost = (group.knownCost ?? 0) + report.cost;
+        for (const key of TOKEN_KEYS) if (report[key] !== null) group[key] = (group[key] ?? 0) + report[key];
+      }
     }
   }
   return { basis, total, byProject: { ...byProject }, byTask: { ...byTask } };
@@ -300,7 +342,7 @@ export function textSendStopReason(entries, current, { index, evidenceContinuati
   if (evidenceContinuation && !Object.values(current?.sends ?? {}).some(occupied)
       && total.reservedEvidenceContinuations >= maxEvidenceContinuations) return 'text-evidence-limit';
   if (maxTokens === undefined && maxCost === undefined) return;
-  if (maxTokens !== undefined && count(reservation?.tokens) === undefined) return 'text-token-bound-unavailable';
+  if (maxTokens !== undefined && !count(reservation?.tokens)) return 'text-token-bound-unavailable';
   if (maxCost !== undefined && (!currency || currency !== reservation?.currency || !safeCost(reservation?.cost))) return 'text-cost-bound-unavailable';
   let tokens = maxTokens === undefined ? 0n : BigInt(reservation.tokens);
   let cost = maxCost === undefined ? 0n : costUnits(reservation.cost, true);
@@ -308,7 +350,7 @@ export function textSendStopReason(entries, current, { index, evidenceContinuati
     const last = lastActualSend(entry);
     for (const [key, send] of Object.entries(entry.sends ?? {})) {
       if (!occupied(send)) continue;
-      const terminalUsage = key === last && (entry.status || entry.transportCompleted) ? entry.usage : undefined;
+      const { usage: terminalUsage, currency: receiptCurrency } = textSendReceipt(entry, key, send, last);
       if (maxTokens !== undefined) {
         // A partial usage report can have an inferred total; keep the bound unless both components exist.
         const input = count(terminalUsage?.promptTokens), output = count(terminalUsage?.completionTokens);
@@ -317,12 +359,13 @@ export function textSendStopReason(entries, current, { index, evidenceContinuati
           tokens += reported > components ? reported : components;
         } else {
           const bound = count(send.reservation?.tokens);
-          if (bound === undefined) return 'text-token-bound-unavailable';
+          if (!bound) return 'text-token-bound-unavailable';
           tokens += BigInt(bound);
         }
       }
       if (maxCost !== undefined) {
-        const amount = entry.costCurrency === currency && terminalUsage?.cost != null ? terminalUsage.cost
+        if (terminalUsage?.cost != null && receiptCurrency !== undefined && receiptCurrency !== currency) return 'text-cost-bound-unavailable';
+        const amount = receiptCurrency === currency && terminalUsage?.cost != null ? terminalUsage.cost
           : send.reservation?.currency === currency ? send.reservation.cost
           : undefined;
         if (!safeCost(amount)) return 'text-cost-bound-unavailable';
@@ -347,16 +390,28 @@ export function textRequestFromArtifact(artifact, fallbackProjectId) {
   const sends = {};
   for (const event of events) {
     const index = event.index ?? 1;
-    if (!sendIndex(index) || !['send-intent', 'send', 'headers'].includes(event.type)) continue;
+    if (!sendIndex(index)) continue;
     const { reservedTokens, reservedCost, reservedCurrency } = event;
-    sends[index] = { ...sends[index], ...(event.type === 'headers' ? { headers: true } : { intent: true }),
-      journalOnly: event.type === 'send-intent' && (sends[index]?.journalOnly ?? true),
-      ...(event.type === 'headers' && count(event.statusCode) !== undefined ? { statusCode: event.statusCode } : {}),
-      ...(event.dispatched === true ? { dispatched: true } : {}),
-      ...(reservedTokens !== undefined || reservedCost !== undefined ? {
-        reservation: { tokens: reservedTokens, cost: reservedCost, currency: reservedCurrency },
-      } : {}),
-    };
+    const send = sends[index];
+    if (['send-intent', 'send', 'headers'].includes(event.type)) {
+      sends[index] = { ...send, ...(event.type === 'headers' ? { headers: true } : { intent: true }),
+        journalOnly: event.type !== 'headers' && !event.dispatched && (send?.journalOnly ?? true),
+        ...(event.type === 'headers' && count(event.statusCode) !== undefined ? { statusCode: event.statusCode } : {}),
+        ...(event.dispatched === true ? { dispatched: true } : {}),
+        ...(event.simulated === true ? { terminal: 'response' } : {}),
+        ...(reservedTokens !== undefined || reservedCost !== undefined ? {
+          reservation: { tokens: reservedTokens, cost: reservedCost, currency: reservedCurrency },
+        } : {}),
+      };
+    } else if (event.type === 'send-cancelled-before-dispatch') {
+      sends[index] = { ...send, cancelledBeforeSend: true, journalOnly: false };
+    } else if (event.type === 'send-terminal' || event.type === 'body-end' && send?.statusCode >= 300) {
+      const usage = mergeUsage(event.rawUsage, event.usage);
+      sends[index] = { ...send, dispatched: true, journalOnly: false, terminal: event.terminal ?? 'rejection',
+        ...(usage ? { usage } : {}), ...(event.costCurrency ? { costCurrency: event.costCurrency } : {}) };
+    } else if (event.type === 'locally-resolved' && event.index && send && actuallySent(send)) {
+      sends[index] = { ...send, locallyResolved: true };
+    }
   }
   const terminal = events.findLast(event => ['failure', 'parsed'].includes(event.type));
   const failure = result.status !== 'received' && terminal?.type === 'failure' ? terminal : undefined;
@@ -373,6 +428,7 @@ export function textRequestFromArtifact(artifact, fallbackProjectId) {
     statusCode: summary.statusCode ?? result.error?.statusCode ?? terminal?.statusCode,
     errorCategory: result.error?.category ?? failure?.category, transportRequests: summary.transportRequests ?? terminal?.transportRequests,
     fetchStarted: summary.fetchStarted ?? terminal?.fetchStarted, transportCompleted: parsed ? true : undefined,
+    parsedSendIndex: parsed?.index ?? parsed?.transportRequests,
     sends, usage, locallyResolved, evidenceContinuation: request.evidenceContinuation, costCurrency: summary.costCurrency ?? terminal?.costCurrency,
     evidenceRounds: evidence.evidenceRounds, evidenceQueries: evidence.evidenceQueries ?? count(summary.evidenceRequests),
     localPages: evidence.localPages, pageHits: evidence.pageHits,

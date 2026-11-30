@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mergeUsage, mergeTextRequest, normalizeUsage, summarizeRequestArtifacts, textSendStopReason, recordUsage, resetUsage, usageSummary } from './usage.mjs';
+import { awaitingTextSendIndexes, mergeUsage, mergeTextRequest, normalizeUsage, summarizeRequestArtifacts, textSendStopReason, recordUsage, resetUsage, usageSummary } from './usage.mjs';
 import { loadRequestUsageSummary } from './request-artifacts.mjs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -120,24 +120,46 @@ test('a persisted send intention is not proof of an HTTP attempt or a paid cance
   assert.equal(interrupted.total.unknownCostAttempts, 1); assert.equal(interrupted.total.knownCost, null);
 });
 
-test('a disconnect after successful headers stays unresolved while a received rejection does not', () => {
-  const artifact = (id, statusCode) => ({ id,
-    events: [{ type: 'send', dispatched: true, index: 1 }, { type: 'headers', index: 1, statusCode }],
-    result: { status: 'failed', error: { category: 'transport' }, summary: { transportRequests: 1 } },
+test('a cancelled send stays unresolved after either kind of header until there is a complete rejection', () => {
+  const artifact = (id, statusCode, complete) => ({ id,
+    events: [{ type: 'send', dispatched: true, index: 1 }, { type: 'headers', index: 1, statusCode },
+      ...(complete ? [{ type: 'send-terminal', index: 1, terminal: 'rejection' }] : []), { type: 'locally-resolved' }],
+    result: { status: 'failed', error: { category: 'cancelled' }, summary: { transportRequests: 1 } },
   });
-  const { total } = summarizeRequestArtifacts([artifact('lost', 200), artifact('rejected', 400)]);
-  assert.equal(total.httpAttempts, 2);
-  assert.equal(total.unresolvedRequests, 1);
-  assert.equal(total.unknownCostAttempts, 2);
+  const { total } = summarizeRequestArtifacts([artifact('lost-200', 200), artifact('lost-400', 400), artifact('rejected', 400, true)]);
+  assert.equal(total.httpAttempts, 3);
+  assert.equal(total.unresolvedRequests, 2);
+  assert.equal(total.unknownCostAttempts, 3);
   assert.equal(total.uncertainDispatchAttempts, 0);
 });
 
 test('an unfinished send-intent is reconstructed as pending unless later evidence settles it', () => {
   const rejection = { type: 'headers', index: 1, statusCode: 422 }, intent = { type: 'send-intent', index: 1 };
   const { total } = summarizeRequestArtifacts([{ id: 'intent-only', events: [intent] },
-    { id: 'rejected-before-result', events: [intent, rejection] },
+    { id: 'rejected-before-result', events: [intent, rejection, { type: 'body-end', index: 1 }] },
     { id: 'blocked', events: [intent], result: { status: 'failed', summary: { transportRequests: 0 } } }]);
   assert.deepEqual([total.httpAttempts, total.uncertainDispatchAttempts, total.unresolvedRequests], [1, 1, 1]);
+});
+
+test('applying one parsed send leaves unrelated unconfirmed sends and reservations locked', () => {
+  const entry = mergeTextRequest({}, { status: 'failed', errorCategory: 'cancelled', transportCompleted: true, parsedSendIndex: 1, sends: {
+    1: { dispatched: true }, 2: { dispatched: true, headers: true, statusCode: 400 }, 3: { intent: true },
+  } });
+  assert.deepEqual(awaitingTextSendIndexes(entry), [1, 2, 3]);
+  const applied = mergeTextRequest(entry, { locallyResolved: true, resolvedSendIndex: 1, transportRequests: 2 });
+  assert.deepEqual(awaitingTextSendIndexes(applied), [2, 3]);
+  const beforeDispatch = mergeTextRequest(applied, { index: 3, cancelledBeforeSend: true });
+  assert.deepEqual(awaitingTextSendIndexes(beforeDispatch), [2]);
+  const rejected = mergeTextRequest(beforeDispatch, { index: 2, sendTerminal: 'rejection' });
+  assert.deepEqual(awaitingTextSendIndexes(rejected), []);
+});
+
+test('one request retains the distinct usage of a complete rejection and its compatibility fallback', () => {
+  const { total } = summarizeRequestArtifacts([{ id: 'two-receipts', events: [
+    { type: 'send-terminal', index: 1, terminal: 'rejection', usage: { inputTokens: 3, outputTokens: 0, cost: 0.01 }, costCurrency: 'USD' },
+    { type: 'send-terminal', index: 2, terminal: 'response', usage: { inputTokens: 5, outputTokens: 1, cost: 0.02 }, costCurrency: 'USD' },
+  ], result: { status: 'received', summary: { transportRequests: 2, usage: { inputTokens: 5, outputTokens: 1, cost: 0.02 }, costCurrency: 'USD' } } }]);
+  assert.deepEqual([total.httpAttempts, total.totalTokens, total.knownCost, total.unknownCostAttempts, total.unresolvedRequests], [2, 9, 0.03, 0, 0]);
 });
 
 test('token and amount admission retain unknowns, price exact boundary, and count each compatibility send', () => {
@@ -170,6 +192,13 @@ test('token and amount admission retain unknowns, price exact boundary, and coun
   assert.equal(conflicting.costCurrency, null);
   assert.equal(check(conflicting, { budget: { maxCost: 1, currency: 'USD' } }), 'text-cost-bound-unavailable',
     'conflicting receipts cannot change the currency of the retained amount');
+  const foreign = mergeTextRequest(first, { costCurrency: 'EUR', usage: normalizeUsage({ cost: 0 }) });
+  assert.equal(check(foreign, { budget: { maxCost: 1, currency: 'USD' } }), 'text-cost-bound-unavailable',
+    'a same-currency prior reservation cannot hide a foreign-currency terminal charge');
+  const current = { index: 1, reservation: { tokens: 1, cost: 0.01, currency: 'USD' } };
+  assert.equal(textSendStopReason([], {}, { ...current, budget: { maxTokens: 0 } }), 'text-token-limit');
+  assert.equal(textSendStopReason([], {}, { ...current, budget: { maxCost: 0, currency: 'USD' } }), 'text-cost-limit');
+  assert.equal(textSendStopReason([], {}, { ...current, evidenceContinuation: true, budget: { maxEvidenceContinuations: 0 } }), 'text-evidence-limit');
 });
 
 test('text-only artifact projections exclude other channels and explicitly expose unassigned historical evidence', async t => {
