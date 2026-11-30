@@ -45,9 +45,9 @@ import { prepareEvidencePages, projectEvidenceReplies } from './semantic-tools.m
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewProgressProjection, sceneReviewView, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
   isReviewCovered, reviewVoiceScopeVersion, bindReviewPage, reviewPageTask, restorePageCandidates, savedReviewIds,
-  finalizeIndependentReview, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, reviewedIdsForCarry,
+  finalizeIndependentReview, invalidatedIndependentReviews, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, carryReviewCandidates, reviewStoryForReading,
   partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading,
-  clearTextRecovery, inheritTextRecovery, textRecoveryFailure, textRecoveryExhausted, parkedReviewPage } from './review-round.mjs';
+  clearTextRecovery, inheritTextRecovery, textRecoveryFailure, textRecoveryExhausted, parkedReviewPage, assertReviewRoundIdentity } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
@@ -1126,31 +1126,34 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     if (!sameMaterial) { await writeFile(temporary, JSON.stringify(round), 'utf8'); await rename(temporary, file); }
     roundCache.set(projectId, { path: file, round });
     const tasks = store.tasks(projectId, { reviewRoundId: round.id });
-    updateProject(projectId, { textRound: { id: round.id, path: file, phase: round.stage ?? 'translation',
+    const textRound = { id: round.id, path: file, phase: round.stage ?? 'translation',
       targetCount: round.targetIds.length, ...(round.committedAt ? { committedAt: round.committedAt } : {}),
-      candidates: tasks.filter(task => task.status === 'succeeded').length, ...reviewProgressProjection(round, tasks) } });
+      candidates: tasks.filter(task => task.status === 'succeeded').length, ...reviewProgressProjection(round, tasks) };
+    updateProject(projectId, { textRound, runConfig: { ...requiredProject(projectId).runConfig, reviewRoundId: round.id } });
     if (round.stage === 'committed') { roundCache.delete(projectId); roundChecks.delete(projectId); }
     return round;
   }
   function saveReviewProgress(projectId, round, refresh = false) {
     const pointer = requiredProject(projectId).textRound;
-    if (pointer?.id !== round.id || pointer.phase !== round.stage) return;
+    if (!round || pointer?.id !== round.id || pointer.phase !== round.stage) return;
     const tasks = store.tasks(projectId, { reviewRoundId: round.id });
     const project = requiredProject(projectId), next = { ...pointer, ...reviewProgressProjection(round, tasks,
-      refresh && textSnapshot(projectId).units, project.nameGlossary, voiceSelector(projectId, round.targetLanguage)), candidates: tasks.filter(task => task.status === 'succeeded').length };
+      refresh && textSnapshot(projectId).units, project.nameGlossary, voiceSelector(projectId, round.targetLanguage),
+      { project, openIssueIds: () => issueUnitIds(openUnitIssues(projectId)) }), candidates: tasks.filter(task => task.status === 'succeeded').length };
     if (sha256(pointer) !== sha256(next)) updateProject(projectId, { textRound: next });
   }
   async function loadRound(projectId) {
-    const pointer = requiredProject(projectId).textRound;
+    const project = requiredProject(projectId), pointer = project.textRound;
+    assertReviewRoundIdentity(project, () => store.tasks(projectId));
     if (!pointer) return undefined;
     const cached = roundCache.get(projectId);
-    if (cached?.path === pointer.path && cached.round.stage === pointer.phase) return cached.round;
+    if (cached?.path === pointer.path && cached.round.id === pointer.id && cached.round.stage === pointer.phase) return cached.round;
     const round = JSON.parse(await readFile(pointer.path, 'utf8'));
     if (round.projectId !== projectId || round.id !== pointer.id) throw new Error('校对轮次与项目不匹配，请保留工作目录并检查轮次材料');
     const latest = requiredProject(projectId).textRound;
-    if (latest?.path !== pointer.path || latest.phase !== pointer.phase) return loadRound(projectId);
+    if (latest?.path !== pointer.path || latest.id !== pointer.id || latest.phase !== pointer.phase) return loadRound(projectId);
     const loaded = roundCache.get(projectId);
-    if (loaded?.path === pointer.path && loaded.round.stage === pointer.phase) return loaded.round;
+    if (loaded?.path === pointer.path && loaded.round.id === pointer.id && loaded.round.stage === pointer.phase) return loaded.round;
     round.stage = pointer.phase;
     roundCache.set(projectId, { path: pointer.path, round }); return round;
   }
@@ -1242,29 +1245,32 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const project = requiredProject(projectId), runId = project.runConfig.runId;
     if (!round.scopeTransport) round = await persistRound(projectId,
       prepareReviewTransport(round, store.tasks(projectId, { reviewRoundId: round.id })));
-    const current = textSnapshot(projectId).units;
+    const current = textSnapshot(projectId).units, beforeRefresh = round;
     const glossary = project.nameGlossary;
-    const issueIds = round.menuReview ? issueUnitIds(openUnitIssues(projectId)) : undefined;
+    const issueIds = round.menuReview || current.some(unit => unit.review?.selfCommit?.roundId === round.id)
+      ? issueUnitIds(openUnitIssues(projectId)) : undefined;
     const options = round.menuReview ? buttonOptions(project) : undefined;
     const buttonBasis = value => sha256([value.sourceLanguage, value.runConfig?.targetLanguage, value.semanticPreparation?.decisions.filter(decision => decision.locked)]);
-    const basis = round.menuReview ? buttonBasis(project) : undefined;
+    const basis = round.menuReview ? buttonBasis(project) : Boolean(project.voiceMemory || project.semanticPreparation?.decisions?.some(decision => decision.locked));
     const check = { id: round.id, version: store.unitVersion(projectId), glossaryHash: glossary?.hash, issues: issueIds?.join(','), basis };
     const previousCheck = roundChecks.get(projectId);
+    let tasks = store.tasks(projectId, { reviewRoundId: round.id });
     const refreshed = previousCheck?.id === check.id && previousCheck.version === check.version && previousCheck.glossaryHash === check.glossaryHash
       && previousCheck.issues === check.issues && previousCheck.basis === check.basis
-      ? { round, changedIds: [] } : refreshReviewRound(round, current, undefined, glossary, { reviewIssueUnitIds: issueIds, buttonOptions: options });
+      ? { round, changedIds: [] } : refreshReviewRound(round, current, undefined, glossary,
+        { reviewIssueUnitIds: issueIds, buttonOptions: options, project, tasks, openIssueIds: () => issueIds });
     if (refreshed.round !== round) {
-      round = preserveLegacySceneHistory(round, refreshed.round, store.tasks(projectId, { reviewRoundId: round.id }));
+      round = preserveLegacySceneHistory(round, refreshed.round, tasks);
       const affected = new Set(refreshed.changedIds);
-      for (const task of store.tasks(projectId, { reviewRoundId: round.id })) {
+      for (const task of tasks) {
         if (task.reviewReadIds?.some(id => affected.has(id))) {
           active.get(task.id)?.controller.abort(); store.putTask(projectId, { ...task, status: 'stale' });
         }
       }
       await persistRound(projectId, round);
+      tasks = store.tasks(projectId, { reviewRoundId: round.id });
     }
     roundChecks.set(projectId, check);
-    let tasks = store.tasks(projectId, { reviewRoundId: round.id });
     const rewind = pruneReviewVoice(projectId, round, tasks);
     if (rewind && rewind !== round.stage) round = await rewindReviewVoice(projectId, round, tasks, rewind);
     for (const stage of ['scene', 'consistency']) {
@@ -1324,22 +1330,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (existing && ['queued', 'running', 'succeeded', 'skipped'].includes(existing.status)) continue;
       const id = existing?.id ?? randomUUID();
       const prior = existing ?? tasks.findLast(task => task.reviewStage === round.stage && task.reviewScopeId === scope.id);
-      let carried;
-      if (prior && !existing) {
-        const targets = new Set(scope.unitIds);
-        const reviewed = new Set(reviewedIdsForCarry(round, prior, current));
-        const candidates = new Map(verifiedCandidates(prior).filter(record => targets.has(record.id) && reviewed.has(record.id)).map(record => [record.id, record]));
-        retainFreshCandidates(prior, view.units, candidates, { changedScope: true });
-        for (const [id, record] of candidates) {
-          const required = (scope.lockedNameChecks ?? []).filter(check => check.unitId === id).map(check => check.stamp).sort();
-          const saved = (record.lockedNameReviews ?? []).map(({ check }) => check.stamp).sort();
-          if (JSON.stringify(required) !== JSON.stringify(saved)) candidates.delete(id);
-        }
-        const issues = (prior.reviewIssues ?? prior.reviewCandidate?.issues ?? []).filter(issue => candidates.has(issue.unitId));
-        carried = { candidateReadBindings: prior.candidateReadBindings, candidateRecords: [...candidates.values()], reviewedUnitIds: [...candidates.keys()],
-          reviewIssues: issues, reviewCandidate: { issues },
-          reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
-      }
+      const carried = prior && !existing
+        ? carryReviewCandidates(round, scope, prior, current, version, view, verifiedCandidates, retainFreshCandidates, beforeRefresh) : undefined;
       const { textRequestBudget, targetLanguage, windowId } = requiredProject(projectId).runConfig;
       const task = inheritTextRecovery({ readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected), textRecoveryWindowId: windowId,
         id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
@@ -1392,6 +1384,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       finalRewind = pruneReviewVoice(projectId, round, tasks);
       if (finalRewind) return false;
       const entries = outcome.units.map(proposal => [proposal, store.unit(projectId, proposal.id)]);
+      if (entries.some(([, unit]) => unit?.review?.selfCommit?.roundId === round.id) && invalidatedIndependentReviews(round,
+        store.units(projectId), store.one('projects', projectId), store.tasks(projectId, { reviewRoundId: round.id }),
+        () => issueUnitIds(openUnitIssues(projectId))).length) return false;
       if (entries.some(([proposal, unit]) => {
         const original = baseline.get(proposal.id);
          return !isRoundSelfCommit(round, original, unit) && (!unit || unit.revision !== original.revision || unit.sourceHash !== original.sourceHash
@@ -1435,7 +1430,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     });
     if (!committed) {
       if (finalRewind) await rewindReviewVoice(projectId, round, tasks, finalRewind);
-      wake(); return;
+      roundChecks.delete(projectId); wake(); return;
     }
     const resolvedIds = reviewed.filter(unit => !skippedIds.has(unit.id)
       && !issuesById.get(unit.id)?.some(issue => issue.resolution === 'open')).map(unit => unit.id);
@@ -1875,7 +1870,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     request.artifact = artifact.reference();
     const previous = (replay ? task.requestHistory.slice(0, -1) : task.requestHistory ?? []).slice(-19);
     const save = (patch, quiet = false) => {
-      const next = { ...task, ...patch, requestHistory: [...previous, { ...request }] }, receipt = bindReviewPage(next, pending, request.id, patch.reviewCandidate);
+      const next = { ...task, ...patch, requestHistory: [...previous, { ...request }] }, receipt = bindReviewPage(next, pending, request.id, patch.reviewCandidate,
+        { ...requestContext, allUnits, referenceIds: prompt.material?.referenceIds });
       if (receipt) {
         task = store.putReviewPage(task.projectId, next, receipt, () => assertReviewPageCommit(task, assertTargetsFresh,
           () => currentEvidenceUnits(task, allUnits), next.candidateReadBindings[request.id].evidence));
@@ -2179,7 +2175,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     let task = { ...initial, status: 'running' };
     const round = await loadRound(projectId);
     if (!round || round.id !== task.reviewRoundId || round.stage !== task.reviewStage) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
-    const { stage, story } = round;
+    const { stage } = round, story = reviewStoryForReading(round.story);
     const unitVersion = store.unitVersion(projectId), candidateVersion = reviewCandidateVersion(projectId, stage);
     const viewIsCurrent = () => {
       const pointer = requiredProject(projectId).textRound, checked = roundChecks.get(projectId), cached = roundCache.get(projectId);
@@ -4015,7 +4011,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (project.adaptationProgress?.blocked) await refreshVerificationCapabilities(project);
       const pointer = requiredProject(projectId).textRound;
       if (pointer && (['scene', 'consistency', 'resolve', 'commit'].includes(pointer.phase) && (!pointer.sceneProgress || !pointer.progress || project.status !== 'running')
-        || pointer.committedAt && !pointer.sceneProgress)) {
+        || pointer.committedAt && (!pointer.sceneProgress || !pointer.progress))) {
         saveReviewProgress(projectId, await loadRound(projectId), pointer.phase !== 'committed');
       }
       return detail(projectId, { summaryOnly });
@@ -4056,7 +4052,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const committed = Boolean(pointer.committedAt ?? round.committedAt);
         const tasks = store.tasks(projectId, { reviewRoundId: round.id, sceneResultsOnly: true });
         const query = search.toLowerCase();
-        const units = sceneReviewView(round, tasks, !committed && textSnapshot(projectId).units, project.nameGlossary, voiceSelector(projectId, round.targetLanguage)).units.filter(unit => !query
+        const units = sceneReviewView(round, tasks, !committed && textSnapshot(projectId).units, project.nameGlossary, voiceSelector(projectId, round.targetLanguage),
+          { project, openIssueIds: () => issueUnitIds(openUnitIssues(projectId)) }).units.filter(unit => !query
           || [unit.source, unit.translation, unit.notes, unit.id].some(value => String(value ?? '').toLowerCase().includes(query)));
         return { total: units.length, units: units.slice(offset, offset + limit), sceneReview: { roundId: round.id, state: 'saved', committed } };
       }
@@ -4297,6 +4294,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           && ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId))) await new Promise(resolve => setTimeout(resolve, 10));
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       if (requiredProject(projectId).runConfig?.windowId !== requestedWindow) return detail(projectId);
+      assertReviewRoundIdentity(requiredProject(projectId), () => store.tasks(projectId));
       if ((!project.adaptationDeferred && project.adaptationRequest?.kind === 'incremental-recheck')
           || (retryAdaptation && project.adaptationRequest && (project.runConfig?.extractionOnly || !configuredConnection('translation').model || !store.counts(projectId).total))) {
         const technical = clone(configuredConnection('technical'));
@@ -4331,6 +4329,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const started = store.transaction(projectId, () => {
         const previous = requiredProject(projectId);
         if (previous.status === 'running' || previous.runConfig?.windowId !== requestedWindow) return false;
+        assertReviewRoundIdentity(previous, () => store.tasks(projectId));
         const windowId = randomUUID();
         if (languageChanged) for (const unit of allText) if (isAutomationProtected(unit) && unit.translationLanguage) store.putUnit(projectId, unit);
         const failedTasks = store.tasks(projectId, { statuses: ['skipped', 'paused'] });
@@ -4369,8 +4368,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
-          textRound: resuming ? project.textRound : undefined,
-          nameGlossary: glossary, runConfig: { windowId, runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
+          textRound: resuming ? previous.textRound : undefined,
+          nameGlossary: glossary, runConfig: { windowId, runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(),
+            reviewRoundId: resuming ? previous.textRound?.id ?? null : null, mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
             textRequestBudget: runTextRequestBudget(settings.textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
         return true;

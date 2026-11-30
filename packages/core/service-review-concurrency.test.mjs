@@ -6,7 +6,9 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
-import { createReviewRound, refreshReviewRound, reviewScopes } from './review-round.mjs';
+import { bindReviewPage, carryReviewCandidates, createReviewRound, currentReviewTasks, refreshReviewRound,
+  reviewPageFreshness, reviewScopes, reviewScopeVersion } from './review-round.mjs';
+import { PROMPT_VERSION } from './provider.mjs';
 import { buildNativeSourceContext } from '../exchange/source-context.mjs';
 import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
@@ -44,6 +46,54 @@ test('a new cross-scene syncGroup keeps the frozen page owner and all linked tar
   assert.ok(pages[0].unitIds.filter(id => linked.includes(id)).length === linked.length);
 });
 
+test('a second edit to a protected linked reference invalidates the sibling page receipt and transactional check', () => {
+  const units = dialogue(6, index => index < 2 ? { context: { syncGroup: 'linked-btn' } } : {}).map(unit =>
+    ({ ...unit, revision: 1, sourceHash: sha256(unit.source), translation: draft, status: 'translated' }));
+  const initial = createReviewRound({ projectId: 'fixture', units, targetIds: units.map(unit => unit.id), story: buildStoryContext(units) });
+  const [scene] = reviewScopes(initial, 'scene');
+  const layout = { reviewRoundId: initial.id, reviewScopeId: scene.id, logicalStepId: 'original-budget', textBudgetVersion: 1,
+    reviewScenePages: [scene.unitIds.slice(0, 3), scene.unitIds.slice(3)].map(unitIds => ({ unitIds, readIds: [] })) };
+  const confirmed = { ...units[0], revision: 2, status: 'proofread', notes: '第一次定稿。', confirmation: { source: 'human' } };
+  let live = [confirmed, ...units.slice(1)];
+  const round = refreshReviewRound(initial, live).round;
+  const scope = reviewScopes(round, 'scene', [layout])[0];
+  assert.deepEqual(scope.readIds, []);
+  assert.deepEqual(scope.protectedTargetIds, [confirmed.id]);
+  assert.ok(scope.unitIds.includes(units[1].id) && !scope.unitIds.includes(confirmed.id));
+  const version = reviewScopeVersion(round, scope, [], 'scene');
+  const chosen = { id: units[1].id, revision: units[1].revision, sourceHash: units[1].sourceHash };
+  const record = { id: chosen.id, translation: draft, notes: '旧根据。', requestId: 'sent', terminalValidated: true };
+  const task = { id: 'child', reviewRoundId: round.id, reviewStage: 'scene', reviewScopeId: scope.id, reviewScopeVersion: version,
+    promptVersion: PROMPT_VERSION, status: 'succeeded', unitIds: scope.unitIds, input: [chosen], candidateRecords: [record], reviewedUnitIds: [chosen.id],
+    candidateReadBindings: { sent: { targets: [chosen], evidence: [] } } };
+  task.reviewPageReceipts = [bindReviewPage(task, [units[1]], 'sent', { reviewedIds: [chosen.id] }, {
+    allUnits: round.units, referenceIds: [confirmed.id], glossary: [], promptOptions: { terminologyHints: [] },
+  })];
+  const store = {
+    one: () => ({ textRound: { id: round.id, phase: 'scene' } }),
+    all: () => [],
+    unit: (_, id) => live.find(unit => unit.id === id),
+    unitsInSyncGroup: (_, group) => live.filter(unit => unit.context?.syncGroup === group),
+  };
+  const assertFresh = reviewPageFreshness(round, scope, new Map(round.units.map(unit => [unit.id, unit])), store);
+  assert.doesNotThrow(assertFresh);
+  assert.ok(currentReviewTasks(round, [layout, task], 'scene').includes(task));
+
+  const human = { ...confirmed, revision: 3, notes: '第二次人工定稿。' };
+  live = [human, ...units.slice(1)];
+  const refreshed = refreshReviewRound(round, live).round;
+  const [planned] = reviewScopes(refreshed, 'scene', [layout, task]);
+  const refreshedVersion = reviewScopeVersion(refreshed, planned, [], 'scene');
+  assert.notEqual(refreshedVersion, version);
+  assert.throws(assertFresh, { code: 'PRESEND_STALE' });
+  assert.ok(!currentReviewTasks(refreshed, [layout, task], 'scene').includes(task));
+  const carried = carryReviewCandidates(refreshed, planned, task, live, refreshedVersion, { units: refreshed.units },
+    prior => prior.candidateRecords, () => {}, round);
+  assert.deepEqual(carried.candidateRecords, []);
+  assert.deepEqual(refreshed.units.find(unit => unit.id === human.id), human);
+  assert.ok(!planned.unitIds.includes(human.id));
+});
+
 async function until(read, label, timeout = 15_000) {
   const deadline = performance.now() + timeout;
   while (performance.now() < deadline) {
@@ -77,13 +127,13 @@ async function fixture(t, { units, provider, concurrency = 8, seed, maxOutputTok
       return { buildDir: args.outputDir, outputDir: args.outputDir };
     }
     throw new Error(`Unexpected fixture worker command ${command}`);
-  }, provider: async ({ role, wire: { payload }, material }) => {
+  }, provider: async ({ role, wire: { payload }, material, signal }) => {
     assert.equal(role, 'proofreading');
-    if (payload.reviewScope.stage !== 'scene') return provider({ payload, units: payload.units, material });
+    if (payload.reviewScope.stage !== 'scene') return provider({ payload, units: payload.units, material, signal });
     const index = requests.push(payload) - 1, startedAt = performance.now();
     arrivals.push(startedAt);
     peak = Math.max(peak, ++active);
-    try { return await provider({ payload, units: payload.units, material, index }); }
+    try { return await provider({ payload, units: payload.units, material, index, signal }); }
     finally { active--; returns.push({ index, startedAt, finishedAt: performance.now() }); }
   } });
   await service.saveSettings({ ...defaultSettings(), concurrency,
@@ -108,7 +158,7 @@ async function fixture(t, { units, provider, concurrency = 8, seed, maxOutputTok
       store.addRevision(projectId, next);
     }
   }));
-  return { service, projectId, requests, arrivals, returns, get peak() { return peak; }, getProject,
+  return { service, projectId, requests, arrivals, returns, get peak() { return peak; }, getProject, inspect,
     start: () => service.startProject({ projectId, mode: 'proofreading' }),
     complete: async () => {
       const completed = await reached('completed');
@@ -119,6 +169,70 @@ async function fixture(t, { units, provider, concurrency = 8, seed, maxOutputTok
     sceneTasks: () => inspect(store => store.tasks(projectId).filter(task => task.reviewStage === 'scene')),
     project: () => inspect(store => store.one('projects', projectId)) };
 }
+
+test('two paid shard layouts reconnect with both candidates and the combined hard cap', async t => {
+  let initialConsistency = false;
+  const f = await fixture(t, { units: dialogue(96, index => ({ context: { event: index < 48 ? 1 : 2 } })),
+    provider: async ({ units, index, signal }) => {
+      if (index === undefined) {
+        initialConsistency = true;
+        await new Promise((resolve, reject) => {
+          const abort = () => reject(signal.reason);
+          if (signal.aborted) abort();
+          else signal.addEventListener('abort', abort, { once: true });
+        });
+      }
+      const response = review(units, units.filter(unit => !unit.source.endsWith('000.')).map(amend));
+      if (units.some(unit => unit.source.endsWith('000.'))) response.review.issues.push({
+        unitId: units.find(unit => unit.source.endsWith('000.')).id, kind: 'needs_evidence', resolution: 'open', message: '暂留疑点。',
+      });
+      return response;
+    } });
+  await f.start();
+  await until(() => initialConsistency, 'Both parents must settle their scene receipts first');
+  await f.service.pauseProject({ projectId: f.projectId });
+  await until(async () => (await f.getProject()).runtime.active === 0, 'Consistency pause did not drain');
+  const layouts = f.sceneTasks().filter(task => task.reviewScenePages);
+  assert.equal(layouts.length, 2);
+  assert.ok(layouts.every(layout => layout.reviewScenePages.length >= 2));
+  const owners = layouts.map(layout => layout.logicalStepId);
+  const usage = () => f.inspect(store => owners.map(id => store.textRequestUsage(f.projectId, id).total.httpAttempts));
+  const before = usage();
+  assert.ok(before.every(attempts => attempts >= 2));
+  const bridge = layouts.map(layout => layout.reviewScenePages.at(-1).unitIds.at(-1));
+  const oldRequests = f.requests.length;
+  const retained = owners.map(owner => {
+    const paid = f.sceneTasks().filter(task => task.reviewPage?.logicalStepId === owner && task.status === 'succeeded');
+    return paid.flatMap(task => task.reviewPageReceipts.filter(receipt => {
+      const binding = task.candidateReadBindings[receipt.requestId];
+      return ![...binding.targets.map(target => target.id), ...receipt.context.referenceIds].some(id => bridge.includes(id));
+    }).flatMap(receipt => receipt.targets.map(target => target.id)));
+  });
+  assert.ok(retained.every(ids => ids.length > 0));
+  f.inspect(store => store.transaction(f.projectId, () => {
+    for (const id of bridge) {
+      const unit = store.unit(f.projectId, id), revised = { ...unit, context: { ...unit.context, syncGroup: 'reconnected' }, revision: unit.revision + 1 };
+      store.putUnit(f.projectId, revised);
+      store.addRevision(f.projectId, revised);
+    }
+    const project = store.one('projects', f.projectId);
+    // Each old parent alone would still admit another send.
+    store.patchProject(f.projectId, { runConfig: { ...project.runConfig, textRequestBudget: { maxActualSends: Math.max(...before) + 1 } } });
+  }));
+  await f.start();
+  await until(async () => {
+    const project = await f.getProject();
+    return project.status === 'paused' && !project.runtime.active;
+  }, 'Merged scope did not stop at the combined cap');
+  const stopped = f.sceneTasks().find(task => task.textStop?.reason === 'text-send-limit');
+  assert.deepEqual(new Set(stopped?.parentLogicalStepIds), new Set(owners));
+  assert.ok(bridge.every(id => stopped.unitIds.includes(id)));
+  const reviewed = new Set((await f.service.listText({ projectId: f.projectId, filter: 'reviewed', limit: 200 })).units.map(unit => unit.id));
+  assert.ok(retained.flat().every(id => reviewed.has(id)));
+  assert.ok(bridge.every(id => !reviewed.has(id)));
+  assert.deepEqual(usage(), before);
+  assert.equal(f.requests.length, oldRequests);
+});
 
 function projection(f) {
   const sources = new Map(f.texts().map(unit => [unit.id, unit.source]));

@@ -153,6 +153,38 @@ test('a child without a legacy budget plan is bound to one persisted parent roun
   } finally { store.close(); }
 });
 
+test('joined scene reservations share both owners and reject aliases from another round', async t => {
+  const store = createStore(await fixture(t));
+  try {
+    store.put('projects', { id: 'project', runConfig: { textRequestBudget: { maxActualSends: 3 } } });
+    const left = autoSceneTask('left', { reviewScenePages: [] }), right = autoSceneTask('right', { reviewScenePages: [] });
+    const foreign = autoSceneTask('foreign', { reviewRoundId: 'another-round', reviewScenePages: [] });
+    for (const parent of [left, right, foreign]) store.putTask('project', parent);
+    for (const parent of [left, right]) {
+      const requestId = `paid-${parent.id}`;
+      assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, requestId, [parent.id])), { ok: true });
+      settleSceneSend(store, requestId);
+    }
+    const child = autoSceneTask('bridge', { parentLogicalStepId: left.id, textBudgetVersion: undefined,
+      parentLogicalStepIds: [left.id, foreign.id] });
+    store.putTask('project', child);
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(child, 'bridge-page', ['bridge-target'])),
+      { ok: false, reason: 'text-request-binding-mismatch' });
+
+    const joined = { ...child, parentLogicalStepIds: [left.id, right.id] };
+    store.putTask('project', joined);
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(joined, 'bridge-page', ['bridge-target'])), { ok: true });
+    settleSceneSend(store, 'bridge-page');
+    const sibling = { ...joined, id: 'sibling', fingerprint: 'sibling', logicalStepId: 'sibling', parentLogicalStepId: right.id };
+    store.putTask('project', sibling);
+    assert.deepEqual(store.reserveTextSend('project', sceneSend(sibling, 'extra-page', ['extra-target'])),
+      { ok: false, reason: 'text-send-limit' });
+    assert.equal(store.textRequestUsage('project', left.id).total.httpAttempts, 2);
+    assert.equal(store.textRequestUsage('project', right.id).total.httpAttempts, 1);
+    assert.equal(store.textRequestUsage('project').total.httpAttempts, 3);
+  } finally { store.close(); }
+});
+
 test('legacy ledger indexing preserves uncertain dispatches and excludes settled requests after reopen', async t => {
   const directory = await fixture(t);
   const old = new DatabaseSync(path.join(directory, 'pinhao.sqlite'));

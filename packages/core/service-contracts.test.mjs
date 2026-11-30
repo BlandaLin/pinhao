@@ -37,10 +37,11 @@ async function fixture(t, provider, rawUnits) {
 const unchangedReview = (payload, issues = []) => ({ review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits: [], issues } });
 
 async function partialSceneFixture(t) {
-  let sceneRequests = 0, resume = false;
+  let sceneRequests = 0, providerCalls = 0, resume = false;
   const firstPage = Promise.withResolvers();
   const successfulSceneIds = [];
   const f = await fixture(t, async ({ wire, signal }) => {
+    providerCalls++;
     const payload = wire.payload;
     if (payload.reviewScope?.stage === 'scene') {
       sceneRequests++;
@@ -79,7 +80,8 @@ async function partialSceneFixture(t) {
     assert.deepEqual(receipt.targets.map(target => target.id), successfulSceneIds);
     return detail();
   };
-  return { ...f, detail, savedProgress, successfulSceneIds, get sceneRequests() { return sceneRequests; }, resume: () => { resume = true; } };
+  return { ...f, detail, savedProgress, successfulSceneIds, get sceneRequests() { return sceneRequests; },
+    get providerCalls() { return providerCalls; }, resume: () => { resume = true; } };
 }
 
 test('a committed scene page advances live review progress before the D2 commit', async t => {
@@ -94,6 +96,64 @@ test('a committed scene page advances live review progress before the D2 commit'
   assert.deepEqual(during.reviewRound.progress, { total: 34, reviewed: 13, skipped: 0 });
   assert.equal(during.proofread, 0, 'Candidates are not formally committed before D2 finishes');
 });
+
+for (const missing of [['progress'], ['sceneProgress'], ['progress', 'sceneProgress']]) {
+  test(`live and reopened projections rebuild missing ${missing.join(' and ')} from the same receipts`, async t => {
+    const f = await partialSceneFixture(t);
+    const saved = (await f.savedProgress()).reviewRound;
+    const removeCaches = () => {
+      const db = createStore(f.dataDir);
+      try {
+        const project = db.one('projects', f.projectId), pointer = { ...project.textRound };
+        for (const key of missing) { assert.deepEqual(pointer[key], saved[key]); delete pointer[key]; }
+        db.put('projects', { ...project, textRound: pointer });
+      } finally { db.close(); }
+    };
+    const requests = f.providerCalls;
+    removeCaches();
+    assert.deepEqual((await f.detail()).reviewRound, saved);
+    await f.service.pauseProject({ projectId: f.projectId });
+    await f.service.close();
+    removeCaches();
+    const reopened = await f.open();
+    const restored = await reopened.getProject({ projectId: f.projectId });
+    assert.equal(restored.status, 'paused');
+    assert.deepEqual(restored.reviewRound, saved);
+    assert.equal(f.providerCalls, requests);
+  });
+}
+
+for (const marker of ['recorded', 'legacy window', 'pre-window']) {
+  test(`a lost ${marker} round identity blocks continuation despite saved receipts`, async t => {
+    const f = await partialSceneFixture(t);
+    const saved = (await f.savedProgress()).reviewRound;
+    await f.service.pauseProject({ projectId: f.projectId });
+    await f.service.close();
+    const requests = f.providerCalls;
+    const db = createStore(f.dataDir);
+    let receipts;
+    try {
+      const project = db.one('projects', f.projectId), runConfig = { ...project.runConfig };
+      assert.equal(runConfig.reviewRoundId, saved.id);
+      if (marker !== 'recorded') delete runConfig.reviewRoundId;
+      if (marker === 'pre-window') delete runConfig.windowId;
+      receipts = db.tasks(f.projectId, { reviewRoundId: saved.id }).flatMap(task => task.reviewPageReceipts ?? []);
+      assert.ok(receipts.length);
+      db.put('projects', { ...project, runConfig, textRound: undefined });
+    } finally { db.close(); }
+    const reopened = await f.open();
+    const restored = await reopened.getProject({ projectId: f.projectId });
+    assert.equal(restored.status, 'paused');
+    assert.equal(restored.reviewRound, undefined);
+    await assert.rejects(reopened.startProject({ projectId: f.projectId }), { code: 'REVIEW_ROUND_IDENTITY_LOST' });
+    assert.equal(f.providerCalls, requests);
+    const after = createStore(f.dataDir);
+    try {
+      assert.equal(after.one('projects', f.projectId).textRound, undefined);
+      assert.deepEqual(after.tasks(f.projectId, { reviewRoundId: saved.id }).flatMap(task => task.reviewPageReceipts ?? []), receipts);
+    } finally { after.close(); }
+  });
+}
 
 test('reopening without a progress cache restores saved scene receipts and sends only remaining targets', async t => {
   const f = await partialSceneFixture(t);

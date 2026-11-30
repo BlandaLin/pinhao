@@ -1,17 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { buildNativeSourceContext } from '../exchange/source-context.mjs';
+import { glossaryHash, scanTerminology, terminologyReviewStamp } from './glossary.mjs';
 import { assertProjectDidNotStop } from './service-test-status.mjs';
 
 const dialogue = (index, extra = {}) => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
   source: `The lantern stayed lit after the rain stopped, and nobody crossed the empty platform ${index}.`,
   context: { file: 'dialogue.json', event: 1, page: 0 }, ...extra });
 const caption = { id: 'cancel', source: 'Cancel', kind: 'ui_text', tokens: [], context: { file: 'confirm.tscn' } };
+const originalSource = 'Immutable synthetic source';
 const captionTarget = { start: 100, end: 108, render: 'quoted' };
 const nativeCaption = { ...caption, file: caption.context.file, targets: [captionTarget], controls: {},
   button_equivalence_proof: { version: 'godot-confirmation-cancel-1', controlClass: 'ConfirmationDialog', action: 'cancel',
@@ -45,7 +48,7 @@ async function fixture(t, { units, provider, translate, native = false, maxOutpu
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 });
   });
   await mkdir(gameDir);
-  await writeFile(path.join(gameDir, 'original.txt'), 'Immutable synthetic source');
+  await writeFile(path.join(gameDir, 'original.txt'), originalSource);
   const worker = async (command, args) => {
     if (command === 'probe') return { engine: native ? 'Godot' : 'MZ' };
     if (command === 'extract') {
@@ -66,7 +69,7 @@ async function fixture(t, { units, provider, translate, native = false, maxOutpu
     const { units, reviewScope } = wire.payload;
     if (role === 'translation') return { records: units.map(unit => ({ id: unit.id,
       translation: unit.source === 'Cancel' ? '取消' : '原先保存的译文。', ...translate?.(unit) })) };
-    requests.push({ stage: reviewScope.stage, units });
+    requests.push({ stage: reviewScope.stage, units, referenceOnly: wire.payload.referenceOnly });
     return provider({ ...args, units, stage: reviewScope.stage, index: requests.length });
   } });
   service = await open();
@@ -93,7 +96,7 @@ async function fixture(t, { units, provider, translate, native = false, maxOutpu
       await service.pauseProject({ projectId });
       await until(async () => (await getProject()).runtime.active === 0, 'Synthetic review did not pause');
     },
-    async reopen(afterClose) { await service.close(); afterClose?.(); service = await open(); },
+    async reopen(afterClose) { await service.close(); await afterClose?.(); service = await open(); },
     inspect(read) {
       const store = createStore(dataDir);
       try { return read(store); } finally { store.close(); }
@@ -173,6 +176,47 @@ test('an edit and a human confirmation after a saved page prevent its old candid
   const revised = accepted.find(unit => unit.id === manual[0].id);
   assert.deepEqual([revised.translation, revised.notes, revised.revision], [manual[0].translation, manual[0].notes, manual[0].revision]);
   assert.deepEqual(accepted.find(unit => unit.id === manual[1].id), manual[1]);
+});
+
+for (const legacy of [false, true]) test(`a local revision reuses an independent ${legacy ? 'legacy' : 'ordinary'} paid receipt after the scene scope changes`, async t => {
+  let resuming = false, blocked = false;
+  const f = await fixture(t, { units: [dialogue(0), dialogue(1), dialogue(2)], provider: async ({ units, index, signal }) => {
+    if (!resuming && index > 2) { blocked = true; await awaitAbort(signal); }
+    return review(units, resuming ? [] : units.map(unit => ({ id: unit.id, translation: '保留这条已复核的候选。' })));
+  } });
+  await f.start();
+  await until(() => blocked, 'Both ordinary receipts must settle before editing');
+  await f.pause();
+  const [[changed], [retained]] = f.requests.slice(0, 2).map(request => request.units);
+  assert.ok(changed && retained);
+  assert.ok(!f.requests[1].referenceOnly?.some(unit => unit.id === changed.id));
+  const taskFor = status => f.inspect(store => store.tasks(f.projectId).findLast(task => task.reviewStage === 'scene' && task.status === status));
+  const before = taskFor('paused');
+  const ordinary = before.reviewPageReceipts.find(receipt => receipt.targets.some(target => target.id === retained.id));
+  assert.ok(ordinary?.context);
+  const original = (await f.list()).units.find(unit => unit.id === changed.id);
+  const manual = await f.service.saveText({ projectId: f.projectId, action: 'save', unitId: original.id,
+    expectedRevision: original.revision, translation: '人工调整的是另外一行。' });
+
+  const beforeResume = f.requests.length;
+  resuming = true;
+  await f.reopen(() => {
+    if (!legacy) return;
+    f.inspect(store => store.putTask(f.projectId, { ...before, reviewPageReceipts: before.reviewPageReceipts.map(({ context, ...receipt }) => ({
+      ...receipt, dependencyVersion: sha256([before.reviewScopeVersion, before.promptVersion, before.targetLanguage,
+        before.candidateReadBindings[receipt.requestId]]),
+    })) }));
+  });
+  await f.start();
+  assert.equal((await f.complete()).proofread, 3);
+  const resumed = f.requests.slice(beforeResume).flatMap(request => request.units);
+  assert.deepEqual(resumed.find(unit => unit.id === changed.id)?.currentTranslation, manual.translation);
+  assert.ok(resumed.every(unit => unit.id !== retained.id));
+  const after = taskFor('succeeded');
+  assert.notEqual(after.reviewScopeVersion, before.reviewScopeVersion);
+  assert.ok(after.reviewPageReceipts.some(receipt => receipt.requestId === ordinary.requestId
+    && receipt.scopeVersion === after.reviewScopeVersion && receipt.targets.some(target => target.id === retained.id)));
+  assert.equal((await f.list()).units.find(unit => unit.id === retained.id).translation, '保留这条已复核的候选。');
 });
 
 test('replaying the same durable page leaves the task and its reviewed count unchanged', async t => {
@@ -287,6 +331,131 @@ test('a proven independent caption rolls a new formal revision while another sce
   assert.ok(f.requests.slice(beforeResume).every(request => request.units.every(unit => unit.id !== rolled.id)));
   assert.deepEqual((await f.list('proofread')).units.find(unit => unit.id === rolled.id), rolled);
 });
+
+test('legacy blocks put a cross-file caption and dialogue in the same early-finalization scope', async t => {
+  let seeded = false, blocked = false;
+  const f = await fixture(t, { units: [caption, dialogue(1)], native: true, provider: async ({ units, signal }) => {
+    if (!seeded || units.some(unit => unit.source !== caption.source)) { blocked = true; await awaitAbort(signal); }
+    return review(units);
+  } });
+  const [button, companion] = (await f.list()).units;
+  assert.notEqual(button.context.file, companion.context.file);
+  await f.start();
+  await until(() => blocked, 'The initial round did not begin');
+  await f.pause();
+  await f.reopen(async () => {
+    const pointer = f.inspect(store => store.one('projects', f.projectId).textRound);
+    const round = JSON.parse(await readFile(pointer.path, 'utf8'));
+    round.story.scenes = [{ id: 'legacy-cross-file', blockIds: round.story.blocks.map(block => block.id) }];
+    await writeFile(pointer.path, JSON.stringify(round));
+  });
+  const beforeResume = f.requests.length;
+  seeded = true;
+  blocked = false;
+  await f.start();
+  await until(async () => {
+    const project = await f.getProject();
+    if (project.status === 'paused') assert.fail(JSON.stringify(f.inspect(store => store.tasks(f.projectId).map(task =>
+      [task.reviewScopeId, task.status, task.error, task.requestHistory?.map(request => request.error)]))));
+    await assertProjectDidNotStop(f.service, project, 'Legacy scene stopped');
+    return blocked;
+  }, () => `The second legacy member did not enter review: ${JSON.stringify(f.requests.slice(beforeResume))}`);
+  await f.pause();
+  assert.deepEqual(f.requests.slice(beforeResume).map(request => request.units.map(unit => unit.id)), [[button.id], [companion.id]]);
+  assert.deepEqual((await f.list('proofread')).units, []);
+  assert.deepEqual((await f.list('reviewed')).units.map(unit => unit.id), [button.id]);
+});
+
+for (const [dependency, changed] of Object.entries({ terminology: 'a new terminology entry', lockedName: 'a new locked name',
+  voiceCard: 'a new voice card', receipt: 'an obsolete paid page', question: 'a new review question' })) {
+  test(`${changed} invalidates an unchanged machine early result and preserves a human confirmation`, async t => {
+    let resuming = false, blocked = false, reviewedQuestion = false;
+    const question = '核对按钮作用。';
+    const evidence = dialogue(1);
+    if (dependency === 'voiceCard') {
+      const file = 'original.txt', position = { basis: 'rpgmaker-event-command', locator: { file } };
+      evidence.voiceSourceContext = buildNativeSourceContext({ origin: { engine: 'rpgmaker', carrier: file, member: file, objectKey: 'scene' },
+        blockKey: 'scene', recordKey: 'speaker-line',
+        speaker: { namespace: 'rpgmaker.explicit-speaker', key: 'Keeper', label: 'Keeper', scope: 'block' },
+        facts: { origin: position, blockKey: position, recordKey: position,
+          speaker: { basis: 'rpgmaker-explicit-speaker', locator: { file, slot: 'speaker' } } } }, sha256(originalSource));
+    }
+    const f = await fixture(t, { units: [caption, evidence], native: true, provider: async ({ units, wire, signal }) => {
+      if (!resuming && units.some(unit => unit.source !== caption.source)) { blocked = true; await awaitAbort(signal); }
+      if (wire.payload.reviewScope.reason?.includes(question)) reviewedQuestion = true;
+      const response = review(units);
+      if (wire.payload.lockedNameChecks?.length) response.review.nameReviews = wire.payload.lockedNameChecks.map(({ unitId, termId }) =>
+        ({ unitId, termId, outcome: 'retain_pronoun', reason: '所指已由前文交代。' }));
+      return response;
+    } });
+    if (dependency === 'voiceCard') await f.reopen(() => f.inspect(store => {
+      const unit = store.units(f.projectId).find(unit => unit.source === evidence.source);
+      store.putUnit(f.projectId, { ...unit, voiceSourceContext: evidence.voiceSourceContext });
+    }));
+    // The early result and its replacement report identical text, notes, and reviews of wording.
+    const original = (await f.list()).units.find(unit => unit.source === caption.source);
+    await f.start();
+    await until(() => blocked, 'The waiting scene did not enter review');
+    await f.pause();
+    const [rolled] = (await f.list('proofread')).units;
+    assert.equal(rolled.id, original.id);
+    assert.equal(rolled.revision, original.revision);
+    assert.ok(rolled.review.selfCommit.dependencyVersion);
+    const waiting = (await f.list()).units.find(unit => unit.id !== original.id);
+    const human = await f.service.saveText({ projectId: f.projectId, unitId: waiting.id,
+      expectedRevision: waiting.revision, translation: '保留人工定稿。', notes: '人工备注', action: 'confirm' });
+    if (dependency === 'voiceCard') {
+      const { cards: [card], revision } = await f.service.changeVoiceMemory({ projectId: f.projectId, expectedRevision: 0,
+        action: 'create', claim: { kind: 'voice', facet: 'register', value: '礼貌', scope: { type: 'block' },
+          evidence: [{ unitId: human.id, start: 0, end: human.source.length }] } });
+      const locked = await f.service.changeVoiceMemory({ projectId: f.projectId, expectedRevision: revision, action: 'lock', cardId: card.id });
+      assert.equal(locked.cards[0].state, 'locked');
+    }
+    let entry;
+    const beforeResume = f.requests.length;
+    await f.reopen(() => f.inspect(store => {
+      const project = store.one('projects', f.projectId), glossary = project.nameGlossary;
+      if (dependency === 'terminology') {
+        const unit = store.unit(f.projectId, original.id);
+        store.putUnit(f.projectId, { ...unit, termChoices: [{ source: caption.source, translation: '取消' }] });
+        const next = scanTerminology(store.units(f.projectId), glossary, project.targetLanguage);
+        [entry] = next.entries;
+        store.patchProject(f.projectId, { nameGlossary: next });
+      }
+      if (dependency === 'lockedName') {
+        entry = { id: 'locked-cancel', source: caption.source, translation: '卡塞尔', category: 'name', status: 'confirmed',
+          locked: true, lockSource: { kind: 'glossary' }, lockRevision: 1, revision: 1,
+          scope: { category: 'name', identity: 'actor:cancel' }, identityProven: true, unitIds: [original.id] };
+        const entries = [...glossary.entries, entry];
+        store.patchProject(f.projectId, { nameGlossary: { ...glossary, entries, hash: glossaryHash(entries) } });
+      }
+      if (dependency === 'receipt') {
+        const { taskId, requestId } = rolled.review.selfCommit, task = store.one('tasks', taskId);
+        store.putTask(f.projectId, { ...task, reviewPageReceipts: task.reviewPageReceipts.map(page => page.requestId === requestId
+          ? { ...page, dependencyVersion: 'obsolete-dependency' } : page) });
+      }
+      if (dependency === 'question') store.put('issues', { id: 'new-caption-question', unitId: rolled.id, category: 'text-question',
+        message: question, severity: 'warning', createdAt: new Date().toISOString() }, f.projectId);
+    }));
+    assert.equal((await f.getProject()).reviewRound.sceneProgress.reviewed, 0);
+    assert.equal((await f.list('reviewed')).total, 0);
+    assert.equal(f.requests.length, beforeResume);
+    resuming = true;
+    await f.start();
+    assert.equal((await f.complete()).proofread, 2);
+    const units = (await f.list()).units, checked = units.find(unit => unit.id === rolled.id);
+    assert.deepEqual(units.find(unit => unit.id === human.id), human);
+    assert.deepEqual([checked.translation, checked.notes, checked.revision], [rolled.translation, rolled.notes, rolled.revision]);
+    assert.notEqual(checked.review.reviewId, rolled.review.reviewId);
+    assert.equal(checked.review.selfCommit, undefined);
+    if (entry) assert.ok(checked.terminologyReview.decisions.includes(terminologyReviewStamp(entry)));
+    if (dependency === 'lockedName') assert.ok(checked.lockedNameReviews.some(receipt => receipt.outcome === 'retain_pronoun'));
+    if (dependency === 'question') assert.equal(reviewedQuestion, true);
+    const resumed = f.requests.slice(beforeResume);
+    assert.deepEqual(resumed.filter(request => request.stage === 'scene').flatMap(request => request.units.map(unit => unit.id)), [rolled.id]);
+    assert.ok(resumed.every(request => request.units.every(unit => unit.id !== human.id)));
+  });
+}
 
 test('a caption with a term conflict on a second page is staged until the normal consistency pass', async t => {
   let validating = false, blocked = false;

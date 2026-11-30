@@ -2,10 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, lockedNameMismatches, samplingTerminologyRiskIds, isNameField, terminologyHints } from './glossary.mjs';
-import { promptContext, glossaryPromptProjection, glossaryPromptRows, REQUEST_BATCH_LIMITS, countPlannedTextPages } from './provider.mjs';
+import { promptContext, glossaryPromptProjection, glossaryPromptRows, PROMPT_VERSION, REQUEST_BATCH_LIMITS, countPlannedTextPages } from './provider.mjs';
 import { isAutomationProtected } from './review-contract.mjs';
 import { createSemanticContext, provenButtonEquivalence, voiceBindingFresh } from './semantic-state.mjs';
-import { createReviewQuestionReader, preparedRequestBatch } from './request-batches.mjs';
+import { createRequestReferenceSelector, createReviewQuestionReader, preparedRequestBatch } from './request-batches.mjs';
 import { confirmedSourceFact } from '../exchange/source-context.mjs';
 import { readVoiceMemory, voiceSourceContext } from './voice-memory.mjs';
 
@@ -15,12 +15,24 @@ const sampledKinds = new Set(['representative', 'exempt']);
 const coverageKinds = new Set(['reviewed', 'representative', 'exempt', 'needs_evidence', 'human']);
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const identity = unit => [unit.id, unit.revision, unit.sourceHash, unit.source, unit.translation, unit.notes ?? '', unit.locked, unit.manualLock,
-  unit.kind, promptContext(unit.context), unit.tokens, unit.controls ?? unit.context?.controlBindings];
+  unit.kind, promptContext(unit.context), unit.tokens, unit.controls ?? unit.context?.controlBindings,
+  ...(unit.review?.selfCommit ? [unit.review.selfCommit] : [])];
 const identityVersions = new WeakMap();
 const identityVersion = unit => { let version = identityVersions.get(unit); if (!version) { version = sha256(identity(unit)); identityVersions.set(unit, version); } return version; };
 const changed = (record, unit) => record.translation !== unit.translation || (record.notes ?? '') !== (unit.notes ?? '');
 const terminal = task => ['succeeded', 'skipped'].includes(task.status);
 const scopeTransport = () => ({ maxUnits: REQUEST_BATCH_LIMITS.maxUnits, pinned: { scene: [], consistency: [] } });
+
+export function assertReviewRoundIdentity(project, loadTasks) {
+  const pointer = project.textRound, config = project.runConfig;
+  const expected = config?.reviewRoundId;
+  if (pointer?.id && pointer.path && pointer.phase && (!expected || expected === pointer.id)) return;
+  // Older runs may have only task evidence. Stop on ambiguity without electing a history row as the active round.
+  const legacyEvidence = !pointer && expected === undefined && config?.runId
+    && loadTasks().some(task => task.reviewRoundId && (!config.windowId || task.textRecoveryWindowId === config.windowId));
+  if (pointer || expected || legacyEvidence) throw Object.assign(
+    new Error('校对轮次身份缺失或不匹配，已保留现有成果和回执，请检查工作目录后再继续'), { code: 'REVIEW_ROUND_IDENTITY_LOST' });
+}
 
 /** The original scene owns the durable layout; only its page tasks can run. */
 export function partitionReviewScene(store, task, remaining, accepted, nextPage, concurrency) {
@@ -37,10 +49,16 @@ export function partitionReviewScene(store, task, remaining, accepted, nextPage,
   return true;
 }
 
-function scenePageScopes(scope, layout, byId) {
-  if (!layout) return [scope];
-  const positions = new Map(layout.reviewScenePages.flatMap(({ unitIds }, index) => unitIds.map(id => [id, index])));
-  const groups = new Map(), targets = layout.reviewScenePages.map(() => []);
+function scenePageScopes(scope, byId) {
+  const { reviewLayouts, ...base } = scope;
+  if (!reviewLayouts?.size) return [base];
+  const owners = [...new Set([...reviewLayouts.values()].map(layout => layout.logicalStepId))];
+  const parentLogicalStepIds = owners.length > 1 ? owners : undefined;
+  const pages = [...reviewLayouts].flatMap(([sceneId, layout]) => layout.reviewScenePages.map((page, index) => ({
+    ...page, id: `${sceneId}-page-${index + 1}`, logicalStepId: layout.logicalStepId, auto: Boolean(layout.textBudgetVersion),
+  })));
+  const positions = new Map(pages.flatMap(({ unitIds }, index) => unitIds.map(id => [id, index])));
+  const groups = new Map(), targets = pages.map(() => []);
   for (const id of scope.unitIds) {
     const group = byId.get(id)?.context?.syncGroup;
     if (group) groups.set(group, Math.min(positions.get(id) ?? 0, groups.get(group) ?? Infinity));
@@ -50,16 +68,16 @@ function scenePageScopes(scope, layout, byId) {
   for (const id of new Set([...positions.keys(), ...scope.unitIds])) if (owned.has(id)) {
     targets[groups.get(byId.get(id)?.context?.syncGroup) ?? positions.get(id) ?? 0].push(id);
   }
-  return layout.reviewScenePages.map(({ readIds }, index) => ({ ...scope,
-    id: `${scope.id}-page-${index + 1}`, unitIds: targets[index], readIds: [...new Set([...readIds,
+  return pages.map(({ id, readIds, logicalStepId, auto }, index) => ({ ...base,
+    id, unitIds: targets[index], readIds: [...new Set([...readIds,
       ...scope.readIds.filter(id => groups.get(byId.get(id)?.context?.syncGroup) === index && !owned.has(id))])],
-    reviewPage: { sceneId: scope.id, index, readCount: scope.readIds.length, logicalStepId: layout.logicalStepId, auto: Boolean(layout.textBudgetVersion) } }));
+    reviewPage: { sceneId: scope.id, index, readCount: scope.readIds.length, logicalStepId, auto, parentLogicalStepIds } }));
 }
 
 export function reviewPageTaskFields(scope, prior, id) {
   const page = scope.reviewPage;
   return page ? { reviewPage: page, logicalStepId: page.auto ? prior?.logicalStepId ?? prior?.id ?? id : page.logicalStepId,
-    parentLogicalStepId: page.auto ? page.logicalStepId : undefined, textBudgetVersion: undefined }
+    parentLogicalStepId: page.auto ? page.logicalStepId : undefined, parentLogicalStepIds: page.parentLogicalStepIds, textBudgetVersion: undefined }
     : { logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, parentLogicalStepId: prior?.parentLogicalStepId };
 }
 
@@ -188,7 +206,7 @@ export function reviewPageFreshness(round, scope, byId, store) {
       const members = groupMembers.get(group) ?? new Set(); members.add(id); groupMembers.set(group, members);
     }
   }
-  const ids = new Set([...scope.unitIds, ...scope.readIds]);
+  const ids = new Set([...scope.unitIds, ...scope.readIds, ...scope.protectedTargetIds ?? []]);
   const questions = () => createReviewQuestionReader(() => store.all('issues', projectId));
   const originalQuestions = sha256(questions()(targetUnits));
   return () => {
@@ -386,12 +404,13 @@ export function prepareReviewTransport(round, tasks = []) {
 
 /** Manual changes replace only their frozen records; scope hashes invalidate the dependent tasks. */
 export function refreshReviewRound(round, currentUnits, story = round.story, glossary = round.glossary, {
-  reviewIssueUnitIds = round.reviewIssueUnitIds, buttonOptions,
+  reviewIssueUnitIds = round.reviewIssueUnitIds, buttonOptions, project, tasks, openIssueIds,
 } = {}) {
   const current = new Map(currentUnits.map(unit => [unit.id, unit]));
+  const invalid = project ? new Set(invalidatedIndependentReviews(round, currentUnits, project, tasks, openIssueIds)) : undefined;
   const changedIds = round.units.filter(unit => {
     const latest = current.get(unit.id);
-    return latest && !isRoundSelfCommit(round, unit, latest) && (identityVersion(unit) !== identityVersion(latest) || isAutomationProtected(unit) !== isAutomationProtected(latest)
+    return invalid?.has(unit.id) || latest && !isRoundSelfCommit(round, unit, latest) && (identityVersion(unit) !== identityVersion(latest) || isAutomationProtected(unit) !== isAutomationProtected(latest)
       || round.menuReview && (unit.nativeButtonProof || latest.nativeButtonProof) && menuInput(unit) !== menuInput(latest)
       || nameEvidenceChanged(unit, latest));
   }).map(unit => unit.id);
@@ -431,13 +450,32 @@ export function refreshReviewRound(round, currentUnits, story = round.story, glo
     ...(basisChanged ? { menuReview: { ...round.menuReview, buttonBasis: structuredClone(buttonBasis) } } : {}) } };
 }
 
-function sceneScopes(round, layouts) {
+const sceneMemberIds = (story, scene) => scene.scope?.unitIds ?? scene.unitIds
+  ?? (scene.blockIds ?? []).flatMap(id => story.blocks?.find(block => block.id === id)?.unitIds ?? []);
+
+const legacyReviewStories = new WeakMap();
+
+/** Expose legacy scene members to the story-material reader, which expects a named scope. */
+export function reviewStoryForReading(story) {
+  if (legacyReviewStories.has(story)) return legacyReviewStories.get(story);
+  const legacy = story.scenes.some(scene => !scene.scope);
+  const readable = legacy ? { ...story, scenes: story.scenes.map(scene => {
+    if (scene.scope) return scene;
+    const unitIds = sceneMemberIds(story, scene);
+    return { ...scene, scope: { id: scene.id, kind: 'scene', unitIds, targetUnitIds: unitIds,
+      version: sha256([story.version, scene.id, unitIds]) } };
+  }) } : story;
+  legacyReviewStories.set(story, readable);
+  return readable;
+}
+
+function sceneScopes(round, layouts, tasks) {
   const targets = new Set(round.targetIds), assigned = new Set(), scopes = [];
   for (const group of round.menuReview?.groups ?? []) for (const { id } of group.members) {
     if (!group.selected || id !== group.representativeId) targets.delete(id);
   }
   for (const scene of round.story?.scenes ?? []) {
-    const reads = scene.scope?.unitIds ?? scene.unitIds ?? (scene.blockIds ?? []).flatMap(id => round.story.blocks.find(block => block.id === id)?.unitIds ?? []);
+    const reads = sceneMemberIds(round.story, scene);
     const ids = (scene.scope?.targetUnitIds ?? reads).filter(id => targets.has(id) && !assigned.has(id));
     if (!ids.length) continue;
     ids.forEach(id => assigned.add(id));
@@ -454,20 +492,36 @@ function sceneScopes(round, layouts) {
   for (const unit of round.units) if (unit.context?.syncGroup) {
     const ids = sync.get(unit.context.syncGroup) ?? []; ids.push(unit.id); sync.set(unit.context.syncGroup, ids);
   }
-  const ownerById = new Map(scopes.flatMap(scope => scope.unitIds.map(id => [id, scope]))), activeScopes = new Set(scopes), pinned = new Set();
-  const mergeOwners = (ids, layoutId) => {
+  const ownerById = new Map(scopes.flatMap(scope => scope.unitIds.map(id => [id, scope]))), activeScopes = new Set(scopes);
+  const mergeOwners = (ids, attaching) => {
     const owners = [...new Set(ids.map(id => ownerById.get(id)).filter(Boolean))];
     if (!owners.length) return;
-    const merged = owners.find(scope => pinned.has(scope.id)) ?? owners[0];
-    if (layoutId && !pinned.has(merged.id)) { merged.id = layoutId; pinned.add(layoutId); }
+    const merged = owners.find(scope => scope.reviewLayouts?.size) ?? owners[0];
+    if (!merged.reviewLayouts?.size && attaching) merged.id = attaching[0];
+    const inherited = [...owners.flatMap(scope => [...scope.reviewLayouts ?? []]), ...attaching ? [attaching] : []];
+    if (inherited.length) merged.reviewLayouts = new Map(inherited);
     merged.unitIds = [...new Set(owners.flatMap(scope => scope.unitIds))];
     merged.readIds = [...new Set([...owners.flatMap(scope => scope.readIds), ...ids])];
     for (const id of merged.unitIds) ownerById.set(id, merged);
     for (const owner of owners) if (owner !== merged) activeScopes.delete(owner);
   };
   // A refreshed native scope or a new cross-scene link still inherits its existing page owner.
-  for (const [id, layout] of layouts ?? []) {
-    mergeOwners([...(scopes.find(scope => scope.id === id)?.unitIds ?? []), ...layout.reviewScenePages.flatMap(page => page.unitIds)], id);
+  const layoutUnits = new Map();
+  for (const [id, layout] of layouts) {
+    const ids = layout.reviewScenePages.flatMap(page => page.unitIds);
+    layoutUnits.set(layout.logicalStepId, ids);
+    mergeOwners([...(scopes.find(scope => scope.id === id)?.unitIds ?? []), ...ids], [id, layout]);
+  }
+  // Keep a paid join together even if another source refresh later removes the link.
+  const joined = new Set();
+  for (const task of tasks) {
+    if (task.reviewRoundId !== round.id) continue;
+    const parents = task.reviewPage?.parentLogicalStepIds;
+    const key = parents?.join('\0');
+    if (key && !joined.has(key)) {
+      joined.add(key);
+      mergeOwners(parents.flatMap(id => layoutUnits.get(id) ?? []));
+    }
   }
   for (const ids of sync.values()) mergeOwners(ids);
   return [...activeScopes];
@@ -541,9 +595,17 @@ export function reviewScopes(round, stage = round.stage, tasks = []) {
     const protectedIds = new Set(round.units.filter(isAutomationProtected).map(unit => unit.id));
     const layouts = new Map(tasks.filter(task => task.reviewRoundId === round.id && task.reviewScenePages).map(task => [task.reviewScopeId, task]));
     const byId = layouts.size && new Map(round.units.map(unit => [unit.id, unit]));
-    const scopes = sceneScopes(round, layouts);
-    return transportScopes(round, scopes.flatMap(scope => scenePageScopes(scope, layouts.get(scope.id), byId)), stage).map(scope => {
-      const protectedTargetIds = scope.unitIds.filter(id => protectedIds.has(id));
+    const scopes = sceneScopes(round, layouts, tasks);
+    const protectedGroups = new Map();
+    for (const unit of round.units) if (unit.context?.syncGroup && protectedIds.has(unit.id)) {
+      const ids = protectedGroups.get(unit.context.syncGroup) ?? [];
+      ids.push(unit.id);
+      protectedGroups.set(unit.context.syncGroup, ids);
+    }
+    const groups = protectedGroups.size && new Map(round.units.map(unit => [unit.id, unit.context?.syncGroup]));
+    return transportScopes(round, scopes.flatMap(scope => scenePageScopes(scope, byId)), stage).map(scope => {
+      const protectedTargetIds = [...new Set([...scope.unitIds.filter(id => protectedIds.has(id)),
+        ...groups ? scope.unitIds.flatMap(id => protectedGroups.get(groups.get(id)) ?? []).filter(id => !scope.readIds.includes(id)) : []])];
       return protectedTargetIds.length ? { ...scope, protectedTargetIds, unitIds: scope.unitIds.filter(id => !protectedIds.has(id)) } : scope;
     }).filter(scope => scope.unitIds.length);
   }
@@ -556,7 +618,7 @@ export function reviewScopes(round, stage = round.stage, tasks = []) {
   const lockedNameChecks = lockedNameMismatches(view.units, glossary, round.targetLanguage, round);
   const scenes = currentReviewTasks(round, tasks, 'scene');
   const sceneReads = new Map((round.story?.scenes ?? []).flatMap(scene => {
-    const ids = scene.scope?.unitIds ?? scene.unitIds ?? [];
+    const ids = sceneMemberIds(round.story, scene);
     return ids.map(id => [id, ids]);
   }));
   for (const check of lockedNameChecks) add(`locked-name-${sha256([check.unitId, check.termId]).slice(0, 20)}`, 'locked-name',
@@ -664,7 +726,7 @@ export function reviewScopeVersion(round, scope, tasks, stage, byId, voiceBindin
     ...(scope.reviewPage ? [decisionVersions(terms), terminologyHints(round.glossary, material)] : []),
     ...(scope.lockedNameChecks?.length ? [scope.lockedNameChecks.map(({ stamp, sourceSegment, canonical, approvedAliases }) =>
       [stamp, sourceSegment, canonical, approvedAliases])] : []),
-    ...(scope.protectedTargetIds?.length ? [scope.protectedTargetIds] : [])]);
+    ...(scope.protectedTargetIds?.length ? [scope.protectedTargetIds.map(id => [id, byId.has(id) ? identityVersion(byId.get(id)) : 'missing'])] : [])]);
   return reviewVoiceScopeVersion(baseVersion, voiceBinding);
 }
 
@@ -672,9 +734,11 @@ export function currentReviewTasks(round, tasks, stage) {
   const scopes = stage === 'resolve' ? reviewResolutionScopes(round, tasks) : reviewScopes(round, stage, tasks);
   const byId = new Map(reviewView(round, tasks, stage).units.map(unit => [unit.id, unit]));
   const versions = new Map(scopes.map(scope => [scope.id, reviewScopeVersion(round, scope, tasks, stage, byId)]));
+  const owners = new Map(scopes.map(scope => [scope.id, scope.reviewPage?.parentLogicalStepIds?.join('\0')]));
   const paid = new Set(stage === 'consistency' ? paidConsistencyTasks(round, tasks).map(task => task.id) : []);
   const current = tasks.filter(task => task.reviewRoundId === round.id && task.reviewStage === stage
-    && (paid.has(task.id) || task.reviewScopeVersion === versions.get(task.reviewScopeId)));
+    && (paid.has(task.id) || task.reviewScopeVersion === versions.get(task.reviewScopeId)
+      && (terminal(task) || task.reviewPage?.parentLogicalStepIds?.join('\0') === owners.get(task.reviewScopeId))));
   if (!current.some(task => task.reviewPage)) return current;
   const order = new Map(scopes.map((scope, index) => [scope.id, index]));
   return current.sort((a, b) => order.get(a.reviewScopeId) - order.get(b.reviewScopeId));
@@ -695,18 +759,59 @@ export function reviewGlossary(round, tasks) {
 
 const reviewPageTargets = units => units.map(({ id, sourceHash, revision }) => ({ id, sourceHash, revision }));
 const reviewPageKey = (task, inputs) => sha256([task.reviewStage, task.reviewScopeId, inputs]);
-const reviewPageDependency = (task, requestId) => sha256([task.reviewScopeVersion, task.promptVersion,
-  task.targetLanguage, task.candidateReadBindings?.[requestId]]);
+const reviewPageDependency = (task, requestId, context) => sha256([task.reviewScopeVersion, task.promptVersion,
+  task.targetLanguage, task.candidateReadBindings?.[requestId], ...context ? [context] : []]);
+
+const receiptIndexes = new WeakMap();
+function receiptInputIndex(units) {
+  if (!receiptIndexes.has(units)) {
+    const byId = new Map(), byGroup = new Map();
+    for (const unit of units) {
+      byId.set(unit.id, unit);
+      const group = unit.context?.syncGroup;
+      if (group) {
+        const ids = byGroup.get(group) ?? [];
+        ids.push(unit.id);
+        byGroup.set(group, ids);
+      }
+    }
+    receiptIndexes.set(units, { byId, byGroup });
+  }
+  return receiptIndexes.get(units);
+}
+
+function receiptContextVersion(units, pending, references, terms, hints) {
+  const { byId, byGroup } = receiptInputIndex(units);
+  const linked = pending.flatMap(unit => byGroup.get(unit.context?.syncGroup) ?? []);
+  const ids = new Set([...pending.map(unit => unit.id), ...references, ...linked]);
+  return sha256([[...ids].map(id => {
+    const unit = byId.get(id);
+    return unit ? [id, identityVersion(unit), isAutomationProtected(unit)] : [id, 'missing'];
+  }), glossaryPromptProjection(terms), decisionVersions(terms), hints]);
+}
+
+export function reviewReceiptContextFresh(round, binding, receipt) {
+  if (!receipt.context || !binding) return false;
+  const { byId } = receiptInputIndex(round.units);
+  const pending = binding.targets.map(({ id }) => byId.get(id));
+  if (pending.some(unit => !unit)) return false;
+  const { referenceIds, version } = receipt.context;
+  return version === receiptContextVersion(round.units, pending, referenceIds,
+    relevantGlossary(round.glossary, pending), terminologyHints(round.glossary, pending));
+}
 
 /** Bind admitted results to the actual sent targets, including the evidence and voice material. */
-export function bindReviewPage(task, pending, requestId, review) {
+export function bindReviewPage(task, pending, requestId, review, material) {
   if (!task.reviewRoundId || !review) return;
   const admitted = new Set(task.candidateRecords.filter(record => record.requestId === requestId).map(record => record.id));
   const reviewed = new Set(review.reviewedIds);
   const inputs = reviewPageTargets(pending), targets = inputs.filter(({ id }) => admitted.has(id) && reviewed.has(id));
   if (!targets.length) return;
+  const context = task.reviewStage === 'scene' && material?.referenceIds && { referenceIds: material.referenceIds,
+    version: receiptContextVersion(material.allUnits, pending, material.referenceIds, material.glossary, material.promptOptions.terminologyHints) };
   return { roundId: task.reviewRoundId, pageKey: reviewPageKey(task, inputs),
-    scopeVersion: task.reviewScopeVersion, dependencyVersion: reviewPageDependency(task, requestId), requestId, targets };
+    scopeVersion: task.reviewScopeVersion, dependencyVersion: reviewPageDependency(task, requestId, context), requestId, targets,
+    ...(context ? { context } : {}) };
 }
 
 export function reviewPageTask(task, candidates, reviewedUnitIds, scopeUnits, complete, finishedAt) {
@@ -755,7 +860,7 @@ function boundReceiptIds(task, pages = task.reviewPageReceipts ?? []) {
     const binding = task.candidateReadBindings?.[page.requestId], bound = new Map(binding?.targets?.map(target => [target.id, target]));
     if (!binding || page.roundId !== task.reviewRoundId || page.scopeVersion !== task.reviewScopeVersion
       || page.pageKey !== reviewPageKey(task, binding.targets)
-      || page.dependencyVersion !== reviewPageDependency(task, page.requestId)) return [];
+      || page.dependencyVersion !== reviewPageDependency(task, page.requestId, page.context)) return [];
     return page.targets.filter(({ id, revision, sourceHash }) => inputs.get(id)?.revision === revision
       && inputs.get(id)?.sourceHash === sourceHash && bound.get(id)?.revision === revision && bound.get(id)?.sourceHash === sourceHash
       && records.get(id)?.requestId === page.requestId).map(({ id }) => id);
@@ -791,11 +896,63 @@ export function preserveLegacySceneHistory(round, refreshed, tasks) {
     ...Object.fromEntries(human.map(unit => [unit.id, unit.sourceHash])) } } : refreshed;
 }
 
-export function reviewedIdsForCarry(round, task, current) {
-  if (!task.reviewPageReceipts) return task.reviewedUnitIds ?? task.reviewCandidate?.reviewedIds;
-  const frozen = new Map(round.units.map(unit => [unit.id, unit])), bound = boundReceiptIds(task);
-  return [...task.legacyReviewedUnitIds ?? [], ...current.filter(unit => bound.has(unit.id)
-    && isRoundSelfCommit(round, frozen.get(unit.id), unit)).map(unit => unit.id)];
+export function carryReviewCandidates(round, scope, prior, current, version, view, verifiedCandidates, retainFreshCandidates, beforeRefresh) {
+  const targets = new Set(scope.unitIds), byId = new Map(view.units.map(unit => [unit.id, unit]));
+  const receiptPages = prior.reviewPageReceipts ?? [];
+  const reviewed = new Set(prior.reviewPageReceipts ? prior.legacyReviewedUnitIds : prior.reviewedUnitIds ?? prior.reviewCandidate?.reviewedIds);
+  const legacyScope = { id: prior.reviewScopeId, unitIds: prior.unitIds, readIds: prior.reviewReadIds ?? prior.unitIds, reviewPage: prior.reviewPage };
+  const legacyUnits = receiptPages.some(page => !page.context) && prior.reviewStage === 'scene' && beforeRefresh !== round
+    && receiptInputIndex(beforeRefresh.units).byId;
+  const legacyProof = legacyUnits && prior.reviewScopeVersion === reviewScopeVersion(beforeRefresh, legacyScope, [], 'scene', legacyUnits);
+  const selectReferences = legacyProof && !prior.reviewPage
+    && createRequestReferenceSelector(beforeRefresh.units, { story: beforeRefresh.story && reviewStoryForReading(beforeRefresh.story) });
+  const earlier = new Set(prior.legacyReviewedUnitIds);
+  const reusable = [];
+  for (const page of receiptPages) {
+    const binding = prior.candidateReadBindings?.[page.requestId];
+    const ids = boundReceiptIds(prior, [page]);
+    let context = page.context;
+    if (!context && ids.size && legacyProof) {
+      // An older receipt's position and scope hash prove a conservative superset of prompt reads.
+      const pending = binding.targets.map(({ id }) => legacyUnits.get(id));
+      if (pending.every(Boolean)) {
+        const references = [...legacyScope.readIds, ...(selectReferences ? selectReferences([pending]).map(unit => unit.id) : [])];
+        const referenceIds = [...new Set(references.filter(id => !earlier.has(id)))];
+        context = { referenceIds, version: receiptContextVersion(beforeRefresh.units, pending, referenceIds,
+          relevantGlossary(beforeRefresh.glossary, pending), terminologyHints(beforeRefresh.glossary, pending)) };
+      }
+    }
+    for (const id of ids) earlier.add(id);
+    if (!ids.size || prior.promptVersion !== PROMPT_VERSION || round.targetLanguage && prior.targetLanguage !== round.targetLanguage
+      || !reviewReceiptContextFresh(round, binding, { ...page, context })) continue;
+    for (const id of ids) reviewed.add(id);
+    reusable.push({ page: { ...page, context }, ids, binding });
+  }
+  if (receiptPages.some(page => !page.context)) {
+    const bound = boundReceiptIds(prior), frozen = receiptInputIndex(round.units).byId;
+    for (const unit of current) if (bound.has(unit.id) && isRoundSelfCommit(round, frozen.get(unit.id), unit)) reviewed.add(unit.id);
+  }
+  const candidates = new Map(verifiedCandidates(prior).filter(record => targets.has(record.id) && reviewed.has(record.id)).map(record => [record.id, record]));
+  retainFreshCandidates(prior, view.units, candidates, { changedScope: true });
+  for (const [id, record] of candidates) {
+    const required = (scope.lockedNameChecks ?? []).filter(check => check.unitId === id).map(check => check.stamp).sort();
+    const saved = (record.lockedNameReviews ?? []).map(({ check }) => check.stamp).sort();
+    if (JSON.stringify(required) !== JSON.stringify(saved)) candidates.delete(id);
+  }
+  const issues = (prior.reviewIssues ?? prior.reviewCandidate?.issues ?? []).filter(issue => candidates.has(issue.unitId));
+  const next = { ...prior, reviewScopeId: scope.id, reviewScopeVersion: version };
+  const carried = new Set();
+  const reviewPageReceipts = reusable.flatMap(({ page, ids, binding }) => {
+    const targets = page.targets.filter(({ id }) => ids.has(id) && candidates.has(id));
+    if (!targets.length) return [];
+    for (const { id } of targets) carried.add(id);
+    return [{ ...page, scopeVersion: version, pageKey: reviewPageKey(next, binding.targets),
+      dependencyVersion: reviewPageDependency(next, page.requestId, page.context), targets }];
+  });
+  return { candidateReadBindings: prior.candidateReadBindings, candidateRecords: [...candidates.values()], reviewedUnitIds: [...candidates.keys()],
+    ...(reviewPageReceipts.length ? { reviewPageReceipts, legacyReviewedUnitIds: [...candidates.keys()].filter(id => !carried.has(id)) } : {}),
+    reviewIssues: issues, reviewCandidate: { issues },
+    reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
 }
 
 export function savedReviewIds(task, owned) {
@@ -829,8 +986,8 @@ export function savedSceneReviewUnits(round, tasks) {
   });
 }
 
-export function sceneReviewView(round, tasks, units, glossary, selectVoice) {
-  const refreshed = units ? refreshReviewRound(round, units, undefined, glossary).round : round;
+export function sceneReviewView(round, tasks, units, glossary, selectVoice, live) {
+  const refreshed = units ? refreshReviewRound(round, units, undefined, glossary, { ...live, tasks }).round : round;
   const context = createSemanticContext(refreshed.units);
   const freshTasks = units ? tasks.map(task => {
     if (task.reviewStage !== 'scene' || !task.candidateReadBindings) return task;
@@ -886,10 +1043,10 @@ export function reviewRoundProgress(round, tasks, stage = round.stage) {
   return { total: targets.size, reviewed: targets.size - incomplete.size, skipped: skipped.size };
 }
 
-export function reviewProgressProjection(round, tasks, units, glossary, selectVoice) {
+export function reviewProgressProjection(round, tasks, units, glossary, selectVoice, live) {
   let sceneProgress;
   if (round.format) {
-    const scene = units || round.legacySceneHumanReviews ? sceneReviewView(round, tasks, units, glossary, selectVoice) : undefined;
+    const scene = units || round.legacySceneHumanReviews ? sceneReviewView(round, tasks, units, glossary, selectVoice, live) : undefined;
     sceneProgress = reviewRoundProgress(scene?.round ?? round, scene?.tasks ?? tasks, 'scene');
     if (scene) {
       sceneProgress.total += scene.historic;
@@ -904,12 +1061,59 @@ export function isRoundSelfCommit(round, before, unit) {
   return Boolean(before && stamp && unit.status === 'proofread' && unit.review.status === 'proofread' && !isAutomationProtected(unit)
     && stamp.roundId === round.id && stamp.sourceRevision === before.revision && stamp.revision === unit.revision
     && unit.sourceHash === before.sourceHash && stamp.result === sha256([unit.translation, unit.notes])
-    && identityVersion(before) === identityVersion({ ...unit, revision: before.revision, translation: before.translation, notes: before.notes }));
+    && (!before.review?.selfCommit || sha256(before.review.selfCommit) !== sha256(stamp))
+    && identityVersion(before) === identityVersion({ ...unit, revision: before.revision, translation: before.translation, notes: before.notes, review: before.review }));
 }
 
 export function matchesRoundSelfResult(round, before, unit, { translation, notes, issues, skipped }) {
   return !skipped && isRoundSelfCommit(round, before, unit) && translation === unit.translation && notes === unit.notes
     && sha256(issues) === sha256(unit.review.issues);
+}
+
+function independentReviewContext(round, project, units) {
+  const glossary = scanTerminology(units, project.nameGlossary, round.targetLanguage);
+  return { units, glossary, entries: [...project.nameGlossary?.entries ?? [], ...glossary.entries],
+    blocked: Boolean(project.voiceMemory || project.semanticPreparation?.decisions?.some(decision => decision.locked)) };
+}
+
+function independentReviewEligible(round, unit, proposal, { units, glossary, entries, blocked }) {
+  const options = { ...round, glossary };
+  return !blocked && safeMenuCaption(unit) && safeMenuCaption(proposal) && provenButtonEquivalence(unit, options)
+    && validMenuTranslation(unit, proposal.translation, options)
+    && !(round.story?.scenes ?? []).some(scene => {
+      const ids = sceneMemberIds(round.story, scene);
+      return ids.length > 1 && ids.includes(unit.id);
+    })
+    && !units.some(other => other.id !== unit.id && (other.nativeButtonProof?.action === 'cancel'
+      || containsTerm(other.source?.toLowerCase(), unit.source.toLowerCase()) || other.context?.file === unit.context?.file))
+    && !entries.some(entry => entry.unitIds?.includes(unit.id) || containsTerm(unit.source.toLowerCase(), entry.source?.toLowerCase()))
+    && !lockedNameMismatches([proposal], glossary, round.targetLanguage, round).length;
+}
+
+/** A rolled machine result stays formal only while its paid page and isolation proof are current. */
+export function invalidatedIndependentReviews(round, current, project, tasks = [], openIssueIds) {
+  const signed = current.filter(unit => unit.review?.selfCommit?.roundId === round.id);
+  if (!signed.length) return [];
+  const frozen = new Map(round.units.map(unit => [unit.id, unit]));
+  const rolled = signed.filter(unit => isRoundSelfCommit(round, frozen.get(unit.id), unit));
+  if (!rolled.length) return [];
+  const rolledIds = new Set(rolled.map(unit => unit.id));
+  const pageRound = { ...round, glossary: project.nameGlossary,
+    units: current.map(unit => rolledIds.has(unit.id) ? frozen.get(unit.id) : unit) };
+  const context = independentReviewContext(round, project, current);
+  const openIds = new Set(openIssueIds?.());
+  return rolled.filter(unit => {
+    const stamp = unit.review.selfCommit, before = frozen.get(unit.id);
+    const task = tasks.find(item => item.id === stamp.taskId);
+    const page = task?.reviewPageReceipts?.find(receipt => receipt.requestId === stamp.requestId && receipt.pageKey === stamp.pageKey
+      && receipt.dependencyVersion === stamp.dependencyVersion);
+    const binding = task?.candidateReadBindings?.[stamp.requestId];
+    const original = { ...unit, translation: before.translation, notes: before.notes, review: before.review };
+    return !page || !boundReceiptIds(task, [page]).has(unit.id)
+      || binding?.targets?.some(({ id }) => openIds.has(id)) || !reviewReceiptContextFresh(pageRound, binding, page)
+      || stamp.proofVersion !== sha256(unit.nativeButtonProof ?? null)
+      || !independentReviewEligible(round, original, { ...unit, review: before.review }, context);
+  }).map(unit => unit.id);
 }
 
 /** Native proof of a literal, isolated Cancel action is the only early-finalization rule. */
@@ -928,35 +1132,30 @@ export function finalizeIndependentReview(store, round, tasks, commitUnit, expec
   return store.transaction(projectId, () => {
     const project = store.one('projects', projectId);
     if (store.unitVersion(projectId) !== expectedVersion || project?.status !== 'running' || project.textRound?.id !== round.id
-      || project.textRound.phase !== 'scene' || project.nameGlossary?.hash !== round.glossary?.hash
-      || project.voiceMemory || project.semanticPreparation?.decisions?.some(decision => decision.locked)) return expectedVersion;
+      || project.textRound.phase !== 'scene' || project.nameGlossary?.hash !== round.glossary?.hash) return expectedVersion;
     const units = store.units(projectId), live = new Map(units.map(unit => [unit.id, unit]));
     const openIds = new Set(store.all('issues', projectId).filter(issue => !issue.resolvedAt).map(issue => issue.unitId));
-    const glossary = scanTerminology(units, round.glossary, round.targetLanguage);
-    const entries = [...(round.glossary?.entries ?? []), ...glossary.entries];
+    const context = independentReviewContext(round, project, units);
     for (const { task, record } of pages) {
-      const before = byId.get(record.id), unit = live.get(record.id), binding = task.candidateReadBindings?.[record.requestId];
+      const before = byId.get(record.id), unit = live.get(record.id), durable = store.one('tasks', task.id);
+      const binding = durable?.candidateReadBindings?.[record.requestId];
+      const page = durable?.reviewPageReceipts?.find(receipt => receipt.requestId === record.requestId && receipt.targets.some(target => target.id === record.id));
       if (!unit || unit.status !== 'translated' || identityVersion(unit) !== identityVersion(before)
-        || openIds.has(unit.id) || binding?.evidence?.length !== 0 || binding.voiceBinding?.cards.length
-        || (task.reviewIssues ?? []).some(issue => issue.unitId === unit.id && issue.resolution !== 'fixed')) continue;
+        || binding?.targets?.some(({ id }) => openIds.has(id)) || binding?.evidence?.length !== 0 || binding.voiceBinding?.cards.length
+        || ['stale', 'cancelled'].includes(durable.status) || !page || !boundReceiptIds(durable, [page]).has(unit.id)
+        || !reviewReceiptContextFresh({ ...round, units }, binding, page)
+        || !durable.candidateRecords.some(candidate => candidate.id === unit.id && sha256(candidate) === sha256(record))
+        || (durable.reviewIssues ?? []).some(issue => issue.unitId === unit.id && issue.resolution !== 'fixed')) continue;
       const notes = record.notes ?? unit.notes, proposal = { ...unit, translation: record.translation, notes };
-      if (!safeMenuCaption(unit) || !safeMenuCaption(proposal) || !provenButtonEquivalence(unit, { ...round, glossary })
-        || !validMenuTranslation(unit, proposal.translation, { ...round, glossary })
-        || (round.story?.scenes ?? []).some(scene => {
-          const ids = scene.scope?.unitIds ?? scene.unitIds ?? [];
-          return ids.length > 1 && ids.includes(unit.id);
-        })
-        || units.some(other => other.id !== unit.id && (other.nativeButtonProof?.action === 'cancel'
-          || containsTerm(other.source?.toLowerCase(), unit.source.toLowerCase()) || other.context?.file === unit.context?.file))
-        || entries.some(entry => entry.unitIds?.includes(unit.id) || containsTerm(unit.source.toLowerCase(), entry.source?.toLowerCase()))
-        || lockedNameMismatches([proposal], glossary, round.targetLanguage, round).length) continue;
+      if (!independentReviewEligible(round, unit, proposal, context)) continue;
       const revision = unit.revision + Number(proposal.translation !== unit.translation || notes !== unit.notes);
       commitUnit(projectId, unit, { translation: proposal.translation, notes, status: 'proofread',
         reviewCoverage: reviewCoverageFor(round, { ...unit, revision }, 'reviewed'),
         terminologyReview: { sourceHash: unit.sourceHash, translation: proposal.translation, decisions: [] },
         review: { roundId: round.id, reviewId: `round-${round.id}-${round.revision}`, reviewedAt: new Date().toISOString(),
-          status: 'proofread', issues: (task.reviewIssues ?? []).filter(issue => issue.unitId === unit.id), sourceRevision: unit.revision,
-          selfCommit: { roundId: round.id, pageKey: task.reviewPageReceipts.find(page => page.requestId === record.requestId).pageKey,
+          status: 'proofread', issues: (durable.reviewIssues ?? []).filter(issue => issue.unitId === unit.id), sourceRevision: unit.revision,
+          selfCommit: { roundId: round.id, taskId: task.id, requestId: page.requestId, pageKey: page.pageKey,
+            dependencyVersion: page.dependencyVersion, proofVersion: sha256(unit.nativeButtonProof),
             sourceRevision: unit.revision, revision, result: sha256([proposal.translation, notes]) } } }, unit.revision);
     }
     return store.unitVersion(projectId);

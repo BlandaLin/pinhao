@@ -427,32 +427,51 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
   };
   const textTaskBinding = (projectId, taskId) => taskId ? prepare(`SELECT
     json_extract(body,'$.logicalStepId') AS logicalStepId, json_extract(body,'$.parentLogicalStepId') AS parentLogicalStepId,
+    json_extract(body,'$.parentLogicalStepIds') AS parentLogicalStepIds,
     json_extract(body,'$.reviewRoundId') AS reviewRoundId, json_extract(body,'$.textBudgetVersion') AS textBudgetVersion
     FROM tasks WHERE project_id=? AND id=?`).get(projectId, taskId) : undefined;
   const loadTextSendPlan = (projectId, logicalId) => {
     const row = prepare('SELECT body FROM text_send_budgets WHERE project_id=? AND logical_id=?').get(projectId, logicalId ?? null);
     return row && JSON.parse(row.body);
   };
+  const textSendParents = (projectId, owner) => prepare(`SELECT DISTINCT json_extract(body,'$.reviewRoundId') AS roundId,
+      json_extract(body,'$.textBudgetVersion') AS version, json_type(body,'$.reviewScenePages')='array' AS layout
+      FROM tasks INDEXED BY tasks_project_text_owner WHERE project_id=? AND json_extract(body,'$.logicalStepId')=?
+        AND json_extract(body,'$.logicalStepId') IS NOT NULL AND json_extract(body,'$.parentLogicalStepId') IS NULL`).all(projectId, owner);
   const validTextSendOwner = (projectId, task, owner) => {
     const plan = loadTextSendPlan(projectId, owner);
     if (plan !== undefined) return plan && validLegacyTextSendPlan(plan, task?.reviewRoundId);
     if (task?.textBudgetVersion != null && (task.textBudgetVersion !== TEXT_SEND_BUDGET_VERSION || !task.reviewRoundId)) return false;
     if (!task?.parentLogicalStepId) return true;
     if (!task.reviewRoundId || task.logicalStepId === owner) return false;
-    const parents = prepare(`SELECT DISTINCT json_extract(body,'$.reviewRoundId') AS roundId, json_extract(body,'$.textBudgetVersion') AS version
-      FROM tasks INDEXED BY tasks_project_text_owner WHERE project_id=? AND json_extract(body,'$.logicalStepId')=?
-        AND json_extract(body,'$.logicalStepId') IS NOT NULL AND json_extract(body,'$.parentLogicalStepId') IS NULL`).all(projectId, owner);
-    return parents.length === 1 && parents[0].roundId === task.reviewRoundId && parents[0].version === TEXT_SEND_BUDGET_VERSION;
+    const parents = textSendParents(projectId, owner);
+    return parents.length > 0 && parents.every(parent => parent.roundId === task.reviewRoundId && parent.version === TEXT_SEND_BUDGET_VERSION);
+  };
+  const textSendOwners = (projectId, task, owner) => {
+    if (!validTextSendOwner(projectId, task, owner)) return;
+    if (task?.parentLogicalStepIds == null) return [owner];
+    const parents = JSON.parse(task.parentLogicalStepIds);
+    if (!task.reviewRoundId || !Array.isArray(parents) || parents.length < 2
+      || new Set(parents).size !== parents.length || !parents.includes(owner)) return;
+    for (const id of parents) {
+      if (typeof id !== 'string' || !id) return;
+      const records = textSendParents(projectId, id);
+      const plan = loadTextSendPlan(projectId, id);
+      if (!records.some(record => record.layout)
+        || records.some(record => record.roundId !== task.reviewRoundId || record.version != null && record.version !== TEXT_SEND_BUDGET_VERSION)
+        || plan !== undefined && (!plan || !validLegacyTextSendPlan(plan, task.reviewRoundId))) return;
+    }
+    return parents;
   };
   const loadTextRequest = (projectId, requestId) => {
     const row = prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND request_id=?').get(projectId, requestId);
     return row && JSON.parse(row.body);
   };
-  const overlappingTextSend = (projectId, owner, { requestId, stage, role, targetUnitIds }) => {
+  const overlappingTextSend = (projectId, owners, { requestId, stage, role, targetUnitIds }) => {
     const targets = new Set(targetUnitIds);
     return textRequestRows(projectId, undefined, true).some(entry => {
       if (entry.requestId === requestId) return false;
-      const sameOwner = owner !== undefined && (entry.logicalStepId === owner || entry.parentLogicalStepId === owner);
+      const sameOwner = owners.some(owner => owner !== undefined && (entry.logicalStepId === owner || entry.parentLogicalStepId === owner));
       const sameStage = targets.size && (stage ?? role) && (entry.stage === (stage ?? role)
         || entry.stage == null && (entry.role == null || entry.role === (role ?? stage)));
       const owned = entry.targetUnitIds;
@@ -491,19 +510,22 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         const prior = loadTextRequest(projectId, requestId);
         const task = textTaskBinding(projectId, taskId);
         const owner = task?.parentLogicalStepId ?? logicalStepId;
+        const owners = textSendOwners(projectId, task, owner);
         if ([prior?.logicalStepId, task?.logicalStepId].some(id => id && id !== logicalStepId)
             || prior?.taskId && prior.taskId !== taskId
             || prior?.logicalStepId && (prior.parentLogicalStepId ?? prior.logicalStepId) !== owner
             || prior?.reviewRoundId && prior.reviewRoundId !== task?.reviewRoundId
-            || !validTextSendOwner(projectId, task, owner)) return { ok: false, reason: 'text-request-binding-mismatch' };
+            || !owners) return { ok: false, reason: 'text-request-binding-mismatch' };
         const saved = prepare("SELECT body->'$.runConfig.textRequestBudget' AS budget FROM projects WHERE id=?").get(projectId)?.budget;
         let configured;
         try { configured = runTextRequestBudget(budget, saved == null ? undefined : JSON.parse(saved)); }
         catch (error) { return { ok: false, reason: error.stopReason ?? 'text-budget-invalid' }; }
         const checkLimits = configured.maxActualSends !== undefined || configured.maxTokens !== undefined || configured.maxCost !== undefined
           || intent.evidenceContinuation && configured.maxEvidenceContinuations !== undefined;
-        const reason = overlappingTextSend(projectId, owner, intent) ? 'text-target-awaiting'
-          : textSendStopReason(checkLimits ? textRequestRows(projectId, owner) : [], prior, { ...intent, budget: configured, reservation })
+        const usage = !checkLimits ? [] : owners.length === 1 ? textRequestRows(projectId, owner)
+          : [...new Map(owners.flatMap(id => textRequestRows(projectId, id)).map(entry => [entry.requestId, entry])).values()];
+        const reason = overlappingTextSend(projectId, owners, intent) ? 'text-target-awaiting'
+          : textSendStopReason(usage, prior, { ...intent, budget: configured, reservation })
             ?? (prior && textRequestAwaiting(prior) ? 'text-target-awaiting' : undefined);
         if (reason) return { ok: false, reason };
         observeTextRequest(projectId, { ...intent, reservation, intent: true }, task);

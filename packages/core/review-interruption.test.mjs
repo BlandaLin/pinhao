@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { sdkProvider, taskPrompt, liveRequestSlots } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
@@ -21,8 +23,8 @@ function chunk(response, content, reason = null, usage) {
   response.write(`data: ${JSON.stringify({ id: 'neutral-review', choices: [{ index: 0,
     delta: content === undefined ? {} : { content }, finish_reason: reason }], ...(usage ? { usage } : {}) })}\n\n`);
 }
-function finish(response, reason = 'stop') {
-  chunk(response, undefined, reason, { prompt_tokens: 31, completion_tokens: 29, total_tokens: 60 });
+function finish(response, reason = 'stop', billing = {}) {
+  chunk(response, undefined, reason, { prompt_tokens: 31, completion_tokens: 29, total_tokens: 60, ...billing });
   response.end('data: [DONE]\n\n');
 }
 async function endpoint(t, respond) {
@@ -30,7 +32,8 @@ async function endpoint(t, respond) {
   const server = http.createServer(async (request, response) => {
     try {
       let raw = ''; for await (const part of request) raw += part;
-      requests.push(JSON.parse(raw)); await respond(response, requests.length);
+      const input = JSON.parse(raw);
+      requests.push(input); await respond(response, requests.length, input);
     } catch (error) { failures.push(error); response.destroy(error); }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -106,9 +109,10 @@ for (const reason of ['content_filter', 'evidence']) test(`refusal or evidence-s
   });
 });
 
-async function serviceFixture(t, { initialOutput, subsequentOutput, initialEnding, rawCount = 5, oneLinkedGroup = false, connectionCapacity = {} } = {}) {
-  const localRoot = path.resolve('local/review-interruption-tests'); await mkdir(localRoot, { recursive: true });
-  const root = await mkdtemp(path.join(localRoot, 'neutral-')), dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original');
+async function serviceFixture(t, { initialOutput, subsequentOutput, initialEnding, rawCount = 5, oneLinkedGroup = false,
+  connectionCapacity = {}, concurrency = 1, respond, onParsed } = {}) {
+  const localRoot = tmpdir();
+  const root = await mkdtemp(path.join(localRoot, 'pinhao-review-interruption-')), dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original');
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'unchanged neutral original');
   const raw = sampleRows(rawCount).map(({ revision, translation, ...unit }) => unit);
   for (const unit of oneLinkedGroup ? raw : raw.slice(1, 3)) unit.context.syncGroup = 'neutral-linked-display';
@@ -120,11 +124,14 @@ async function serviceFixture(t, { initialOutput, subsequentOutput, initialEndin
     if (command === 'assemble') { await mkdir(args.outputDir, { recursive: true }); return { outputDir: args.outputDir }; }
     throw new Error(`Unexpected neutral worker command ${command}`);
   };
-  let service, latestWire, firstWire, received = false, release;
+  let service, firstWire, received = false, release;
   const gate = new Promise(resolve => { release = resolve; });
-  const materials = [];
-  const { connection, requests } = await endpoint(t, async (response, index) => {
-    const wire = latestWire; start(response);
+  const materials = [], byPrompt = new Map();
+  const { connection, requests } = await endpoint(t, async (response, index, input) => {
+    const content = input.messages.findLast(message => message.role === 'user').content;
+    const wire = byPrompt.get(Array.isArray(content) ? content.map(part => part.text).join('') : content);
+    start(response);
+    if (respond) return respond(response, wire, raw);
     if (index === 1) {
       const refs = raw.flatMap(source => {
         const unit = wire.payload.units.find(unit => unit.source === source.source);
@@ -139,13 +146,16 @@ async function serviceFixture(t, { initialOutput, subsequentOutput, initialEndin
       unit.context?.syncGroup ? '完整关联修改 {{CTRL_0}}' : '有效修订 {{CTRL_0}}')).join('') + '[完成]'); finish(response); }
   });
   const open = () => createService({ dataDir, worker, scriptTools: null,
-    provider: args => {
-      latestWire = args.wire; firstWire ??= args.wire; materials.push(args.wire);
-      return sdkProvider({ ...args, onProgress: async value => { await args.onProgress?.(value); received = true; } });
+    provider: async args => {
+      firstWire ??= args.wire; materials.push(args.wire);
+      byPrompt.set(args.prompt, args.wire);
+      const result = await sdkProvider({ ...args, onProgress: async value => { await args.onProgress?.(value); received = true; } });
+      onParsed?.(args.wire);
+      return result;
     } });
   t.after(async () => { release(); await service?.close(); assert.ok(root.startsWith(`${localRoot}${path.sep}`));
     await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
-  service = await open(); await service.saveSettings({ ...defaultSettings(), connection: { ...connection, ...connectionCapacity }, concurrency: 1 });
+  service = await open(); await service.saveSettings({ ...defaultSettings(), connection: { ...connection, ...connectionCapacity }, concurrency });
   const project = await service.createProject({ gameDir });
   const units = (await service.listText({ projectId: project.id })).units;
   const savedGroups = new Set();
@@ -158,6 +168,97 @@ async function serviceFixture(t, { initialOutput, subsequentOutput, initialEndin
   return { project, units, materials, requests, dataDir, get service() { return service; }, get received() { return received; }, get firstWire() { return firstWire; },
     async reopen() { await service.close(); service = await open(); }, release };
 }
+
+test('same-scene pages drain a complete sibling and a partially reviewed disconnect in page order', async t => {
+  const partialStarted = Promise.withResolvers(), disconnect = Promise.withResolvers(), completeParsed = Promise.withResolvers();
+  const partialText = '断线前已完成的改文 {{CTRL_0}}', completeText = '乱序先返回的完整改文 {{CTRL_0}}';
+  let partialWire, completeWire;
+  const f = await serviceFixture(t, {
+    rawCount: 25, concurrency: 2, connectionCapacity: { maxOutputTokens: 900 },
+    respond: async (response, wire, raw) => {
+      assert.equal(wire.payload.reviewScope.stage, 'scene');
+      if (wire.payload.units.some(unit => unit.source === raw[0].source)) {
+        assert.equal(partialWire, undefined);
+        partialWire = wire;
+        const [accepted, open] = wire.targetIds;
+        chunk(response, `${block(refFor(wire, accepted), partialText)}[${refFor(wire, open)}]\n未交完`);
+        partialStarted.resolve();
+        await disconnect.promise;
+        response.end();
+      } else {
+        assert.equal(completeWire, undefined);
+        completeWire = wire;
+        await partialStarted.promise;
+        chunk(response, wire.targetIds.map(id => block(refFor(wire, id), completeText)).join('') + '[完成]');
+        finish(response, 'stop', { cost: 0.01, cost_currency: 'USD' });
+      }
+    },
+    onParsed: wire => { if (wire === completeWire) completeParsed.resolve(true); },
+  });
+  const { id: projectId } = f.project;
+  const inspect = read => {
+    const store = createStore(f.dataDir);
+    try { return read(store); } finally { store.close(); }
+  };
+  const pages = () => inspect(store => store.tasks(projectId).filter(task => task.reviewPage)
+    .sort((a, b) => a.reviewPage.index - b.reviewPage.index));
+  const paused = () => until(async () => {
+    const view = await f.service.getProject({ projectId });
+    return view.status === 'paused' && !view.runtime.active && view;
+  });
+  const reviewed = () => f.service.listText({ projectId, filter: 'reviewed' });
+  try {
+    await f.service.startProject({ projectId, mode: 'proofreading' });
+    const parsed = await Promise.race([completeParsed.promise, delay(10_000, false, { ref: false })]);
+    assert.equal(parsed, true, JSON.stringify({ sent: f.requests.length, pageSizes: f.materials.map(wire => wire.targetIds.length),
+      tasks: pages().map(task => ({ status: task.status, size: task.unitIds.length, error: task.error })) }));
+    assert.equal(f.requests.length, 2);
+    assert.equal(pages().length, 2);
+    assert.equal(pages()[0].parentLogicalStepId, pages()[1].parentLogicalStepId);
+    assert.equal((await reviewed()).total, 0, 'The second page waits for the first receipt even after parsing its full response');
+  } finally {
+    partialStarted.resolve();
+    disconnect.resolve();
+  }
+
+  const stopped = await paused();
+  const [left, right] = pages(), accepted = partialWire.targetIds[0];
+  const missing = partialWire.targetIds.slice(1).sort();
+  const expected = [accepted, ...completeWire.targetIds].sort();
+  assert.equal(expected.length + missing.length, f.units.length);
+  assert.deepEqual(left.candidateRecords.map(record => [record.id, record.translation]), [[accepted, partialText]]);
+  assert.deepEqual(right.candidateRecords.map(record => record.id).sort(), completeWire.targetIds.slice().sort(),
+    JSON.stringify({ status: right.status, issue: right.error, request: right.requestHistory?.map(({ status, code, error }) => ({ status, code, error })) }));
+  assert.equal(right.candidateRecords.find(record => record.id === completeWire.targetIds[0]).translation, completeText);
+  assert.deepEqual(left.reviewPageReceipts.flatMap(receipt => receipt.targets.map(target => target.id)), [accepted]);
+  assert.deepEqual(right.reviewPageReceipts.flatMap(receipt => receipt.targets.map(target => target.id)).sort(), completeWire.targetIds.slice().sort());
+  assert.equal(stopped.reviewRound.sceneProgress.reviewed, expected.length);
+  assert.deepEqual((await reviewed()).units.map(unit => unit.id).sort(), expected);
+  const usage = () => inspect(store => store.textRequestUsage(projectId, left.parentLogicalStepId).total);
+  const awaiting = () => inspect(store => store.textRequestAwaiting(projectId, left.parentLogicalStepId));
+  assert.equal(usage().httpAttempts, 2);
+  assert.equal(usage().totalTokens, 60, 'Only the fully returned provider usage is known');
+  assert.equal(usage().knownCost, 0.01);
+  assert.equal(usage().unknownCostAttempts, 1);
+  assert.equal(awaiting().length, 1);
+  assert.deepEqual(awaiting()[0].targetUnitIds, partialWire.targetIds);
+  assert.equal(left.requestHistory[0].code, 'ECONNRESET');
+
+  await f.reopen();
+  assert.deepEqual((await reviewed()).units.map(unit => unit.id).sort(), expected);
+  await f.service.startProject({ projectId, mode: 'proofreading' });
+  await paused();
+  const [resumed, sibling] = pages();
+  assert.equal(resumed.textStop.code, 'TEXT_REQUEST_AWAITING');
+  assert.deepEqual(resumed.unitIds.filter(id => !resumed.reviewedUnitIds.includes(id)).sort(), missing);
+  assert.deepEqual(sibling.reviewPageReceipts, right.reviewPageReceipts);
+  assert.equal(f.requests.length, 2, 'The missing targets stay protected by the interrupted send reservation');
+  assert.equal(usage().httpAttempts, 2);
+  assert.equal(usage().totalTokens, 60);
+  assert.equal(usage().knownCost, 0.01);
+  assert.equal(usage().unknownCostAttempts, 1);
+  assert.equal(liveRequestSlots(), 0);
+});
 
 test('normal service rejects all explicit edits when a completed delivery is reopened', async t => {
   const f = await serviceFixture(t, { initialOutput: refs => block(refs[0], '完整改文 {{CTRL_0}}')
