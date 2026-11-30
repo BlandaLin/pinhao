@@ -1,12 +1,170 @@
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
 
 import worker
+import wolf_encoding
 import wolf_native
 from test_support import cleanup_temporary
-from test_wolf_maps import make_game, sample_database, sample_map
+from test_wolf_maps import integer, make_game, sample_database, sample_map, string
+
+
+def legacy_game_fixture(**fields):
+    doc = {'Title': '旧版', 'MainFont': 'Test Font', 'SubFonts': ['補助', '', ''],
+           'TitlePlus': 'Chapter menu', **fields}
+    messages = 'StartUpMsg' in doc
+    settings = integer(2) + b'\x10\x04' + integer(13 if messages else 9)
+    for value in (doc['Title'], '0000-0000'):
+        settings += string(value, 'cp932')
+    settings += integer(3) + b'\x11\0\x33'
+    for value in [doc['MainFont'], *doc['SubFonts'], '主人公.png', doc['TitlePlus']]:
+        settings += string(value, 'cp932')
+    if messages:
+        for value in ('road.png', 'gauge.png', doc['StartUpMsg'], doc['TitleMsg']):
+            settings += string(value, 'cp932')
+    tail = b'protected settings and data'
+    tail_start = 10 + len(settings) + 24
+    trailer = struct.pack('<3I', tail_start + len(tail) - 1, 9, 2) + b'\x12\x34\x56\x78'
+    trailer += struct.pack('<2I', tail_start + 2, tail_start + 4)
+    return b'\0W\0\0OL\0FM\0' + settings + trailer + tail, doc
+
+
+def legacy_game_obfuscate(plain):
+    header = bytes.fromhex('564a4d000058c433e961')
+    return header + wolf_encoding._legacy_game_xor(plain[10:], header)
+
+
+class WolfLegacyGameEncodingTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(cleanup_temporary, temporary)
+        self.root = Path(temporary.name)
+        self.rel = 'Data/BasicData/Game.dat'
+        self.source, self.candidate = self.root / self.rel, self.root / 'candidate.dat'
+        self.source.parent.mkdir(parents=True)
+        self.plain, self.doc = legacy_game_fixture(StartUpMsg='冒険', TitleMsg='武器')
+        self.original = legacy_game_obfuscate(self.plain)
+        self.source.write_bytes(self.original)
+        self.sha = worker.digest_file(self.source)
+        self.codec = wolf_encoding.PINNED_BMP_CODEC
+        pinned = mock.patch.object(wolf_encoding, 'LEGACY_GAME_SOURCE_SHA', self.sha)
+        pinned.start()
+        self.addCleanup(pinned.stop)
+        self.record = self.registry()[self.rel]
+
+    def registry(self, *, doc=None, codec=None, rel=None, sha=None):
+        return wolf_encoding.registry(self.root, {rel or self.rel: sha or self.sha},
+                                      codec or self.codec, ['Game.json'], doc or self.doc)
+
+    def test_legacy_mask_matches_reference_bytes(self):
+        header = bytes.fromhex('564a4d000058c433e961')
+        payload = bytes.fromhex('140000001004')
+        self.assertEqual(wolf_encoding._legacy_game_xor(payload, header).hex(), '140301011705')
+
+    def test_exact_source_binding_control_sha_and_approved_field_readback(self):
+        self.assertEqual(self.record, {'headerHex': self.original[:10].hex(), 'markerOffset': 9,
+                                       'encoding': 'cp932', 'sha256': self.sha, 'codecSha256': self.codec,
+                                       'legacyGameDat': True})
+        self.assertEqual(wolf_encoding.capability('Game.json', {self.rel: self.record}), (self.rel, self.record))
+        self.candidate.write_bytes(self.plain)
+        wolf_encoding.reseal_legacy_game_dat(self.candidate, self.record, self.doc, self.source)
+        self.assertEqual(worker.digest_file(self.candidate), self.sha)
+        self.assertEqual(self.candidate.read_bytes(), self.original)
+        changed, doc = legacy_game_fixture(MainFont='PinHao Chinese', TitlePlus='開始',
+                                           StartUpMsg='開始の冒険', TitleMsg='武器を入手')
+        self.candidate.write_bytes(changed)
+        wolf_encoding.reseal_legacy_game_dat(self.candidate, self.record, doc, self.source)
+        self.assertEqual(self.candidate.read_bytes(), legacy_game_obfuscate(changed))
+        wolf_encoding.verify_legacy_game_dat(self.candidate, self.record, doc, self.source)
+        self.assertEqual(self.source.read_bytes(), self.original)
+
+    def test_unknown_truncated_pro_and_tampered_headers_cannot_bind(self):
+        for label, header in (
+            ('truncated', self.original[:9]),
+            ('Pro', self.original[:1] + b'P' + self.original[2:10]),
+            ('unknown', b'not a head'),
+            ('non-seed', self.original[:3] + b'\x01' + self.original[4:10]),
+            ('seed', self.original[:6] + bytes([self.original[6] ^ 1]) + self.original[7:10]),
+        ):
+            with self.subTest(label=label):
+                raw = header if label == 'truncated' else header + self.original[10:]
+                self.source.write_bytes(raw)
+                if label == 'non-seed':
+                    self.assertEqual(wolf_encoding._legacy_game_xor(raw[10:], header), self.plain[10:])
+                sha = worker.digest_file(self.source)
+                with mock.patch.object(wolf_encoding, 'LEGACY_GAME_SOURCE_SHA', sha):
+                    with self.assertRaisesRegex(ValueError, 'encoding evidence is insufficient'):
+                        wolf_encoding.capability('Game.json', self.registry(sha=sha))
+
+    def test_physical_path_tool_source_digest_and_projection_are_bound(self):
+        wrong = 'Data/Other/Game.dat'
+        path = self.root / wrong
+        path.parent.mkdir()
+        path.write_bytes(self.original)
+        with self.assertRaisesRegex(ValueError, 'encoding evidence is insufficient'):
+            wolf_encoding.capability('Game.json', self.registry(rel=wrong))
+        for records in (self.registry(codec='0' * 64), self.registry(sha='0' * 64)):
+            with self.assertRaisesRegex(ValueError, 'encoding evidence is insufficient'):
+                wolf_encoding.capability('Game.json', records)
+        with self.assertRaisesRegex(ValueError, 'WolfTL projection'):
+            self.registry(doc={**self.doc, 'MainFont': 'different'})
+        self.source.write_bytes(self.original + b'\xff')
+        with self.assertRaisesRegex(ValueError, 'verified original'):
+            self.registry()
+
+    def assert_reseal_rejected(self, raw, message, record=None, doc=None):
+        self.candidate.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, message):
+            wolf_encoding.reseal_legacy_game_dat(self.candidate, record or self.record, doc or self.doc, self.source)
+        self.assertEqual(self.candidate.read_bytes(), raw)
+
+    def test_reseal_rejects_unverified_output_header_evidence_and_unrepresentable_characters(self):
+        for header in (self.plain[:9], self.plain[:9] + b'U', self.original[:10]):
+            self.assert_reseal_rejected(header + self.plain[10:], 'expected plaintext header')
+        for key, wrong in (('codecSha256', '0' * 64), ('sha256', '0' * 64), ('headerHex', '00' * 10)):
+            self.assert_reseal_rejected(self.plain, 'evidence does not match', record={**self.record, key: wrong})
+        replacement, _ = legacy_game_fixture(MainFont='?', StartUpMsg='冒険', TitleMsg='武器')
+        doc = {**self.doc, 'MainFont': '你'}
+        self.assertEqual(wolf_encoding.losses(doc['MainFont'], 'cp932', self.codec),
+                         [{'offset': 0, 'character': '你', 'codePoint': 'U+4F60'}])
+        self.assert_reseal_rejected(replacement, 'WolfTL projection', doc=doc)
+
+    def test_reseal_rejects_bad_lengths_terminator_marker_cp932_and_offsets(self):
+        marker = b'0000-0000\0'
+        offset = self.plain.index(marker)
+        tail = self.plain.index(b'protected settings and data')
+        invalid = {
+            'field length': (offset - 4, b'\xff' * 4),
+            'NUL terminator': (offset + len(marker) - 1, b'X'),
+            'internal marker': (offset, b'9999'),
+            'round-trip in CP932': (offset, b'\x81\x30'),
+            'inconsistent internal offsets': (tail - 8, integer(0)),
+            'protected fields or offsets': (tail - 8, integer(tail + 3)),
+        }
+        for message, (start, replacement) in invalid.items():
+            with self.subTest(message=message):
+                changed = self.plain[:start] + replacement + self.plain[start + len(replacement):]
+                self.assert_reseal_rejected(changed, message)
+
+    def test_reseal_rejects_protected_title_settings_and_tail(self):
+        changed_title, doc = legacy_game_fixture(Title='New identity', StartUpMsg='冒険', TitleMsg='武器')
+        self.assert_reseal_rejected(changed_title, 'protected fields', doc=doc)
+        self.assert_reseal_rejected(self.plain[:14] + b'X' + self.plain[15:], 'protected fields')
+        self.assert_reseal_rejected(self.plain[:-1] + b'X', 'protected fields')
+        self.candidate.write_bytes(self.original[:3] + b'X' + self.original[4:])
+        with self.assertRaisesRegex(ValueError, 'verified original header'):
+            wolf_encoding.verify_legacy_game_dat(self.candidate, self.record, self.doc, self.source)
+
+    def test_plain_headers_keep_exact_cp932_and_utf8_detection(self):
+        for indicator, marker, encoding in ((b'\0', b'\0', 'cp932'), (b'\0', b'U', 'utf-8'),
+                                             (b'\0', b'X', None), (b'\x01', b'\0', None)):
+            with self.subTest(indicator=indicator, marker=marker):
+                self.source.write_bytes(indicator + self.plain[1:9] + marker + self.plain[10:])
+                record = self.registry(sha=worker.digest_file(self.source))[self.rel]
+                self.assertEqual(record['encoding'], encoding)
+                self.assertNotIn('legacyGameDat', record)
 
 
 class WolfEncodingReadbackTests(unittest.TestCase):
@@ -190,6 +348,154 @@ class WolfResourceEncodingTests(unittest.TestCase):
                 self.assertIn(Path(rel).name, str(caught.exception))
                 self.assertFalse((self.root / 'built').exists())
                 frozen.write_bytes(original)
+
+
+class WolfLegacyNativeTests(unittest.TestCase):
+    def setUp(self):
+        codec = wolf_native.executable(worker.ROOT)
+        if not codec or worker.digest_file(codec) != wolf_encoding.PINNED_BMP_CODEC:
+            self.skipTest('verified WolfTL codec is not configured')
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(cleanup_temporary, temporary)
+        self.root = Path(temporary.name)
+        self.game, self.work = self.root / 'game', self.root / 'work'
+        self.rel = wolf_encoding.LEGACY_GAME_DAT
+        make_game(self.game)
+        # WolfTL's process-wide writer encoding also follows CommonEvent.dat.
+        (self.game / self.rel).with_name('CommonEvent.dat').write_bytes(
+            b'\0W\0\0OL\0FC\0\x8f' + integer(0) + b'\x8f')
+        plain, _ = legacy_game_fixture(TitlePlus='Chapter menu', StartUpMsg='Starting', TitleMsg='Welcome')
+        self.original = legacy_game_obfuscate(plain)
+        (self.game / self.rel).write_bytes(self.original)
+        self.source_sha = worker.native.sha(self.original)
+        self.enterContext(mock.patch.object(wolf_encoding, 'LEGACY_GAME_SOURCE_SHA', self.source_sha))
+        self.result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.work)})
+        self.evidence_args = {'workspaceDir': str(self.work), 'gameDir': str(self.game)}
+        self.meta_path = self.work / 'technical/product-source.json'
+
+    def build(self, changes=(), **options):
+        rows = {row['targets'][0][0]: row for row in self.result['units'] if row['file'] == 'Game.json'}
+        return worker.build({**self.evidence_args, 'outputDir': str(self.root / 'built'),
+                             'translations': [{'legacyId': rows[field]['id'], 'translation': value}
+                                              for field, value in changes], **options})
+
+    def test_no_edit_reseals_real_codec_output_to_exact_source_sha(self):
+        original_patch = wolf_native.patch_group
+        original_reseal = wolf_encoding.reseal_legacy_game_dat
+        stages = []
+
+        def reseal(path, *args):
+            self.assertEqual(wolf_encoding.header_evidence(path)['encoding'], 'cp932')
+            original_reseal(path, *args)
+            self.assertEqual(worker.digest_file(path), self.source_sha)
+            stages.append(path.parents[3].name)
+
+        with mock.patch.object(wolf_encoding, 'reseal_legacy_game_dat', side_effect=reseal), \
+                mock.patch.object(wolf_native, 'patch_group', wraps=original_patch) as patch:
+            self.build()
+        self.assertEqual(stages, ['legacy-control'])
+        self.assertEqual(patch.call_count, 1)
+        self.assertEqual((self.root / 'built' / self.rel).read_bytes(), self.original)
+
+    def test_approved_text_and_main_font_roundtrip_through_real_codec(self):
+        from test_worker import font_fixture
+        font = self.root / 'font.ttf'
+        font_fixture(font)
+        edits = {'TitlePlus': '開始', 'StartUpMsg': '冒険', 'TitleMsg': '武器'}
+        self.build(edits.items(), fontPath=str(font))
+        built, output = self.root / 'built', self.root / 'output'
+        with mock.patch.object(wolf_native, 'patch_font', wraps=wolf_native.patch_font) as patch:
+            worker.assemble({**self.evidence_args, 'buildDir': str(built), 'outputDir': str(output), 'fontPath': str(font)})
+        patch.assert_not_called()
+        physical = output / self.rel
+        self.assertEqual(physical.read_bytes()[:10], self.original[:10])
+        self.assertNotEqual(physical.read_bytes(), self.original)
+        self.assertEqual((self.game / self.rel).read_bytes(), self.original)
+        reread = self.root / 'reread'
+        wolf_native.map_projection(wolf_native.executable(worker.ROOT), output / 'Data', reread, 'create', worker)
+        before = worker.native.read(self.work / 'baseline/Game.json')
+        self.assertEqual(worker.native.read(reread / 'dump/Game.json'),
+                         {**before, **edits, 'MainFont': worker.font_family(font)})
+
+    def test_failed_no_edit_sha_blocks_the_changed_codec_pass(self):
+        original_patch = wolf_native.patch_group
+        original_reseal = wolf_encoding.reseal_legacy_game_dat
+
+        def inject_failure(path, *args):
+            original_reseal(path, *args)
+            path.write_bytes(path.read_bytes() + b'\0')
+
+        with mock.patch.object(wolf_encoding, 'reseal_legacy_game_dat', side_effect=inject_failure), \
+                mock.patch.object(wolf_native, 'patch_group', wraps=original_patch) as patch:
+            with self.assertRaisesRegex(ValueError, 'does not round-trip byte-for-byte'):
+                self.build([('TitlePlus', '開始')])
+        self.assertEqual(patch.call_count, 1)
+        self.assertFalse((self.root / 'built').exists())
+
+    def test_assemble_only_font_rejects_non_seed_header_tampering_at_delivery(self):
+        from test_worker import font_fixture
+        font = self.root / 'font.ttf'
+        font_fixture(font)
+        self.build()
+        built, output = self.root / 'built', self.root / 'output'
+        worker.assemble({**self.evidence_args, 'buildDir': str(built), 'outputDir': str(output), 'fontPath': str(font)})
+        physical = output / self.rel
+        raw = physical.read_bytes()
+        self.assertEqual(raw[:10], self.original[:10])
+        self.assertNotEqual(raw, self.original)
+        physical.write_bytes(raw[:1] + bytes([raw[1] ^ 1]) + raw[2:])
+        with self.assertRaisesRegex(ValueError, 'original header'):
+            wolf_native.verify_delivery(self.work, built, output, wolf_native.executable(worker.ROOT), worker,
+                                        self.game, font)
+
+    def test_font_receipt_cannot_replace_native_readback(self):
+        from test_worker import font_fixture
+        font = self.root / 'font.ttf'
+        font_fixture(font)
+        self.build()
+        built, output = self.root / 'built', self.root / 'output'
+        receipt_path = built / 'build-report.json'
+        receipt = worker.native.read(receipt_path)
+        receipt['font'] = {'family': worker.font_family(font)}
+        worker.json_write(receipt_path, receipt)
+        with self.assertRaisesRegex(ValueError, 'does not match the selected font family'):
+            worker.assemble({**self.evidence_args, 'buildDir': str(built), 'outputDir': str(output), 'fontPath': str(font)})
+
+    def test_unrepresentable_game_text_refuses_delivery_and_reports_exact_position(self):
+        with self.assertRaises(ValueError) as caught:
+            self.build([('TitlePlus', '武器这')])
+        self.assertEqual(caught.exception.code, 'WOLF_TEXT_ENCODING')
+        issue, = caught.exception.rejectedTranslations
+        self.assertEqual((issue['physicalFile'], issue['pointer'], issue['resourceSha256']),
+                         (self.rel, '/TitlePlus', self.source_sha))
+        self.assertEqual(issue['characters'], [dict(offset=2, editorOffset=2, character='这', codePoint='U+8FD9')])
+        self.assertFalse((self.root / 'built').exists())
+
+    def test_registry_upgrade_requires_exact_old_evidence_and_verified_frozen_bytes(self):
+        metadata = worker.native.read(self.meta_path)
+        records = metadata['wolfResources']
+        record = records[self.rel]
+        self.assertTrue(record['legacyGameDat'])
+        previous = {**record, 'encoding': None}
+        del previous['legacyGameDat']
+        metadata['wolfResources'] = {**records, self.rel: previous}
+        worker.json_write(self.meta_path, metadata)
+        frozen = self.work / 'native-baseline' / self.rel
+        frozen.write_bytes(self.original[:1] + bytes([self.original[1] ^ 1]) + self.original[2:])
+        with self.assertRaisesRegex(ValueError, 'baseline changed'):
+            worker.wolf_evidence(self.evidence_args)
+        self.assertEqual(worker.native.read(self.meta_path), metadata)
+        frozen.write_bytes(self.original)
+        self.assertEqual(worker.wolf_evidence(self.evidence_args)['wolfResources'], records)
+        self.assertEqual(worker.native.read(self.meta_path)['wolfResources'], records)
+        for key, bad in [('headerHex', 'ab' * 10), ('sha256', '0' * 64), ('codecSha256', '1' * 64)]:
+            with self.subTest(key=key):
+                altered = {**metadata, 'wolfResources': {**records, self.rel: {**record, key: bad}}}
+                worker.json_write(self.meta_path, altered)
+                with self.assertRaisesRegex(ValueError, 'encoding evidence changed'):
+                    self.build([('TitlePlus', '開始')])
+                self.assertEqual(worker.native.read(self.meta_path), altered)
+                self.assertFalse((self.root / 'built').exists())
 
 
 if __name__ == '__main__':

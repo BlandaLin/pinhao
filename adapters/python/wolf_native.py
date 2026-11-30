@@ -259,8 +259,7 @@ def extract(game, work, exe, helpers, batch_size=120):
                 'archives': [path.relative_to(game).as_posix() for path in packed],
                 'codec': 'WolfTL', 'codecSha256': helpers.digest_file(exe)}
     manifest, sheets = native.load_work(work)
-    metadata['wolfResources'] = wolf_encoding.registry(work / 'native-baseline', native_files,
-                                                        metadata['codecSha256'], manifest['files'])
+    metadata['wolfResources'] = resource_records(work, native_files, metadata['codecSha256'], manifest)
     helpers.json_write(work / 'technical' / 'product-source.json', metadata)
     images = [{'file': rel, 'status': 'unreviewed_image'} for rel, path in helpers.files_in(source)
               if path.suffix.lower() in ('.png', '.jpg', '.bmp', '.webp') and not helpers.excluded(rel)]
@@ -275,6 +274,12 @@ def extract(game, work, exe, helpers, batch_size=120):
             'dynamicCandidates': [], 'images': images,
             'capabilities': {'extract': True, 'nativeBuild': True, 'assemble': True, 'font': True,
                              'oldDefaultNames': False, 'dynamicCandidates': False, 'runtimeVerified': False}}
+
+
+def resource_records(work, hashes, codec_sha, manifest):
+    projection = native.verified_baseline(work, manifest).get('Game.json')
+    settings = native.parse_json(projection) if projection is not None else None
+    return wolf_encoding.registry(work / 'native-baseline', hashes, codec_sha, manifest['files'], settings)
 
 
 def check_native_baseline(work, exe, helpers, game=None):
@@ -296,19 +301,25 @@ def check_native_baseline(work, exe, helpers, game=None):
         if helpers.digest_file(destination(baseline, rel)) != expected:
             raise ValueError('WOLF native baseline changed: ' + rel)
     manifest, _ = native.load_work(work)
-    records = wolf_encoding.registry(baseline, hashes, metadata['codecSha256'], manifest['files'])
-    if 'wolfResources' not in metadata:
-        # Legacy projects only get evidence from their verified frozen resource tree.
-        metadata['wolfResources'] = records
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
-            try:
-                tmp.write(native.serialized(metadata))
-                tmp.close()
-                os.replace(tmp.name, path)
-            finally:
-                Path(tmp.name).unlink(missing_ok=True)
-    elif metadata['wolfResources'] != records:
-        raise ValueError('WOLF frozen resource encoding evidence changed')
+    records = resource_records(work, hashes, metadata['codecSha256'], manifest)
+    if 'wolfResources' in metadata:
+        if metadata['wolfResources'] == records:
+            return metadata
+        rel = wolf_encoding.LEGACY_GAME_DAT
+        legacy = records.get(rel, {})
+        previous = dict(legacy)
+        if (not previous.pop('legacyGameDat', False)
+                or metadata['wolfResources'] != {**records, rel: {**previous, 'encoding': None}}):
+            raise ValueError('WOLF frozen resource encoding evidence changed')
+    # Only the exact old registry or an absent registry can be upgraded.
+    metadata['wolfResources'] = records
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(native.serialized(metadata))
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
     return metadata
 
 
@@ -385,6 +396,11 @@ def patch_group(exe, baseline, dump, stage, selected, helpers):
     return stage / 'patched' / 'data'
 
 
+def reseal_game_dat(physical, record, dump, baseline):
+    wolf_encoding.reseal_legacy_game_dat(physical, record, native.read(dump / 'Game.json'),
+                                       baseline / 'BasicData' / 'Game.dat')
+
+
 def native_projection(work, editable, folder, exe, helpers, records, font=None):
     projected = folder / 'projection'
     report = native.build(work, editable, projected)
@@ -408,7 +424,7 @@ def native_projection(work, editable, folder, exe, helpers, records, font=None):
             helpers.json_write(dump / 'Game.json', game)
     changed, issues = inspect_edits(manifest, editable, dump, records, helpers)
     if font and native.read(work / 'baseline/Game.json').get('MainFont') != family:
-        changed.add('Data/BasicData/Game.dat')
+        changed.add(wolf_encoding.LEGACY_GAME_DAT)
     baseline = work / 'native-baseline/Data'
     original_view = folder / 'source-view'
     map_projection(exe, baseline, original_view, 'create', helpers)
@@ -418,19 +434,35 @@ def native_projection(work, editable, folder, exe, helpers, records, font=None):
     # The fixed codec stores its writer encoding in a process-global flag.
     # Process each edited encoding in a separate view and accept only its
     # authorized physical resources. Every other file stays at its frozen bytes.
-    for encoding in sorted({records[rel]['encoding'] for rel in changed}):
+    game_dat = wolf_encoding.LEGACY_GAME_DAT
+    legacy = records.get(game_dat, {}).get('legacyGameDat')
+    encodings = {records[rel]['encoding'] for rel in changed}
+    if legacy:
+        encodings.add('cp932')
+    for encoding in sorted(encodings):
         selected = {rel for rel, entry in records.items() if entry['encoding'] == encoding}
         edited = changed & selected
         if encoding == 'cp932':
+            if not edited:
+                selected = {game_dat}
             control = patch_group(exe, baseline, original_view / 'dump', folder / 'legacy-control', selected, helpers)
             compare = edited | {records[rel]['pairedFile'] for rel in edited if 'pairedFile' in records[rel]}
+            if legacy:
+                reseal_game_dat(control / game_dat[5:], records[game_dat], original_view / 'dump', baseline)
+                compare.add(game_dat)
             for rel in sorted(compare):
                 if helpers.digest_file(control / rel[5:]) != records[rel]['sha256']:
                     raise ValueError('WOLF legacy source does not round-trip byte-for-byte: ' + rel)
+            if legacy and game_dat not in edited:
+                shutil.copyfile(control / game_dat[5:], patched / game_dat[5:])
+        if not edited:
+            continue
         candidate = patch_group(exe, baseline, dump, folder / encoding, selected, helpers)
         for rel in sorted(edited):
             physical = candidate / rel[5:]
-            if wolf_encoding.header_evidence(physical)['encoding'] != encoding:
+            if rel == game_dat and legacy:
+                reseal_game_dat(physical, records[rel], dump, baseline)
+            elif wolf_encoding.header_evidence(physical)['encoding'] != encoding:
                 raise ValueError('WOLF native writer changed the resource encoding: ' + rel)
             shutil.copyfile(physical, patched / rel[5:])
     verified = folder / 'verified'
@@ -474,43 +506,61 @@ def build(work, editable, output, exe, helpers, font=None, game=None, translatio
     return {**report, 'buildDir': str(output), 'outputDir': str(output)}
 
 
-def install_font(game_root, built, exe, font, helpers, inventory):
-    # Data already contains the accepted native build. Patch its Game.dat in a fresh
-    # temporary export, then verify every exported field before replacing that file.
+def patch_font(game_root, exe, family, helpers):
+    # Direct assemble callers can supply a font for a font-free build.
     with temporary_directory(prefix='pinhao-wolf-font-', dir=game_root.parent) as temp:
         patch_root = Path(temp) / 'patch'
         map_projection(exe, game_root / 'Data', patch_root, 'create', helpers)
         game = native.read(patch_root / 'dump' / 'Game.json')
-        family = helpers.font_family(font)
         if game['MainFont'] != family:
-            # Direct assemble callers can supply a font for a font-free build.
             # Write through the same header-isolated view as the text builder.
-            rel = 'Data/BasicData/Game.dat'
-            info = wolf_encoding.header_evidence(game_root / rel)
-            if not info['encoding'] or wolf_encoding.losses(family, info['encoding'], helpers.digest_file(exe)):
+            rel = wolf_encoding.LEGACY_GAME_DAT
+            source, codec_sha = game_root / rel, helpers.digest_file(exe)
+            source_sha = helpers.digest_file(source)
+            info = wolf_encoding.registry(game_root, {rel: source_sha}, codec_sha, ['Game.json'], game)[rel]
+            legacy = info.get('legacyGameDat')
+            if not info['encoding'] or wolf_encoding.losses(family, info['encoding'], codec_sha):
                 raise ValueError('WOLF Game.dat cannot represent the selected font family')
             selected = {p for p, path in resources(game_root / 'Data', helpers)
                         if wolf_encoding.header_evidence(path)['encoding'] == info['encoding']}
+            selected.add(rel)
             if info['encoding'] == 'cp932':
                 control = patch_group(exe, game_root / 'Data', patch_root / 'dump', Path(temp) / 'control', selected, helpers)
-                if helpers.digest_file(control / rel[5:]) != helpers.digest_file(game_root / rel):
+                if legacy:
+                    reseal_game_dat(control / rel[5:], info, patch_root / 'dump', game_root / 'Data')
+                if helpers.digest_file(control / rel[5:]) != source_sha:
                     raise ValueError('WOLF legacy Game.dat does not round-trip byte-for-byte')
             game['MainFont'] = family
             helpers.json_write(patch_root / 'dump' / 'Game.json', game)
             patched = patch_group(exe, game_root / 'Data', patch_root / 'dump', Path(temp) / 'font', selected, helpers)
-            if wolf_encoding.header_evidence(patched / rel[5:]) != info:
+            if legacy:
+                reseal_game_dat(patched / rel[5:], info, patch_root / 'dump', game_root / 'Data')
+            elif wolf_encoding.header_evidence(patched / rel[5:]) != wolf_encoding.header_evidence(source):
                 raise ValueError('WOLF font writer changed Game.dat encoding')
             shutil.copyfile(patched / rel[5:], game_root / rel)
             verified = Path(temp) / 'verified'
             map_projection(exe, game_root / 'Data', verified, 'create', helpers)
             verify_dump(patch_root / 'dump', verified / 'dump')
+
+
+def install_font(game_root, built, exe, font, helpers, inventory):
+    family = helpers.font_family(font)
+    report = native.read(built / 'build-report.json')
+    if (report.get('font') or {}).get('family') == family:
+        # The build already verified the font patch with WolfTL. Avoid another
+        # deep temporary codec tree below the output path before delivery checks.
+        rel = wolf_encoding.LEGACY_GAME_DAT
+        if helpers.digest_file(game_root / rel) != report['files_sha256'].get(rel):
+            raise ValueError('WOLF assembled Game.dat differs from the accepted font build')
+    else:
+        patch_font(game_root, exe, family, helpers)
     target = game_root / ('PinHaoChinese' + font.suffix.lower())
     shutil.copyfile(font, target)
     inventory['font'] = {'family': family, 'file': target.name, 'sha256': helpers.digest_file(target)}
 
 
 def verify_delivery(work, built, output, exe, helpers, game=None, font=None):
-    check_native_baseline(work, exe, helpers, game)
+    metadata = check_native_baseline(work, exe, helpers, game)
     report = native.read(built / 'build-report.json')
     if report['manifest_sha256'] != helpers.digest_file(work / 'manifest.json') or not report.get('wolfProjection'):
         raise ValueError('WOLF build is missing the approved projection for this workspace')
@@ -519,8 +569,10 @@ def verify_delivery(work, built, output, exe, helpers, game=None, font=None):
     if current.keys() != expected_files.keys():
         raise ValueError('WOLF assembled resource set changed')
     separate_font = font and not report.get('font')
+    game_dat = wolf_encoding.LEGACY_GAME_DAT
+    record = metadata['wolfResources'].get(game_dat, {})
     for rel, path in current.items():
-        if rel == 'Data/BasicData/Game.dat' and separate_font:
+        if rel == game_dat and separate_font:
             continue
         if helpers.digest_file(path) != expected_files[rel]:
             raise ValueError('WOLF assembled native resource differs from the accepted build: ' + rel)
@@ -533,6 +585,14 @@ def verify_delivery(work, built, output, exe, helpers, game=None, font=None):
             settings['MainFont'] = helpers.font_family(font)
             expected['Game.json'] = native.sha(json.dumps(settings, sort_keys=True).encode('utf-8'))
         map_projection(exe, output / 'Data', root / 'actual', 'create', helpers)
-        if projection_hashes(root / 'actual/dump') != expected:
+        actual = root / 'actual/dump'
+        if projection_hashes(actual) != expected:
             raise ValueError('WOLF assembled native re-export differs from the approved projection')
+        if font or record.get('legacyGameDat'):
+            settings = native.read(actual / 'Game.json')
+            if font and settings['MainFont'] != helpers.font_family(font):
+                raise ValueError('WOLF assembled Game.dat does not match the selected font family')
+            if record.get('legacyGameDat'):
+                wolf_encoding.verify_legacy_game_dat(output / game_dat, record, settings,
+                                                    work / 'native-baseline' / game_dat)
     return {'files': len(current), 'nativeSemanticRoundtrip': True, 'runtimeVerified': False}
