@@ -9,6 +9,7 @@ import { sdkProvider } from './provider.mjs';
 import { createStore } from './workspace-store.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { waitForProjectCompletion } from './service-test-status.mjs';
 
 const parent = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/core-tests');
 await mkdir(parent, { recursive: true });
@@ -92,6 +93,7 @@ async function fixture(t, { phase, provider, count = 3, sampleReady = true, fail
     async reopen() { await service.close(); service = await open(); },
     start: () => service.startProject({ projectId: project.id, mode: phase }),
     detail: () => service.getProject({ projectId: project.id }),
+    complete: message => waitForProjectCompletion(service, project.id, { message }),
     rows: async () => (await service.listText({ projectId: project.id, limit: 100 })).units,
     tasks: () => { const db = createStore(dataDir); try { return db.tasks(project.id); } finally { db.close(); } },
     cleanup: release => cleanups.push(release),
@@ -113,7 +115,7 @@ test('a complete paid review retains its returned bill when local evidence valid
     return { ...result, usage, rawUsage, requestId: 'neutral-paid-local-rejection', finishReason: 'stop', transportRequests: 1 };
   } });
   await f.start();
-  await until(async () => (await f.detail()).status === 'completed', 'Review did not complete after its one rejected response');
+  await f.complete('Review did not complete after its one rejected response');
   const task = f.tasks().find(task => task.reviewStage === 'scene');
   const received = task.requestHistory.find(request => request.status === 'received');
   assert.ok(received, 'A complete transport retains its bill even when one local review item is rejected');
@@ -160,11 +162,7 @@ for (const phase of ['translation', 'proofreading']) test(`${phase}: format repa
     return phase === 'proofreading' ? reviewFor(args.wire.payload) : { records: recordsFor(args.wire.payload) };
   } });
   await f.start();
-  const done = await until(async () => {
-    const detail = await f.detail();
-    assert.notEqual(detail.status, 'paused', detail.lastError);
-    return detail.status === 'completed' && detail;
-  }, 'Mixed format and network failures did not recover');
+  const done = await f.complete('Mixed format and network failures did not recover');
   assert.equal(calls, 4);
   assert.equal(phase === 'proofreading' ? done.proofread : done.translated, 16);
   assert.equal(done.skipped, 0);
@@ -194,11 +192,7 @@ for (const phase of ['translation', 'proofreading']) for (const [kind, errorFor]
     } });
     f.cleanup(entered.resolve);
     await f.start();
-    const done = await until(async () => {
-      const detail = await f.detail();
-      if (detail.status === 'paused') assert.fail(`A recoverable ${kind} paused the entire ${phase} project: ${detail.lastError}`);
-      return detail.status === 'completed' && detail;
-    }, `The ${phase} recovery did not finish`);
+    const done = await f.complete(`The ${phase} recovery after ${kind} did not finish`);
     const targeted = calls.filter(call => call.stage === targetStage);
     assert.equal(initial, 3, 'All three independent lanes must actually enter the provider');
     assert.equal(siblingReturned, 2, 'Both already-sent siblings return successfully');
@@ -266,11 +260,7 @@ for (const phase of ['translation', 'proofreading']) {
     }
     recovered = true;
     await f.start();
-    const done = await until(async () => {
-      const detail = await f.detail();
-      if (detail.status === 'paused') assert.fail(detail.lastError);
-      return detail.status === 'completed' && detail;
-    }, 'The drained project did not resume');
+    const done = await f.complete('The drained project did not resume');
     const targeted = calls.filter(call => call.stage === targetStage);
     assert.equal(targeted.filter(call => call.scene === 'beta').length, 1, 'A saved sibling must not be bought again');
     assert.equal(targeted.filter(call => call.scene === 'gamma').length, 1, 'A saved sibling must not be bought again');
@@ -322,7 +312,7 @@ for (const phase of ['translation', 'proofreading']) {
     assert.ok(repair.includes('[u1]')); assert.ok(!repair.includes(before[0].id), 'Model feedback uses its own short references');
     recover = true;
     await f.start();
-    const done = await until(async () => { const detail = await f.detail(); return detail.status === 'completed' && detail; }, 'Manual continuation did not renew the format window');
+    const done = await f.complete('Manual continuation did not renew the format window');
     assert.equal(calls, 4); assert.equal(done.skipped, 0);
     assert.equal(phase === 'proofreading' ? done.proofread : done.translated, 16);
   });
@@ -359,7 +349,7 @@ for (const phase of ['translation', 'proofreading']) {
     assert.deepEqual(task.requestHistory[0].usage, usage);
     recover = true;
     await f.start();
-    const done = await until(async () => { const detail = await f.detail(); return detail.status === 'completed' && detail; }, 'A resolved storage failure did not resume');
+    const done = await f.complete('A resolved storage failure did not resume');
     assert.ok(!resumedIds.includes(savedId), 'A saved result is not purchased again after the host recovers');
     assert.equal(done.skipped, 0); assert.equal(phase === 'proofreading' ? done.proofread : done.translated, 16);
   });

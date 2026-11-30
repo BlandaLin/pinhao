@@ -10,6 +10,7 @@ import { createReviewRound, refreshReviewRound, reviewScopes } from './review-ro
 import { buildNativeSourceContext } from '../exchange/source-context.mjs';
 import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
+import { assertProjectDidNotStop } from './service-test-status.mjs';
 
 const file = 'dialogue.json';
 const original = 'Immutable synthetic scene';
@@ -91,8 +92,7 @@ async function fixture(t, { units, provider, concurrency = 8, seed, maxOutputTok
   const getProject = () => service.getProject({ projectId });
   const reached = status => until(async () => {
     const project = await getProject();
-    if (['paused', 'failed'].includes(project.status)) assert.fail([project.lastError ?? project.stage,
-      ...project.tasks.filter(task => task.error).map(task => task.error)].join('\n'));
+    await assertProjectDidNotStop(service, project, `Synthetic project did not reach ${status}`);
     return project.status === status && !project.runtime.active && project;
   }, `Synthetic project did not reach ${status}`, 30_000);
   await reached('ready');
@@ -300,13 +300,15 @@ test('locked-name and terminology write-conflict scenes each keep one active pag
 });
 
 test('an intervening terminology write page drains earlier work before later pages overlap', async t => {
-  const release = Promise.withResolvers(), source = 'Moonstone Beacon';
+  const release = Promise.withResolvers(), laterPages = Promise.withResolvers(), source = 'Moonstone Beacon';
   const writer = `The ${source} lit the empty platform while nobody crossed it after the rain stopped.`;
   const f = await fixture(t, { units: dialogue(75, index => index === 17 ? { source: writer } : {}), maxOutputTokens: 1000,
     seed: unit => unit.source === writer ? { translation: '月石灯塔照亮站台。', termChoices: [{ source, translation: '月石灯塔' }] } : {},
     provider: async ({ units, index }) => {
       if (index === 0) await release.promise;
-      else await delay(15);
+      if (index === 3) laterPages.resolve(true);
+      if (index === 2) assert.equal(await Promise.race([laterPages.promise, delay(5000, false, { ref: false })]), true,
+        'Two later independent pages must enter the provider together');
       return review(units);
     } });
   try {

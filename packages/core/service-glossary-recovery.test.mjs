@@ -6,6 +6,7 @@ import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { scanTerminology, glossaryHash } from './glossary.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { waitForProjectCompletion } from './service-test-status.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(check, timeout = 15000) {
@@ -105,7 +106,7 @@ test('persistent translation disconnect drains 19 paid siblings and resumes from
   outage = false;
   const continued = await Promise.race([f.service.startProject({ projectId: f.projectId }), delay(3000).then(() => { throw new Error('Continue remained blocked by sibling requests'); })]);
   assert.equal(continued.status, 'running');
-  const done = await until(async () => { const project = await f.service.getProject({ projectId: f.projectId }); return project.status === 'completed' && project; });
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Glossary recovery did not complete' });
   assert.equal(done.translated, units.length); assert.equal(done.skipped, 0);
   assert.equal(calls.filter(call => call.ids.includes(savedCandidateId)).length, 1, 'resume retains the checkpointed translation target without another request');
   assert.equal(f.inspect(db => db.one('projects', f.projectId).nameGlossary.entries.every(entry => entry.status === 'confirmed')), true);
@@ -119,7 +120,7 @@ test('old generated glossary entries do not block ordinary first translation', {
     return { records: payload.units.map(unit => ({ id: unit.id, translation: unit.source === 'Alden' ? '奥登' : '奥登到了。' })) };
   }, { skipGlossary: true });
   await f.service.startProject({ projectId: f.projectId, mode: 'translation' });
-  const done = await until(async () => { const project = await f.service.getProject({ projectId: f.projectId }); return project.status === 'completed' && project; });
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Glossary recovery did not complete' });
   assert.equal(done.translated, 2);
   assert.equal(requests.some(request => request.role === 'glossary'), false);
   assert.equal(f.inspect(db => db.one('projects', f.projectId).nameGlossary.prepared), true);
@@ -138,7 +139,7 @@ test('an untranslated name and body share ordinary work without breaking atomic 
     return { records: payload.units.map(unit => ({ id: unit.id, translation: unit.id === 'name' ? '奥登' : unit.id === 'unrelated' ? '门开了。' : '奥登到了。' })) };
   });
   await f.service.startProject({ projectId: f.projectId, mode: 'translation' });
-  const done = await until(async () => { const project = await f.service.getProject({ projectId: f.projectId }); return project.status === 'completed' && project; });
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Glossary recovery did not complete' });
   assert.equal(done.translated, units.length); assert.equal(done.skipped, 0);
   const dependent = bodyCalls.find(payload => payload.units.some(unit => unit.id === 'dependent'));
   assert.ok(dependent.units.some(unit => unit.id === 'linked'), 'one syncGroup is submitted together');
@@ -156,7 +157,7 @@ test('legacy prerequisite tasks are cancelled with saved candidates retained whi
     return { records: payload.units.map(unit => ({ id: unit.id, translation: `人物${unit.source.match(/\d+/)[0]}` })) };
   }, { legacySingletons: true });
   await f.service.startProject({ projectId: f.projectId, mode: 'translation' });
-  const done = await until(async () => { const project = await f.service.getProject({ projectId: f.projectId }); return project.status === 'completed' && project; });
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Glossary recovery did not complete' });
   assert.equal(done.translated, units.length); assert.equal(done.skipped, 0);
   assert.equal(requests.flatMap(payload => payload.units).length, 18);
   assert.equal(new Set(requests.flatMap(payload => payload.units.map(unit => unit.id))).size, 18);
@@ -217,7 +218,7 @@ test('whole-round proofreading disconnect drains three paid siblings and resumes
   const resumedAt = calls.length; outage = false;
   const continued = await Promise.race([f.service.startProject({ projectId: f.projectId }), delay(3000).then(() => { throw new Error('Proofreading continuation remained blocked by sibling requests'); })]);
   assert.equal(continued.status, 'running');
-  const done = await until(async () => { const project = await f.service.getProject({ projectId: f.projectId }); return project.status === 'completed' && project; });
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Glossary recovery did not complete' });
   assert.equal(done.proofread, units.length);
   assert.equal(calls.slice(resumedAt).some(call => call.stage === 'scene' && call.ids.includes(savedCandidateId)), false,
     'resumption does not pay for the accepted scene candidate again');

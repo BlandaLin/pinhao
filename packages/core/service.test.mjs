@@ -10,6 +10,7 @@ import { encodeText, decodeText, threeWay, sha256 } from '../exchange/index.mjs'
 import { sdkProvider } from './provider.mjs';
 import { runDshAdaptation } from '../technical/dsh-runner.mjs';
 import { ADAPTATION_PROMPT_VERSION } from '../technical/adaptation.mjs';
+import { waitForProjectCompletion } from './service-test-status.mjs';
 
 const testRoot = path.resolve('local', 'core-tests');
 await mkdir(testRoot, { recursive: true });
@@ -142,7 +143,7 @@ test('encrypted BYOK persistence, scene translation, proofreading and standalone
   const created = await service.createProject({ gameDir });
   assert.equal(created.status, 'ready');
   await service.startProject({ projectId: created.id });
-  const finished = await eventually(async () => { const p = await service.getProject({ projectId: created.id }); return p.status === 'completed' && p; });
+  const finished = await waitForProjectCompletion(service, created.id);
   assert.equal(finished.done, 1);
   assert.equal(finished.builds.length, 1);
   assert.equal(finished.tasks.filter((task) => task.status === 'succeeded').length, 2);
@@ -263,7 +264,7 @@ test('partial model records repair only the missing ID without resending accepte
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(done.skipped, 0); assert.deepEqual(requests.map((p) => p.units.length), [16, 1]);
   const missing = requests[0].units.at(-1);
   const repair = requests[1];
@@ -287,7 +288,7 @@ test('three repairs without progress park only the unresolved ID after an initia
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(done.skipped, 1); assert.deepEqual(requests, [3, 1, 1, 1]);
   const units = (await service.listText({ projectId: p.id })).units;
   assert.deepEqual(units.map((u) => u.status), ['translated', 'translated', 'skipped']);
@@ -310,7 +311,7 @@ test('pause on partial failure preserves committed candidates and continues only
   assert.deepEqual(before.map((u) => u.revision), [1, 1, 0]);
   assert.deepEqual(requests, [3, 1, 1, 1]);
   omit = false; requests.length = 0; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.deepEqual(requests, [1]);
   const after = (await service.listText({ projectId: p.id })).units;
   assert.deepEqual(after.map((u) => u.revision), [1, 1, 1]);
@@ -326,7 +327,7 @@ test('a damaged protected record is repaired individually while valid records ar
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.deepEqual(requests, [3, 1]);
   assert.equal((await service.listText({ projectId: p.id })).units[2].translation, '译文 neutral {{P1}}');
 });
@@ -345,7 +346,7 @@ test('a concurrent edit to a persisted candidate survives repair and compare-and
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.equal(requests[0], 2); assert.ok(requests.slice(1).every(count => count === 1));
   const units = (await service.listText({ projectId: p.id })).units;
   assert.equal(units[0].translation, '保留人工选择'); assert.equal(units[0].revision, 1);
@@ -362,7 +363,7 @@ for (const badIdentity of ['duplicate', 'unknown']) test(`a ${badIdentity} ID is
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   // The duplicate response still delivers one unambiguous ID; only the subsequent
   // identical single-target failures consume the three no-progress attempts.
   assert.equal(calls, badIdentity === 'duplicate' ? 5 : 2);
@@ -383,7 +384,7 @@ test('continue restores proofreading failures to proofreading instead of transla
   // Simulate the already shipped project format, which has no skipRole field.
   const store = createStore(path.join(root, 'data')); store.putUnit(p.id, { ...before, status: 'skipped', skipRole: undefined }); store.close();
   calls.length = 0; fail = false; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.deepEqual(calls, ['proofreading']);
   const after = (await service.listText({ projectId: p.id })).units[0];
   assert.equal(after.status, 'proofread'); assert.equal(after.translation, `${before.translation}。`); assert.equal(after.skipRole, undefined);
@@ -404,7 +405,7 @@ test('accepted partial candidates persist through process close and resume witho
   const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(sameSceneUnits(3)), secrets, technicalProvider, scriptTools: null, provider: async (args) => { resumedRequests.push(args.wire.payload.units.length); return provider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
-    await eventually(async () => (await resumed.getProject({ projectId: p.id })).status === 'completed');
+    await waitForProjectCompletion(resumed, p.id);
     assert.deepEqual(resumedRequests, [1]);
     assert.deepEqual((await resumed.listText({ projectId: p.id })).units.map((u) => u.revision), [1, 1, 1]);
   } finally { await resumed.close(); }
@@ -419,7 +420,7 @@ test('a prior prompt-version native sample candidate resumes without another mod
   const store = createStore(path.join(root, 'data')); const candidate = store.all('tasks', p.id).find((task) => task.role === 'translation');
   store.putTask(p.id, { ...candidate, fingerprint: 'previous-prompt-fingerprint', promptVersion: 'pinhao-scenes-0.1' }); store.close();
   fail = false; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.equal(calls, 1);
 });
 test('a confirmed database name is provided when mentioned beyond adjacent context', async (t) => {
@@ -430,7 +431,7 @@ test('a confirmed database name is provided when mentioned beyond adjacent conte
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir });
   for (const unit of (await service.listText({ projectId: p.id })).units.slice(0, 6)) await service.saveText({ projectId: p.id, unitId: unit.id, translation: unit.kind === 'database_name' ? '中性姓名' : unit.translation, expectedRevision: unit.revision });
-  await service.startProject({ projectId: p.id }); await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await service.startProject({ projectId: p.id }); await waitForProjectCompletion(service, p.id);
   assert.equal(requests.length, 1);
   assert.equal(requests[0].payload.referenceOnly.find((unit) => unit.source === 'NeutralName').currentTranslation, '中性姓名');
   assert.match(requests[0].system, /人名、称呼和术语保持一致/);
@@ -474,7 +475,7 @@ test('initial text supplies term choices and derives shared terminology without 
   const actor = (await service.listText({ projectId: p.id })).units[0];
   await service.saveText({ projectId: p.id, unitId: actor.id, translation: '甲名', expectedRevision: 0 });
   await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(requests[0].payload.task, 'translation'); assert.equal(requests[0].payload.units.length, 2);
   const translation = requests.find((request) => request.payload.task === 'translation');
   const proof = requests.find((request) => request.payload.task === 'proofreading');
@@ -501,7 +502,7 @@ test('continuing accepted dialogue without term alignment does not invent a repl
   const original = (await service.listText({ projectId: p.id })).units;
   for (const unit of original) await service.saveText({ projectId: p.id, unitId: unit.id, translation: unit.kind === 'database_name' ? '甲名' : unit.translation, notes: '保留原文', expectedRevision: 0, action: 'confirm' });
   await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(requests.length, 0);
   const after = (await service.listText({ projectId: p.id })).units;
   assert.deepEqual(after.map(unit => unit.revision), Array(units.length).fill(1));
@@ -517,7 +518,7 @@ test('an untranslated full response still receives only the existing targeted co
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.equal(textCalls, 2);
   const repair = requests.find(request => request.repairInstruction);
   assert.deepEqual(repair.repairInstruction.missingIds, [repair.units[0].id]);
@@ -539,7 +540,7 @@ test('a post-translation terminology disagreement remains visible without buying
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir });
   await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(calls, 1); assert.equal(done.skipped, 0);
   assert.equal(done.builds[0].checks.find((check) => check.name === '专名与术语一致性').status, 'pending');
   assert.match(done.builds[0].checks.find(check => check.name === '专名与术语一致性').detail, /术语待核对/);
@@ -562,7 +563,7 @@ test('ordinary name-bearing text checkpoints survive an API pause and refresh th
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');
   const settings = (await service.snapshot()).settings; settings.connection.apiKey = 'updated-neutral-key'; await service.saveSettings(settings);
   fail = false; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.deepEqual(requests.map(request => request.count), [2, 1, 1]); assert.equal(requests.at(-1).key, 'updated-neutral-key');
 });
 test('a manual typed-name edit during initial translation remains authoritative under text CAS', async (t) => {
@@ -577,7 +578,7 @@ test('a manual typed-name edit during initial translation remains authoritative 
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   const actor = (await service.listText({ projectId: p.id })).units[0];
   assert.equal(actor.translation, '人工姓名'); assert.equal(actor.revision, 1);
 });
@@ -596,7 +597,7 @@ test('hiragana names are translated alongside complete dialogue without a dedica
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const value = await service.getProject({ projectId: p.id }); return value.status === 'completed' && value; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(calls.length, units.length); assert.equal(new Set(calls).size, units.length);
   assert.equal(done.skipped, 0);
   assert.equal((await service.listText({ projectId: p.id })).units.some((unit) => /[\u3041-\u3096]/u.test(unit.translation)), false);
@@ -620,7 +621,7 @@ test('name-bearing text candidates persist through process close and resume only
     const payload = args.wire.payload; assert.equal(payload.task, 'translation'); resumedRequests.push(payload.units.length); return namedProvider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
-    await eventually(async () => (await resumed.getProject({ projectId: p.id })).status === 'completed');
+    await waitForProjectCompletion(resumed, p.id);
     assert.deepEqual(resumedRequests, [1]);
   } finally { await resumed.close(); }
 });
@@ -629,19 +630,19 @@ test('an accepted external Actor rename becomes canonical and is not changed bac
   const { service, gameDir, root } = await fixture(t, { units: namedScene(), provider: async (args) => { requests.push(args.wire.payload); return namedProvider(args); } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   const filePath = path.join(root, 'rename.zip'); await service.exportPackage({ projectId: p.id, filePath });
   const editPath = path.join(filePath, 'editable', 'units.json'); const records = JSON.parse(await readFile(editPath, 'utf8'));
   const actor = (await service.listText({ projectId: p.id })).units[0];
   records.find((record) => record.id === actor.id).translation = '新甲名'; await writeFile(editPath, JSON.stringify(records));
   assert.equal((await service.importPackage({ projectId: p.id, filePath })).accepted, 1);
   requests.length = 0; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   const after = (await service.listText({ projectId: p.id })).units;
   assert.equal(after[0].translation, '新甲名'); assert.ok(after[1].translation.includes('甲名'));
   assert.equal(requests.length, 0, 'A name edit does not buy a hidden global dialogue rewrite');
   await service.startProject({ projectId: p.id, mode: 'proofreading' });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   const reviewed = (await service.listText({ projectId: p.id })).units;
   assert.equal(reviewed[0].translation, '新甲名'); assert.ok(reviewed[1].translation.includes('新甲名'));
   assert.ok(requests.length > 0 && requests.every(request => request.task === 'proofreading'));
@@ -665,7 +666,7 @@ test('a typed-name edit during a scene retry refreshes both shared glossary and 
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir });
   const actor = (await service.listText({ projectId: p.id })).units[0]; await service.saveText({ projectId: p.id, unitId: actor.id, translation: '甲名', expectedRevision: 0 });
-  await service.startProject({ projectId: p.id }); await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await service.startProject({ projectId: p.id }); await waitForProjectCompletion(service, p.id);
   // Both targets consumed the original glossary/reference, so both need the refreshed evidence.
   assert.deepEqual(requests.map((payload) => payload.units.length), [2, 2]);
   assert.equal(requests[1].glossary.find((entry) => entry.source === 'アルファ').translation, '人工新名');
@@ -683,7 +684,7 @@ test('a concurrent manual dialogue edit defeats an in-flight initial name transl
   } });
   await withoutProofreading(service);
   const p = await service.createProject({ gameDir }); const unit = (await service.listText({ projectId: p.id })).units[0];
-  await service.startProject({ projectId: p.id }); await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await service.startProject({ projectId: p.id }); await waitForProjectCompletion(service, p.id);
   const after = (await service.listText({ projectId: p.id })).units[0];
   assert.equal(calls, 1); assert.equal(after.revision, 1); assert.ok(after.translation.includes('人工句子。'));
   assert.ok(after.translation.includes('ベータ'), 'Manual text is not globally replaced by a guessed name alignment');
@@ -696,7 +697,7 @@ test('persistent provider refusal pauses core task, then model replacement resum
   const spent = paused.tasks.find((task) => task.role === 'translation').attempts;
   assert.equal(spent, 3);
   refuse = false; await service.startProject({ projectId: p.id });
-  const completed = await eventually(async () => { const p2 = await service.getProject({ projectId: p.id }); return p2.status === 'completed' && p2; });
+  const completed = await waitForProjectCompletion(service, p.id);
   // Resuming after a model replacement must not silently zero the consumed allowance, or a
   // permanently failing project would bill a fresh set of retries on every click.
   const finished = completed.tasks.find((task) => task.role === 'translation');
@@ -715,7 +716,7 @@ test('pause propagates cancellation, preserves revisions and supports continue',
   await eventually(async () => (await service.getProject({ projectId: p.id })).tasks.find((task) => task.role === 'translation').status === 'paused');
   assert.equal((await service.listText({ projectId: p.id })).units[0].revision, 0);
   block = false; await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
 });
 test('all projects share the configured concurrency pool', async (t) => {
   let inFlight = 0, peak = 0, release;
@@ -736,7 +737,7 @@ test('all projects share the configured concurrency pool', async (t) => {
     for (const project of projects) await service.startProject({ projectId: project.id });
     await eventually(() => peak >= 3);
   } finally { release(); }
-  await eventually(async () => (await service.snapshot()).projects.every((p) => p.status === 'completed'));
+  await Promise.all(projects.map(project => waitForProjectCompletion(service, project.id)));
   assert.equal(peak, 3);
 });
 
@@ -830,7 +831,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   t.after(async () => { await first.close(); await second?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
   const settings = defaultSettings(); settings.connection.model = 'test'; await first.saveSettings(settings);
   const p = await first.createProject({ gameDir }); await first.startProject({ projectId: p.id });
-  const complete = await eventually(async () => { const d = await first.getProject({ projectId: p.id }); return d.status === 'completed' && d; });
+  const complete = await waitForProjectCompletion(first, p.id);
   await first.close();
   const store = createStore(dataDir);
   store.put('projects', { ...store.one('projects', p.id), status: 'running' });
@@ -839,7 +840,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   second = await createService({ dataDir, worker: workerFor(), provider: async () => { newRequests++; throw new Error('Should reuse accepted revisions'); }, secrets, technicalProvider, scriptTools: null });
   const recovered = await second.getProject({ projectId: p.id }); assert.equal(recovered.status, 'paused'); assert(recovered.tasks.some((task) => task.status === 'paused'));
   await second.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const d = await second.getProject({ projectId: p.id }); return d.status === 'completed' && d; });
+  const done = await waitForProjectCompletion(second, p.id);
   assert.equal(newRequests, 0); assert.equal(done.builds.at(-1).id, complete.builds.at(-1).id);
 });
 test('first scene native sample completes before the remaining model batches dispatch', async (t) => {
@@ -855,7 +856,7 @@ test('first scene native sample completes before the remaining model batches dis
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(() => sampleEntered); assert.equal(modelCalls, 1);
   releaseSample();
-  const done = await eventually(async () => { const d = await service.getProject({ projectId: p.id }); return d.status === 'completed' && d; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(modelCalls, 2); assert(done.issues.some((issue) => issue.category === 'native-sample'));
   assert.equal(done.translated, 3);
   assert.equal(done.builds.length, 1);
@@ -882,7 +883,7 @@ for (const failingRole of ['translation', 'proofreading']) test(`${failingRole} 
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');
   const replacement = (await service.snapshot()).settings; replacement.connection.apiKey = 'new-key'; await service.saveSettings(replacement);
   await service.startProject({ projectId: p.id });
-  await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await waitForProjectCompletion(service, p.id);
   assert.deepEqual(seen, ['old-key', 'new-key']);
 });
 
@@ -893,7 +894,7 @@ test('verified native work does not require or call a separate technical model',
   await service.saveSettings(settings);
   const p = await service.createProject({ gameDir });
   await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const d = await service.getProject({ projectId: p.id }); return d.status === 'completed' && d; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(done.tasks.some(task => task.role === 'technical'), false);
   assert.equal(done.issues.some(issue => issue.category === 'technical-plan'), false);
   assert.equal(done.done, 1);
@@ -912,7 +913,7 @@ test('native sample failure pauses once and resumes the persisted valid candidat
   assert.equal((await service.listText({ projectId: p.id })).units[0].revision, 0);
   assert(paused.issues.some((issue) => issue.category === 'native-sample' && issue.severity === 'error' && !issue.resolvedAt));
   failSample = false; await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const d = await service.getProject({ projectId: p.id }); return d.status === 'completed' && d; });
+  const done = await waitForProjectCompletion(service, p.id);
   assert.equal(modelCalls, 1); assert.equal(sampleCalls, 2); assert.equal(done.done, 1);
   assert(done.issues.some((issue) => issue.category === 'native-sample' && issue.severity === 'error' && issue.resolvedAt));
 });
@@ -940,7 +941,7 @@ test('queued jobs surviving a provider pause refresh their key on the next run w
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');
   const replacement = (await service.snapshot()).settings; replacement.connection.apiKey = 'new-key'; await service.saveSettings(replacement);
-  await service.startProject({ projectId: p.id }); await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'completed');
+  await service.startProject({ projectId: p.id }); await waitForProjectCompletion(service, p.id);
   assert.ok(seen.some(call => call.key === 'old-key' && call.lines.includes('line 1')));
   const resumed = seen.slice(seen.findIndex(call => call.key === 'new-key'));
   assert.ok(resumed.every(call => call.key === 'new-key'));
@@ -1035,7 +1036,7 @@ test('real Python native adapter + AI SDK local HTTP + release and exchange ZIP 
   const p = await service.createProject({ gameDir });
   assert.equal(p.status, 'ready', p.lastError);
   await service.startProject({ projectId: p.id });
-  const done = await eventually(async () => { const d = await service.getProject({ projectId: p.id }); if (d.status === 'paused') throw new Error(d.lastError); return d.status === 'completed' && d; }, 30000);
+  const done = await waitForProjectCompletion(service, p.id, { timeout: 30_000 });
   assert(requests.length > 0, JSON.stringify(done.issues));
   assert.equal(requests[0].model, 'local-neutral');
   assert(requests.some((request) => request.messages[0].content.includes(ADAPTATION_PROMPT_VERSION)), JSON.stringify({

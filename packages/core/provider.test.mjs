@@ -400,7 +400,7 @@ for (const [status, message] of [[400, 'stream is not supported; use stream=fals
   });
 }
 
-for (const [name, message] of [['output ceiling', 'Unsupported parameter: max_tokens'], ['stream', 'stream is not supported']]) {
+for (const [name, message, field] of [['output ceiling', 'Unsupported parameter: max_tokens', 'ceiling'], ['stream', 'stream is not supported', 'stream']]) {
   test(`one remaining text send prevents ${name} compatibility redispatch`, async t => {
     const { connection, requests } = await localEndpoint(t, response => {
       response.writeHead(400, { 'content-type': 'application/json' });
@@ -408,8 +408,8 @@ for (const [name, message] of [['output ceiling', 'Unsupported parameter: max_to
     });
     const intents = [], dispatched = [], events = [];
     await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget({ maxActualSends: 1 }),
-      reserveSend: ({ index, reservation }) => {
-        intents.push([index, reservation]); return index === 1 ? { ok: true } : { ok: false, reason: 'actual-sends' };
+      reserveSend: ({ index, reservation, compatibilityField }) => {
+        intents.push([index, reservation, compatibilityField]); return index === 1 ? { ok: true } : { ok: false, reason: 'actual-sends' };
       },
       onDispatched: ({ index }) => dispatched.push(index), onTransport: event => events.push(event),
     }), error => {
@@ -420,14 +420,33 @@ for (const [name, message] of [['output ceiling', 'Unsupported parameter: max_to
       return true;
     });
     assert.equal(requests.length, 1);
-    assert.deepEqual(intents, [[1, {}], [2, {}]]);
+    assert.deepEqual(intents, [[1, {}, undefined], [2, {}, field]]);
     assert.deepEqual(dispatched, [1]);
     assert.deepEqual(events.filter(event => event.type === 'send').map(event => [event.index, event.dispatched]), [[1, true]]);
   });
 }
 
+test('exhausted stream compatibility stops locally and preserves the preceding HTTP bill', async t => {
+  const { connection, requests } = await localEndpoint(t, response => {
+    response.writeHead(400, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ error: { message: 'stream is not supported' }, usage: { prompt_tokens: 50, completion_tokens: 10 } }));
+  });
+  await assert.rejects(sdkProvider({ connection, ...request, textRequestBudget: normalizeTextRequestBudget({}, { auto: true }),
+    reserveSend: ({ compatibilityField }) => compatibilityField ? { ok: false, reason: 'text-compatibility-limit' } : { ok: true },
+  }), error => {
+    assert.equal(error.code, 'TEXT_RECOVERY_STOP');
+    assert.equal(error.category, 'text_recovery');
+    assert.equal(error.stopReason, 'text-compatibility-limit');
+    assert.equal(error.transportRequests, 1);
+    assert.deepEqual(error.rawUsage, { prompt_tokens: 50, completion_tokens: 10 });
+    return true;
+  });
+  assert.deepEqual(requests.map(body => body.stream), [true]);
+});
+
 test('continuing a saved run carries every zero and legacy hard cap across global budget changes', () => {
   const automatic = normalizeTextRequestBudget({}, { auto: true });
+  assert.deepEqual(automatic, { autoVersion: 1 });
   const raised = normalizeTextRequestBudget({
     maxActualSends: 64, maxTokens: 10000, maxCost: 3, currency: 'USD', maxEvidenceContinuations: 48,
   }, { auto: true });
@@ -441,8 +460,8 @@ test('continuing a saved run carries every zero and legacy hard cap across globa
   assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: true }), zero);
   assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: ['maxActualSends'] }), { ...zero, maxActualSends: 64 });
   assert.deepEqual(runTextRequestBudget(automatic, legacy, { allowIncrease: ['maxActualSends', 'maxCost'] }), legacy);
-  assert.deepEqual(runTextRequestBudget(raised, { ...automatic, maxTokens: 500 }), {
-    ...raised, autoVersion: automatic.autoVersion, maxTokens: 500, maxEvidenceContinuations: automatic.maxEvidenceContinuations,
+  assert.deepEqual(runTextRequestBudget(raised, { ...automatic, maxTokens: 500, maxEvidenceContinuations: 24 }), {
+    ...raised, autoVersion: automatic.autoVersion, maxTokens: 500, maxEvidenceContinuations: 24,
   });
 });
 
@@ -466,7 +485,7 @@ test('hard text cost reserves full verified input and capped output in the same 
   Object.assign(connection, { maxOutputTokens: 600, verifiedBilling: { maxInputTokens: 1200,
     outputLimitField: 'max_completion_tokens', currency: 'usd', inputPerMillion: 3, outputPerMillion: 10 } });
   const budget = normalizeTextRequestBudget({ maxCost: 0.01, currency: 'USD' });
-  assert.deepEqual(budget, { maxActualSends: 32, maxEvidenceContinuations: 24, maxCost: 0.01, currency: 'USD' });
+  assert.deepEqual(budget, { maxCost: 0.01, currency: 'USD' });
   const transport = [], before = usageEntries({ role: 'translation' }).length;
   const result = await sdkProvider({ connection, ...request, role: 'translation', textRequestBudget: budget, onTransport: event => transport.push(event),
     reserveSend: intent => {
@@ -511,7 +530,8 @@ test('hard budget preserves the output limit across a streaming fallback and sto
     reserveSend: intent => { intents.push(intent); return { ok: true }; },
   }), error => error.code === 'TEXT_REQUEST_BUDGET_STOP' && error.stopReason === 'unbounded-output' && error.transportRequests === 2);
   assert.deepEqual(requests.map(body => [body.stream, body.max_tokens]), [[true, 4096], [false, 4096]]);
-  assert.deepEqual(intents, [1, 2].map(index => ({ index, reservation: { tokens: 14096 } })));
+  assert.deepEqual(intents, [{ index: 1, reservation: { tokens: 14096 } },
+    { index: 2, reservation: { tokens: 14096 }, compatibilityField: 'stream' }]);
 });
 
 test('a ledgered request prepares its journal before reserving and never dispatches after the preparation fails', async t => {

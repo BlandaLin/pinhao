@@ -123,7 +123,6 @@ const sendIndex = value => Number.isSafeInteger(value) && value > 0 ? value : un
 const actuallySent = send => send.dispatched === true || send.headers === true;
 const occupied = send => actuallySent(send) || send.intent === true && !send.cancelledBeforeSend;
 export const TEXT_SEND_BUDGET_VERSION = 1;
-const roundSendLimit = 256, projectSendLimit = 2048;
 const microUnits = 1_000_000;
 const safeCost = value => nonnegative(value) && value <= Number.MAX_SAFE_INTEGER / microUnits;
 const costUnits = (value, upper) => {
@@ -236,53 +235,11 @@ export function textRequestAwaiting(entry) {
   return awaitingTextSendIndexes(entry).length > 0;
 }
 
-export function createTextSendPlan(version, roundId, pages, maxEvidenceContinuations = 24) {
-  if (version !== TEXT_SEND_BUDGET_VERSION || !roundId || count(pages) === undefined || count(maxEvidenceContinuations) === undefined) {
-    throw new Error('文字场景自动预算无效。');
-  }
-  const firstSends = Math.min(pages, roundSendLimit);
-  const retrySends = pages ? Math.min(8, Math.max(2, Math.ceil(pages / 4)), roundSendLimit - firstSends) : 0;
-  // Reserve paid reading separately so valid continuations cannot exhaust structural repair slots.
-  const evidenceSends = pages ? Math.min(maxEvidenceContinuations, roundSendLimit - firstSends - retrySends) : 0;
-  return { version, roundId, pages, firstSends, retrySends, evidenceSends };
-}
-
-export function validTextSendPlan(plan, roundId) {
+export function validLegacyTextSendPlan(plan, roundId) {
   const { version, pages, firstSends, retrySends, evidenceSends } = plan;
   return version === TEXT_SEND_BUDGET_VERSION && Boolean(roundId) && plan.roundId === roundId
     && [pages, firstSends, retrySends, evidenceSends].every(value => count(value) !== undefined)
-    && firstSends <= pages && firstSends + retrySends + evidenceSends <= roundSendLimit;
-}
-
-export function textSendScopeStopReason(entries, roundId) {
-  let projectSends = 0, roundSends = 0;
-  for (const entry of entries) {
-    const sends = Object.values(entry.sends ?? {}).filter(occupied).length;
-    projectSends += sends;
-    if (roundId && entry.reviewRoundId === roundId) roundSends += sends;
-  }
-  if (projectSends >= projectSendLimit) return 'text-project-send-limit';
-  if (roundSends >= roundSendLimit) return 'text-round-send-limit';
-}
-
-export function textSendPlanAdmission(entries, plan, { index, evidenceContinuation, targetUnitIds }) {
-  let first = 0, retries = 0, continuations = 0;
-  const targets = new Set(targetUnitIds);
-  let retry = index > 1 || !targets.size;
-  for (const entry of entries) {
-    const sends = Object.values(entry.sends ?? {}).filter(occupied);
-    if (!sends.length) continue;
-    for (const send of sends) {
-      if (send.budgetCharge === 'first') first++;
-      else if (send.budgetCharge === 'evidence') continuations++;
-      else retries++;
-    }
-    if (!entry.targetUnitIds?.length || entry.targetUnitIds.some(id => targets.has(id))) retry = true;
-  }
-  if (evidenceContinuation && index === 1) return continuations >= plan.evidenceSends
-    ? { reason: 'text-evidence-limit' } : { budgetCharge: 'evidence' };
-  if (retry) return retries >= plan.retrySends ? { reason: 'text-retry-limit' } : { budgetCharge: 'retry' };
-  return first >= plan.firstSends ? { reason: 'text-first-send-limit' } : { budgetCharge: 'first' };
+    && firstSends <= pages;
 }
 
 const emptyTextTotals = () => ({ requests: 0, httpAttempts: 0, receivedRequests: 0, failedRequests: 0, cancelledRequests: 0,
@@ -335,12 +292,19 @@ export function summarizeTextRequests(entries, { basis = 'persistent-text-reques
 
 /** Decide admission from the same durable sends underlying the report. Unknowns retain their reservations. */
 export function textSendStopReason(entries, current, { index, evidenceContinuation, budget = {}, reservation } = {}) {
-  const { maxActualSends = 32, maxEvidenceContinuations = 24, maxTokens, maxCost, currency } = budget;
+  const { maxActualSends, maxEvidenceContinuations, maxTokens, maxCost, currency } = budget;
   if (current?.sends?.[index]) return 'text-send-already-reserved';
-  const { total } = summarizeTextRequests(entries);
-  if (total.httpAttempts + total.uncertainDispatchAttempts >= maxActualSends) return 'text-send-limit';
-  if (evidenceContinuation && !Object.values(current?.sends ?? {}).some(occupied)
-      && total.reservedEvidenceContinuations >= maxEvidenceContinuations) return 'text-evidence-limit';
+  const checkEvidence = maxEvidenceContinuations !== undefined && evidenceContinuation && !Object.values(current?.sends ?? {}).some(occupied);
+  if (maxActualSends !== undefined || checkEvidence) {
+    let sends = 0, continuations = 0;
+    for (const entry of entries) {
+      const reserved = Object.values(entry.sends ?? {}).filter(occupied).length;
+      sends += reserved;
+      if (reserved && entry.evidenceContinuation) continuations++;
+    }
+    if (maxActualSends !== undefined && sends >= maxActualSends) return 'text-send-limit';
+    if (checkEvidence && continuations >= maxEvidenceContinuations) return 'text-evidence-limit';
+  }
   if (maxTokens === undefined && maxCost === undefined) return;
   if (maxTokens !== undefined && !count(reservation?.tokens)) return 'text-token-bound-unavailable';
   if (maxCost !== undefined && (!currency || currency !== reservation?.currency || !safeCost(reservation?.cost))) return 'text-cost-bound-unavailable';

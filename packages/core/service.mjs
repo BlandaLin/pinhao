@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, countPlannedTextPages, runTextRequestBudget } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, runTextRequestBudget } from './provider.mjs';
 import { createTextWire, selectVoiceCards } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
@@ -46,13 +46,14 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
   reviewStageComplete, reviewProgressProjection, sceneReviewView, reviewGlossary, reviewResolutionScopes, reviewOutcome, changedReviewIds,
   isReviewCovered, reviewVoiceScopeVersion, bindReviewPage, reviewPageTask, restorePageCandidates, savedReviewIds,
   finalizeIndependentReview, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, reviewedIdsForCarry,
-  partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading } from './review-round.mjs';
+  partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading,
+  clearTextRecovery, inheritTextRecovery, textRecoveryFailure, textRecoveryExhausted, parkedReviewPage } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
-import { groupUnits, createRunScope, truncatedBatchLimit, retainTaskUnits } from './unit-grouping.mjs';
+import { groupUnits, createRunScope, shrinkTextPage, textRetryPage, textTargetGroups, textPageCapacityFailure, retainTaskUnits } from './unit-grouping.mjs';
 import { createButtonEquivalence, sameButtonProof } from './button-equivalence.mjs';
 import { createServiceEditing } from './service-editing.mjs';
 import { createServiceBuild } from './service-build.mjs';
@@ -70,8 +71,6 @@ const connectionCapacity = connection => Object.fromEntries(['contextWindow', 'm
 }));
 // Local validation asks for one vocabulary edit; three failures mean the text, not the request, must change.
 const skipRetryLimit = 3;
-// Retry format repairs, not another full timeout with identical input.
-const textWindowLimit = 3;
 const textStructureFailure = error => error?.category === 'response_structure' || ['INVALID_RESPONSE', 'INVALID_REVIEW'].includes(error?.code);
 // Fragment boundaries and runtime format slots are part of the native display contract.
 const validateTextTranslation = (unit, translation, options) => {
@@ -123,7 +122,7 @@ const renewedReadingWindow = (task, selected) => task?.textStop?.code === 'TEXT_
   ? { textStop: undefined, readNoProgress: 0 } : {};
 const combineReceipts = (...lists) => [...new Map(lists.flat().map(receipt => [sha256(receipt), receipt])).values()];
 const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });
-const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_READING_STOP'].includes(error?.code);
+const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_READING_STOP', 'TEXT_RECOVERY_STOP'].includes(error?.code);
 const requiresBudgetReconfiguration = reason => ['unbounded-output', 'unverified-input-bound', 'unverified-pricing', 'unverified-transport'].includes(reason);
 const textCapacityFailure = error => {
   if (!['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error?.code)) return;
@@ -942,12 +941,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const promptVoiceBinding = (prompt, targets) => prompt.material?.voicePlan
     && createVoiceBinding(targets.map(unit => unit.id), prompt.material.voiceCards, prompt.material.voicePlan);
 
-  function voiceRetrySize(error, targets) {
-    if (!error.voicePageCapacity || targets.length <= 1) return;
-    const groups = groupUnits(targets).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
-    if (groups.length > 1) return groups.slice(0, Math.ceil(groups.length / 2)).flat().length;
-  }
-
   function queue(project, index, role, units, kind, allUnits, predecessor, buttonReservations) {
     const projectId = project.id;
     const selected = project.runConfig?.connections[role] ?? (settings.roles[role].useShared ? settings.connection : settings.roles[role].connection);
@@ -977,7 +970,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const next = { ...existing, buttonReuse, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,
           ...(hasEvidence && !preserveEvidence ? { ...staleReading, ...(existing.textStop?.code === 'TEXT_READING_STOP' ? { textStop: undefined } : {}) } : {}),
           ...renewedReadingWindow(existing, selected),
-          status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, attempts: existing.attempts, windowAttempts: 0, transportWindowAttempts: 0, error: undefined };
+          status: 'queued', connection: clone(selected), targetLanguage, promptVersion: PROMPT_VERSION, error: undefined };
         store.putTask(projectId, next); index.set(next);
         return next;
       }
@@ -985,7 +978,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
     const id = randomUUID(), unitIds = units.map(unit => unit.id);
     const next = { id, projectId, role, ...(kind ? { kind } : {}), ...(buttonReuse && Object.keys(buttonReuse).length ? { buttonReuse } : {}), status: 'queued', fingerprint: splitFingerprint ?? fingerprint, dependencies, dependencyHash: depsHash, connection: clone(selected), targetLanguage, unitIds, input, attempts: 0, promptVersion: PROMPT_VERSION, createdAt: now(),
-      ...(role !== 'technical' ? { logicalStepId: predecessor?.logicalStepId ?? predecessor?.id ?? id, readNoProgress: 0 } : {}) };
+      ...(role !== 'technical' ? { logicalStepId: predecessor?.logicalStepId ?? predecessor?.id ?? id, textRecoveryWindowId: project.runConfig?.windowId, readNoProgress: 0 } : {}) };
     if (predecessor) {
       const owned = new Set(unitIds), fresh = predecessor.promptVersion === PROMPT_VERSION && predecessor.targetLanguage === targetLanguage;
       const retained = fresh ? retainDependencySnapshot(predecessor.dependencies, unitIds) : undefined;
@@ -1000,6 +993,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           ...(fresh || predecessor.textStop?.code !== 'TEXT_READING_STOP' ? { textStop: predecessor.textStop } : {}),
           ...renewedReadingWindow(predecessor, selected),
           ...(retained ? { dependencies: retained, dependencyHash: dependencyHash(retained) } : {}) });
+      Object.assign(next, inheritTextRecovery(next, [predecessor]));
       store.transaction(projectId, () => {
         const remaining = predecessor.input.filter(item => !owned.has(item.id));
         const previous = { ...predecessor, input: remaining,
@@ -1321,6 +1315,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         && (!round.menuReview || buttonBasis(latest) === check.basis && issueUnitIds(openUnitIssues(projectId)).join(',') === check.issues);
     };
     let capacity = Math.max(0, settings.concurrency * 2 - tasks.filter(task => ['running', 'queued'].includes(task.status)).length);
+    const failedPages = tasks.filter(task => task.textRecovery?.length || task.retryPageUnitIds?.length);
     for (const scope of scopes) {
       if (!capacity) break;
       if (!currentPlanning()) { wake(); return; }
@@ -1345,8 +1340,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           reviewIssues: issues, reviewCandidate: { issues },
           reviewChangedIds: changedReviewIds([...candidates.values()], scope.unitIds.map(id => byId.get(id)).filter(Boolean)) };
       }
-      const { textRequestBudget, targetLanguage } = requiredProject(projectId).runConfig;
-      const task = { readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected),
+      const { textRequestBudget, targetLanguage, windowId } = requiredProject(projectId).runConfig;
+      const task = inheritTextRecovery({ readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected), textRecoveryWindowId: windowId,
         id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
         textBudgetVersion: prior ? prior.textBudgetVersion : round.stage === 'scene' && textRequestBudget?.maxActualSends === undefined ? textRequestBudget?.autoVersion : undefined,
         ...reviewPageTaskFields(scope, prior, id),
@@ -1354,7 +1349,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
         status: carried?.reviewedUnitIds.length === scope.unitIds.length ? 'succeeded' : 'queued', connection: clone(selected), targetLanguage,
-        attempts: existing?.attempts ?? 0, ...(existing?.status === 'stale' ? { windowAttempts: 0, transportWindowAttempts: 0, error: undefined } : {}), createdAt: existing?.createdAt ?? now() };
+        attempts: existing?.attempts ?? 0, createdAt: existing?.createdAt ?? now() }, failedPages);
       store.putTask(projectId, task); tasks.push(task); capacity--; if (task.status === 'succeeded') { wake(); continue; }
       dispatchQueued(projectId);
       await new Promise(resolve => setImmediate(resolve));
@@ -1618,7 +1613,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const info = asError(error);
     let stage = '文字结果需要检查', lastError = errorMessage(error);
     if (durableTextStop(error)) {
-      stage = { TEXT_REQUEST_BUDGET_STOP: '文字请求预算已停止', TEXT_REQUEST_AWAITING: '等待核对已发文字请求', TEXT_READING_STOP: '补查没有新材料' }[error.code];
+      stage = { TEXT_REQUEST_BUDGET_STOP: '文字请求预算已停止', TEXT_REQUEST_AWAITING: '等待核对已发文字请求', TEXT_READING_STOP: '补查没有新材料', TEXT_RECOVERY_STOP: '文字任务等待继续' }[error.code];
     } else if (storageFailure(error)) {
       stage = '工作文件或磁盘需要处理'; lastError = storageFailureMessage;
     } else if (hostFailure(error)) {
@@ -1868,7 +1863,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const started = Date.now(), replaySettlement = replay ? textReplaySettlement(replay, awaiting.find(record => record.requestId === last.id)) : {};
     let lastProgress = started;
     const request = replay ? { ...last, replayConsumed: true } : { id: randomUUID(), startedAt: now(), requested: pending.length, recoveryBindingHash: bindingHash,
-      inputCharacters: requestPromptCharacters(prompt), status: 'receiving',
+      inputCharacters: requestPromptCharacters(prompt), status: 'receiving', transportRequests: 0,
       ...(prompt.budget ? { previewBudget: { ...prompt.budget, characters: requestPromptCharacters(prompt) } } : {}) };
     const ledgerBinding = { requestId: request.id, logicalStepId, taskId: task.id, role: task.role, stage,
       evidenceContinuation: Boolean(staged), targetUnitIds: requestMaterial.targetUnitIds };
@@ -1890,13 +1885,23 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
     let simulatedReservation, managedTransport = false;
-    const reserveSend = ({ index, reservation }) => {
+    const reserveSend = ({ index, reservation, compatibilityField }) => {
       assertTargetsFresh();
       managedTransport = true;
       if (index === 1 && simulatedReservation) return simulatedReservation;
-      return store.reserveTextSend(task.projectId, { ...ledgerBinding, index, budget, reservation });
+      const reserve = () => store.reserveTextSend(task.projectId, { ...ledgerBinding, index, budget, reservation });
+      if (!compatibilityField) return reserve();
+      return store.transaction(task.projectId, () => {
+        const current = store.one('tasks', task.id);
+        if (!current || current.textRecoveryWindowId !== task.textRecoveryWindowId) return { ok: false, reason: 'text-request-binding-mismatch' };
+        const recovery = textRecoveryFailure(current, pending, `compatibility:${compatibilityField}`, 1);
+        if (!recovery.allowed) return { ok: false, reason: 'text-compatibility-limit' };
+        const admitted = reserve();
+        if (admitted.ok) { task = recovery.task; store.putTask(task.projectId, task); onTask(task); }
+        return admitted;
+      });
     };
-    const onDispatched = ({ index }) => observeLedger({ index, dispatched: true });
+    const onDispatched = ({ index }) => { request.transportRequests = index; observeLedger({ index, dispatched: true }); };
     const deliverStaged = () => staged ? { pendingEvidencePage: undefined, readingCheckpoint: staged.checkpoint, textStop: undefined,
       readMaterialHashes: staged.readMaterialHashes, evidenceReadReceipts: staged.receipts,
       readUnitIds: [...new Set([...(task.readUnitIds ?? []), ...staged.units.map(unit => unit.id)])],
@@ -1969,6 +1974,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (replay) {
         response = { ...receiveTextResponse(replay.text, replay), finishReason: replay.finishReason };
       } else {
+        const exhausted = textRecoveryExhausted(task, pending);
+        if (exhausted) throw textStopError('TEXT_RECOVERY_STOP', '这批文字的局部恢复机会已用完，请检查后继续。', exhausted);
         await artifact.observe({ type: 'cooldown' });
         await cooldown.wait(connectionKey(connection), queueSignal);
         queueSignal.throwIfAborted();
@@ -2024,11 +2031,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // A request for more evidence is provisional; earlier independent candidates stay saved.
         for (const unit of pending) candidates.delete(unit.id);
         Object.assign(request, { status: 'received', elapsedMs: Date.now() - started, finishedAt: now(), evidenceQuery: true });
-        const actualUnits = task.reviewPage ? allUnits : currentEvidenceUnits(task, allUnits);
-        const resolved = evidencePage(response.evidenceRequests, task, pending, actualUnits, requestContext, connection, accepted,
+        const resolved = evidencePage(response.evidenceRequests, task, pending, allUnits, requestContext, connection, accepted,
           response.readingNotes ?? task.readingNotes);
         const counts = { evidenceRounds: 1, evidenceQueries: response.evidenceRequests.length, localPages: resolved.pageReads, pageHits: resolved.pageHits };
-        const readNoProgress = resolved.progress ? 0 : (task.readNoProgress ?? 0) + 1;
+        const readNoProgress = (task.readNoProgress ?? 0) + Number(!resolved.progress);
         const added = createDependencySnapshot({ units: [], referenceUnits: resolved.units, receipts: resolved.receipts,
           preparation: requestContext.promptOptions.preparation, promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
         const base = task.dependencies ?? textDependencies(requiredProject(task.projectId), pending);
@@ -2041,7 +2047,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         store.transaction(task.projectId, () => {
           observeLedger({ ...counts, locallyResolved: true, ...replaySettlement });
           save({ dependencies, dependencyHash: dependencyHash(dependencies),
-            ...(resolved.progress ? { windowAttempts: 0 } : {}),
             evidenceRounds: (task.evidenceRounds ?? 0) + 1, readNoProgress,
             ...(resolved.readingNotes || typeof response.readingNotes === 'string' && response.readingNotes.trim() ? { readingNotes: resolved.readingNotes ?? response.readingNotes } : {}),
             ...(answers.length ? { pendingEvidencePage: { answers, units, storyReceipts, checkpoint: readingCheckpoint, readMaterialHashes, localReceipts,
@@ -2060,7 +2065,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // An evidence round is only usable while every read stays valid: a query answer can change when
         // new project material appears, so this check stays project-wide.
         if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('补查期间文字资料已有更新，正在按最新资料重新安排'), { code: 'REVISION_CONFLICT' });
-        allUnits = actualUnits;
         semanticReceipts = [...semanticReceipts, ...resolved.receipts];
       } else {
         let review;
@@ -2087,9 +2091,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         store.transaction(task.projectId, () => {
           if (!review) assertReviewPageCommit(task, assertTargetsFresh, () => currentEvidenceUnits(task, allUnits), readReceipts);
           observeLedger({ locallyResolved: true, ...replaySettlement });
-          save({ candidateRecords: [...candidates.values()], ...candidateBindings(), textStop: undefined,
+          const bindings = candidateBindings();
+          if (!task.reviewRoundId && request.newValidIds?.length) {
+            retainFreshCandidates({ ...task, ...bindings }, currentEvidenceUnits(task, allUnits), candidates);
+            task = clearTextRecovery(task, request.newValidIds.filter(id => candidates.has(id) && !task.nativeRepair?.unitIds.includes(id)));
+          }
+          save({ candidateRecords: [...candidates.values()], ...bindings, textStop: undefined,
             responseSummary: { requested: pending.length, returned: request.returned, accepted: candidates.size, finishReason: response.finishReason },
-            ...(request.newValidIds?.length ? { windowAttempts: 0, readNoProgress: 0 } : {}),
             ...(review ? { reviewCandidate: review, reviewedUnitIds: [...new Set([...(task.reviewedUnitIds ?? []),
               ...review.reviewedIds.filter(id => candidates.has(id))])] } : {}),
             ...(semanticCandidate ? { semanticCandidates: [...(task.semanticCandidates ?? []), semanticCandidate] } : {}) }, true);
@@ -2154,7 +2162,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       request.artifact = await artifact.fail(error, response);
       save({});
       if (error.code === 'READ_NO_PROGRESS') addIssue(task.projectId, 'semantic-evidence', errorMessage(error));
-      if (textStructureFailure(error) && request.newValidIds?.length) save({ windowAttempts: 0 });
       throw staleReview ?? error;
     }
     if (localStop) throw localStop;
@@ -2211,14 +2218,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       store.putTask(projectId, reviewPageTask(task, candidates, reviewedUnitIds, scopeUnits, complete, now()));
       saveReviewProgress(projectId, roundCache.get(projectId)?.round ?? round); emit();
     }
-    while ((task.windowAttempts ?? 0) < textWindowLimit) {
-      const attempt = task.windowAttempts ?? 0;
+    for (;;) {
       if (signal.aborted || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
-      task = { ...task, attempts: (task.attempts ?? 0) + 1, windowAttempts: attempt + 1, startedAt: now() }; store.putTask(projectId, task);
+      task = { ...task, attempts: (task.attempts ?? 0) + 1, startedAt: now() }; store.putTask(projectId, task);
       let requestedUnits = [];
       try {
         const remaining = scopeUnits.filter(unit => !candidates.has(unit.id));
-        const groupsFor = units => groupUnits(units).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
         // Estimate and send with the identical options. Estimating with a thin option set let the
         // real request carry reviewer scope, story material and notes on top — 90,948 characters
         // against a 14,000 budget, which timed out the first wave and stalled the whole round.
@@ -2249,14 +2254,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             terminologyHints: terminologyHints(reviewTerms, batch),
             evidenceResults: projectEvidenceReplies(task.evidenceReplies ?? [], accepted), readingNotes: task.readingNotes };
         };
-        const nextPage = units => packRequestBatches(groupsFor(units), { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
+        const nextPage = units => packRequestBatches(textTargetGroups(units), { role: 'proofreading', targetLanguage: task.targetLanguage, allUnits: view.units,
           story, connection, maxUnits: task.retryMaxUnits ?? limits.maxUnits,
           referenceSelector: groups => referencesForUnits(groups.flat()), glossaryForUnits: batch => relevantGlossary(reviewTerms, batch),
           promptOptions: optionsForUnits, maxBatches: 1 })[0] ?? [];
-        if (partitionReviewScene(store, task, remaining, accepted, nextPage, settings.concurrency, requiredProject(projectId).runConfig.textRequestBudget)) return;
-        if (remaining.length && task.textBudgetVersion) store.freezeTextSendBudget(projectId, task,
-          () => countPlannedTextPages(remaining, accepted, nextPage), requiredProject(projectId).runConfig.textRequestBudget?.maxEvidenceContinuations);
-        const units = nextPage(remaining);
+        if (partitionReviewScene(store, task, remaining, accepted, nextPage, settings.concurrency)) return;
+        const units = nextPage(textRetryPage(task, remaining));
         if (!units.length) { saveReviewPage(true); return; }
         const { prompt, promptOptions, glossary, references: pageReferences } = preparedRequestBatch(units);
         requestedUnits = units;
@@ -2275,11 +2278,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         saveReviewPage(scopeUnits.every(unit => candidates.has(unit.id))); return;
       } catch (error) {
         if (store.one('tasks', task.id)?.status === 'stale') return;
-        if (error.code === 'PRESEND_STALE') { store.putTask(projectId, { ...task, status: 'stale' }); return; }
-        const retrySize = voiceRetrySize(error, requestedUnits);
-        if (retrySize !== undefined) {
-          task = { ...task, retryMaxUnits: retrySize, windowAttempts: attempt };
-          store.putTask(projectId, task); continue;
+        if (error.code === 'PRESEND_STALE') {
+          const recovery = textRecoveryFailure(task, requestedUnits, 'presend');
+          task = recovery.task;
+          if (recovery.retry) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
+          error = textStopError('TEXT_RECOVERY_STOP', '校对依据反复变化，已保存现有成果。', 'presend');
         }
         for (const id of task.reviewedUnitIds ?? []) if (candidates.has(id)) reviewedUnitIds.add(id);
         for (const id of candidates.keys()) if (!reviewedUnitIds.has(id)) candidates.delete(id);
@@ -2289,6 +2292,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           ...(task.reviewCandidate ? { reviewCandidate: { ...task.reviewCandidate,
             reviewedIds: [...reviewedUnitIds], issues: (task.reviewCandidate.issues ?? []).filter(issue => reviewedUnitIds.has(issue.unitId)) } } : {}) };
         if (signal.aborted || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused' }); return; }
+        if (error.code === 'MODEL_OUTPUT_TRUNCATED' && requestedUnits.length && requestedUnits.every(unit => candidates.has(unit.id))) {
+          saveReviewPage(scopeUnits.every(unit => candidates.has(unit.id))); return;
+        }
+        const smaller = (error.voicePageCapacity || error.code === 'MODEL_OUTPUT_TRUNCATED') && shrinkTextPage(task, requestedUnits, candidates);
+        if (smaller) { task = { ...task, ...smaller }; store.putTask(projectId, task); continue; }
+        error = textPageCapacityFailure(error, requestedUnits, candidates);
         const info = asError(error);
         if (durableTextStop(error)) {
           task = { ...task, status: 'paused', textStop: task.textStop?.code === error.code ? task.textStop
@@ -2296,41 +2305,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           store.putTask(projectId, task);
           pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
         }
-        if (hostFailure(error)) {
-          store.putTask(projectId, { ...task, status: 'paused' });
-          pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
-        }
-        if (isTransientRequestFailure(error)) {
-          task = { ...task, windowAttempts: attempt, transportWindowAttempts: (task.transportWindowAttempts ?? 0) + 1 };
-          store.putTask(projectId, task);
-          if (task.transportWindowAttempts < textWindowLimit) continue;
-          store.putTask(projectId, { ...task, status: 'paused' });
-          pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
-        }
-        if (!info.global && (task.windowAttempts ?? attempt + 1) < textWindowLimit && !stopsTextWindow(error)
-            && !['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error.code)) { store.putTask(projectId, task); continue; }
-        if (error.code === 'MODEL_OUTPUT_TRUNCATED' && requestedUnits.length && requestedUnits.every(unit => candidates.has(unit.id))) {
-          task = { ...task, windowAttempts: 0, transportWindowAttempts: 0 };
-          store.putTask(projectId, task); continue;
-        }
-        const smallerBatch = error.code === 'MODEL_OUTPUT_TRUNCATED' ? truncatedBatchLimit(task, requestedUnits, candidates) : undefined;
-        if (smallerBatch !== undefined && attempt + 1 < textWindowLimit) {
-          task = { ...task, retryMaxUnits: smallerBatch };
-          store.putTask(projectId, task); continue;
+        const network = isTransientRequestFailure(error), capacity = Boolean(textCapacityFailure(error));
+        if (!info.global && !stopsTextWindow(error) && textStructureFailure(error)
+            && requestedUnits.some(unit => candidates.has(unit.id))) { saveReviewPage(false); return; }
+        if (!hostFailure(error) && (network || !info.global && !stopsTextWindow(error) && !capacity)) {
+          const recovery = textRecoveryFailure(task, requestedUnits, network ? 'network' : 'format');
+          task = recovery.task; if (recovery.retry) { store.putTask(projectId, task); continue; }
         }
         if (textStructureFailure(error) && error.code !== 'READ_NO_PROGRESS' && !settings.pauseOnLocalFailure
             && [...reviewedUnitIds].some(id => candidates.has(id))) {
-          store.putTask(projectId, { ...task, status: 'skipped', finishedAt: now(), candidateRecords: [...candidates.values()],
-            reviewedUnitIds: [...reviewedUnitIds], lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
+          store.putTask(projectId, { ...parkedReviewPage(task, scopeUnits, reviewedUnitIds, candidates), status: 'skipped', finishedAt: now(),
+            candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds], lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
           for (const unit of scopeUnits) if (!reviewedUnitIds.has(unit.id) || !candidates.has(unit.id))
             addIssue(projectId, 'local-skip', '此条校对未完成，已保留当前译文，可在问题文字中重试。', unit.id, 'warning', failureDetails(error));
           saveReviewProgress(projectId, round); emit(); return;
         }
-        if (textStructureFailure(error) || info.global || settings.pauseOnLocalFailure || stopsTextWindow(error) || ['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error.code)) {
-          store.putTask(projectId, { ...task, status: 'paused' });
+        if (network || capacity || hostFailure(error) || textStructureFailure(error) || info.global || settings.pauseOnLocalFailure || stopsTextWindow(error)) {
+          store.putTask(projectId, { ...task, status: 'paused', ...(capacity && error.stopReason
+            ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason } } : {}) });
           pauseAfterTextResponses(task, error);
         } else {
-          store.putTask(projectId, { ...task, status: 'skipped', finishedAt: now() });
+          store.putTask(projectId, { ...parkedReviewPage(task, scopeUnits, reviewedUnitIds, candidates), status: 'skipped', finishedAt: now() });
           for (const unit of scopeUnits) if (!reviewedUnitIds.has(unit.id)) addIssue(projectId, 'review-evidence', task.error, unit.id);
         }
         saveReviewProgress(projectId, round);
@@ -2513,6 +2508,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const priorCredit = translationTaskCredit(store.one('tasks', task.id) ?? task);
         task = { ...task, candidateRecords: undefined, commitSummary: { committed: accepted.length, remaining: remaining.length, committedAt: now(),
           unitIds: [...new Set([...priorCredit.unitIds, ...accepted.map(unit => unit.id)])], ...(priorCredit.incomplete ? { creditIncomplete: true } : {}) },
+          parkedUnitIds: !retainMissing && !settings.pauseOnLocalFailure && remaining.length ? remaining.map(unit => unit.id) : undefined,
           status: remaining.length ? (retainMissing || settings.pauseOnLocalFailure ? 'paused' : 'skipped') : 'succeeded', finishedAt: now(), error: remaining.length ? message : undefined };
         store.putTask(projectId, task);
         if (sampleValidation) updateProject(projectId, { sampleValidation });
@@ -2530,11 +2526,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
       } else if (requiredProject(projectId).status === 'running') updateProject(projectId, { stage: task.role === 'translation' ? '翻译' : '校对', lastError: undefined });
     };
-    // `attempts` stays cumulative for diagnosis; the paid retry loop runs on a per-continuation window.
-    while ((task.windowAttempts ?? 0) < textWindowLimit) {
-      const attempt = task.windowAttempts ?? 0;
+    for (;;) {
       if (signal.aborted || closed || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
-      task = { ...task, attempts: (task.attempts ?? 0) + 1, windowAttempts: attempt + 1, startedAt: now() };
+      task = { ...task, attempts: (task.attempts ?? 0) + 1, startedAt: now() };
       store.putTask(projectId, task); emit();
       let requestedUnits = [];
       try {
@@ -2545,7 +2539,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const remainingUnits = units.filter((unit) => !candidates.has(unit.id));
         const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
-        const remainingGroups = groupUnits(remainingUnits).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
+        const remainingGroups = textTargetGroups(textRetryPage(task, remainingUnits));
         const selectReferences = createPendingReferenceSelector(textSnapshot(projectId).units, { story: projectStory(projectId) });
         const referencesForPending = groups => selectReferences(groups).filter(unit => !accepted.has(unit.id));
         const sharedGlossary = relevantGlossary(requiredProject(projectId).nameGlossary, units);
@@ -2587,24 +2581,20 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         store.putTask(projectId, task);
         const missing = units.filter((unit) => !candidates.has(unit.id));
         const message = missing.length ? `本批还需补齐 ${missing.length} 个 ID：${missing.map((u) => u.id).join('、')}${invalid.length ? `。待修正条目：${invalid.join('；')}` : ''}` : undefined;
-        if (missing.length && pending.length < remainingUnits.length && pending.every(unit => candidates.has(unit.id))) {
-          task = { ...task, windowAttempts: 0, transportWindowAttempts: 0 }; store.putTask(projectId, task); continue;
-        }
+        if (missing.length && pending.length < remainingUnits.length && pending.every(unit => candidates.has(unit.id))) continue;
         if (missing.length) throw Object.assign(new Error(message), { code: 'INVALID_RESPONSE', category: 'response_structure' });
         await commitCandidates(message);
         return;
       } catch (error) {
         if (signal.aborted || closed || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused', error: '任务已暂停' }); return; }
-        const retrySize = voiceRetrySize(error, requestedUnits);
-        if (retrySize !== undefined) {
-          task = { ...task, retryMaxUnits: retrySize, windowAttempts: attempt };
-          store.putTask(projectId, task); continue;
-        }
-        if (error.code === 'PRESEND_STALE' && attempt + 1 < textWindowLimit) {
+        const smaller = (error.voicePageCapacity || error.code === 'MODEL_OUTPUT_TRUNCATED') && shrinkTextPage(task, requestedUnits, candidates);
+        if (smaller) { task = { ...task, ...smaller }; store.putTask(projectId, task); continue; }
+        if (error.code === 'PRESEND_STALE') {
           // Nothing was sent: replan this batch against the state that changed and try again.
           retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
-          task = { ...task, dependencies: undefined, candidateRecords: [...candidates.values()], error: undefined };
-          store.putTask(projectId, task); continue;
+          const recovery = textRecoveryFailure(task, requestedUnits, 'presend');
+          task = { ...recovery.task, dependencies: undefined, candidateRecords: [...candidates.values()], error: undefined };
+          if (recovery.retry) { store.putTask(projectId, task); continue; }
         }
         if (error.code === 'REVISION_CONFLICT' || error.code === 'PRESEND_STALE') {
           store.putTask(projectId, { ...task, status: 'stale', error: errorMessage(error) });
@@ -2612,8 +2602,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         if (error.stage === 'native-sample') {
           // Receiving the same text again is not progress when the native writer still rejects it.
-          if (error.nativeTextRetryable) { task = { ...task, windowAttempts: attempt + 1 }; store.putTask(projectId, task); }
-          if (error.nativeTextRetryable && attempt + 1 < textWindowLimit) continue;
+          if (error.nativeTextRetryable) {
+            const recovery = textRecoveryFailure(task, units.filter(unit => task.nativeRepair?.unitIds.includes(unit.id)), 'native');
+            task = recovery.task; if (recovery.retry) { store.putTask(projectId, task); continue; }
+          }
           pauseSample(error);
           return;
         }
@@ -2635,35 +2627,33 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           pauseAfterTextResponses(task, error); return;
         }
         if (error.code === 'MODEL_OUTPUT_TRUNCATED') {
-          const remainingCount = units.filter(unit => !candidates.has(unit.id)).length;
-          if (remainingCount && requestedUnits.length && requestedUnits.every(unit => candidates.has(unit.id))) {
-            task = { ...task, windowAttempts: 0, transportWindowAttempts: 0 };
-            store.putTask(projectId, task); continue;
-          }
-          const smallerBatch = truncatedBatchLimit(task, requestedUnits, candidates);
-          if (remainingCount && smallerBatch !== undefined && attempt + 1 < textWindowLimit) {
-            task = { ...task, truncatedPending: remainingCount,
-              retryMaxUnits: smallerBatch }; store.putTask(projectId, task); continue;
-          }
+          if (units.some(unit => !candidates.has(unit.id)) && requestedUnits.length && requestedUnits.every(unit => candidates.has(unit.id))) continue;
           if (candidates.size) {
             try { await commitCandidates(message); }
             catch (failure) { if (failure.stage === 'native-sample') { pauseSample(failure); return; } throw failure; }
             if (store.one('tasks', task.id)?.status === 'succeeded') return;
           }
-          store.putTask(projectId, { ...(store.one('tasks', task.id) ?? task), status: 'paused', error: message, candidateRecords: [...candidates.values()] });
-          pauseAfterTextResponses(task, error); return;
+          const capacity = textPageCapacityFailure(error, requestedUnits, candidates);
+          store.putTask(projectId, { ...(store.one('tasks', task.id) ?? task), status: 'paused', error: message, candidateRecords: [...candidates.values()],
+            ...(capacity.stopReason ? { textStop: { code: capacity.code, message: errorMessage(capacity), reason: capacity.stopReason } } : {}) });
+          pauseAfterTextResponses(task, capacity); return;
         }
-        if (isTransientRequestFailure(error)) {
-          task = { ...task, windowAttempts: attempt, transportWindowAttempts: (task.transportWindowAttempts ?? 0) + 1 };
-          store.putTask(projectId, task);
-          if (task.transportWindowAttempts < textWindowLimit) continue;
+        const network = isTransientRequestFailure(error), refused = info.code === 'MODEL_REFUSAL';
+        if (textStructureFailure(error) && error.code !== 'READ_NO_PROGRESS') {
+          retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
+          refreshCandidates();
+          if (units.some(unit => !candidates.has(unit.id)) && requestedUnits.some(unit => candidates.has(unit.id))) continue;
+        }
+        const recovery = textRecoveryFailure(task, requestedUnits.filter(unit => !candidates.has(unit.id)), network ? 'network' : refused ? 'refusal' : 'format');
+        task = recovery.task;
+        if (network) {
+          if (recovery.retry) { store.putTask(projectId, task); continue; }
           store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [...candidates.values()] });
           pauseAfterTextResponses(task, error); return;
         }
         if (textStructureFailure(error)) {
-          refreshCandidates();
           if (units.every(unit => candidates.has(unit.id))) { await commitCandidates(); return; }
-          if (error.code !== 'READ_NO_PROGRESS' && (task.windowAttempts ?? attempt + 1) < textWindowLimit) continue;
+          if (error.code !== 'READ_NO_PROGRESS' && recovery.retry) { store.putTask(projectId, task); continue; }
           if (error.code !== 'READ_NO_PROGRESS' && !settings.pauseOnLocalFailure
               && (candidates.size || translationTaskCredit(task).unitIds.length)) {
             try { await commitCandidates(message); }
@@ -2677,11 +2667,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           } else store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [] });
           pauseAfterTextResponses(task, error); return;
         }
-        const refused = info.code === 'MODEL_REFUSAL';
-        const refusalCount = refused && attempt >= 2 ? (refusals.get(projectId) ?? 0) + 1 : 0;
-        if (refused && attempt >= 2) refusals.set(projectId, refusalCount);
+        const refusalCount = refused && !recovery.retry ? (refusals.get(projectId) ?? 0) + 1 : 0;
+        if (refusalCount) refusals.set(projectId, refusalCount);
         const allTasksRefused = refused && !store.units(projectId).some((unit) => !task.unitIds.includes(unit.id) && (unit.status === 'pending' || (task.role === 'proofreading' && unit.status === 'translated')));
-        if (info.global || ['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error.code) || (stopsTextWindow(error) && info.code !== 'READ_NO_PROGRESS') || (refused && attempt >= 2 && (refusalCount >= 3 || allTasksRefused))) {
+        if (info.global || textCapacityFailure(error) || (stopsTextWindow(error) && info.code !== 'READ_NO_PROGRESS') || (refused && !recovery.retry && (refusalCount >= 3 || allTasksRefused))) {
           const failure = { taskId: task.id, ...failureDetails(error, task.requestHistory?.at(-1)) };
           // Provider and refusal pauses are environmental, not textual: the next continue may retry them.
           store.putTask(projectId, { ...task, status: 'paused', error: message, lastFailure: failure });
@@ -2691,7 +2680,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         }
         task = { ...task, error: message };
         store.putTask(projectId, task);
-        if (attempt + 1 < textWindowLimit && info.code !== 'READ_NO_PROGRESS') continue;
+        if (recovery.retry && info.code !== 'READ_NO_PROGRESS') continue;
         if (candidates.size) {
           try { await commitCandidates(message); }
           catch (failure) { if (failure.stage === 'native-sample') pauseSample(failure); else throw failure; }
@@ -2709,7 +2698,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         } else {
           store.transaction(projectId, () => {
             for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) }); }
-            store.putTask(projectId, { ...task, status: 'skipped', error: message, finishedAt: now() });
+            store.putTask(projectId, { ...task, status: 'skipped', parkedUnitIds: units.map(unit => unit.id), error: message, finishedAt: now() });
           });
         }
         for (const unit of units) addIssue(projectId, 'local-skip', message, unit.id, 'warning', failureDetails(error, task.requestHistory?.at(-1)));
@@ -4025,7 +4014,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const project = requiredProject(projectId);
       if (project.adaptationProgress?.blocked) await refreshVerificationCapabilities(project);
       const pointer = requiredProject(projectId).textRound;
-      if (pointer && (['scene', 'consistency', 'resolve', 'commit'].includes(pointer.phase) && (!pointer.sceneProgress || project.status !== 'running')
+      if (pointer && (['scene', 'consistency', 'resolve', 'commit'].includes(pointer.phase) && (!pointer.sceneProgress || !pointer.progress || project.status !== 'running')
         || pointer.committedAt && !pointer.sceneProgress)) {
         saveReviewProgress(projectId, await loadRound(projectId), pointer.phase !== 'committed');
       }
@@ -4261,6 +4250,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     async startProject({ projectId, mode, retryAdaptation = false, allowTextBudgetIncrease = [] }) {
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       let project = availableProject(projectId);
+      const requestedWindow = project.runConfig?.windowId;
       if (preparing.has(projectId)) return detail(projectId);
       if (project.lcfSelectionRequired || project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError ?? project.lastError ?? '请先确认 LCF 版本');
       if (project.nativeDependencyFailure || catalogAvailable && (project.prepared === false || retryAdaptation)) {
@@ -4303,10 +4293,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         return detail(projectId);
       }
       await planning.get(projectId);
-      while ([...active.values()].some((job) => job.projectId === projectId) || building.has(projectId)) await new Promise((resolve) => setTimeout(resolve, 10));
-      textRecovery.delete(projectId);
+      while (requiredProject(projectId).runConfig?.windowId === requestedWindow
+          && ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId))) await new Promise(resolve => setTimeout(resolve, 10));
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
-      requiredProject(projectId);
+      if (requiredProject(projectId).runConfig?.windowId !== requestedWindow) return detail(projectId);
       if ((!project.adaptationDeferred && project.adaptationRequest?.kind === 'incremental-recheck')
           || (retryAdaptation && project.adaptationRequest && (project.runConfig?.extractionOnly || !configuredConnection('translation').model || !store.counts(projectId).total))) {
         const technical = clone(configuredConnection('technical'));
@@ -4320,7 +4310,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (!reviewOnly) await connectionFor('translation');
       if (proofreading || mode === 'repair') await connectionFor('proofreading');
       if (project.adaptationRequest && !project.adaptationDeferred) await connectionFor('technical');
-      refusals.set(projectId, 0);
       const languageChanged = (project.runConfig?.targetLanguage ?? project.targetLanguage) !== settings.targetLanguage;
       if (languageChanged && ['proofreading', 'review-issues', 'repair'].includes(mode)) throw new Error('目标语言已改变，请先翻译当前项目');
       const resuming = continuing && mode === (project.runConfig?.mode ?? 'all') && !languageChanged;
@@ -4339,7 +4328,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const inScope = createRunScope(scopeUnitIds);
       if (reviewOnly && !scopeUnitIds?.length) throw new Error(mode === 'review-issues' ? '当前项目没有待定向重审的文字疑点' : '当前项目尚无可校对的译文');
       const skippedExhausted = [], parked = [];
-      store.transaction(projectId, () => {
+      const started = store.transaction(projectId, () => {
+        const previous = requiredProject(projectId);
+        if (previous.status === 'running' || previous.runConfig?.windowId !== requestedWindow) return false;
+        const windowId = randomUUID();
         if (languageChanged) for (const unit of allText) if (isAutomationProtected(unit) && unit.translationLanguage) store.putUnit(projectId, unit);
         const failedTasks = store.tasks(projectId, { statuses: ['skipped', 'paused'] });
         for (const unit of store.units(projectId)) if (!isAutomationProtected(unit) && inScope(unit) && (languageChanged || unit.status === 'skipped' || (reviewOnly && !resuming))) {
@@ -4364,8 +4356,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           store.putUnit(projectId, { ...unit, status: 'skipped', skipExhausted: true });
           parked.push({ id: unit.id });
         }
-        // `attempts` is a cumulative record of spent model retries and is never zeroed; only the
-        // per-continuation window is renewed, so the history stays visible while paid work is bounded.
         for (const task of store.tasks(projectId, { statuses: ['skipped', 'failed', 'paused', 'queued', 'stale'] })) {
           if (resuming && mode !== 'repair' && !languageChanged && task.status === 'skipped') {
             const connectionRole = task.role === 'proofreading' ? 'translation' : task.role;
@@ -4374,15 +4364,19 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
               === sha256([selected?.baseUrl, selected?.model, selected?.keyCipher, ...Object.values(reasoningPreference(selected))]);
             if (sameConnection && (task.reviewRoundId || task.unitIds.every(id => store.unit(projectId, id)?.status !== 'pending'))) continue;
           }
-          store.putTask(projectId, { ...task, status: ['glossary', 'glossary-repair'].includes(task.kind) ? 'cancelled' : 'paused', windowAttempts: 0, transportWindowAttempts: 0 });
+          store.putTask(projectId, { ...clearTextRecovery(task), textRecoveryWindowId: windowId,
+            status: ['glossary', 'glossary-repair'].includes(task.kind) ? 'cancelled' : 'paused' });
         }
         updateProject(projectId, { status: 'running', stage: { all: '翻译与校对', translation: '翻译', proofreading: '校对', 'review-issues': '定向重审疑点', repair: '定向补漏' }[mode], lastError: undefined, targetLanguage: settings.targetLanguage,
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? project.textRound : undefined,
-          nameGlossary: glossary, runConfig: { runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
+          nameGlossary: glossary, runConfig: { windowId, runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(), mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
             textRequestBudget: runTextRequestBudget(settings.textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
+        return true;
       });
+      if (!started) return detail(projectId);
+      textRecovery.delete(projectId); refusals.set(projectId, 0);
       for (const unit of [...skippedExhausted, ...parked]) addIssue(projectId, 'local-skip', `该条文字已连续 ${skipRetryLimit} 次未通过本地校验，本次继续保留原状、不再重复请求；请手动修改译文、术语或更换模型后再试`, unit.id);
       await plan(projectId); wake(); return detail(projectId);
     },

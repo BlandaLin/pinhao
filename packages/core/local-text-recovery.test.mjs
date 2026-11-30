@@ -8,6 +8,7 @@ import { createReviewRound, reviewOutcome } from './review-round.mjs';
 import { scanTerminology } from './glossary.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { assertProjectDidNotStop, waitForProjectCompletion } from './service-test-status.mjs';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function until(read) {
@@ -72,6 +73,15 @@ async function fixture(t, { proofreading = false, pauseOnLocalFailure = false, p
   return { calls, commands, inspect, get service() { return service; },
     async start(mode = proofreading ? 'proofreading' : 'translation') { await service.startProject({ projectId: 'neutral-local', mode }); },
     async settled() { return until(async () => { const p = await service.getProject({ projectId: 'neutral-local' }); return ['paused', 'completed'].includes(p.status) && p; }); },
+    complete: () => waitForProjectCompletion(service, 'neutral-local'),
+    waitForLocalPause: stop => until(async () => {
+      if (stop()) return true;
+      const project = await service.getProject({ projectId: 'neutral-local' });
+      if (stop()) return true;
+      await assertProjectDidNotStop(service, project, 'The project stopped before parking the failed target');
+      assert.notEqual(project.status, 'completed', 'The local-skip callback did not run before completion');
+      return false;
+    }),
     async reopen() { await service.close(); service = await open(); } };
 }
 
@@ -81,8 +91,7 @@ const bad = args => ({ records: args.wire.payload.units.map(unit => ({ id: unit.
 
 test('a local incomplete translation parks only its missing target and lets independent work finish', async t => {
   const f = await fixture(t, { provider: bad });
-  await f.start(); const done = await f.settled();
-  assert.equal(done.status, 'completed', done.lastError);
+  await f.start(); await f.complete();
   const units = f.inspect(db => db.units('neutral-local'));
   assert.equal(units.filter(unit => unit.status === 'translated').length, 79);
   assert.deepEqual(units.filter(unit => unit.status === 'skipped').map(unit => unit.id), ['line-5']);
@@ -122,11 +131,7 @@ test('partial D2 review keeps valid candidates and does not label the unreviewed
       edits: reviewed.map(unit => ({ id: unit.id, translation: `校对后的中性译文 ${unit.id} {{CTRL1}}` })),
       issues: reviewed.map(unit => ({ unitId: unit.id, kind: 'correction', resolution: 'fixed', message: '修正中性文字表达' })) } };
   } });
-  await f.start(); const done = await f.settled();
-  if (done.status !== 'completed') t.diagnostic(JSON.stringify(f.inspect(db => db.tasks('neutral-local')).map(task => ({
-    status: task.status, role: task.role, error: task.error, candidates: task.candidateRecords?.length,
-    reviewed: task.reviewedUnitIds?.length, window: task.windowAttempts, lastFailure: task.lastFailure }))));
-  assert.equal(done.status, 'completed', done.lastError);
+  await f.start(); await f.complete();
   const units = f.inspect(db => db.units('neutral-local'));
   assert.equal(units.filter(unit => unit.status === 'proofread').length, 79);
   const unresolved = units.find(unit => unit.id === 'line-5');
@@ -143,18 +148,16 @@ test('ordinary pause and process reopen do not rebuy parked text, while explicit
       stopped = true; stop = service.pauseProject({ projectId: detail.id });
     }
   } });
-  await f.start(); await until(() => Boolean(stop)); await stop;
+  await f.start(); await f.waitForLocalPause(() => stop); await stop;
   const firstCount = f.calls.filter(call => call.ids.includes('line-5')).length;
   assert.ok(firstCount > 0);
   await f.reopen();
-  await f.start(); const resumed = await f.settled();
-  assert.equal(resumed.status, 'completed', resumed.lastError);
+  await f.start(); await f.complete();
   assert.equal(f.calls.filter(call => call.ids.includes('line-5')).length, firstCount, 'Continue must leave this round\'s known failed item parked');
   assert.equal(f.inspect(db => db.unit('neutral-local', 'line-5')).status, 'skipped');
   corrected = true;
   const beforeRepair = f.calls.length;
-  await f.start('repair'); const repaired = await f.settled();
-  assert.equal(repaired.status, 'completed', repaired.lastError);
+  await f.start('repair'); await f.complete();
   assert.deepEqual(f.calls.slice(beforeRepair).flatMap(call => call.ids), ['line-5']);
   assert.equal(f.inspect(db => db.unit('neutral-local', 'line-5')).status, 'translated');
 });
@@ -166,12 +169,12 @@ test('a changed model allows the existing parked-item mechanism to retry without
       stopped = true; stop = service.pauseProject({ projectId: detail.id });
     }
   } });
-  await f.start(); await until(() => Boolean(stop)); await stop;
+  await f.start(); await f.waitForLocalPause(() => stop); await stop;
   const settings = (await f.service.snapshot()).settings;
   settings.connection.model = 'neutral-corrected-model';
   await f.service.saveSettings(settings); corrected = true;
   const count = f.calls.filter(call => call.ids.includes('line-5')).length;
-  await f.start(); assert.equal((await f.settled()).status, 'completed');
+  await f.start(); await f.complete();
   assert.equal(f.calls.filter(call => call.ids.includes('line-5')).length, count + 1);
   assert.equal(f.inspect(db => db.unit('neutral-local', 'line-5')).status, 'translated');
 });
@@ -198,21 +201,21 @@ test('D2 isolated targets survive pause/reopen without losing saved edits and ex
       stopped = true; stop = service.pauseProject({ projectId: detail.id });
     }
   } });
-  await f.start(); await until(() => Boolean(stop)); await stop;
+  await f.start(); await f.waitForLocalPause(() => stop); await stop;
   const count = f.calls.filter(call => call.ids.includes('line-5')).length;
   await f.reopen(); await f.start();
-  assert.equal((await f.settled()).status, 'completed');
+  await f.complete();
   assert.equal(f.calls.filter(call => call.ids.includes('line-5')).length, count);
   assert.equal(f.inspect(db => db.unit('neutral-local', 'line-5')).status, 'skipped');
   assert.equal(f.inspect(db => db.units('neutral-local')).filter(unit => unit.status === 'proofread').length, 79);
   corrected = true;
-  await f.start('repair'); assert.equal((await f.settled()).status, 'completed');
+  await f.start('repair'); await f.complete();
   assert.equal(f.inspect(db => db.unit('neutral-local', 'line-5')).status, 'proofread');
 });
 
 test('an incomplete synchronized group is parked whole without admitting its apparently valid half', async t => {
   const f = await fixture(t, { linked: true, provider: bad });
-  await f.start(); assert.equal((await f.settled()).status, 'completed');
+  await f.start(); await f.complete();
   const units = f.inspect(db => db.units('neutral-local'));
   assert.deepEqual(units.filter(unit => unit.status === 'skipped').map(unit => unit.id), ['line-5', 'line-6']);
   assert.ok(units.filter(unit => ['line-5', 'line-6'].includes(unit.id)).every(unit => unit.translation === unit.source));
@@ -230,8 +233,7 @@ test('D2 leaves an unreviewed name and its prior notes and review unchanged even
     .map(unit => ({ ...unit, legacyId: unit.id, sourceHash: sha256(unit.source), status: 'translated', revision: 0, tokens: [] }));
   const f = await fixture(t, { proofreading: true, rawUnits, frozenReview: true, provider: async args => ({ review: {
     protocol: 'pinhao-review-1', reviewedIds: args.wire.targetIds.filter(id => id !== 'name'), edits: [], issues: [] } }) });
-  await f.start(); const done = await f.settled();
-  assert.equal(done.status, 'completed', done.lastError);
+  await f.start(); await f.complete();
   const tasks = f.inspect(db => db.tasks('neutral-local'));
   const pointer = f.inspect(db => db.one('projects', 'neutral-local').textRound);
   const round = JSON.parse(await readFile(pointer.path, 'utf8'));

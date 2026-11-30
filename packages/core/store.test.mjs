@@ -21,14 +21,11 @@ const autoSceneTask = (id, fields = {}) => ({ id, fingerprint: id, projectId: 'p
   reviewRoundId: 'round', reviewStage: 'scene', role: 'proofreading', kind: 'review-scene', status: 'running', textBudgetVersion: 1, ...fields });
 const sceneSend = (task, requestId, targetUnitIds) => ({ requestId, taskId: task.id, logicalStepId: task.logicalStepId,
   stage: task.reviewStage, role: task.role, targetUnitIds, index: 1 });
-const settleSceneSend = (store, requestId, failed = false) => store.observeTextRequest('project', { requestId, transportRequests: 1,
-  artifactFinalized: true, transportCompleted: true, status: failed ? 'failed' : 'received',
-  ...(failed ? { errorCategory: 'response_structure' } : {}) });
+const settleSceneSend = (store, requestId) => store.observeTextRequest('project', { requestId, transportRequests: 1,
+  artifactFinalized: true, transportCompleted: true, status: 'received' });
 
-const raceLimits = [['auto scene first send', 'text-first-send-limit'], ['explicit hard send', 'text-send-limit']];
-for (const [limit, stopReason] of raceLimits) test(`two SQLite writers can reserve only one remaining ${limit}`, { timeout: 15000 }, async t => {
+for (const hard of [false, true]) test(`two SQLite writers ${hard ? 'share one explicit remaining send' : 'reserve disjoint automatic pages'}`, { timeout: 15000 }, async t => {
   const directory = await fixture(t), store = createStore(directory), workers = [];
-  const hard = limit === 'explicit hard send';
   const gate = new Int32Array(new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT));
   const source = new URL(`data:text/javascript,${encodeURIComponent(`
     import { parentPort, workerData } from 'node:worker_threads';
@@ -45,7 +42,6 @@ for (const [limit, stopReason] of raceLimits) test(`two SQLite writers can reser
     const parent = autoSceneTask('parent', { unitIds: ['warmup', 'a', 'b'] });
     store.put('projects', { id: 'project', ...(hard && { runConfig: { textRequestBudget: { maxActualSends: 2 } } }) });
     store.putTask('project', parent);
-    store.freezeTextSendBudget('project', parent, () => hard ? 3 : 2);
     assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'warmup', ['warmup'])), { ok: true });
     settleSceneSend(store, 'warmup');
     const children = ['a', 'b'].map(id => autoSceneTask(id, { parentLogicalStepId: parent.logicalStepId, unitIds: [id] }));
@@ -65,9 +61,10 @@ for (const [limit, stopReason] of raceLimits) test(`two SQLite writers can reser
       } finally { store.db.exec('COMMIT'); }
     };
     const [admissions] = await Promise.all([results, releaseWriter()]);
-    assert.equal(admissions.filter(result => result.ok).length, 1);
-    assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: stopReason });
-    assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+    const admitted = hard ? 1 : 2;
+    assert.equal(admissions.filter(result => result.ok).length, admitted);
+    if (hard) assert.deepEqual(admissions.find(result => !result.ok), { ok: false, reason: 'text-send-limit' });
+    assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, admitted);
   } finally {
     await Promise.all(workers.map(worker => worker.terminate()));
     store.close();
@@ -105,7 +102,7 @@ test('reservation validates saved caps even when the caller omits or relaxes the
   } finally { store.close(); }
 });
 
-test('reopening an unreceipted auto scene send blocks duplicate targets and keeps the original parent allowance', async t => {
+test('reopening a legacy auto plan keeps unresolved sends and parent binding without its derived allowance', async t => {
   const directory = await fixture(t);
   const parent = autoSceneTask('parent', { unitIds: ['a', 'b', 'c'] });
   const firstChild = autoSceneTask('first-page-old', { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
@@ -114,7 +111,8 @@ test('reopening an unreceipted auto scene send blocks duplicate targets and keep
     original.put('projects', { id: 'project' });
     original.putTask('project', parent);
     original.putTask('project', firstChild);
-    original.freezeTextSendBudget('project', parent, () => 2);
+    original.db.prepare('INSERT INTO text_send_budgets(project_id,logical_id,body) VALUES(?,?,?)').run('project', parent.logicalStepId,
+      JSON.stringify({ version: 1, roundId: parent.reviewRoundId, pages: 1, firstSends: 1, retrySends: 2, evidenceSends: 0 }));
     const intent = sceneSend(firstChild, 'no-receipt', ['a']);
     assert.deepEqual(original.reserveTextSend('project', intent), { ok: true });
     original.observeTextRequest('project', { ...intent, dispatched: true });
@@ -124,7 +122,6 @@ test('reopening an unreceipted auto scene send blocks duplicate targets and keep
   try {
     const replacementParent = { ...parent, id: 'parent-new', fingerprint: 'parent-new' };
     reopened.putTask('project', replacementParent);
-    reopened.freezeTextSendBudget('project', replacementParent, () => assert.fail('A replacement task cannot replan its parent allowance'));
     assert.deepEqual(reopened.textRequestAwaiting('project', parent.logicalStepId).map(row => row.requestId), ['no-receipt']);
     const replacementPage = autoSceneTask('first-page-new', { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
     const nextPage = autoSceneTask('next-page', { parentLogicalStepId: parent.logicalStepId, unitIds: ['b'] });
@@ -132,59 +129,56 @@ test('reopening an unreceipted auto scene send blocks duplicate targets and keep
     assert.deepEqual(reopened.reserveTextSend('project', sceneSend(replacementPage, 'overlap', ['a'])),
       { ok: false, reason: 'text-target-awaiting' });
     assert.deepEqual(reopened.reserveTextSend('project', sceneSend(nextPage, 'next-page', ['b'])), { ok: true });
-    assert.deepEqual(reopened.reserveTextSend('project', sceneSend(replacementParent, 'extra-page', ['c'])),
-      { ok: false, reason: 'text-first-send-limit' });
+    assert.deepEqual(reopened.reserveTextSend('project', sceneSend(replacementParent, 'extra-page', ['c'])), { ok: true });
     assert.equal(reopened.textRequestUsage('project').total.httpAttempts, 1);
-    assert.equal(reopened.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+    assert.equal(reopened.textRequestUsage('project').total.uncertainDispatchAttempts, 2);
   } finally { reopened.close(); }
 });
 
-test('auto scene structure failures exhaust retries while untouched first-send capacity stays available', async t => {
+test('a child without a legacy budget plan is bound to one persisted parent round', async t => {
   const store = createStore(await fixture(t));
   try {
-    const parent = autoSceneTask('parent', { unitIds: ['a', 'b'] });
+    const parent = autoSceneTask('parent', { unitIds: ['a'] });
+    const child = autoSceneTask('child', { parentLogicalStepId: parent.logicalStepId, textBudgetVersion: undefined, unitIds: ['a'] });
     store.put('projects', { id: 'project' });
+    store.putTask('project', child);
+    const request = sceneSend(child, 'new-page', child.unitIds);
+    assert.deepEqual(store.reserveTextSend('project', request), { ok: false, reason: 'text-request-binding-mismatch' });
     store.putTask('project', parent);
-    store.freezeTextSendBudget('project', parent, () => 2);
-    for (let attempt = 0; attempt < 4; attempt++) {
-      const page = autoSceneTask(`retry-task-${attempt}`, { parentLogicalStepId: parent.logicalStepId, unitIds: ['a'] });
-      const request = sceneSend(page, `attempt-${attempt}`, ['a']);
-      store.putTask('project', page);
-      const admission = store.reserveTextSend('project', request);
-      if (attempt === 3) assert.deepEqual(admission, { ok: false, reason: 'text-retry-limit' });
-      else {
-        assert.deepEqual(admission, { ok: true });
-        settleSceneSend(store, request.requestId, true);
-      }
-    }
-    assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'fresh-page', ['b'])), { ok: true });
-    assert.equal(store.textRequestUsage('project').total.httpAttempts, 3);
-    assert.equal(store.textRequestUsage('project').total.uncertainDispatchAttempts, 1);
+    const other = autoSceneTask('other-parent', { logicalStepId: parent.logicalStepId, reviewRoundId: 'other-round' });
+    store.putTask('project', other);
+    assert.deepEqual(store.reserveTextSend('project', request), { ok: false, reason: 'text-request-binding-mismatch' });
+    store.putTask('project', { ...other, logicalStepId: other.id });
+    assert.deepEqual(store.reserveTextSend('project', request), { ok: true });
   } finally { store.close(); }
 });
 
-for (const [scope, cap] of [['round', 256], ['project', 2048]]) {
-  test(`auto scene reservations include other tasks in the ${scope} send cap`, async t => {
-    const store = createStore(await fixture(t));
+test('legacy ledger indexing preserves uncertain dispatches and excludes settled requests after reopen', async t => {
+  const directory = await fixture(t);
+  const old = new DatabaseSync(path.join(directory, 'pinhao.sqlite'));
+  old.exec(`CREATE TABLE text_request_ledger (project_id TEXT NOT NULL, request_id TEXT NOT NULL, logical_id TEXT, body TEXT NOT NULL,
+    PRIMARY KEY(project_id,request_id))`);
+  const insert = old.prepare('INSERT INTO text_request_ledger VALUES(?,?,?,?)');
+  for (const [requestId, target, fields] of [
+    ['pending', 'a', { status: 'cancelled', artifactFinalized: true, locallyResolved: true }],
+    ['settled', 'b', { status: 'received', artifactFinalized: true, transportCompleted: true }],
+  ]) {
+    insert.run('project', requestId, 'old-owner', JSON.stringify({ requestId, logicalStepId: 'old-owner', stage: 'scene',
+      targetUnitIds: [target], sends: { 1: { dispatched: true } }, ...fields }));
+  }
+  old.close();
+  for (let opening = 0; opening < 2; opening++) {
+    const store = createStore(directory);
     try {
-      const parent = autoSceneTask('parent', { unitIds: ['a', 'b'] });
-      const other = autoSceneTask('historical-task', { reviewRoundId: scope === 'round' ? parent.reviewRoundId : 'older-round' });
-      store.put('projects', { id: 'project' });
-      store.putTask('project', parent);
-      store.putTask('project', other);
-      store.freezeTextSendBudget('project', parent, () => 2);
-      store.backfillTextRequests('project', { entries: Array.from({ length: cap - 1 }, (_, index) => ({
-        ...sceneSend(other, `historical-${index}`, [`unrelated-${index}`]), projectId: 'project', reviewRoundId: other.reviewRoundId,
-        status: 'received', artifactFinalized: true, sends: { 1: { dispatched: true } },
-      })) });
-      assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'last-slot', ['a'])), { ok: true });
-      assert.deepEqual(store.reserveTextSend('project', sceneSend(parent, 'over-cap', ['b'])),
-        { ok: false, reason: `text-${scope}-send-limit` });
-      const { httpAttempts, uncertainDispatchAttempts } = store.textRequestUsage('project').total;
-      assert.equal(httpAttempts + uncertainDispatchAttempts, cap);
+      assert.deepEqual(store.textRequestAwaiting('project').map(row => row.requestId), ['pending']);
+      const task = autoSceneTask('new-owner');
+      assert.deepEqual(store.reserveTextSend('project', sceneSend(task, `duplicate-${opening}`, ['a'])),
+        { ok: false, reason: 'text-target-awaiting' });
+      assert.deepEqual(store.reserveTextSend('project', sceneSend(task, `fresh-${opening}`, ['b'])), { ok: true });
+      settleSceneSend(store, `fresh-${opening}`);
     } finally { store.close(); }
-  });
-}
+  }
+});
 
 test('legacy issue history upgrades in place and keeps strict four-field deduplication, order and filters', async t => {
   const directory = await fixture(t), dbPath = path.join(directory, 'pinhao.sqlite');

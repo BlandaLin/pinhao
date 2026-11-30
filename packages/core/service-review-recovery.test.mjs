@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { assertProjectDidNotStop } from './service-test-status.mjs';
 
 const dialogue = (index, extra = {}) => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
   source: `The lantern stayed lit after the rain stopped, and nobody crossed the empty platform ${index}.`,
@@ -76,7 +77,7 @@ async function fixture(t, { units, provider, translate, native = false, maxOutpu
   const getProject = () => service.getProject({ projectId });
   const complete = () => until(async () => {
     const current = await getProject();
-    if (current.status === 'paused') throw new Error(`Unexpected fixture pause: ${current.lastError}`);
+    await assertProjectDidNotStop(service, current, 'Synthetic review did not complete');
     return current.status === 'completed' && current;
   }, async () => {
     const { status, stage, reviewRound, tasks } = await getProject();
@@ -203,15 +204,16 @@ test('replaying the same durable page leaves the task and its reviewed count unc
   assert.deepEqual((await f.list('reviewed')).units.map(unit => unit.translation), ['首次校对的修改。']);
 });
 
-test('a stale interrupted page still records cancellation and can retry its untouched target', async t => {
-  let resumed = false, dispatched = false;
+test('a stale terminal page still records local cancellation and can retry its untouched target', async t => {
+  let resumed = false, terminal = false;
   const f = await fixture(t, { units: [dialogue(0), dialogue(1)], maxOutputTokens: 512,
     provider: async ({ units, signal, reserveSend, onDispatched, onTransport }) => {
       if (resumed) return review(units);
       assert.equal(reserveSend({ index: 1 }).ok, true);
       onDispatched({ index: 1 });
       await onTransport({ type: 'send', index: 1, dispatched: true });
-      dispatched = true;
+      await onTransport({ type: 'send-terminal', index: 1, terminal: 'response' });
+      terminal = true;
       await awaitAbort(signal).catch(() => {
         const { review: partialReview } = review(units, units.map(unit => ({ id: unit.id, translation: '迟到的候选改文。' })));
         throw Object.assign(new Error('Synthetic receive interrupted'), {
@@ -221,7 +223,7 @@ test('a stale interrupted page still records cancellation and can retry its unto
     } });
   const [before, untouched] = (await f.list()).units;
   await f.start();
-  await until(() => dispatched, 'Review page did not dispatch');
+  await until(() => terminal, 'Review page did not receive a terminal transport');
   assert.equal(f.requests[0].units.length, 2);
   const manual = await f.service.saveText({ projectId: f.projectId, unitId: before.id,
     expectedRevision: before.revision, translation: '人工定稿始终保留。', action: 'confirm' });

@@ -4,10 +4,12 @@ import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary,
-  currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion } from './review-round.mjs';
+  currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion, textRecoveryFailure, textRecoveryExhausted, clearTextRecovery,
+  inheritTextRecovery, bindReviewPage, mergeReviewPage, parkedReviewPage } from './review-round.mjs';
 import { createVoiceBinding, voiceBindingFresh } from './semantic-state.mjs';
 import { REQUEST_BATCH_LIMITS } from './provider.mjs';
 import { glossaryHash, scanTerminology } from './glossary.mjs';
+import { shrinkTextPage, textRetryPage, textPageCapacityFailure } from './unit-grouping.mjs';
 
 const unit = (id, event, extra = {}) => ({ id, revision: 1, sourceHash: `source-${id}`, source: `Source ${id}`,
   translation: `Current ${id}`, notes: '', kind: 'dialogue', context: { file: 'neutral.json', event, page: 0 }, ...extra });
@@ -20,6 +22,82 @@ function task(round, scope, stage, tasks = [], edits = [], patch = {}) {
     reviewScopeId: scope.id, reviewScopeVersion: reviewScopeVersion(round, scope, tasks, stage), unitIds: scope.unitIds,
     candidateRecords: edits, reviewChangedIds: edits.map(record => record.id), status: 'succeeded', ...patch };
 }
+
+test('rotating page IDs and alternating recovery categories cannot revive a failed target', () => {
+  const alpha = unit('a', 1), beta = unit('b', 1);
+  const base = { projectId: 'neutral', role: 'proofreading', reviewRoundId: 'round-1', reviewStage: 'scene',
+    targetLanguage: 'zh-Hans', textRecoveryWindowId: 'first', input: [alpha] };
+  let page = { ...base, id: 'page-0' };
+  for (const [index, category] of ['format', 'network', 'format', 'network', 'format'].entries()) {
+    const next = inheritTextRecovery({ ...base, id: `page-${index + 1}` }, [page]);
+    page = textRecoveryFailure(next, [alpha], category).task;
+  }
+  assert.equal(textRecoveryExhausted(page, [alpha]), 'format');
+  assert.equal(textRecoveryFailure(page, [alpha], 'format').allowed, false);
+  assert.equal(textRecoveryExhausted(clearTextRecovery(page, [beta.id]), [alpha]), 'format');
+  assert.equal(textRecoveryExhausted(clearTextRecovery(page, [alpha.id]), [alpha]), undefined);
+  assert.equal(textRecoveryExhausted(inheritTextRecovery({ ...base, id: 'second', textRecoveryWindowId: 'second' }, [page]), [alpha]), undefined);
+  assert.equal(textRecoveryExhausted(page, [{ ...alpha, revision: alpha.revision + 1 }]), undefined);
+
+  const fallback = textRecoveryFailure(page, [alpha], 'compatibility:stream', 1);
+  assert.equal(fallback.allowed, true);
+  assert.equal(textRecoveryFailure(fallback.task, [alpha], 'compatibility:stream', 1).allowed, false);
+  assert.equal(textRecoveryFailure(fallback.task, [alpha], 'compatibility:ceiling', 1).allowed, true);
+  const evidenceStopped = { ...page, readNoProgress: 3, textStop: { code: 'TEXT_READING_STOP' } };
+  assert.equal(clearTextRecovery(evidenceStopped).readNoProgress, 3);
+
+  const gamma = unit('c', 1);
+  const overlapping = { ...base, textRecovery: [{ targets: [gamma], attempts: { format: 3 } },
+    { targets: [beta, gamma], attempts: { network: 2 } }] };
+  const bridged = textRecoveryFailure(overlapping, [alpha, beta], 'compatibility:stream', 1).task;
+  assert.equal(textRecoveryExhausted(bridged, [alpha]), 'format');
+});
+
+test('a valid novel receipt renews its own failed target, while replay and parking leave allowances spent', () => {
+  const input = [unit('a', 1), unit('b', 1)];
+  const [alpha, beta] = input;
+  const [a, b] = input.map(({ id, revision, sourceHash }) => ({ id, sourceHash, revision }));
+  const round = roundFor(input), [scope] = reviewScopes(round, 'scene');
+  const initial = task(round, scope, 'scene', [], [], { input: [a, b], status: 'running' });
+  const alphaFailed = textRecoveryFailure(initial, [alpha], 'network', 1).task;
+  const exhausted = textRecoveryFailure(alphaFailed, [beta], 'format', 1).task;
+  const next = { ...exhausted, candidateReadBindings: { first: { targets: [a], evidence: [] } },
+    candidateRecords: [{ id: a.id, requestId: 'first', translation: 'Valid alpha' }] };
+  const receipt = bindReviewPage(next, [alpha], 'first', { reviewedIds: [a.id] });
+  const committed = mergeReviewPage(exhausted, next, receipt);
+  assert.equal(textRecoveryExhausted(committed, [alpha], 1), undefined);
+  assert.equal(textRecoveryExhausted(committed, [beta], 1), 'format');
+  assert.equal(mergeReviewPage(committed, next, receipt), committed);
+  const parked = { ...parkedReviewPage(committed, input, new Set([a.id]), new Map([[a.id, next.candidateRecords[0]]])), status: 'skipped' };
+  assert.deepEqual(parked.parkedUnitIds, [b.id]);
+  assert.deepEqual(reviewRoundProgress(round, [parked]), { total: 2, reviewed: 1, skipped: 1 });
+  assert.equal(textRecoveryExhausted(parked, [beta], 1), 'format');
+});
+
+test('truncation stays on a strictly smaller complete subset of the actual failed page', () => {
+  const sync = ['a', 'b', 'c'].map(id => unit(id, 1, { context: { syncGroup: 'same-display' } }));
+  const failed = [...sync, unit('d', 1), unit('e', 1)];
+  const next = shrinkTextPage({}, failed, new Map());
+  assert.deepEqual(next.retryPageUnitIds, ['a', 'b', 'c']);
+  assert.equal(next.retryMaxUnits, 3);
+  assert.deepEqual(textRetryPage(next, [...failed, unit('sibling', 2)]), sync);
+  const original = { id: 'failed-page', input: failed, ...next };
+  const requeued = inheritTextRecovery({ id: 'replacement-page', input: failed }, [original]);
+  assert.deepEqual(textRetryPage(requeued, failed), sync);
+  const attempted = [...sync, failed[3]];
+  const candidates = new Map(sync.map(unit => [unit.id, { id: unit.id }]));
+  const accepted = clearTextRecovery({ retryPageUnitIds: attempted.map(unit => unit.id) }, candidates.keys());
+  assert.deepEqual(shrinkTextPage(accepted, attempted, candidates), { retryMaxUnits: 1, retryPageUnitIds: ['d'] });
+  assert.equal(shrinkTextPage(next, [...failed, unit('expanded', 1)], new Map()), undefined);
+  assert.equal(shrinkTextPage(next, sync, new Map()), undefined);
+  assert.throws(() => textRetryPage(next, [...failed, unit('new-member', 1, { context: { syncGroup: 'same-display' } })]),
+    { code: 'TEXT_GROUP_CAPACITY_EXCEEDED' });
+  const truncated = Object.assign(new Error('truncated'), { code: 'MODEL_OUTPUT_TRUNCATED' });
+  const stopped = textPageCapacityFailure(truncated, sync, new Map());
+  assert.equal(stopped.cause, truncated);
+  assert.equal(stopped.stopReason, 'indivisible-group-capacity');
+  assert.deepEqual(stopped.unitIds, ['a', 'b', 'c']);
+});
 
 test('review page scope versions bind paid cards without charging again for unrelated pages', () => {
   const round = roundFor([unit('a', 1), unit('b', 1)]), [scope] = reviewScopes(round, 'scene');

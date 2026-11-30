@@ -22,8 +22,8 @@ const changed = (record, unit) => record.translation !== unit.translation || (re
 const terminal = task => ['succeeded', 'skipped'].includes(task.status);
 const scopeTransport = () => ({ maxUnits: REQUEST_BATCH_LIMITS.maxUnits, pinned: { scene: [], consistency: [] } });
 
-/** The original scene owns the durable layout and budget; only its page tasks can run. */
-export function partitionReviewScene(store, task, remaining, accepted, nextPage, concurrency, budget) {
+/** The original scene owns the durable layout; only its page tasks can run. */
+export function partitionReviewScene(store, task, remaining, accepted, nextPage, concurrency) {
   if (task.reviewStage !== 'scene' || task.reviewPage || concurrency < 2 || remaining.length <= REQUEST_BATCH_LIMITS.maxUnits
       || accepted.size || task.requestCount || task.attempts !== 1 || task.reviewScenePages) return false;
   const pages = [];
@@ -33,10 +33,7 @@ export function partitionReviewScene(store, task, remaining, accepted, nextPage,
     return page;
   });
   if (pages.length < 2) return false;
-  store.transaction(task.projectId, () => {
-    if (task.textBudgetVersion) store.freezeTextSendBudget(task.projectId, task, () => pages.length, budget?.maxEvidenceContinuations);
-    store.putTask(task.projectId, { ...task, status: 'stale', reviewScenePages: pages });
-  });
+  store.putTask(task.projectId, { ...task, status: 'stale', reviewScenePages: pages });
   return true;
 }
 
@@ -64,6 +61,81 @@ export function reviewPageTaskFields(scope, prior, id) {
   return page ? { reviewPage: page, logicalStepId: page.auto ? prior?.logicalStepId ?? prior?.id ?? id : page.logicalStepId,
     parentLogicalStepId: page.auto ? page.logicalStepId : undefined, textBudgetVersion: undefined }
     : { logicalStepId: prior?.logicalStepId ?? prior?.id ?? id, parentLogicalStepId: prior?.parentLogicalStepId };
+}
+
+const recoveryTargetKey = ({ id, revision, sourceHash }) => JSON.stringify([id, revision, sourceHash]);
+const recoveryTargets = units => new Map(units.map(unit => [recoveryTargetKey(unit), { id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash }]));
+const touchesRecovery = (entry, targets) => entry.targets.some(target => targets.has(recoveryTargetKey(target)));
+
+function mergeTextRecovery(entries, incoming) {
+  const targets = recoveryTargets(incoming.targets);
+  const attempts = { ...incoming.attempts }, unrelated = new Set(entries);
+  let expanded = true;
+  while (expanded) {
+    expanded = false;
+    for (const entry of unrelated) {
+      if (!touchesRecovery(entry, targets)) continue;
+      unrelated.delete(entry);
+      expanded = true;
+      for (const [key, target] of recoveryTargets(entry.targets)) targets.set(key, target);
+      for (const [category, count] of Object.entries(entry.attempts)) attempts[category] = Math.max(attempts[category] ?? 0, count);
+    }
+  }
+  return [...unrelated, { targets: [...targets.values()], attempts }];
+}
+
+/** Page/task identifiers are scheduling details. Failure allowances follow the frozen inputs. */
+export function textRecoveryFailure(task, requestedUnits, category, limit = 3) {
+  const targets = recoveryTargets(requestedUnits.length ? requestedUnits : task.input ?? []);
+  if (!targets.size) return { task, retry: false, allowed: false };
+  const legacy = { format: task.windowAttempts ?? 0, network: task.transportWindowAttempts ?? 0 };
+  const prior = task.textRecovery ?? [{ targets: [...targets.values()], attempts: legacy }];
+  const textRecovery = mergeTextRecovery(prior, { targets: [...targets.values()], attempts: {} });
+  const { attempts } = textRecovery.at(-1);
+  const count = attempts[category] ?? 0;
+  if (count >= limit) return { task, retry: false, allowed: false };
+  attempts[category] = count + 1;
+  return { task: { ...task, textRecovery, windowAttempts: attempts.format ?? 0, transportWindowAttempts: attempts.network ?? 0 },
+    retry: attempts[category] < limit, allowed: true };
+}
+
+export function textRecoveryExhausted(task, requestedUnits, limit = 3) {
+  const targets = recoveryTargets(requestedUnits);
+  for (const entry of task.textRecovery ?? []) if (touchesRecovery(entry, targets)) {
+    const exhausted = Object.keys(entry.attempts).find(category => !category.startsWith('compatibility:') && entry.attempts[category] >= limit);
+    if (exhausted) return exhausted;
+  }
+}
+
+/** Renew after novel durable acceptance, or for a newly authorized manual window. */
+export function clearTextRecovery(task, acceptedIds) {
+  const accepted = acceptedIds && new Set(acceptedIds);
+  if (accepted && !accepted.size) return task;
+  const textRecovery = accepted ? (task.textRecovery ?? []).filter(entry => !entry.targets.some(({ id }) => accepted.has(id))) : [];
+  const changed = !accepted || textRecovery.length !== task.textRecovery?.length;
+  const retryPageUnitIds = accepted ? task.retryPageUnitIds?.filter(id => !accepted.has(id)) : task.retryPageUnitIds;
+  const readNoProgress = !accepted && task.textStop?.code === 'TEXT_READING_STOP' ? task.readNoProgress : 0;
+  return { ...task, textRecovery, retryPageUnitIds: retryPageUnitIds?.length ? retryPageUnitIds : undefined,
+    ...((changed || !textRecovery.length) ? { windowAttempts: 0, transportWindowAttempts: 0, readNoProgress } : {}) };
+}
+
+export function inheritTextRecovery(task, peers) {
+  const targets = recoveryTargets(task.input ?? []);
+  let textRecovery = task.textRecovery ?? [], retryPageUnitIds = task.retryPageUnitIds, retryMaxUnits = task.retryMaxUnits;
+  for (const peer of peers) {
+    if (peer.id === task.id || peer.projectId !== task.projectId || peer.role !== task.role || peer.targetLanguage !== task.targetLanguage
+      || peer.reviewRoundId !== task.reviewRoundId || peer.reviewStage !== task.reviewStage || peer.textRecoveryWindowId !== task.textRecoveryWindowId) continue;
+    for (const entry of peer.textRecovery ?? []) if (touchesRecovery(entry, targets)) textRecovery = mergeTextRecovery(textRecovery, entry);
+    if (peer.retryPageUnitIds?.length) {
+      const ids = new Set((peer.input ?? []).filter(target => targets.has(recoveryTargetKey(target))).map(target => target.id));
+      const page = peer.retryPageUnitIds.filter(id => ids.has(id));
+      if (page?.length && (!retryPageUnitIds || page.length < retryPageUnitIds.length)) {
+        retryPageUnitIds = page;
+        retryMaxUnits = peer.retryMaxUnits;
+      }
+    }
+  }
+  return textRecovery.length || retryPageUnitIds ? { ...task, textRecovery, retryMaxUnits, retryPageUnitIds } : task;
 }
 
 function reviewPageWrites(project, units) {
@@ -136,8 +208,9 @@ export function reviewPageFreshness(round, scope, byId, store) {
 }
 
 export function assertReviewPageCommit(task, assertTargetsFresh, units, receipts) {
-  if (!task.reviewPage) return;
-  assertTargetsFresh();
+  if (!task.reviewRoundId) return;
+  // Unsharded requests can still admit the unaffected targets after per-unit voice checks.
+  if (task.reviewPage) assertTargetsFresh();
   if (receipts.length && !receipts.every(createSemanticContext(units()).receiptFresh)) {
     throw Object.assign(new Error('校对页补查依据已更新，已按最新资料重新规划'), { code: 'PRESEND_STALE' });
   }
@@ -642,8 +715,13 @@ export function reviewPageTask(task, candidates, reviewedUnitIds, scopeUnits, co
   const records = [...candidates.values()];
   return { ...task, status: complete ? 'succeeded' : 'queued', candidateRecords: records,
     reviewedUnitIds: [...reviewedUnitIds], reviewIssues: issues, reviewCandidate: { ...task.reviewCandidate, issues },
-    windowAttempts: 0, transportWindowAttempts: 0, reviewChangedIds: changedReviewIds(records, scopeUnits),
+    reviewChangedIds: changedReviewIds(records, scopeUnits),
     ...(complete ? { finishedAt } : {}), acceptedAt: undefined };
+}
+
+export function parkedReviewPage(task, scopeUnits, reviewedUnitIds, candidates) {
+  const parkedUnitIds = scopeUnits.filter(unit => !reviewedUnitIds.has(unit.id) || !candidates.has(unit.id)).map(unit => unit.id);
+  return { ...task, parkedUnitIds };
 }
 
 export function restorePageCandidates(task, candidates) {
@@ -654,9 +732,10 @@ export function restorePageCandidates(task, candidates) {
 export function mergeReviewPage(previous, task, receipt) {
   const receipts = previous.reviewPageReceipts ?? [];
   if (receipts.some(page => page.pageKey === receipt.pageKey && page.dependencyVersion === receipt.dependencyVersion)) return previous;
-  const legacyReviewedUnitIds = previous.legacyReviewedUnitIds ?? savedReviewIds(previous, new Set(previous.unitIds));
+  const previouslySaved = new Set(savedReviewIds(previous, new Set(previous.unitIds)));
+  const legacyReviewedUnitIds = previous.legacyReviewedUnitIds ?? [...previouslySaved];
   const admitted = new Set(receipt.targets.map(target => target.id));
-  const saved = new Set([...savedReviewIds(previous, new Set(previous.unitIds)), ...admitted]);
+  const saved = new Set([...previouslySaved, ...admitted]);
   const records = new Map((previous.candidateRecords ?? []).filter(record => saved.has(record.id)).map(record => [record.id, record]));
   for (const record of task.candidateRecords) if (admitted.has(record.id)) records.set(record.id, record);
   const issues = [...(previous.reviewIssues ?? previous.reviewCandidate?.issues ?? []).filter(issue => saved.has(issue.unitId) && !admitted.has(issue.unitId)),
@@ -666,7 +745,7 @@ export function mergeReviewPage(previous, task, receipt) {
     legacyReviewedUnitIds, reviewPageReceipts: [...receipts, receipt], reviewIssues: issues, reviewCandidate: { ...task.reviewCandidate, issues } };
   const bound = boundReceiptIds(merged, [receipt]);
   if (!admitted.size || bound.size !== admitted.size) throw new Error('校对页回执与已验证结果不匹配');
-  return merged;
+  return clearTextRecovery(merged, [...bound].filter(id => !previouslySaved.has(id)));
 }
 
 function boundReceiptIds(task, pages = task.reviewPageReceipts ?? []) {
@@ -721,6 +800,10 @@ export function reviewedIdsForCarry(round, task, current) {
 
 export function savedReviewIds(task, owned) {
   if (['stale', 'cancelled'].includes(task.status)) return [];
+  if (task.status === 'skipped' && task.parkedUnitIds?.length) {
+    const parked = new Set(task.parkedUnitIds);
+    owned = new Set([...owned].filter(id => !parked.has(id)));
+  }
   if (task.reviewPageReceipts) {
     const admitted = boundReceiptIds(task), legacy = new Set(task.legacyReviewedUnitIds);
     return (task.reviewedUnitIds ?? []).filter(id => owned.has(id) && (admitted.has(id)
@@ -789,7 +872,10 @@ export function reviewRoundProgress(round, tasks, stage = round.stage) {
     if (['stale', 'cancelled'].includes(task.status)) continue;
     const owned = new Set((task.unitIds ?? []).filter(id => scopeTargets.get(task.reviewScopeId)?.has(id)));
     const ids = savedReviewIds(task, owned);
-    if (task.status === 'skipped') { const saved = new Set(ids); owned.forEach(id => { if (!saved.has(id)) skipped.add(id); }); }
+    if (task.status === 'skipped') {
+      const saved = new Set(ids);
+      for (const id of task.parkedUnitIds ?? owned) if (owned.has(id) && !saved.has(id)) skipped.add(id);
+    }
     const checked = reviewed.get(task.reviewScopeId) ?? new Set();
     for (const id of ids) if (owned.has(id)) checked.add(id);
     reviewed.set(task.reviewScopeId, checked);
@@ -918,12 +1004,13 @@ export function reviewOutcome(round, tasks) {
       if (record) byId.set(id, { ...byId.get(id), translation: record.translation, notes: record.notes });
     }
   }
-  const issues = [], reviewed = new Set(), skipped = new Set();
+  const issues = [], reviewed = new Set(), skipped = new Set(), parked = new Set();
   for (const stage of [scenes, consistency, acceptedResolutions]) {
     const checked = new Set(stage.flatMap(task => savedReviewIds(task, new Set(task.unitIds))));
     for (const id of checked) { reviewed.add(id); skipped.delete(id); }
     for (const task of stage) if (task.status === 'skipped') {
-      for (const id of task.unitIds) if (!checked.has(id)) skipped.add(id);
+      if (task.parkedUnitIds) for (const id of task.parkedUnitIds) parked.add(id);
+      else for (const id of task.unitIds) if (!checked.has(id)) skipped.add(id);
     }
     for (let index = issues.length - 1; index >= 0; index--) if (issues[index].resolution === 'open' && checked.has(issues[index].unitId)) issues.splice(index, 1);
     issues.push(...stage.flatMap(task => {
@@ -931,6 +1018,7 @@ export function reviewOutcome(round, tasks) {
       return (task.reviewCandidate?.issues ?? []).filter(issue => saved.has(issue.unitId));
     }));
   }
+  for (const id of parked) skipped.add(id);
   const openIds = new Set(issues.filter(issue => issue.resolution === 'open').map(issue => issue.unitId));
   const coverage = {};
   const groupsById = new Map((round.menuReview?.groups ?? []).flatMap(group => group.members.map(({ id }) => [id, group])));

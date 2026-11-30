@@ -18,13 +18,45 @@ export function groupUnits(units) {
   return [...groups.values()];
 }
 
-export function truncatedBatchLimit(task, requestedUnits, candidates) {
-  const remaining = requestedUnits.filter(unit => !candidates.has(unit.id));
-  if (!remaining.length) return;
-  const groups = groupUnits(remaining).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
-  // Retrying the same indivisible group cannot reduce the output required.
-  if (groups.length === 1 && remaining.length === requestedUnits.length) return;
-  return Math.max(1, Math.floor(Math.min(task.retryMaxUnits ?? requestedUnits.length, requestedUnits.length) / 2));
+export function textTargetGroups(units) {
+  return groupUnits(units).flatMap(group => group[0]?.context?.syncGroup ? [group] : group.map(unit => [unit]));
+}
+
+/** Constrain the next send to the actual groups selected from the failed page. */
+export function textRetryPage(task, remaining) {
+  if (!task.retryPageUnitIds?.length) return remaining;
+  const ids = new Set(task.retryPageUnitIds);
+  const page = textTargetGroups(remaining).filter(group => group.some(unit => ids.has(unit.id)));
+  if (page.some(group => group.some(unit => !ids.has(unit.id)))) {
+    throw Object.assign(new Error('同步显示组成员已更新，不能沿用上次缩小的文字页。'), { code: 'TEXT_GROUP_CAPACITY_EXCEEDED', category: 'model_capacity' });
+  }
+  return page.length ? page.flat() : remaining;
+}
+
+export function shrinkTextPage(task, requestedUnits, candidates) {
+  const previous = task.retryPageUnitIds && new Set(task.retryPageUnitIds);
+  if (previous && requestedUnits.some(unit => !candidates.has(unit.id) && !previous.has(unit.id))) return;
+  const groups = textTargetGroups(requestedUnits).filter(group => group.every(unit => !candidates.has(unit.id)));
+  const target = Math.max(1, Math.floor(requestedUnits.length / 2));
+  const page = [];
+  for (const group of groups) {
+    if (page.length && page.length + group.length > target) break;
+    page.push(...group);
+  }
+  if (page.length && page.length < requestedUnits.length) {
+    return { retryMaxUnits: page.length, retryPageUnitIds: page.map(unit => unit.id) };
+  }
+}
+
+export function textPageCapacityFailure(error, requestedUnits, candidates) {
+  if (error.code !== 'MODEL_OUTPUT_TRUNCATED') return error;
+  const groups = textTargetGroups(requestedUnits).filter(group => group.some(unit => !candidates.has(unit.id)));
+  if (groups.length !== 1) return error;
+  return Object.assign(new Error('一个完整文字或同步显示组超出模型输出容量，无法继续缩小本页。请调整模型容量后继续。', { cause: error }), {
+    code: 'TEXT_GROUP_CAPACITY_EXCEEDED', category: 'model_capacity', unitIds: groups[0].map(unit => unit.id),
+    reasons: ['complete-output'], stopReason: 'indivisible-group-capacity',
+    transportRequests: error.transportRequests, fetchStarted: error.fetchStarted,
+  });
 }
 
 export function retainTaskUnits(task, eligible, allUnits, indexes = {}) {

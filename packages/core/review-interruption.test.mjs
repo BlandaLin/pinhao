@@ -7,6 +7,7 @@ import { sdkProvider, taskPrompt, liveRequestSlots } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { waitForProjectCompletion } from './service-test-status.mjs';
 
 const sampleRows = (count = 3) => Array.from({ length: count }, (_, index) => ({
   id: `review-target-${index}`, source: `A complete sentence ${index}. {{CTRL_0}}`,
@@ -105,12 +106,12 @@ for (const reason of ['content_filter', 'evidence']) test(`refusal or evidence-s
   });
 });
 
-async function serviceFixture(t, { initialOutput, subsequentOutput, initialEnding, rawCount = 5, connectionCapacity = {} } = {}) {
+async function serviceFixture(t, { initialOutput, subsequentOutput, initialEnding, rawCount = 5, oneLinkedGroup = false, connectionCapacity = {} } = {}) {
   const localRoot = path.resolve('local/review-interruption-tests'); await mkdir(localRoot, { recursive: true });
   const root = await mkdtemp(path.join(localRoot, 'neutral-')), dataDir = path.join(root, 'data'), gameDir = path.join(root, 'original');
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'unchanged neutral original');
   const raw = sampleRows(rawCount).map(({ revision, translation, ...unit }) => unit);
-  raw[1].context.syncGroup = raw[2].context.syncGroup = 'neutral-linked-display';
+  for (const unit of oneLinkedGroup ? raw : raw.slice(1, 3)) unit.context.syncGroup = 'neutral-linked-display';
   const worker = async (command, args) => {
     if (command === 'probe') return { engine: 'MZ' };
     if (command === 'extract') { await mkdir(args.workspaceDir, { recursive: true }); return { units: raw, workspaceDir: args.workspaceDir, sourceFingerprint: sha256(raw) }; }
@@ -178,6 +179,7 @@ test('normal service does not turn unframed review prose plus completion into fu
   await f.service.saveSettings({ ...(await f.service.snapshot()).settings, pauseOnLocalFailure: true });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
   await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'paused');
+  assert.equal(f.requests.length, 4, 'One partial review is followed by three complete HTTP repairs without new candidates');
   const saved = await f.service.listText({ projectId: f.project.id, filter: 'reviewed' });
   assert.deepEqual(saved.units.map(unit => unit.id), [f.units[0].id]);
   assert.equal(saved.sceneReview.committed, false, 'Only the explicit edit is retained as a D2 candidate');
@@ -185,26 +187,51 @@ test('normal service does not turn unframed review prose plus completion into fu
   const store = createStore(f.dataDir);
   try {
     const task = store.tasks(f.project.id).find(task => task.reviewStage === 'scene');
-    assert.equal(task.status, 'paused'); assert.equal(task.requestHistory.length, 4, 'New explicit progress is followed by at most three empty repair windows');
+    assert.equal(task.status, 'paused');
     assert.deepEqual(task.candidateRecords.map(record => record.id), [f.units[0].id]);
-    assert.ok(task.requestHistory.every(request => request.usage?.totalTokens === 60), 'Every complete transport retains its returned bill');
+    const completed = task.requestHistory.filter(request => request.transportRequests === 1);
+    assert.equal(completed.length, f.requests.length);
+    assert.deepEqual(completed.map(request => request.usage?.totalTokens), [60, 60, 60, 60]);
+    assert.equal(store.textRequestUsage(f.project.id).total.httpAttempts, completed.length);
   } finally { store.close(); }
   recover = true; await f.reopen();
   const beforeResume = f.materials.length;
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
+  await waitForProjectCompletion(f.service, f.project.id);
   assert.ok(f.materials.slice(beforeResume).every(wire => !wire.targetIds.includes(f.units[0].id)), 'Recovery does not rebuy a saved explicit edit');
   const final = (await f.service.listText({ projectId: f.project.id })).units;
   assert.ok(final.every(unit => unit.status === 'proofread'));
   assert.equal(final[0].translation, '保留明确修改 {{CTRL_0}}');
 });
 
-test('normal service saves independent explicit review edits on pause and resumes only the unresolved group and invalid text', async t => {
+test('a local text budget rejection records zero transport and no HTTP usage', async t => {
   const f = await serviceFixture(t);
+  const { settings } = await f.service.snapshot();
+  await f.service.saveSettings({ ...settings, textRequestBudget: { ...settings.textRequestBudget, maxActualSends: 0 } });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(() => f.received);
-  await f.service.pauseProject({ projectId: f.project.id });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).runtime.active === 0);
+  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'paused');
+  assert.equal(f.requests.length, 0);
+  const store = createStore(f.dataDir);
+  try {
+    const task = store.tasks(f.project.id).find(task => task.reviewStage === 'scene');
+    const [rejected] = task.requestHistory;
+    assert.equal(task.requestHistory.length, 1);
+    assert.equal(rejected.code, 'TEXT_REQUEST_BUDGET_STOP');
+    assert.equal(rejected.transportRequests, 0);
+    assert.equal(rejected.artifact.sentAt, undefined);
+    assert.equal(rejected.usage, undefined);
+    const { total } = store.textRequestUsage(f.project.id);
+    assert.equal(total.httpAttempts, 0);
+    assert.equal(total.totalTokens, null);
+  } finally { store.close(); }
+});
+
+test('normal service saves terminal partial review edits before a pause and resumes only the unresolved group and invalid text', async t => {
+  let recover = false;
+  const f = await serviceFixture(t, { initialEnding: 'stop', subsequentOutput: () => recover ? undefined : '未按文字标记交付的修改\n[完成]' });
+  await f.service.saveSettings({ ...(await f.service.snapshot()).settings, pauseOnLocalFailure: true });
+  await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
+  await until(async () => { const detail = await f.service.getProject({ projectId: f.project.id }); return detail.status === 'paused' && !detail.runtime.active; });
   const original = (await f.service.listText({ projectId: f.project.id })).units;
   assert.ok(original.every(unit => unit.translation.startsWith('初译')), 'D2 formal text is unchanged while paused');
   const saved = await f.service.listText({ projectId: f.project.id, filter: 'reviewed' });
@@ -218,10 +245,12 @@ test('normal service saves independent explicit review edits on pause and resume
     assert.deepEqual(task.candidateRecords.map(record => record.id), saved.units.map(unit => unit.id));
     assert.equal(task.status, 'paused'); assert.ok(task.requestHistory[0].artifact.finalBodyCaptured);
   } finally { store.close(); }
-  await f.reopen(); f.release();
+  const beforeResume = f.materials.length;
+  recover = true;
+  await f.reopen();
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
-  const resumed = f.materials.slice(1).filter(wire => wire.payload.reviewScope?.stage === 'scene');
+  await waitForProjectCompletion(f.service, f.project.id);
+  const resumed = f.materials.slice(beforeResume).filter(wire => wire.payload.reviewScope?.stage === 'scene');
   assert.deepEqual([...new Set(resumed.flatMap(wire => wire.targetIds))].sort(), [f.units[1].id, f.units[2].id, f.units[3].id].sort());
   for (const wire of resumed) for (const id of wire.targetIds) assert.equal(refFor(wire, id), refFor(f.firstWire, id), 'Resume keeps the frozen short-marker map');
   assert.ok(resumed.every(wire => !wire.payload.referenceOnly.some(unit => [f.units[0].id, f.units[4].id].includes(unit.id))),
@@ -250,7 +279,7 @@ test('normal service automatically retries a length-truncated review without reb
   const f = await serviceFixture(t, { initialEnding: 'length', initialOutput: refs => block(refs[0], '已保存截断前改文 {{CTRL_0}}')
     + `[${refs[1]}]\n未结束关联文字` });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
+  await waitForProjectCompletion(f.service, f.project.id);
   assert.ok(f.materials.length >= 2);
   assert.ok(f.materials.slice(1).every(wire => !wire.targetIds.includes(f.units[0].id)), 'The closed edit is not requested again after truncation');
   const final = (await f.service.listText({ projectId: f.project.id })).units;
@@ -262,7 +291,7 @@ test('normal service finalizes every closed review edit when only the optional m
     block(ref, index === 1 || index === 2 ? '完整关联改文 {{CTRL_0}}' : `已保存完整改文 ${index} {{CTRL_0}}`)).join('')
     + '[完成]\n[附加信息]\n{"notes":"尚未结束的可选备注' });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
+  await waitForProjectCompletion(f.service, f.project.id);
   assert.equal(f.requests.length, 1, 'All paid explicit edits were complete; optional metadata does not repurchase the batch');
   assert.deepEqual([...f.firstWire.targetIds].sort(), f.units.map(unit => unit.id).sort());
   const final = (await f.service.listText({ projectId: f.project.id })).units;
@@ -278,7 +307,7 @@ test('length-truncated review shrinks the actual sent page, not the larger scene
   const f = await serviceFixture(t, { rawCount: 80, connectionCapacity: { contextWindow: 32768, maxOutputTokens: 1024 },
     initialEnding: 'length', initialOutput: refs => `[${refs[0]}]\n尚未结束的改文`, subsequentOutput: () => '[完成]' });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
+  await waitForProjectCompletion(f.service, f.project.id);
   const pages = f.materials.filter(wire => wire.payload.reviewScope?.stage === 'scene');
   assert.ok(pages.length >= 2);
   const first = pages[0].targetIds.length, second = pages[1].targetIds.length;
@@ -303,6 +332,29 @@ test('length-truncated review shrinks the actual sent page, not the larger scene
   assert.equal(liveRequestSlots(), 0);
 });
 
+test('a truncated page containing one indivisible group stops at the capacity lower bound', async t => {
+  const f = await serviceFixture(t, { rawCount: 3, oneLinkedGroup: true, initialEnding: 'length',
+    initialOutput: refs => `[${refs[0]}]\n尚未结束的改文` });
+  await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
+  const stopped = await until(async () => {
+    const detail = await f.service.getProject({ projectId: f.project.id });
+    assert.notEqual(detail.status, 'completed', 'The truncated group cannot obtain a successful review');
+    return detail.status === 'paused' && !detail.runtime.active && detail;
+  });
+  assert.equal(stopped.stage, '模型容量需要调整');
+  assert.equal(stopped.proofread, 0);
+  assert.equal(f.requests.length, 1);
+  assert.deepEqual(f.materials.map(wire => wire.targetIds), [f.units.map(unit => unit.id)]);
+  assert.ok((await f.service.listText({ projectId: f.project.id })).units.every(unit => unit.translation.startsWith('初译')));
+  const store = createStore(f.dataDir);
+  try {
+    const task = store.tasks(f.project.id).find(task => task.reviewStage === 'scene');
+    assert.equal(task.textStop.code, 'TEXT_GROUP_CAPACITY_EXCEEDED');
+    assert.equal(task.textStop.reason, 'indivisible-group-capacity');
+  } finally { store.close(); }
+  assert.equal(liveRequestSlots(), 0);
+});
+
 test('an explicit needs-evidence question still blocks its interrupted edit without attesting other questioned targets', async t => {
   const f = await serviceFixture(t, { initialOutput: refs => block(refs[0], '独立有效 {{CTRL_0}}') + block(refs[4], '仍需证据 {{CTRL_0}}')
     + `[完成]\n[附加信息]\n${JSON.stringify({ questions: [[refs[4], 'needs_evidence', '身份仍需核实'],
@@ -314,19 +366,21 @@ test('an explicit needs-evidence question still blocks its interrupted edit with
   assert.deepEqual(saved.units.map(unit => unit.id), [f.units[0].id]);
 });
 
-test('a manual revision after interrupted review invalidates the old frozen candidate before D2 commit', async t => {
-  const f = await serviceFixture(t, { subsequentOutput: () => '[完成]' });
+test('a manual revision after terminal partial review invalidates the old frozen candidate before D2 commit', async t => {
+  let recover = false;
+  const f = await serviceFixture(t, { initialEnding: 'stop', subsequentOutput: () => recover ? '[完成]' : '未按文字标记交付的修改\n[完成]' });
+  await f.service.saveSettings({ ...(await f.service.snapshot()).settings, pauseOnLocalFailure: true });
   await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(() => f.received); await f.service.pauseProject({ projectId: f.project.id });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).runtime.active === 0);
+  await until(async () => { const detail = await f.service.getProject({ projectId: f.project.id }); return detail.status === 'paused' && !detail.runtime.active; });
   const saved = await f.service.listText({ projectId: f.project.id, filter: 'reviewed' }); assert.equal(saved.total, 2);
   const original = (await f.service.listText({ projectId: f.project.id })).units[0];
   await f.service.saveText({ projectId: f.project.id, unitId: original.id, translation: '用户新修订 {{CTRL_0}}',
     notes: '保留用户的新备注', expectedRevision: original.revision });
   assert.equal((await f.service.listText({ projectId: f.project.id, filter: 'reviewed' })).total, 0,
     'A changed frozen scene cannot expose the old edit as current review evidence');
-  await f.reopen(); f.release(); await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
-  await until(async () => (await f.service.getProject({ projectId: f.project.id })).status === 'completed');
+  recover = true;
+  await f.reopen(); await f.service.startProject({ projectId: f.project.id, mode: 'proofreading' });
+  await waitForProjectCompletion(f.service, f.project.id);
   const final = (await f.service.listText({ projectId: f.project.id })).units.find(unit => unit.id === original.id);
   assert.equal(final.translation, '用户新修订 {{CTRL_0}}'); assert.equal(final.notes, '保留用户的新备注');
   assert.ok(final.revision > original.revision);

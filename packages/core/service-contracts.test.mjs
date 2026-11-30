@@ -5,6 +5,7 @@ import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
+import { assertProjectDidNotStop, waitForProjectCompletion } from './service-test-status.mjs';
 
 const parent = path.resolve('local/core-tests');
 await mkdir(parent, { recursive: true });
@@ -35,16 +36,21 @@ async function fixture(t, provider, rawUnits) {
 }
 const unchangedReview = (payload, issues = []) => ({ review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits: [], issues } });
 
-test('saved scene pages advance review progress before D2 commit and survive pause and reopening without a progress pointer', async t => {
-  let sceneRequests = 0, blocked = false, resume = false;
+async function partialSceneFixture(t) {
+  let sceneRequests = 0, resume = false;
+  const firstPage = Promise.withResolvers();
   const successfulSceneIds = [];
   const f = await fixture(t, async ({ wire, signal }) => {
     const payload = wire.payload;
     if (payload.reviewScope?.stage === 'scene') {
       sceneRequests++;
-      if (sceneRequests === 2 && !resume) {
-        blocked = true;
-        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      if (!resume) {
+        const aborted = new Promise((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        });
+        const first = payload.units.some(unit => unit.source.startsWith('A neutral line 0.'));
+        await (first ? Promise.race([firstPage.promise, aborted]) : aborted);
       }
       successfulSceneIds.push(...payload.units.map(unit => unit.id));
     }
@@ -55,33 +61,67 @@ test('saved scene pages advance review progress before D2 commit and survive pau
     await f.service.saveText({ projectId: f.projectId, unitId: unit.id, translation: `中性文字${unit.id}。`, expectedRevision: unit.revision });
   }
   await f.service.startProject({ projectId: f.projectId, mode: 'proofreading' });
-  await waitFor(() => blocked, 'The second scene page did not start');
-  const during = await f.service.getProject({ projectId: f.projectId, summaryOnly: true });
+  const detail = async () => {
+    const project = await f.service.getProject({ projectId: f.projectId, summaryOnly: true });
+    await assertProjectDidNotStop(f.service, project, 'The partial scene stopped');
+    return project;
+  };
+  await waitFor(async () => { await detail(); return sceneRequests === 2; }, 'Two scene pages did not enter the provider concurrently');
+  const savedProgress = async () => {
+    firstPage.resolve();
+    const receipt = await waitFor(async () => {
+      await detail();
+      const store = createStore(f.dataDir);
+      try {
+        return store.tasks(f.projectId).find(task => task.reviewStage === 'scene' && task.status === 'succeeded')?.reviewPageReceipts?.[0];
+      } finally { store.close(); }
+    }, 'The first scene page did not commit a receipt');
+    assert.deepEqual(receipt.targets.map(target => target.id), successfulSceneIds);
+    return detail();
+  };
+  return { ...f, detail, savedProgress, successfulSceneIds, get sceneRequests() { return sceneRequests; }, resume: () => { resume = true; } };
+}
+
+test('a committed scene page advances live review progress before the D2 commit', async t => {
+  const f = await partialSceneFixture(t);
+  const before = await f.detail();
+  assert.equal(before.reviewRound.stage, 'scene');
+  assert.deepEqual(before.reviewRound.progress, { total: 34, reviewed: 0, skipped: 0 });
+  const during = await f.savedProgress();
+  assert.equal(during.status, 'running');
   assert.equal(during.reviewRound.stage, 'scene');
-  assert.ok(successfulSceneIds.length > 0 && successfulSceneIds.length < 34, 'Capacity creates multiple complete semantic pages');
-  assert.deepEqual(during.reviewRound.progress, { total: 34, reviewed: successfulSceneIds.length, skipped: 0 });
+  assert.equal(f.successfulSceneIds.length, 13, 'Capacity creates multiple complete semantic pages');
+  assert.deepEqual(during.reviewRound.progress, { total: 34, reviewed: 13, skipped: 0 });
   assert.equal(during.proofread, 0, 'Candidates are not formally committed before D2 finishes');
+});
+
+test('reopening without a progress cache restores saved scene receipts and sends only remaining targets', async t => {
+  const f = await partialSceneFixture(t);
+  const during = await f.savedProgress();
+  assert.deepEqual(during.reviewRound.progress, { total: 34, reviewed: 13, skipped: 0 });
   await f.service.pauseProject({ projectId: f.projectId });
   await f.service.close();
+  const beforeReopen = f.sceneRequests;
   const db = createStore(f.dataDir);
   try {
     const project = db.one('projects', f.projectId), { progress, ...pointer } = project.textRound;
+    assert.deepEqual(progress, during.reviewRound.progress);
+    assert.ok(pointer.sceneProgress, 'Exercise missing aggregate progress with existing per-scene state');
     db.put('projects', { ...project, textRound: pointer });
   } finally { db.close(); }
   const reopened = await f.open();
   const restored = await reopened.getProject({ projectId: f.projectId, summaryOnly: true });
   assert.equal(restored.reviewRound.id, during.reviewRound.id);
   assert.deepEqual(restored.reviewRound.progress, during.reviewRound.progress);
-  assert.equal(sceneRequests, 2, 'Reading restored progress does not buy another model request');
+  assert.equal(f.sceneRequests, beforeReopen, 'Reading restored progress does not buy another model request');
   assert.deepEqual((await reopened.getProject({ projectId: f.projectId })).reviewRound.progress, during.reviewRound.progress);
-  resume = true;
+  f.resume();
   await reopened.startProject({ projectId: f.projectId });
-  const done = await waitFor(async () => { const detail = await reopened.getProject({ projectId: f.projectId });
-    if (detail.status === 'paused') assert.fail(detail.lastError); return detail.status === 'completed' && detail; }, 'Resumed review did not finish');
+  const done = await waitForProjectCompletion(reopened, f.projectId, { message: 'Resumed review did not finish' });
   assert.equal(done.proofread, 34); assert.equal(done.reviewRound.stage, 'committed');
   assert.ok(done.reviewRound.committedAt, 'Only the formal D2 commit supplies review completion evidence');
-  assert.equal(successfulSceneIds.length, 34);
-  assert.equal(new Set(successfulSceneIds).size, 34, 'Already saved scene pages are not sent again on resume');
+  assert.equal(f.successfulSceneIds.length, 34);
+  assert.equal(new Set(f.successfulSceneIds).size, 34, 'Already saved scene pages are not sent again on resume');
 });
 
 test('a committed translation-only round does not claim a completed D2 review', async t => {
@@ -91,8 +131,7 @@ test('a committed translation-only round does not claim a completed D2 review', 
   });
   await f.service.saveSettings({ ...(await f.service.snapshot()).settings, proofreading: false });
   await f.service.startProject({ projectId: f.projectId });
-  const done = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId });
-    if (detail.status === 'paused') assert.fail(detail.lastError); return detail.status === 'completed' && detail; }, 'Translation-only round did not finish');
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Translation-only round did not finish' });
   assert.equal(done.reviewRound.stage, 'committed');
   assert.equal(done.reviewRound.committedAt, undefined);
   assert.equal(done.proofread, 0);
@@ -108,8 +147,7 @@ test('D2 final commit preserves needs-evidence state for build and text summarie
       kind: 'needs_evidence', resolution: 'open', message: 'The neutral speaker identity remains unknown after the targeted check.' })));
   });
   await f.service.startProject({ projectId: f.projectId });
-  const done = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId });
-    if (detail.status === 'paused') assert.fail(detail.lastError); return detail.status === 'completed' && detail; }, 'D2 round did not finish');
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'D2 round did not finish' });
   const [unit] = (await f.service.listText({ projectId: f.projectId })).units;
   assert.equal(unit.status, 'proofread');
   assert.equal(unit.review?.status, 'needs_evidence');
@@ -138,7 +176,7 @@ test('repeated review pauses reset the execution window and resume the same froz
   assert.equal(proofRequests, 3);
   failed = false;
   await f.service.startProject({ projectId: f.projectId });
-  const done = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId }); return detail.status === 'completed' && detail; }, 'A resumed review exhausted its stale window instead of running');
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'A resumed review exhausted its stale window instead of running' });
   assert.equal(done.reviewRound.id, roundId);
   assert.equal(proofRequests, 4, 'Three failed scene attempts resume once without adding a healthy full consistency pass');
   assert.equal(done.proofread, 1);
@@ -183,7 +221,7 @@ test('building and reusing a product preserves an unfinished paid review round f
   assert.equal(resumed.project.runConfig.runId, before.project.runConfig.runId);
   assert.equal(resumed.project.textRound.id, paused.reviewRound.id);
   assert.deepEqual(resumed.tasks.find(task => task.reviewStage === 'scene' && task.reviewRoundId === paused.reviewRound.id).candidateRecords, saved);
-  const done = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId }); return detail.status === 'completed' && detail; }, 'Continued D2 did not finish');
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Continued D2 did not finish' });
   assert.equal(done.reviewRound.id, paused.reviewRound.id); assert.equal(done.proofread, 2);
   assert.equal(sceneCalls, 1, 'The paid successful scene is not reviewed again after building');
   assert.equal((await f.service.listText({ projectId: f.projectId })).units[0].translation, '校对后的中性问候。');
@@ -212,7 +250,7 @@ for (const change of ['mode', 'language']) test(`an unfinished built round is no
       'A rejected phase/language combination does not silently discard the retained round');
   }
   await f.service.startProject({ projectId: f.projectId, mode: 'translation' });
-  const done = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId }); return detail.status === 'completed' && detail; }, 'Explicit translation run did not finish');
+  const done = await waitForProjectCompletion(f.service, f.projectId, { message: 'Explicit translation run did not finish' });
   assert.notEqual(done.reviewRound?.id, paused.reviewRound.id);
   const db = createStore(f.dataDir);
   try { assert.equal(db.one('projects', f.projectId).runConfig.mode, 'translation'); }
@@ -242,7 +280,6 @@ test('a manual canonical name update refreshes only its frozen glossary scopes b
   const actor = (await f.service.listText({ projectId: f.projectId })).units.find(unit => unit.kind === 'character_name');
   await f.service.saveText({ projectId: f.projectId, unitId: actor.id, translation: '人工新译名', expectedRevision: actor.revision });
   release();
-  const terminal = await waitFor(async () => { const detail = await f.service.getProject({ projectId: f.projectId }); return ['completed', 'paused'].includes(detail.status) && detail; }, 'Manual glossary refresh did not finish');
-  assert.equal(terminal.status, 'completed', terminal.lastError);
+  await waitForProjectCompletion(f.service, f.projectId, { message: 'Manual glossary refresh did not finish' });
   assert.equal((await f.service.listText({ projectId: f.projectId })).units.find(unit => unit.id === actor.id).translation, '人工新译名');
 });

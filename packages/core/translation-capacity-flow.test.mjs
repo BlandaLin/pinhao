@@ -133,6 +133,22 @@ test('one indivisible display group is not repurchased unchanged after truncatio
   assert.ok((await f.texts()).every(unit => unit.status === 'pending'));
 });
 
+test('empty replies alternating with transient failures exhaust only their own local windows', async t => {
+  const calls = [];
+  const f = await fixture(t, { units: rows(2), pauseOnLocalFailure: true, provider: async args => {
+    calls.push(args.wire.payload.units.map(unit => unit.id));
+    if (calls.length % 2 === 0) throw Object.assign(new Error('Neutral transient transport reset'), { code: 'ECONNRESET' });
+    return { records: [] };
+  } });
+  await f.start();
+  await until(async () => (await f.detail()).status === 'paused', 'Alternating failures did not stop');
+  assert.equal(calls.length, 5);
+  assert.ok(calls.every(ids => JSON.stringify(ids) === JSON.stringify(calls[0])));
+  const failed = f.tasks().find(task => task.role === 'translation' && task.status === 'paused');
+  assert.deepEqual([failed.windowAttempts, failed.transportWindowAttempts], [3, 2]);
+  assert.ok((await f.texts()).every(unit => unit.status === 'pending'));
+});
+
 test('a truncated optional tail cannot pause an already complete accepted translation', async t => {
   const calls = [];
   const f = await fixture(t, { provider: async args => {

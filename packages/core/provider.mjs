@@ -27,7 +27,6 @@ export function modelCompatibilityKey({ baseUrl, url, model } = {}) {
 export function fieldRejected(host, field) { return rejectedFields[field]?.has(host) ?? false; }
 export function markFieldRejected(host, field) { rejectedFields[field]?.add(host); }
 
-export const DEFAULT_TEXT_REQUEST_BUDGET = Object.freeze({ maxActualSends: 32, maxEvidenceContinuations: 24 });
 const countLimit = value => Number.isSafeInteger(value) && value >= 0;
 const currencyCode = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
 const optionalSetting = value => value == null || value === '' ? undefined : value;
@@ -54,10 +53,8 @@ function checkedTextRequestBudget(value) {
 }
 
 export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
-  const { autoVersion, maxActualSends, ...limits } = checkedTextRequestBudget(value);
-  const sendLimit = maxActualSends === undefined && (autoVersion || auto) ? { autoVersion: TEXT_SEND_BUDGET_VERSION }
-    : { maxActualSends: maxActualSends ?? DEFAULT_TEXT_REQUEST_BUDGET.maxActualSends };
-  return { ...sendLimit, maxEvidenceContinuations: DEFAULT_TEXT_REQUEST_BUDGET.maxEvidenceContinuations, ...limits };
+  const { autoVersion, ...limits } = checkedTextRequestBudget(value);
+  return limits.maxActualSends === undefined && (autoVersion || auto) ? { autoVersion: TEXT_SEND_BUDGET_VERSION, ...limits } : limits;
 }
 
 export function runTextRequestBudget(configured, saved, { allowIncrease = [] } = {}) {
@@ -127,10 +124,6 @@ export function normalizeVerifiedBilling(connection) {
 export function textBudgetStop(stopReason) {
   const message = {
     'text-send-limit': '文字任务已达到实际发送次数上限，已保存进度。',
-    'text-first-send-limit': '文字场景已用完开跑时规划的首发额度，已保存进度。',
-    'text-retry-limit': '文字场景已用完重试额度，已保存进度。',
-    'text-round-send-limit': '文字校对轮次已达到发送次数上限，已保存进度。',
-    'text-project-send-limit': '工程已达到文字自动预算的发送次数上限，已保存进度。',
     'text-evidence-limit': '文字任务已达到补查续询次数上限，已保存进度。',
     'text-token-limit': '剩余 token 额度不足以预占本次请求，已保存进度。',
     'text-cost-limit': '剩余金额不足以预占本次请求，已保存进度。',
@@ -588,7 +581,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const provider = createOpenAICompatible({
     name: 'user-provider', baseURL: baseUrl.replace(/\/+$/, ''), apiKey: connection.apiKey || undefined,
     fetch: async (url, options) => {
-      const send = async requestOptions => {
+      const send = async (requestOptions, compatibilityField) => {
         queueSignal?.throwIfAborted();
         const body = JSON.parse(requestOptions.body);
         assertTextRequestCapacity({ connection, messages: body.messages, unitIds: wire?.targetIds });
@@ -599,8 +592,13 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         queueSignal?.throwIfAborted();
         requestOptions.signal?.throwIfAborted();
         if (reserveSend) {
-          const admitted = reserveSend({ index, reservation });
-          if (!admitted?.ok) throw textBudgetStop(admitted?.reason ?? 'missing-reservation');
+          const admitted = reserveSend({ index, reservation, ...(compatibilityField && { compatibilityField }) });
+          if (!admitted?.ok) {
+            const reason = admitted?.reason ?? 'missing-reservation';
+            if (reason === 'text-compatibility-limit') throw Object.assign(new Error('这批文字的兼容回退机会已用完，已保存进度。'),
+              { code: 'TEXT_RECOVERY_STOP', stopReason: reason });
+            throw textBudgetStop(reason);
+          }
           if (queueSignal?.aborted || requestOptions.signal?.aborted) {
             await emit({ type: 'send-cancelled-before-dispatch', index });
             queueSignal?.throwIfAborted();
@@ -690,7 +688,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         markFieldRejected(compatibilityKey, rejected);
         await rememberRejectedUsage(text);
         prepared = withBudget(options);
-        response = await send(prepared.requestOptions);
+        response = await send(prepared.requestOptions, rejected);
       }
       const streamRejection = [400, 422].includes(response.status) ? await response.clone().text() : '';
       if (rejectsStream(streamRejection)) {
@@ -698,7 +696,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         if (body.stream === true) {
           body.stream = false; delete body.stream_options;
           await rememberRejectedUsage(streamRejection);
-          response = await send({ ...prepared.requestOptions, body: JSON.stringify(body) });
+          response = await send({ ...prepared.requestOptions, body: JSON.stringify(body) }, 'stream');
         }
       }
       if (response.ok && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') && response.body) {
@@ -835,7 +833,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       for (const id of error.invalidatedIds ?? []) completedIds.delete(id);
     }
     const preflightCauses = []; for (let value = error; value && !preflightCauses.includes(value); value = value.cause) preflightCauses.push(value);
-    const preflight = preflightCauses.find(value => ['TEXT_REQUEST_CAPACITY_EXCEEDED', 'TEXT_REQUEST_BUDGET_STOP'].includes(value.code));
+    const preflight = preflightCauses.find(value => ['TEXT_REQUEST_CAPACITY_EXCEEDED', 'TEXT_REQUEST_BUDGET_STOP', 'TEXT_RECOVERY_STOP'].includes(value.code));
     const failure = signal?.aborted ? signal.reason : firstOutput.signal.aborted ? firstOutput.signal.reason : preflight ?? receiveFailure ?? capacityFailure ?? error;
     if (capacityFailure && failure === capacityFailure) failure.cause = error;
     if (failure && typeof failure === 'object') {
@@ -867,7 +865,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       failure.completedIds = [...completedIds];
       failure.textCharacters = textCharacters; failure.reasoningCharacters = reasoningCharacters;
       failure.category = signal?.aborted ? 'cancelled' : failure.code === 'TEXT_REQUEST_BUDGET_STOP' ? 'text_budget'
-        : failure.code === 'PROVIDER_CAPACITY' ? 'provider_capacity' : failure.statusCode === 429 ? 'rate_limit'
+        : failure.code === 'TEXT_RECOVERY_STOP' ? 'text_recovery' : failure.code === 'PROVIDER_CAPACITY' ? 'provider_capacity' : failure.statusCode === 429 ? 'rate_limit'
         : [401, 403].includes(failure.statusCode) ? 'authentication' : terminal.finishReason === 'length' ? 'output_truncated'
         : failure.code === 'INVALID_RESPONSE' ? 'response_structure' : failure.code === 'MODEL_REFUSAL' ? 'model_refusal'
         : failure.code === 'MODEL_REASONING_ONLY' ? 'reasoning_only' : failure.code === 'MODEL_EMPTY_RESPONSE' ? 'empty_response'
