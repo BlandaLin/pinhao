@@ -440,7 +440,8 @@ export async function runEditorChecks() {
         await bindOlderProject();
         await until(() => carryoverPanel()?.textContent?.includes(oldTranslation));
         const comparison = carryoverPanel()?.textContent ?? "";
-        if (!comparison.includes(oldVersion.name) || !comparison.includes(oldFingerprint.slice(0, 12)) || !comparison.includes("旧版定稿修订 3"))
+        const comparisonTitle = carryoverPanel()?.querySelector("p[title]")?.getAttribute("title") ?? "";
+        if (!comparison.includes(oldVersion.name) || !comparisonTitle.includes(oldFingerprint.slice(0, 12)) || !comparisonTitle.includes("旧版修订 3"))
           throw new Error("Old version identity and approval revision must accompany the translation");
         await type("Unsaved current draft");
         click("采纳旧版译文");
@@ -452,7 +453,7 @@ export async function runEditorChecks() {
           || currentRows[0].revision !== 1 || currentRows[0].status !== "translated" || saveInputs.length)
           throw new Error("Adoption must refresh the translated row once through its own command");
         carryoverItem = { ...sourceItem, status: "invalid", reason: "source-stale", token: undefined, sourceTranslation: undefined };
-        click("重新核对来源");
+        click("刷新旧版记录");
         await until(() => carryoverPanel()?.textContent?.includes("来源已失效"));
         if (editor().value !== oldTranslation || currentRows[0].revision !== 1) throw new Error("Source review must preserve the adopted translation");
       },
@@ -464,7 +465,7 @@ export async function runEditorChecks() {
         await bindOlderProject();
         click("对照旧版定稿");
         await until(() => carryoverPanel()?.textContent?.includes(oldTranslation));
-        click("拒绝承接");
+        click("不沿用");
         await until(() => carryoverPanel()?.textContent?.includes("已拒绝"));
         click("对照旧版定稿");
         await until(() => !carryoverPanel());
@@ -495,7 +496,7 @@ export async function runEditorChecks() {
           ["target-edited", "已有编辑、锁定或定稿记录"], ["terminology-conflict", "适用术语或锁定名称冲突"],
         ]) {
           carryoverItem = { ...sourceItem, status: "blocked", reason, sourceTranslation: undefined, token: undefined };
-          click("重新核对来源");
+          click("刷新旧版记录");
           await until(() => carryoverPanel()?.textContent?.includes(copy) && !carryoverPanel()?.textContent?.includes("采纳旧版译文"));
         }
         if (applyInputs.length !== 1 || rejectInputs.length || saveInputs.length || currentRows[0].revision || editor().value)
@@ -514,13 +515,13 @@ export async function runEditorChecks() {
         if (detailInputs.length !== 1 || detailInputs[0].limit !== 0 || container.textContent?.includes(oldTranslation))
           throw new Error("Collapsed overview must only fetch grouped counts");
         document.querySelector<HTMLElement>("details summary")!.click();
-        await until(() => container.textContent?.includes("candidate-9"));
+        await until(() => document.querySelector('[data-unit-id="candidate-9"]'));
         if (detailInputs[1]?.sourceFingerprint !== oldFingerprint || detailInputs[1]?.sourceProjectId !== oldVersion.id
-          || detailInputs[1]?.limit !== 10 || container.textContent?.includes("candidate-10"))
+          || detailInputs[1]?.limit !== 10 || document.querySelector('[data-unit-id="candidate-10"]'))
           throw new Error("Expanded details must load the current source page only");
         click("下一页");
-        await until(() => container.textContent?.includes("candidate-10") && container.textContent?.includes("来源已失效"));
-        click("candidate-10");
+        await until(() => document.querySelector('[data-unit-id="candidate-10"]') && container.textContent?.includes("来源已失效"));
+        (document.querySelector('[data-unit-id="candidate-10"]') as HTMLButtonElement).click();
         if (located !== "candidate-10" || detailInputs.at(-1)?.offset !== 10) throw new Error("Page two must locate the selected target unit");
       },
     ],
@@ -551,16 +552,16 @@ export async function runEditorChecks() {
         snippet.setSelectionRange(0, 6);
         snippet.dispatchEvent(new KeyboardEvent("keyup", { bubbles: true, key: "Shift" }));
         await fill(document.querySelector<HTMLInputElement>("dialog input")!, "Dry tone");
-        click("新建候选卡");
+        click("新建用语卡");
         await until(() => voiceDialogContains("待确认"));
-        click("确认人物卡");
+        click("确认");
         await until(() => voiceDialogContains("已确认"));
-        click("锁定人物卡");
+        click("锁定");
         await until(() => voiceDialogContains("已锁定"));
-        click("撤销人物卡");
+        click("撤销");
         await until(() => voiceDialogContains("已撤销"));
-        click("恢复人物卡");
-        await until(() => voiceDialogContains("卡片版本 5"));
+        click("恢复");
+        await until(() => document.querySelector('dialog [title="卡片版本 5"]'));
         const [create] = voiceInputs;
         const evidence = create?.action === "create" && create.claim.evidence[0];
         if (!evidence || evidence.unitId !== rows[0].id || evidence.start !== 0 || evidence.end !== 6 || evidence.expectedUnitRevision !== 0)
@@ -588,9 +589,9 @@ export async function runEditorChecks() {
         click("从原句建卡");
         await until(() => document.querySelector("dialog input"));
         await fill(document.querySelector<HTMLInputElement>("dialog input")!, "Steady tone");
-        click("新建候选卡");
+        click("新建用语卡");
         await until(() => voiceDialogContains("待确认"));
-        click("锁定人物卡");
+        click("锁定");
         await until(() => voiceDialogContains("已锁定"));
         closeVoicePanel();
         (document.querySelectorAll(".unit-item")[1] as HTMLButtonElement).click();
@@ -609,14 +610,14 @@ export async function runEditorChecks() {
         voiceMemory = { ...voiceMemory, revision: voiceMemory.revision + 1,
           cards: voiceMemory.cards.map(card => ({ ...card, state: "stale", staleFrom: "locked", revision: card.revision + 1 })) };
         click("人物用语卡");
-        await until(() => voiceDialogContains("依据已失效，请重新绑定当前原句。"));
+        await until(() => voiceDialogContains("依据已失效，请重新关联当前原句。"));
         click("查看原句依据");
         await until(() => voiceDialogContains("当前显示的是保存的片段。"));
         click("返回人物用语卡");
-        await until(() => voiceDialogContains("依据已失效，请重新绑定当前原句。"));
-        click("重新绑定依据");
+        await until(() => voiceDialogContains("依据已失效，请重新关联当前原句。"));
+        click("重新关联原句");
         await until(() => document.querySelector("dialog textarea"));
-        click("保存重新绑定");
+        click("保存重新关联");
         await until(() => voiceDialogContains("已锁定"));
         if (voiceInputs.at(-1)?.action !== "rebind" || saveInputs.length) throw new Error("Evidence rebinding must use the card API");
       },
@@ -736,7 +737,7 @@ export async function runEditorChecks() {
         await until(() => saveInputs.length === 1);
         if (saveInputs[0].action !== 'save' || saveInputs[0].translation !== 'A') throw new Error('Notes-only save must not imply confirmation');
         await finish();
-        if (!notice.includes('译文与备注已保存') || notice.includes('已校对') || notice.includes('终审完成')) throw new Error('Saving notice must not claim proofreading');
+        if (!notice.includes('译文与备注已保存') || notice.includes('已校对') || notice.includes('已定稿')) throw new Error('Saving notice must not claim proofreading');
         click('确认此条已核对');
         await until(() => saveInputs.length === 2);
         if (saveInputs[1].action !== 'confirm') throw new Error('Human approval needs an explicit action');
@@ -749,10 +750,10 @@ export async function runEditorChecks() {
       async () => {
         await mountReview();
         if (document.querySelector('option[value="reviewed"]')?.textContent !== "场景已审" ||
-          document.querySelector('option[value="proofread"]')?.textContent !== "终审完成")
+          document.querySelector('option[value="proofread"]')?.textContent !== "已定稿")
           throw new Error("The filters must distinguish saved scenes from finalized translations");
         const progress = document.querySelector(".status-progress")?.textContent;
-        if (!progress?.includes("场景已审 2 / 2 条") || !progress.includes("终审完成 0"))
+        if (!progress?.includes("场景已审 2 / 2 条") || !progress.includes("已定稿 0"))
           throw new Error("The workbench must show both the saved scene count and the finalized count");
         const fields = document.querySelectorAll<HTMLTextAreaElement>(".unit-editor textarea");
         if (fields.length !== 2 || !fields[0].readOnly || !fields[1].readOnly || fields[1].value !== "Saved review note")
@@ -1012,11 +1013,11 @@ export async function runEditorChecks() {
         render({ ...project, total: 6, textVersion: 2,
           reviewCoverage: { reviewed: 1, representative: 1, exempt: 1, needs_evidence: 1, human: 1 } });
         const labels = () => [...document.querySelectorAll('.unit-item small')].map(item => item.textContent).join(' · ');
-        await until(() => labels() === '逐处实审 · 代表覆盖 · 抽样豁免 · 待补证 · 人工定稿 · 已翻译');
+        await until(() => labels() === '逐句校对 · 同组复用校对 · 低风险跳过 · 待确认疑点 · 人工确认 · 已翻译');
         const summary = document.querySelector('[aria-label="校对覆盖"]')?.textContent;
-        if (summary !== '逐处实审 1 · 代表覆盖 1 · 抽样豁免 1 · 待补证 1 · 人工定稿 1') throw new Error('Coverage totals must match the disclosed categories');
+        if (summary !== '逐句校对 1 · 同组复用校对 1 · 低风险跳过 1 · 待确认疑点 1 · 人工确认 1') throw new Error('Coverage totals must match the disclosed categories');
         (document.querySelectorAll('.unit-item')[1] as HTMLButtonElement).click();
-        await until(() => document.querySelector('.editor-topline')?.textContent?.includes('代表覆盖'));
+        await until(() => document.querySelector('.editor-topline')?.textContent?.includes('同组复用校对'));
       },
     ],
     [

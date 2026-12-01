@@ -259,13 +259,13 @@ export default function SettingsPage({
             <p className="muted">{tr("按每个文字任务累计。留空时由程序按进度自动控制；填写数字则达到上限后自动暂停并保留进度，调高上限后可继续。")}</p>
             <div className="settings-grid">
               <label className="field">
-                <span>{tr("实际发送次数上限")}</span>
+                <span>{tr("单任务请求次数上限")}</span>
                 <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder={tr("自动（按进度控制）")}
                   value={draft.textRequestBudget?.maxActualSends ?? ""}
                   onChange={event => updateTextBudget({ maxActualSends: optionalNumber(event.target.value) })} />
               </label>
               <label className="field">
-                <span>{tr("补查续询次数上限")}</span>
+                <span>{tr("上下文查证次数上限")}</span>
                 <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder={tr("不限制（可选）")}
                   value={draft.textRequestBudget?.maxEvidenceContinuations ?? ""}
                   onChange={event => updateTextBudget({ maxEvidenceContinuations: optionalNumber(event.target.value) })} />
@@ -277,7 +277,7 @@ export default function SettingsPage({
                   onChange={event => updateTextBudget({ maxTokens: optionalNumber(event.target.value) })} />
               </label>
               <label className="field">
-                <span>{tr("硬金额上限（可选）")}</span>
+                <span>{tr("单任务费用上限（可选）")}</span>
                 <input type="number" min="0" step="any" value={draft.textRequestBudget?.maxCost ?? ""}
                   onChange={event => updateTextBudget({ maxCost: optionalNumber(event.target.value) })} />
               </label>
@@ -317,7 +317,7 @@ export default function SettingsPage({
               <input type="number" min="1" max="100" step="1" aria-label={tr("低风险菜单抽审比例（%）")}
                 value={draft.lowRiskMenuReviewPercent || ""} placeholder={tr("已关闭")}
                 onChange={event => update({ ...draft, lowRiskMenuReviewPercent: optionalNumber(event.target.value) ?? 0 })} />
-              <small>{tr("只用于翻译后的自动校对。留空默认关闭，逐处校对。填写 1–100 时，按比例抽查有等价证明的低风险菜单组，高风险文字仍逐处校对。")}</small>
+              <small>{tr("只用于翻译后的自动校对。留空时全部逐句校对；填写 1–100 时，对重复出现的普通菜单按钮按比例抽查，剧情对话和关键选项仍逐句校对。")}</small>
             </label>
             <label className="toggle-line">
               <div>
@@ -503,6 +503,7 @@ function ConnectionFields({
       </details>
       {textBilling && <details className="advanced" style={{ gridColumn: "1 / -1" }}>
         <summary>{tr("文字模型计费资料")}</summary>
+        <p className="muted">{tr("仅在设置了 Token 或费用上限时需要填写，用于发请求前估算最高可能花费。")}</p>
         <label className="toggle-line">
           <span>{tr("我已核实当前连接的服务商计费资料")}</span>
           <input type="checkbox" checked={Boolean(value.verifiedBilling)}

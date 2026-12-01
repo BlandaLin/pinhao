@@ -17,7 +17,7 @@ const LABEL_WIDTH = 12;
 const BLOCK_ORDER = ['untranslated', 'empty', 'identical', 'image-untouched', 'skipped', 'blank-source', 'open-issue'];
 const BLOCK_LABELS = { untranslated: '未翻译', empty: '译文为空', identical: '疑似漏译', 'image-untouched': '图片未处理', skipped: '已跳过', 'blank-source': '原文为空', 'open-issue': '未解决错误' };
 const VERDICTS = { complete: 'complete', mostly: 'mostly-complete', partial: 'partial', unfinished: 'unfinished' };
-const REVIEW_COVERAGE_LABELS = { reviewed: '逐处实审', representative: '代表覆盖', exempt: '抽样豁免', needs_evidence: '待补证', human: '人工定稿' };
+const REVIEW_COVERAGE_LABELS = { reviewed: '逐句校对', representative: '同组复用校对', exempt: '低风险跳过', needs_evidence: '待确认疑点', human: '人工确认' };
 
 /** 引擎位置字段与中文说法，顺序即拼接顺序（由外到内：地图 → 事件 → 页 → 公共事件 …）。 */
 const LOCATION_FIELDS = [['map', '地图'], ['event', '事件'], ['page', '事件页'], ['common_event', '公共事件'], ['troop', '敌群'],

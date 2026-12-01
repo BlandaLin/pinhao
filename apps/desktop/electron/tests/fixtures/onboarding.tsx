@@ -263,8 +263,8 @@ export async function runOnboardingChecks() {
       const status = document.querySelector(".overview-hero .status-progress");
       assert(status?.textContent?.includes("译名与疑点复核"), "Only targeted remaining review work should be named here");
       assert(status.textContent.includes("已审阅 4 / 8 条") && status.textContent.includes("50.0%"), "Consistency must use its own unique text scope, not forty round targets or three tasks");
-      assert(status.textContent.includes("场景已审 10 / 10 条 · 终审完成 4"), "Scene and finalized counts must remain distinct during consistency checks");
-      assert(status.textContent.includes("通过终审的译文会更新到工作台") && status.textContent.includes("本阶段跳过 1 条"), "Saved candidates and skipped text must be explicit");
+      assert(status.textContent.includes("场景已审 10 / 10 条 · 已定稿 4"), "Scene and finalized counts must remain distinct during consistency checks");
+      assert(status.textContent.includes("定稿后的译文会更新到工作台") && status.textContent.includes("本阶段跳过 1 条"), "Saved candidates and skipped text must be explicit");
     }],
     ["bursty task updates refresh the completed state with bounded workspace reads", async () => {
       localStorage.setItem(welcomeKey, "seen");
@@ -337,9 +337,9 @@ export async function runOnboardingChecks() {
       assert(progress?.getAttribute("aria-valuenow") === "40" && progress.getAttribute("aria-valuemax") === "100", "Saved scene review must be visible in the hero even while formal proofread remains zero");
       assert(document.querySelectorAll('[role="progressbar"]').length === 1, "The overview must not repeat the same bar below the fold");
       assert(document.querySelector(".status-progress-line")?.textContent?.includes("场景已审 4 / 10 条"), "Review progress must count saved text, not initial translation");
-      assert(document.querySelector(".overview-hero .status-progress")?.textContent?.includes("终审完成 0"), "Scene review must show the separately finalized count");
+      assert(document.querySelector(".overview-hero .status-progress")?.textContent?.includes("已定稿 0"), "Scene review must show the separately finalized count");
       assert(document.querySelector(".status-progress-meta")?.textContent?.includes("场景校对"), "Full text coverage must retain the unfinished review phase");
-      assert(document.querySelector(".status-progress-note")?.textContent?.includes("通过终审的译文会更新到工作台"), "Scene review must explain that formal translations update after final checks");
+      assert(document.querySelector(".status-progress-note")?.textContent?.includes("定稿后的译文会更新到工作台"), "Scene review must explain that formal translations update after final checks");
       assert(button("暂停制作"), "Running project should retain its pause action");
     }],
     ["review pause and resume retain saved progress while commit stays a separate stage", async () => {
@@ -351,7 +351,7 @@ export async function runOnboardingChecks() {
         assert(document.querySelector('.overview-hero [role="progressbar"]')?.getAttribute("aria-valuenow") === "40", "Pause or resume reset saved review progress");
         assert(document.querySelector(".status-progress-meta")?.textContent?.includes(status === "running" ? "场景校对" : "校对已暂停"), "The current review state is missing");
         const counts = document.querySelector(".overview-hero .status-progress")?.textContent;
-        assert(counts?.includes("场景已审 4 / 10 条") && counts.includes(`终审完成 ${detail.proofread}`), "Pause and resume must retain both progress counts");
+        assert(counts?.includes("场景已审 4 / 10 条") && counts.includes(`已定稿 ${detail.proofread}`), "Pause and resume must retain both progress counts");
       }
       for (const stage of ["commit", "committed"]) {
         const detail = project("running");
@@ -359,7 +359,7 @@ export async function runOnboardingChecks() {
           progress: { total: 10, reviewed: 10, skipped: 0 } };
         await mount({ project: detail });
         const progress = document.querySelector(".overview-hero .status-progress");
-        assert(progress?.textContent?.includes(stage === "commit" ? "保存校对结果" : "本轮终审完成"), "Review finalization must have a distinct readable stage");
+        assert(progress?.textContent?.includes(stage === "commit" ? "保存校对结果" : "本轮已定稿"), "Review finalization must have a distinct readable stage");
         assert(!progress.querySelector('[role="progressbar"]') && !progress.textContent.includes("本轮制作完成"), "Review finalization must not masquerade as whole-production 100%");
       }
     }],
@@ -398,7 +398,7 @@ export async function runOnboardingChecks() {
       assert(progress?.getAttribute("aria-valuenow") === "20" && progress.getAttribute("aria-valuemax") === "100", "Only two of ten accepted translations count toward coverage, not three saved reply checkpoints");
       assert(document.querySelector(".status-progress-line")?.textContent?.includes("已有译文 2 / 10"), "The accepted count must remain distinct from the saved batch reply count");
       const phase = [...document.querySelectorAll(".panel h2")].find(item => item.textContent === "分阶段制作")?.closest("section");
-      assert(phase?.textContent?.includes("已翻译 2") && phase.textContent.includes("终审完成 0"), "Finalized totals must use the proofread status, independent of checkpoints and coverage");
+      assert(phase?.textContent?.includes("已翻译 2") && phase.textContent.includes("已定稿 0"), "Finalized totals must use the proofread status, independent of checkpoints and coverage");
     }],
     ["paused replies retain checkpoint progress alongside the task error", async () => {
       localStorage.setItem(welcomeKey, "seen");
@@ -765,7 +765,7 @@ export async function runOnboardingChecks() {
       detail.reviewCoverage = { reviewed: 2, representative: 2, exempt: 6, needs_evidence: 0, human: 0 };
       await mount({ project: detail });
       const fullReview = button("全量校对当前译文");
-      assert(fullReview.title.includes("代表覆盖与抽样豁免"), "The action should explicitly include the sampled locations");
+      assert(fullReview.title.includes("同组复用校对与低风险跳过"), "The action should explicitly include the sampled locations");
       fullReview.click();
       await until(() => startedMode === "proofreading");
       assert(starts === 1, "The full review action should issue one explicit request");

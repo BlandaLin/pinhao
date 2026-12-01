@@ -657,7 +657,7 @@ export default function App() {
                     {project.lcfSelectionRequired
                       ? project.lcfNeedsNewProject ? tr("请选择游戏版本，另建工程核对提取结果。") : tr("请选择与游戏一致的版本，再提取文字。")
                       : project.status === "ready" && project.stage === "已找到多语言文字表"
-                      ? tr("点击“继续提取文字”，让技术 Agent 检查游戏使用哪种语言，再提取对应文字。")
+                      ? tr("点击“继续提取文字”，让技术助手检查游戏使用哪种语言，再提取对应文字。")
                       : active
                       ? tr("正在制作，进度自动保存。")
                       : project.status === "paused"
@@ -694,6 +694,11 @@ export default function App() {
                             : tr`点击“${adaptationAction}”，从保存的进度继续。`}</span>}
                         </>}
                         {continueAvailable && <span>{tr("也可先处理已提取文字，其余资源保留原文。")}</span>}
+                        {!project.adaptationPending && /预算|上限|币种|计费资料|budget|limit|billing/i.test(productionStopReason ?? "") && (
+                          <div className="button-row" style={{ marginTop: 8 }}>
+                            <Button onClick={() => setPage("settings")}>{tr("打开预算设置")}</Button>
+                          </div>
+                        )}
                       </span>
                     </div>
                   )}
@@ -847,7 +852,7 @@ export default function App() {
                       `${tr("待翻译")} ${(project.pending || 0).toLocaleString(uiLocale)}`,
                       `${tr("已翻译")} ${(project.translated || 0).toLocaleString(uiLocale)}`,
                       progress?.sceneProgress ? sceneReviewProgressLabel(progress.sceneProgress) : "",
-                      tr`终审完成 ${(project.proofread ?? 0).toLocaleString(uiLocale)}`,
+                      tr`已定稿 ${(project.proofread ?? 0).toLocaleString(uiLocale)}`,
                     ].filter(Boolean).join(" · ")}
                   </span>
                 </div>
@@ -865,7 +870,7 @@ export default function App() {
                 <div className="button-row spaced">
                   {([
                     ["translation", tr("翻译待处理文字"), tr("翻译等待处理的文字，然后生成汉化版")],
-                    ["proofreading", tr("全量校对当前译文"), tr("逐处核对可审译文，包括代表覆盖与抽样豁免的位置，然后生成汉化版")],
+                    ["proofreading", tr("全量校对当前译文"), tr("逐句核对可审译文，包括同组复用校对与低风险跳过的位置，然后生成汉化版")],
                     ["repair", tr("重试问题文字"), tr("重新处理翻译或校对失败的文字，以及人名和术语不一致的文字")],
                     ["review-issues", tr("定向重审疑点"), tr("只检查未解决的疑点和关联文字")],
                   ] as const).map(([mode, label, title]) => (
@@ -1048,7 +1053,7 @@ export default function App() {
         </Modal>
       )}
       {executionProject && (
-        <Modal title={tr("允许技术 Agent 运行脚本")} error={error} busy={busy === "workspace-execution"} onClose={() => setExecutionProject(null)}>
+        <Modal title={tr("允许技术助手运行脚本")} error={error} busy={busy === "workspace-execution"} onClose={() => setExecutionProject(null)}>
           <p className="dialog-intro">{tr("为《")}{executionProject.name}{tr("》启用技术脚本，用于调查资源和编写适配器。")}</p>
           <p>{tr("脚本拥有当前 Windows 用户的文件与网络权限，默认在游戏工作副本中运行，不接收 API 密钥。仅授权此项目，暂停后可撤销。")}</p>
           <div className="dialog-actions">
@@ -1712,13 +1717,14 @@ export function ProjectVersionCarryover({ project, registeredProjects, onLocate 
   if (!summary?.binding && !summary?.summaries.length && !error) return null;
   return <section className="panel">
     <div className="panel-heading">
-      <h2>{tr("跨版本承接")}</h2>
-      <Button variant="ghost" onClick={() => setRefresh(value => value + 1)}>{tr("重新核对来源")}</Button>
+      <h2>{tr("沿用旧版译文")}</h2>
+      <Button variant="ghost" onClick={() => setRefresh(value => value + 1)}>{tr("刷新旧版记录")}</Button>
     </div>
+    <p className="muted">{tr("展开下方旧版记录可定位条目，在「文字工作台」逐条对照采纳。")}</p>
     {error && <p role="alert">{error}</p>}
     {summary?.summaries.map(source => <CarryoverSourceDetails key={`${source.sourceProjectId}:${source.sourceFingerprint}`}
       projectId={projectId} source={source} versions={versions} onLocate={onLocate} />)}
-    {summary?.binding && !summary.summaries.length && <p>{tr("暂无跨版本承接记录。")}</p>}
+    {summary?.binding && !summary.summaries.length && <p>{tr("暂无旧版译文沿用记录。")}</p>}
   </section>;
 }
 
@@ -1767,11 +1773,19 @@ function CarryoverSourcePage({ projectId, sourceProjectId, sourceFingerprint, ve
   }, [projectId, sourceProjectId, sourceFingerprint, versions, offset]);
 
   if (error) return <p role="alert">{error}</p>;
-  if (!page) return <p role="status">{tr("正在读取承接详情…")}</p>;
-  if (!page.items.length) return <p>{tr("暂无跨版本承接记录。")}</p>;
+  if (!page) return <p role="status">{tr("正在读取旧版记录…")}</p>;
+  if (!page.items.length) return <p>{tr("暂无旧版译文沿用记录。")}</p>;
+  const previewText = (value: string | undefined, fallback: string) => {
+    const flat = (value ?? "").replace(/\s+/g, " ").trim();
+    if (!flat) return fallback;
+    const chars = Array.from(flat);
+    return chars.length > 24 ? `${chars.slice(0, 23).join("")}…` : flat;
+  };
   return <>
     <ul>{page.items.map(item => <li key={`${item.unitId}:${item.sourceUnitId ?? ""}:${item.sourceRevision ?? ""}:${item.status}`}>
-      <Button variant="ghost" onClick={() => onLocate(item.unitId)}>{item.unitId}</Button>
+      <Button variant="ghost" title={item.unitId} data-unit-id={item.unitId} onClick={() => onLocate(item.unitId)}>
+        {previewText(item.sourceTranslation, item.unitId)}
+      </Button>
       <CarryoverItemText item={item} />
     </li>)}</ul>
     {page.total > carryoverPageSize && <div className="button-row">

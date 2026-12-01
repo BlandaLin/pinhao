@@ -76,7 +76,7 @@ for (const language of ['zh', 'en']) {
       });
       const html = render(progress);
       assert.match(html, language === 'zh' ? /场景已审 1,840 \/ 2,022 条/ : /Scene Reviewed 1,840 \/ 2,022 entries/);
-      assert.match(html, language === 'zh' ? /终审完成 3/ : /Proofread 3/);
+      assert.match(html, language === 'zh' ? /已定稿 3/ : /Finalized 3/);
       assert.match(html, language === 'zh' ? /校对已暂停/ : /Proofreading paused/);
       assert.match(html, /aria-valuenow="91"/);
       assert.doesNotMatch(html, /本轮制作完成|Production round complete/);
@@ -93,6 +93,9 @@ for (const language of ['zh', 'en']) {
     const checklist = await view.requestCompletionReport({ projectId: 'project' });
     const html = renderToStaticMarkup(createElement(view.CompletionCard, { projectId: 'project', completion: checklist.report }));
     assert.match(html, language === 'zh' ? /查看清单/ : /View checklist/);
+    assert.match(html, language === 'zh'
+      ? /本地参考估算：约 CNY &lt; 0\.01 \/ USD &lt; 0\.01（已覆盖 3 \/ 4 次请求，仅供参考，非服务商最终账单）/
+      : /Local reference estimate: ~CNY &lt; 0\.01 \/ USD &lt; 0\.01 \(3 \/ 4 requests covered; reference only, not your provider&#x27;s final bill\)/);
     const [ledger, estimate] = checklist.text.split(language === 'zh' ? '按参考单价估算' : 'Estimated by reference rates');
     assert.match(ledger, language === 'zh' ? /提供方报告已知费用（原计价口径）未知/ : /Known provider-reported charges \(original billing basis\) Unknown/);
     assert.match(ledger, language === 'zh' ? /费用未知发送 4/ : /attempts with unknown charges 4/);

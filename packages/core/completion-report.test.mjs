@@ -43,5 +43,5 @@ test('completion itemizes review records and ignores a stale sampling stamp', ()
   const report = buildCompletionReport(states);
   assert.equal(report.summary.translated, 6);
   assert.deepEqual(report.reviewCoverage, { reviewed: 1, representative: 1, exempt: 1, needs_evidence: 1, human: 1 });
-  assert.match(completionReportText(report), /逐处实审 1 · 代表覆盖 1 · 抽样豁免 1 · 待补证 1 · 人工定稿 1/);
+  assert.match(completionReportText(report), /逐句校对 1 · 同组复用校对 1 · 低风险跳过 1 · 待确认疑点 1 · 人工确认 1/);
 });

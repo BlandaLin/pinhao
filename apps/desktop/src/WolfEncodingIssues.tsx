@@ -44,7 +44,7 @@ export default function WolfEncodingIssues({ issues, onLocate }: {
               <strong>{loss ? tr`第 ${loss.offset + 1} 字 · ${loss.character} ${loss.codePoint}` : issue.message}</strong>
               {loss?.roundtrip && <span> · {tr`写回会变成「${loss.roundtrip}」`}</span>}
               <p>{detail.physicalFile} · {detail.encoding}</p>
-              <p>{detail.location} <code>{detail.pointer}</code></p>
+              <p className="muted">{detail.location}{detail.pointer ? <> · <small><code>{detail.pointer}</code></small></> : null}</p>
             </div>
             {issue.unitId && <Button onClick={() => onLocate({ unitId: issue.unitId!, revision: issue.revision, loss })}>
               {tr("定位译文")}

@@ -15,7 +15,7 @@ const kindNames: Record<VoiceKind, string> = {
 };
 const facetNames: Record<VoiceFacet, string> = {
   "self-reference": tr("自称"), perspective: tr("人称视角"), address: tr("受话称谓"), relationship: tr("人物关系"),
-  register: tr("语域"), "verbal-tic": tr("口癖"), tone: tr("基调"), wording: tr("固定用法"),
+  register: tr("用词正式度"), "verbal-tic": tr("口癖"), tone: tr("基调"), wording: tr("固定用法"),
 };
 const facetsByKind: Record<VoiceKind, VoiceFacet[]> = {
   voice: ["tone", "register", "verbal-tic", "wording"], role: ["self-reference", "perspective"],
@@ -123,15 +123,15 @@ function CardForm({ source, card, busy, onSubmit }: {
     {card && !scopes.includes(card.scope.type) && <p role="status">{tr("所选原句不支持这张卡的适用范围。")}</p>}
     {needsTranslation && (source.translation
       ? <SpanField label={tr("已接纳译文片段")} text={source.translation} editor={translationEditor} onSelection={setTranslationSpan} />
-      : <p role="status">{tr("此类主张需要已接纳的译文片段。")}</p>)}
+      : <p role="status">{tr("此类规则需要已接纳的译文片段。")}</p>)}
     {needsTranslation && source.translation && claim && !source.translation.slice(accepted.start, accepted.end).includes(claim)
       && <p role="status">{tr("选中含有该用法的已接纳译文片段。")}</p>}
-    <label className="field"><span>{tr("用语主张")}</span>
+    <label className="field"><span>{tr("用语规则")}</span>
       <input value={value} readOnly={Boolean(card)} onChange={event => setValue(event.target.value)} required />
     </label>
     <div className="dialog-actions">
       <Button type="submit" variant="primary" busy={busy} disabled={!valid}>
-        {card ? tr("保存重新绑定") : tr("新建候选卡")}
+        {card ? tr("保存重新关联") : tr("新建用语卡")}
       </Button>
     </div>
   </form>;
@@ -275,14 +275,13 @@ export default function VoiceMemoryPanel({ projectId, projectVersion, selectedUn
 
   const list: View = { type: "list" };
   const title = view.type === "create" ? tr("从原句建卡") : view.type === "columns" ? tr("选择角色列")
-    : view.type === "evidence" ? tr("查看原句依据") : view.type === "rebind" || view.type === "restore" ? tr("重新绑定依据") : tr("人物用语卡");
+    : view.type === "evidence" ? tr("查看原句依据") : view.type === "rebind" || view.type === "restore" ? tr("重新关联原句") : tr("人物用语卡");
   return <Modal title={title} busy={busy} error={error ?? currentSource?.error} onClose={onClose}>
     {view.type !== "list" && <Button variant="ghost" disabled={busy} onClick={() => show(list)}>{tr("返回人物用语卡")}</Button>}
     {!memory && (error ? <Button onClick={() => { setError(undefined); setReload(value => value + 1); }}>{tr("重试读取人物用语卡")}</Button>
       : <p className="muted" role="status">{tr("正在读取人物用语卡…")}</p>)}
     {memory && view.type === "list" && <>
-      <p className="muted" role="status">{tr`人物用语版本 ${memory.revision} · ${memory.targetLanguage}`}</p>
-      {source && <div className="button-row">
+      {source && <div className="button-row" title={tr`人物用语版本 ${memory.revision} · ${memory.targetLanguage}`}>
         {source.scopes.speaker.length > 0 && <Button onClick={() => show({ type: "create", unitId: source.unitId })}>{tr("从原句建卡")}</Button>}
         {source.record && <Button onClick={() => show({ type: "columns", unitId: source.unitId })}>{tr("选择角色列")}</Button>}
         {source.record?.roleMap?.state === "stale" && <p role="status">{tr("角色列映射已失效，请重新选择并确认。")}</p>}
@@ -298,10 +297,12 @@ export default function VoiceMemoryPanel({ projectId, projectVersion, selectedUn
       {[...memory.cards].sort((left, right) => left.id.localeCompare(right.id)).map(item => <article key={item.id} className="source-block">
         <h3>{item.subject.label}{item.object && ` → ${item.object.label}`}</h3>
         <p>{facetNames[item.facet]} · {item.value}</p>
-        <p className="muted">{scopeNames[item.scope.type]} · {stateNames[item.state]} · {tr`卡片版本 ${item.revision}`}
-          {(item.staleFrom === "locked" || item.revokedFrom === "locked") && <> · {tr("原状态为锁定")}</>}
-        </p>
-        {item.state === "stale" && <p role="status">{tr("依据已失效，请重新绑定当前原句。")}</p>}
+        <p className="muted" title={tr`卡片版本 ${item.revision}`}>{[
+          scopeNames[item.scope.type],
+          stateNames[item.state],
+          (item.staleFrom === "locked" || item.revokedFrom === "locked") ? tr("原状态为锁定") : "",
+        ].filter(Boolean).join(" · ")}</p>
+        {item.state === "stale" && <p role="status">{tr("依据已失效，请重新关联当前原句。")}</p>}
         <ul>
           {item.evidence.map((entry, index) => <li key={`${entry.unitId}:${entry.start}:${entry.end}:${index}`}>
             <p>{entry.source}</p>
@@ -309,13 +310,13 @@ export default function VoiceMemoryPanel({ projectId, projectVersion, selectedUn
           </li>)}
         </ul>
         <div className="button-row">
-          {item.state === "candidate" && <Button disabled={busy} onClick={() => void change({ action: "confirm", cardId: item.id })}>{tr("确认人物卡")}</Button>}
-          {(item.state === "candidate" || item.state === "confirmed") && <Button disabled={busy} onClick={() => void change({ action: "lock", cardId: item.id })}>{tr("锁定人物卡")}</Button>}
-          {item.state !== "revoked" && <Button disabled={busy} onClick={() => void change({ action: "revoke", cardId: item.id })}>{tr("撤销人物卡")}</Button>}
-          {item.state === "revoked" && <Button disabled={busy} onClick={() => void change({ action: "restore", cardId: item.id })}>{tr("恢复人物卡")}</Button>}
+          {item.state === "candidate" && <Button disabled={busy} onClick={() => void change({ action: "confirm", cardId: item.id })}>{tr("确认")}</Button>}
+          {(item.state === "candidate" || item.state === "confirmed") && <Button disabled={busy} onClick={() => void change({ action: "lock", cardId: item.id })}>{tr("锁定")}</Button>}
+          {item.state !== "revoked" && <Button disabled={busy} onClick={() => void change({ action: "revoke", cardId: item.id })}>{tr("撤销")}</Button>}
+          {item.state === "revoked" && <Button disabled={busy} onClick={() => void change({ action: "restore", cardId: item.id })}>{tr("恢复")}</Button>}
           {(item.state === "stale" || item.state === "revoked") && item.evidence[0] && <Button disabled={busy} onClick={() => show({
             type: item.state === "stale" ? "rebind" : "restore", cardId: item.id, unitId: item.evidence[0].unitId,
-          })}>{tr("重新绑定依据")}</Button>}
+          })}>{tr("重新关联原句")}</Button>}
         </div>
       </article>)}
     </>}

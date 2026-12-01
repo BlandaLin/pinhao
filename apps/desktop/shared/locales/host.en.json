@@ -180,5 +180,22 @@
   "请在“设置”中重新粘贴 API 密钥并保存，以恢复模型连接。项目与译文已保留。": "Re-enter and save your API key in Settings to restore the model connection. Projects and translations are preserved.",
   "API 密钥保存校验失败，请重启工作台后重新粘贴并保存。原有配置已保留。": "Could not verify the saved API key. Restart Pinhao and save it again. Your previous settings are preserved.",
   "后台工作进程已结束，请重新打开工作台。项目与已保存成果继续保留。": "The background worker stopped. Reopen Pinhao. Your projects and saved work are preserved.",
-  "密钥存储服务暂不可用，请重新打开工作台。": "Credential storage is unavailable. Reopen Pinhao."
+  "密钥存储服务暂不可用，请重新打开工作台。": "Credential storage is unavailable. Reopen Pinhao.",
+  "请在模型设置中填写技术模型名称，或为技术助手选择已配置的共享连接": "In Model Settings, enter a technical model name or select a configured shared connection for the technical assistant.",
+  "原生资源往返已完成，技术助手继续定位显示文字": "Native resource roundtrip passed; technical assistant will continue locating display text.",
+  "构建诊断已保存，技术助手将继续修复": "Build diagnostics saved; technical assistant will continue repairing.",
+  "部分译文未通过游戏文字规则检查，尚未写入游戏。模型原始回复和其他有效成果已保留。继续制作时修正被拒绝的文字及必要关联项。": "Some translations failed the game's text checks and were not written back. The model's raw replies and other valid results are saved. Resume to fix rejected entries and their required related entries.",
+  "模型没有按要求格式返回译文。模型原始回复已保留，请重试未完成文字；重复失败时请反馈请求记录。": "The model did not return translations in the required format. Its raw reply was saved. Retry unfinished text; if this repeats, report the request records.",
+  "模型回复未通过格式检查。现有成果已保留，请重试未完成文字；重复失败时请反馈请求记录。": "The model reply failed format validation. Existing results are preserved. Retry unfinished text; if this repeats, report the request records.",
+  "已达到单任务请求次数上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。": "Task request limit reached and progress is saved. Raise the limit under Settings > Translation and review budget, then click Resume production.",
+  "本批查证上下文次数已达上限，进度已保存。可前往「设置 → 翻译与校对预算」调高上限后再点「继续制作」。": "Context check limit reached for this task and progress is saved. Raise the limit under Settings > Translation and review budget, then click Resume production.",
+  "已达到设定的 Token 上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。": "Token limit reached and progress is saved. Raise the limit under Settings > Translation and review budget, then click Resume production.",
+  "已达到设定的费用上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。": "Cost limit reached and progress is saved. Raise the limit under Settings > Translation and review budget, then click Resume production.",
+  "已保存的翻译与校对预算无效，已暂停发送。请在「设置 → 翻译与校对预算」核对后再继续。": "Saved translation and review budget is invalid. Requests are paused; check Settings > Translation and review budget before resuming.",
+  "已保存的费用上限币种与当前设置不同，已暂停发送。请在「设置 → 翻译与校对预算」统一币种后再继续。": "Saved cost limit currency differs from current settings. Requests are paused; match the currency under Settings > Translation and review budget before resuming.",
+  "缺少已核实的单次输入 Token 上限，已暂停发送。请在「设置 → 文字模型计费资料」填写后再继续。": "Missing verified per-request input token limit. Requests are paused; enter it under Settings > Text model billing details before resuming.",
+  "文字模型缺少可执行的输出 Token 上限，已暂停发送。请在「设置 → 文字模型计费资料」核对后再继续。": "The text model is missing an enforceable output token limit. Requests are paused; check Settings > Text model billing details before resuming.",
+  "文字模型缺少同币种的已核实单价，已暂停发送。请在「设置 → 文字模型计费资料」核对后再继续。": "The text model is missing verified rates in the budget currency. Requests are paused; check Settings > Text model billing details before resuming.",
+  "已达到发送预算上限或存在待核对请求，已暂停发送并保留进度。": "Send budget reached or a sent request needs reconciliation. Requests are paused with progress saved.",
+  "上一条请求未能确认是否扣费，为防重复扣费已暂停并保留进度。核对服务商账单后点击「继续制作」。": "The previous request could not be confirmed for billing. Paused with progress saved to prevent duplicate charges; check your provider billing and click Resume production."
 }

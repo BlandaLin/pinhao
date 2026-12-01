@@ -62,7 +62,7 @@ const kindNames: Record<string, string> = {
 const statusNames = {
   pending: tr("待翻译"),
   translated: tr("已翻译"),
-  proofread: tr("终审完成"),
+  proofread: tr("已定稿"),
   skipped: tr("待重试"),
 };
 
@@ -534,7 +534,7 @@ export default function Workbench({
           <option value="pending">{tr("待翻译")}</option>
           <option value="translated">{tr("已翻译")}</option>
           <option value="reviewed">{tr("场景已审")}</option>
-          <option value="proofread">{tr("终审完成")}</option>
+          <option value="proofread">{tr("已定稿")}</option>
           <option value="needs_evidence">{tr("待核对疑点")}</option>
           <option value="skipped">{tr("待重试")}</option>
           <option value="changed">{tr("已修改")}</option>
@@ -543,7 +543,7 @@ export default function Workbench({
       </div>
       {viewingReview && <p className="workbench-view-note" role="status">
         <strong>{tr("场景已审")}</strong>{" · "}
-        {tr("场景审阅记录只读。通过终审的译文见“终审完成”。")}
+        {tr("场景校对记录只读。已定稿的译文见“已定稿”。")}
         <Button variant="ghost" onClick={() => changeFilter("all")}>{tr("返回全部文字")}</Button>
       </p>}
       {project.total === 0 ? (
@@ -680,7 +680,7 @@ export default function Workbench({
                   onDecided={async status => {
                     if (projectRef.current !== projectId) return;
                     if (status === "adopted") setReload(value => value + 1);
-                    onNotice(status === "adopted" ? tr("已承接为本版译文，核对后可定稿。") : tr("已记录拒绝承接的决定。"));
+                    onNotice(status === "adopted" ? tr("已沿用为本版译文，核对后可定稿。") : tr("已记录不沿用的决定。"));
                     await onRefresh();
                   }}
                 />}
@@ -892,7 +892,7 @@ function CarryoverPicker({ projectId, registeredProjects, onClose, onBound }: {
   }
 
   return <Modal title={tr("指定旧版本")} busy={busy} error={error} onClose={onClose}>
-    <p>{tr("请选择同一款游戏的旧版工程。确认后可逐条对照和承接人工定稿。")}</p>
+    <p>{tr("请选择同一款游戏的旧版工程。确认后可逐条对照和沿用人工确认的译文。")}</p>
     <label className="field">
       <span>{tr("旧版本工程")}</span>
       <select value={sourceId} disabled={busy || binding === undefined} onChange={event => setSourceId(event.target.value)}>
@@ -923,18 +923,17 @@ const carryoverReasons: Record<string, string> = {
   'target-busy': tr("本版文字正在处理或等待补充证据。"),
   'terminology-conflict': tr("旧版译文与本版适用术语或锁定名称冲突。"),
   ambiguous: tr("找到多条旧版候选，需要人工核对。"),
-  'sync-group': tr("关联位置中有文字无法承接，需一起核对。"),
+  'sync-group': tr("关联位置中有文字无法沿用，需一起核对。"),
   'target-changed': tr("本版文字已变化，请重新对照。"),
   'target-unavailable': tr("暂时无法写入本版工程。"),
 };
 
 export function carryoverReason(reason?: string) {
-  return (reason && carryoverReasons[reason]) || tr("当前证据不足，无法承接。");
+  return (reason && carryoverReasons[reason]) || tr("当前证据不足，无法沿用。");
 }
 
-export function carryoverSourceLabel(name?: string, fingerprint?: string) {
-  const label = name || tr("旧版本");
-  return fingerprint ? `${label} · ${fingerprint.slice(0, 12)}` : label;
+export function carryoverSourceLabel(name?: string, _fingerprint?: string) {
+  return name || tr("旧版本");
 }
 
 export function CarryoverItemText({ item }: { item: VersionCarryoverItem }) {
@@ -943,16 +942,15 @@ export function CarryoverItemText({ item }: { item: VersionCarryoverItem }) {
     adopted: tr("已采纳"),
     rejected: tr("已拒绝"),
     invalid: tr("来源已失效"),
-    blocked: tr("无法承接"),
+    blocked: tr("无法沿用"),
   }[item.status];
+  const metaTitle = [item.sourceFingerprint, item.sourceRevision !== undefined ? tr`旧版修订 ${item.sourceRevision}` : ""].filter(Boolean).join(" · ");
   return <>
-    <p><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName, item.sourceFingerprint)}</>}
-      {item.sourceRevision !== undefined && <> · {tr`旧版定稿修订 ${item.sourceRevision}`}</>}
-    </p>
+    <p title={metaTitle || undefined}><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName, item.sourceFingerprint)}</>}</p>
     {item.sourceTranslation !== undefined && <div className="source-block">
       <h2>{tr("旧版译文")}</h2><p>{item.sourceTranslation}</p>
     </div>}
-    {item.status === "invalid" && <p>{tr("本版已承接的译文仍然保留。")}</p>}
+    {item.status === "invalid" && <p>{tr("本版已沿用的译文仍然保留。")}</p>}
     {(item.reason || item.status === "blocked") && <p>{carryoverReason(item.reason)}</p>}
   </>;
 }
@@ -1014,10 +1012,10 @@ function CarryoverComparison({ projectId, unitId, targetVersion, check, register
     <div className="button-row">
       {preview?.item?.status === "pending" && preview.item.token && <>
         <Button variant="primary" disabled={disabled} busy={busy} onClick={() => void decide("apply")}>{tr("采纳旧版译文")}</Button>
-        <Button disabled={disabled || busy} onClick={() => void decide("reject")}>{tr("拒绝承接")}</Button>
+        <Button disabled={disabled || busy} onClick={() => void decide("reject")}>{tr("不沿用")}</Button>
       </>}
       <Button variant="ghost" disabled={busy} onClick={() => { setError(""); setRefresh(value => value + 1); }}>
-        {tr("重新核对来源")}
+        {tr("刷新旧版记录")}
       </Button>
     </div>
   </section>;

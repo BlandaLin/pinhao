@@ -70,7 +70,7 @@ const reviewLabels: Record<string, string> = {
   consistency: tr("译名与疑点复核"),
   resolve: tr("修改分歧核对"),
   commit: tr("保存校对结果"),
-  committed: tr("本轮终审完成"),
+  committed: tr("本轮已定稿"),
 };
 
 export type CompletionVerdict =
@@ -104,6 +104,7 @@ export type CompletionInfo = {
   glossaryUsage: { entries: number; missing: { source: string; translation: string; category: string }[] };
   latestBuild: { id: string; runtimeVerified: boolean; outputModified: boolean } | null;
   reviewCoverage?: ReviewCoverageSummary;
+  textUsage?: CompletionTextUsage;
 };
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -139,11 +140,11 @@ function strings(value: unknown): string[] {
 }
 
 const reviewCoverageNames: Record<ReviewCoverageKind, string> = {
-  reviewed: tr("逐处实审"),
-  representative: tr("代表覆盖"),
-  exempt: tr("抽样豁免"),
-  needs_evidence: tr("待补证"),
-  human: tr("人工定稿"),
+  reviewed: tr("逐句校对"),
+  representative: tr("同组复用校对"),
+  exempt: tr("低风险跳过"),
+  needs_evidence: tr("待确认疑点"),
+  human: tr("人工确认"),
 };
 const reviewCoverageKinds = Object.keys(reviewCoverageNames) as ReviewCoverageKind[];
 
@@ -347,14 +348,28 @@ export function completionFrom(value: unknown): CompletionInfo | null {
 /** 拉取完整度清单的纯文本版本，用于“查看清单”。 */
 export async function requestCompletionReport(input: {
   projectId: string;
-}): Promise<{ report: CompletionInfo | null; text: string }> {
+}): Promise<{ report: CompletionInfo | null; text: string; textUsage?: CompletionTextUsage }> {
   const result = await api.completionReport(input);
-  const report = normalizeCompletion(result?.report);
+  const rawReport = normalizeCompletion(result?.report);
   const usage = result?.textUsage;
+  const report = rawReport ? { ...rawReport, ...(usage ? { textUsage: usage } : {}) } : null;
   const sections = uiLanguage === "en" && report
     ? [englishCompletionReport(report), englishTextUsage(usage)] : [text(result?.text)];
   sections.push(referenceEstimateText(usage?.referenceEstimate));
-  return { report, text: sections.filter(Boolean).join("\n\n") };
+  return { report, text: sections.filter(Boolean).join("\n\n"), textUsage: usage };
+}
+
+function formatCompactEstimateAmount(amount: number): string {
+  if (amount > 0 && amount < 0.01) return "< 0.01";
+  const decimals = amount > 0 && amount < 1 ? 4 : 2;
+  return new Intl.NumberFormat(uiLocale, { minimumFractionDigits: 2, maximumFractionDigits: decimals }).format(amount);
+}
+
+function compactReferenceEstimateLine(estimate: ReferenceEstimate | undefined): string {
+  if (!estimate?.totals?.length) return "";
+  const totalAttempts = estimate.coveredAttempts + estimate.unpricedAttempts;
+  const amounts = estimate.totals.map(({ currency, amount }) => `${currency} ${formatCompactEstimateAmount(amount)}`).join(" / ");
+  return tr`本地参考估算：约 ${amounts}（已覆盖 ${estimate.coveredAttempts} / ${totalAttempts} 次请求，仅供参考，非服务商最终账单）`;
 }
 
 function referenceEstimateText(estimate: ReferenceEstimate | undefined): string {
@@ -517,10 +532,10 @@ export function ProgressPanel({
       {concurrency && <p className="status-progress-meta">{concurrency}</p>}
       {(review || progress.sceneProgress) && <p className="status-progress-meta">
         {!sceneInHeading && progress.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
-        {tr`终审完成 ${progress.phases.proofread.toLocaleString(uiLocale)}`}
+        {tr`已定稿 ${progress.phases.proofread.toLocaleString(uiLocale)}`}
       </p>}
       <p className="status-progress-note">{review
-        ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存。通过终审的译文会更新到工作台。")
+        ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存。定稿后的译文会更新到工作台。")
         : tr("统计范围：已提取文字。")}</p>
       <ReviewCoverageStatus coverage={progress.reviewCoverage} />
       {review && review.stage !== "committed" && onViewSceneReview && <Button
@@ -598,8 +613,10 @@ export function CompletionCard({
     loading: boolean;
     error: string;
     text: string;
+    textUsage?: CompletionTextUsage;
   } | null>(null);
   const summary = completion.summary;
+  const estimateLine = compactReferenceEstimateLine(completion.textUsage?.referenceEstimate);
   const untranslated = completion.blockers.filter((blocker) =>
     untranslatedKinds.has(blocker.kind),
   );
@@ -615,6 +632,7 @@ export function CompletionCard({
         loading: false,
         error: "",
         text: result.text || tr("无额外记录。"),
+        textUsage: result.textUsage ?? completion.textUsage,
       });
     } catch (failure) {
       setReport({ loading: false, error: errorMessage(failure), text: "" });
@@ -658,6 +676,7 @@ export function CompletionCard({
       </p>
       <p className="muted">{tr("统计范围：已提取文字。")}</p>
       <ReviewCoverageStatus coverage={completion.reviewCoverage} />
+      {estimateLine && <p className="status-progress-note" role="note">{estimateLine}</p>}
       {completion.blockers.length === 0 ? (
         <p className="completion-clear">
           <Check size={15} aria-hidden="true" />{tr("已提取的文字条目检查完成")}{trigger}</p>
@@ -733,7 +752,29 @@ export function CompletionCard({
           {report.loading ? (
             <p className="muted spaced">{tr("正在整理清单…")}</p>
           ) : report.text ? (
-            <pre className="report-text">{report.text}</pre>
+            <>
+              <div className="completion-checklist-overview">
+                <p>
+                  <strong>{tr("翻译概览：")}</strong>
+                  {tr`已译 ${summary.translated.toLocaleString(uiLocale)} · 未译 ${summary.untranslated.toLocaleString(uiLocale)} · 已跳过 ${summary.skipped.toLocaleString(uiLocale)}（${summary.completeness.toFixed(1)}%）`}
+                </p>
+                {reviewCoverageLine(completion.reviewCoverage) && (
+                  <p className="muted">{tr("校对覆盖：")}{reviewCoverageLine(completion.reviewCoverage)}</p>
+                )}
+                {report.textUsage?.total && (
+                  <p className="muted">
+                    {tr`文字请求 ${report.textUsage.total.requests.toLocaleString(uiLocale)} 次 · 输入 ${report.textUsage.total.promptTokens != null ? report.textUsage.total.promptTokens.toLocaleString(uiLocale) : tr("未知")} · 输出 ${report.textUsage.total.completionTokens != null ? report.textUsage.total.completionTokens.toLocaleString(uiLocale) : tr("未知")}${report.textUsage.total.cacheReadTokens ? tr` · 缓存读取 ${report.textUsage.total.cacheReadTokens.toLocaleString(uiLocale)}` : ""}`}
+                  </p>
+                )}
+                {compactReferenceEstimateLine(report.textUsage?.referenceEstimate) && (
+                  <p>{compactReferenceEstimateLine(report.textUsage?.referenceEstimate)}</p>
+                )}
+              </div>
+              <details className="checks">
+                <summary>{tr("查看完整请求账本")}</summary>
+                <pre className="report-text">{report.text}</pre>
+              </details>
+            </>
           ) : null}
           <div className="dialog-actions">
             <Button onClick={() => setReport(null)} disabled={report.loading}>{tr("关闭")}</Button>

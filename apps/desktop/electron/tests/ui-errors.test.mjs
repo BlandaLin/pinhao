@@ -7,7 +7,7 @@ const { translate } = await import('../../shared/ui-language.js');
 
 test('text reply failures are not described as network failures or shown as long ID inventories', () => {
   const noMarkers = errorMessage(new Error('没有找到合法文字协议区。'));
-  assert.match(noMarkers, /没有按文字标记交稿.*原回包已保留/);
+  assert.match(noMarkers, /没有按要求格式返回译文.*模型原始回复已保留/);
   const id = 'u-012345678901234567890123';
   const missing = errorMessage(`本批还需补齐 44 个 ID：${Array(44).fill(id).join('、')}。待修正条目：${id}`);
   assert.match(missing, /44 条文字未通过检查.*现有成果已保留/);
@@ -16,7 +16,7 @@ test('text reply failures are not described as network failures or shown as long
   const controls = errorMessage(new Error(`请使用已有保护标记表示换行或引擎控制符：${id}`));
   assert.match(controls, /保留原文的保护标记及顺序/);
   const structured = errorMessage({ code: 'INVALID_RESPONSE', category: 'response_structure', message: 'reply mismatch' });
-  assert.match(structured, /文字交稿检查.*反馈请求记录/);
+  assert.match(structured, /格式检查.*反馈请求记录/);
   for (const message of [noMarkers, missing, controls, structured])
     assert.doesNotMatch(message, /检查网络|更换模型|接口暂未恢复/);
   for (const message of [noMarkers, controls, structured])
@@ -64,7 +64,7 @@ test('native text rejection explains retained evidence and a content correction 
   ]) {
     const message = errorMessage(failure);
     assert.match(message, /译文未通过游戏文字规则检查.*尚未写入游戏/);
-    assert.match(message, /原回包和其他有效成果已保留/);
+    assert.match(message, /模型原始回复和其他有效成果已保留/);
     assert.match(message, /继续制作.*修正被拒绝的文字/);
     assert.doesNotMatch(message, /重新完整解压|更换模型|New engine/);
   }

@@ -124,16 +124,16 @@ export function normalizeVerifiedBilling(connection) {
 
 export function textBudgetStop(stopReason) {
   const message = {
-    'text-send-limit': '文字任务已达到实际发送次数上限，已保存进度。',
-    'text-evidence-limit': '文字任务已达到补查续询次数上限，已保存进度。',
-    'text-token-limit': '剩余 token 额度不足以预占本次请求，已保存进度。',
-    'text-cost-limit': '剩余金额不足以预占本次请求，已保存进度。',
-    'text-budget-invalid': '已保存的文字任务预算无效，已停止发送。',
-    'text-cost-currency-conflict': '已保存的硬金额上限与当前设置币种不同，已停止发送。',
-    'unverified-input-bound': '文字任务缺少经核实的输入 token 上限，已停止发送。',
-    'unbounded-output': '文字模型缺少可执行的输出 token 上限，已停止发送。',
-    'unverified-pricing': '文字模型缺少同币种、经核实的费率，已停止发送。',
-  }[stopReason] ?? '文字任务已达到发送预算或存在待核请求，已停止发送。';
+    'text-send-limit': '已达到单任务请求次数上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。',
+    'text-evidence-limit': '本批查证上下文次数已达上限，进度已保存。可前往「设置 → 翻译与校对预算」调高上限后再点「继续制作」。',
+    'text-token-limit': '已达到设定的 Token 上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。',
+    'text-cost-limit': '已达到设定的费用上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。',
+    'text-budget-invalid': '已保存的翻译与校对预算无效，已暂停发送。请在「设置 → 翻译与校对预算」核对后再继续。',
+    'text-cost-currency-conflict': '已保存的费用上限币种与当前设置不同，已暂停发送。请在「设置 → 翻译与校对预算」统一币种后再继续。',
+    'unverified-input-bound': '缺少已核实的单次输入 Token 上限，已暂停发送。请在「设置 → 文字模型计费资料」填写后再继续。',
+    'unbounded-output': '文字模型缺少可执行的输出 Token 上限，已暂停发送。请在「设置 → 文字模型计费资料」核对后再继续。',
+    'unverified-pricing': '文字模型缺少同币种的已核实单价，已暂停发送。请在「设置 → 文字模型计费资料」核对后再继续。',
+  }[stopReason] ?? '已达到发送预算上限或存在待核对请求，已暂停发送并保留进度。';
   return Object.assign(new Error(message), { code: 'TEXT_REQUEST_BUDGET_STOP', category: 'text_budget', stopReason });
 }
 

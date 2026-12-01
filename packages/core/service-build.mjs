@@ -443,7 +443,7 @@ export function createServiceBuild({
               adaptationRequest: { id: current.adaptationRequest?.kind === 'build-repair' ? current.adaptationRequest.id : randomUUID(),
                 kind: 'build-repair', nativeRevision: getNativeRevision(), failure: { code: 'NATIVE_BUILD_FAILED', message: repairBundle.error, repairBundle } },
               adaptationDeferred: false, adaptationProgress: { status: 'needs-review', retryable: attempts < 3, blocked: attempts >= 3,
-                reason: attempts >= 3 ? '同一构建问题已保存，请调整技术模型后继续修复' : '构建诊断已保存，技术 Agent 将继续修复' } });
+                reason: attempts >= 3 ? '同一构建问题已保存，请调整技术模型后继续修复' : '构建诊断已保存，技术助手将继续修复' } });
             error.repairQueued = attempts < 3 && project.status === 'running';
           }
           throw error;

@@ -3,6 +3,13 @@ import { useState } from 'react';
 import type { AssistSaveBackups } from '../../../packages/contracts/index';
 import { Button, Modal } from './components';
 
+function formatBackupSize(bytes: number | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes)) return '?';
+  if (bytes < 1024) return `${bytes.toLocaleString(uiLocale)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 export default function AssistSaveBackupDialog({ data, busy, onClose, onRestore }: {
   data: AssistSaveBackups;
   busy: boolean;
@@ -16,9 +23,9 @@ export default function AssistSaveBackupDialog({ data, busy, onClose, onRestore 
     <p className="dialog-intro">{tr("请先关闭游戏。备份会恢复到原存档位置：已有文件先备份，缺失文件重新创建。恢复后在游戏中读档。")}</p>
     {data.backups.length ? <label className="field">
       <span>{tr("选择备份时间")}</span>
-      <select value={selected} disabled={busy} onChange={event => setSelected(event.target.value)}>
-        {data.backups.map(backup => <option key={backup.id} value={backup.id} disabled={backup.status !== 'available'}>
-          {backup.createdAt ? new Date(backup.createdAt).toLocaleString(uiLocale) : tr('时间未知')} · {backup.bytes?.toLocaleString(uiLocale) ?? '?'}{tr(" 字节 · ")}{backup.id.slice(0, 8)}{backup.status !== 'available' ? tr(' · 不可用') : ''}
+      <select value={selected} disabled={busy} title={backup?.id} onChange={event => setSelected(event.target.value)}>
+        {data.backups.map((item, index) => <option key={item.id} value={item.id} title={item.id} disabled={item.status !== 'available'}>
+          {item.createdAt ? new Date(item.createdAt).toLocaleString(uiLocale) : tr('时间未知')} · {formatBackupSize(item.bytes)} (#{index + 1}){item.status !== 'available' ? tr(' · 不可用') : ''}
         </option>)}
       </select>
     </label> : <p className="dialog-intro">{tr("当前工程还没有可恢复的存档备份。")}</p>}

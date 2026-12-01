@@ -703,7 +703,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const selected = fixed ?? configuredConnection(role);
     const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected),
       verifiedBilling: normalizeVerifiedBilling(selected) };
-    if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术 Agent 选择已配置的共享连接' : '请在设置中填写模型名称');
+    if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术助手选择已配置的共享连接' : '请在设置中填写模型名称');
     const url = new URL(connection.baseUrl);
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('API 地址需要 HTTP 或 HTTPS');
     if (selected.keyCipher) {
@@ -1847,7 +1847,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId).filter(record => !record.targetUnitIds?.length
       || pending.some(unit => record.targetUnitIds.includes(unit.id)));
     if (awaiting.some(record => !replay || record.requestId !== last.id)) {
-      throw textStopError('TEXT_REQUEST_AWAITING', '上次发送缺少可核对的回执，已保留账目与未完成目标。', 'unconfirmed-send');
+      throw textStopError('TEXT_REQUEST_AWAITING', '上一条请求未能确认是否扣费，为防重复扣费已暂停并保留进度。核对服务商账单后点击「继续制作」。', 'unconfirmed-send');
     }
     if (!replay && requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
       throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
@@ -3734,7 +3734,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             resolveIssues(id, ['adapter', 'native-dependency']);
             return detail(id);
           }
-          throw Object.assign(new Error('原生资源往返已完成，技术 Agent 继续定位显示文字'), { code: 'ZERO_TEXT_UNITS' });
+          throw Object.assign(new Error('原生资源往返已完成，技术助手继续定位显示文字'), { code: 'ZERO_TEXT_UNITS' });
         }
         store.transaction(id, () => {
           const options = buttonOptions(requiredProject(id));
