@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
-const rootFiles = new Set(['.gitattributes', '.gitignore', 'COPYING', 'LICENSE', 'README.md', 'README.en.md', 'package.json', 'package-lock.json']);
+const rootFiles = new Set(['.gitattributes', '.gitignore', 'CHANGELOG.md', 'CODE_OF_CONDUCT.md', 'COPYING', 'LICENSE', 'README.md', 'README.en.md', 'SECURITY.md', 'package.json', 'package-lock.json']);
 const publicRoots = new Set(['adapters', 'apps', 'docs', 'kits', 'packages', 'scripts', 'tools', '.github']);
 const privateFiles = new Set(['docs/product/FEEDBACK.md', 'scripts/consolidate_legacy.py', 'scripts/index_cases.py', 'scripts/verify_project.py']);
 const privateDirectories = new Set(['local', 'games', 'work', 'artifacts', 'toolchains', 'node_modules', 'dist', 'dist-host', 'release', 'releases', '__pycache__', '.git', '.codex', '.agents', '.venv']);

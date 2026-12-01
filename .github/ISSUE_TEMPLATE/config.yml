@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Discussions / 社区交流与翻译风格分享
+    url: https://github.com/BlandaLin/pinhao/discussions
+    about: 提问、交流模型配置、分享译文风格或讨论新想法 / Ask questions, share model setups or translation styles, and discuss ideas.
+  - name: Release Notes & Known Issues / 更新日志与已知问题
+    url: https://github.com/BlandaLin/pinhao/blob/main/CHANGELOG.md
+    about: 提交问题前可先查看最新版本说明 / Check the latest release notes and known issues before filing a bug.
+  - name: Security Vulnerability / 私下报告安全漏洞
+    url: https://github.com/BlandaLin/pinhao/security/advisories/new
+    about: 请勿在公开 Issue 披露安全漏洞或密钥问题 / Report security issues privately instead of opening a public issue.
