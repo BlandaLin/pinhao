@@ -13,7 +13,7 @@ directory fields and checks the final file inventory and every payload hash.
 - Godot PCK reader specification: https://github.com/godotengine/godot/blob/4.4.1-stable/core/io/file_access_pack.cpp
 - Godot engine license and dependency notices: https://github.com/godotengine/godot/blob/4.4.1-stable/COPYRIGHT.txt
 
-Run `node scripts/prepare-godot-tools.mjs` to prepare the verified Windows helper.
+Run `node --use-system-ca scripts/prepare-godot-tools.mjs` to prepare the verified Windows helper.
 The helper runs headlessly as a separate process. Runtime artifacts stay in the
 local dependency directory and are copied as dependencies when packaging the
 desktop product. Each exported game retains its own executable and dependencies;

@@ -5,6 +5,7 @@ import { rejectsStream, fieldRejected, markFieldRejected, modelCompatibilityKey,
 import { providerCapacityFailure } from '../core/request-recovery.mjs';
 import { recordUsage } from '../core/usage.mjs';
 import { applyModelReasoning } from '../core/model-reasoning.mjs';
+import { fetchModel, validateModelTarget } from '../core/model-network.mjs';
 
 const stamp = () => new Date().toISOString();
 const isJson = response => /^application\/(?:[^;]+\+)?json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '');
@@ -70,7 +71,7 @@ async function abortable(operation, signal) {
 /** Capture HTTP evidence without charging local persistence time to the network deadline. */
 // Observed technical requests need ~130s of silence-tolerant waiting; a 120s idle window killed them
 // just before they answered. The idle window is the deadlock guard, the total caps one stream.
-export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetch,
+export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetchModel,
   role = 'technical', model, onWait, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
@@ -212,7 +213,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       if (reservation) context.owner.markSent(httpAttemptId);
       let response = await abortable(async () => {
         fetchStarted = true;
-        const sent = fetchImpl(url, { ...input, signal });
+        const sent = fetchImpl(url, { ...input, signal, redirect: 'manual' });
         const presented = onModelPresented?.({ modelRequestId: httpAttemptId, messages: material?.messages ?? [] });
         return (await Promise.all([sent, presented]))[0];
       }, signal);
@@ -247,6 +248,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
     } catch (error) { await complete(error); throw error; }
   };
   const request = async (url, input = {}) => {
+    validateModelTarget(url, connection?.baseUrl);
     let material; try { material = JSON.parse(input.body); } catch {}
     const host = modelCompatibilityKey({ url, model: material?.model ?? connection?.model ?? model });
     const key = modelConnectionKey({ url, model: material?.model ?? model, apiKey: secrets[0] });

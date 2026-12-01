@@ -5,7 +5,7 @@ reader/writer. It is a separate dependency, not copied into the product source.
 
 - Source: https://github.com/K0lb3/UnityPy/tree/v1.23.0
 - Package: https://pypi.org/project/UnityPy/1.23.0/
-- Preparation: `node scripts/prepare-unity-tools.mjs`
+- Preparation: `node --use-system-ca scripts/prepare-unity-tools.mjs`
 - Runtime search: `PINHAO_UNITYPY`, then `local/dependencies/unitypy`.
 
 The preparation script pins Windows CPython 3.12 wheels by version, filename and

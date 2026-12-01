@@ -1,7 +1,9 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { createService } from '../../../packages/core/service.mjs';
+import { setModelSystemFetch } from '../../../packages/core/model-network.mjs';
 import { productWorker } from './host.mjs';
 import { configureSystemTrust } from './network.mjs';
+import { createWorkerProviderFetch } from './network-bridge.mjs';
 
 const errorRecord = error => ({ ...error, name: error?.name || 'Error', message: error?.message || String(error), stack: error?.stack });
 const secrets = new Map(), active = new Set();
@@ -41,6 +43,7 @@ parentPort.on('message', message => {
 
 try {
   configureSystemTrust();
+  if (workerData.systemProxy) setModelSystemFetch(createWorkerProviderFetch(parentPort));
   service = await createService({ dataDir: workerData.dataDir, defaultFontPath: workerData.defaultFontPath, defaultTargetLanguage: workerData.defaultTargetLanguage, deferCatalog: true,
     compactIssueDetails: true,
     ...(workerData.workerOptions?.dshRuntimeRoot ? { adaptationProvider: async options => {

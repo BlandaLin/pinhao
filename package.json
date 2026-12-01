@@ -8,17 +8,18 @@
     "apps/desktop"
   ],
   "scripts": {
-    "dev": "node apps/desktop/electron/dev-server.mjs",
+    "dev": "node --use-system-ca apps/desktop/electron/dev-server.mjs",
     "desktop": "npm run build && electron apps/desktop",
     "build": "npm run build --workspace apps/desktop",
     "test": "node scripts/test-ci.mjs all",
-    "eval:technical": "node scripts/eval-technical.mjs",
+    "eval:technical": "node --use-system-ca scripts/eval-technical.mjs",
     "test:engines": "python -B -m unittest discover -s adapters/python -p test_*.py -v && node adapters/python/test_runtime.cjs",
     "test:ui": "node scripts/test-ui.mjs",
     "test:ci": "node scripts/test-ci.mjs fast",
     "test:ci:extended": "node scripts/test-ci.mjs extended",
     "check:public": "node scripts/public-source.mjs",
-    "prepare:tools": "node scripts/prepare-tools.mjs",
+    "prepare:tools": "node --use-system-ca scripts/prepare-tools.mjs",
+    "prepare:runtime": "node --use-system-ca scripts/prepare-runtime.mjs",
     "prepare:dsh": "node scripts/prepare-dsh.mjs",
     "package": "npm run build && node scripts/package-desktop.mjs"
   },
@@ -29,6 +30,7 @@
     "diff": "8.0.2",
     "quickjs-emscripten": "0.31.0",
     "sharp": "0.35.5",
+    "undici": "7.30.1",
     "zod": "4.6.7"
   },
   "devDependencies": {

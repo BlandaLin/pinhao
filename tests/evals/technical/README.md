@@ -10,7 +10,7 @@ Run contract checks without credentials or network:
 
 ```powershell
 node --test tests/evals/technical/*.test.mjs
-node scripts/eval-technical.mjs help
+npm run eval:technical -- help
 ```
 
 An explicit private JSON configuration must contain `sourceRoot`, `gameDir`,
@@ -21,11 +21,11 @@ credentials, game content, machine paths or grading answers in a public config.
 Source/lockfiles, the Python executable and all dependency files are fingerprinted.
 
 ```powershell
-node scripts/eval-technical.mjs plan --config=private-config.json
-node scripts/eval-technical.mjs run --config=private-config.json
-node scripts/eval-technical.mjs run --config=private-config.json --resume=episode-directory
-node scripts/eval-technical.mjs grade --episode=episode-directory --expectations=private-answers.json
-node scripts/eval-technical.mjs compare --before=before-directory --after=after-directory --expectations=private-answers.json
+npm run eval:technical -- plan --config=private-config.json
+npm run eval:technical -- run --config=private-config.json
+npm run eval:technical -- run --config=private-config.json --resume=episode-directory
+npm run eval:technical -- grade --episode=episode-directory --expectations=private-answers.json
+npm run eval:technical -- compare --before=before-directory --after=after-directory --expectations=private-answers.json
 ```
 
 `run` reads one private stdin line `{"apiKey":"..."}` with terminal echo disabled.

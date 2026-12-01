@@ -10,7 +10,7 @@ const contextOverflow = text => /context[_ -]?(?:length[_ -]?)?(?:exceed|overflo
 
 /** A job-local model endpoint. Provider credentials never enter the runtime process. */
 export async function createDshModelRelay({ connection, capacity, requestContext, directory, contentDirectory, signal,
-  onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl = fetch, requestTimeoutMs,
+  onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl, requestTimeoutMs,
   requestTotalTimeoutMs, maxRequestBytes = 32 * 1024 * 1024 } = {}) {
   if (!connection?.baseUrl || !connection?.model || !connection?.apiKey) throw fault('TECHNICAL_CONNECTION_REQUIRED', 'DSH needs a configured technical model connection');
   const { maxTokens } = dshModelCapacity(connection, capacity);

@@ -1,6 +1,7 @@
 import { tr, uiLanguage, uiMessage } from "../shared/ui-language.js";
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, protocol, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, net, protocol, safeStorage, session, shell } from 'electron';
 import { commandErrorRecord } from '../../../packages/contracts/command-errors.js';
+import { setModelSystemFetch } from '../../../packages/core/model-network.mjs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { appendFileSync } from 'node:fs';
@@ -8,7 +9,7 @@ import { createServiceClient } from './service-client.mjs';
 import { createGameSessions, existingPathWithin, gameExecutable, productWorker, revealExportedFile, seedDefaultFont, serviceMethods, startGame } from './host.mjs';
 import { createAssistBridge } from '../../../packages/runtime/assist.mjs';
 import { runDesktopSmoke } from './smoke.mjs';
-import { configureSystemTrust } from './network.mjs';
+import { configureSystemTrust, createDesktopProviderFetch } from './network.mjs';
 import { resolveGameImport } from './game-import.mjs';
 import { fontCatalog, fontPreview } from './fonts.mjs';
 import { createRecollectionHost } from './recollection-host.mjs';
@@ -55,6 +56,8 @@ else {
   smokeLog('Electron ready');
   Menu.setApplicationMenu(null);
   const trust = configureSystemTrust();
+  const providerFetch = createDesktopProviderFetch(session.fromPartition('pinhao-provider', { cache: false }), net.request);
+  setModelSystemFetch(providerFetch);
   smokeLog(`Network trust ready: ${trust.system} system roots, ${trust.total} total roots`);
   const resourceRoot = app.isPackaged ? path.join(app.getAppPath(), 'resources') : sourceRoot;
   const pythonPath = app.isPackaged
@@ -96,7 +99,7 @@ else {
     };
   const engineWorker = productWorker(workerOptions);
   service = await createServiceClient({
-    dataDir, secrets, defaultFontPath: defaultFont.fontPath,
+    dataDir, secrets, providerFetch, defaultFontPath: defaultFont.fontPath,
     defaultTargetLanguage: uiLanguage === 'en' ? 'en' : 'zh-Hans',
     workerOptions,
     // Quitting races with in-flight work (a delete plus a running translation still emits

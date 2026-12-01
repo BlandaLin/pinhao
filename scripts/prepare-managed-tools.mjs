@@ -25,7 +25,7 @@ async function managedSourceHashes(directory) {
 export async function validateManagedSourceIdentity(directory, sourceHashes) {
   const sources = await managedSourceHashes(directory);
   for (const file of managedSources) {
-    if (sources[file] !== sourceHashes?.[file]) throw new Error(`Managed tool source identity mismatch: ${file}; run prepare-managed-tools.mjs`);
+    if (sources[file] !== sourceHashes?.[file]) throw new Error(`Managed tool source identity mismatch: ${file}. Run node --use-system-ca scripts/prepare-managed-tools.mjs`);
   }
 }
 

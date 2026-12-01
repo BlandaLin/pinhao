@@ -7,6 +7,7 @@ import { createTextWire, decodeTextResponse, TEXT_WIRE_VERSION } from './text-wi
 import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { languageContext, legacyPromptContext } from './text-context.mjs';
+import { fetchModel, validateModelTarget } from './model-network.mjs';
 import { fixedTranslationTokens, templateTokenPattern } from '../exchange/index.mjs';
 
 // This versions translation meaning/dependencies, not the replaceable reply framing.
@@ -581,6 +582,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const provider = createOpenAICompatible({
     name: 'user-provider', baseURL: baseUrl.replace(/\/+$/, ''), apiKey: connection.apiKey || undefined,
     fetch: async (url, options) => {
+      validateModelTarget(url, baseUrl);
       const send = async (requestOptions, compatibilityField) => {
         queueSignal?.throwIfAborted();
         const body = JSON.parse(requestOptions.body);
@@ -607,7 +609,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         }
         requestId = responseHeaders = statusCode = rawUsage = capacityFailure = undefined;
         transportRequests = index;
-        const pending = fetch(url, reserveSend ? { ...requestOptions, redirect: 'manual' } : requestOptions);
+        const pending = fetchModel(url, requestOptions);
         if (reserveSend) {
           // Preserve the durable reservation if execution stops between it and the dispatch evidence.
           void pending.catch(() => {});

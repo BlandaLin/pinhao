@@ -3,6 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import { Menu } from 'electron';
+import { fetchModel } from '../../../packages/core/model-network.mjs';
 import { tr, uiLanguage } from '../shared/ui-language.js';
 
 async function verifyWelcome(window, dataDir) {
@@ -126,7 +127,7 @@ export async function runDesktopSmoke({ service, window, windowIcon, secrets, da
   const fontsVerified = process.env.PINHAO_SMOKE_FONTS === '1' ? await verifyFontChoices(window, dataDir) : undefined;
   let httpsDiagnostic;
   if (process.env.PINHAO_SMOKE_DEEPSEEK === '1') {
-    const response = await fetch('https://api.deepseek.com/models', { signal: AbortSignal.timeout(20_000) });
+    const response = await fetchModel('https://api.deepseek.com/models', { signal: AbortSignal.timeout(20_000) });
     httpsDiagnostic = { host: 'api.deepseek.com', status: response.status, tlsVerified: true, authenticated: false };
     await response.body?.cancel();
   }

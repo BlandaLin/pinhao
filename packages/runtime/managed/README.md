@@ -26,7 +26,7 @@ separately. BepInEx/Il2CppInterop offer an open-source route for native Unity
 runtimes, requiring an architecture/version-specific loader and generated
 interop assemblies. This Mono/.NET bridge makes no IL2CPP runtime claim.
 
-Preparation: `node scripts/prepare-managed-tools.mjs`. The distributable tools
+Preparation with `node --use-system-ca scripts/prepare-managed-tools.mjs`. The distributable tools
 are `Mono.Cecil.dll`, `Mono.Cecil-LICENSE.txt`, `Pinhao.ManagedPatch.exe`,
 `Pinhao.UnityDisplay.exe`, `Pinhao.FontFallback.dll`,
 `net20/Pinhao.ManagedAssist.dll`, `net40/Pinhao.ManagedAssist.dll`, and

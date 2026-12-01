@@ -8,12 +8,23 @@ const run = promisify(execFile);
 export const DSH_COMMIT = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = path.join(root, 'local/upstream/deepseek-harness');
-const execute = async (program, args, cwd) => {
-  const result = await run(program, args, { cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+const execute = async (program, args, cwd, env) => {
+  const result = await run(program, args, { cwd, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
   return result.stdout.trim();
 };
+
+async function executePackageManager(packageManager, args) {
+  const npmFromScript = process.env.npm_execpath;
+  const nodeDirectory = path.dirname(process.execPath);
+  const npm = npmFromScript && path.basename(npmFromScript) === 'npm-cli.js' ? npmFromScript
+    : path.join(nodeDirectory, process.platform === 'win32' ? 'node_modules/npm/bin/npm-cli.js' : 'npm');
+  await access(npm).catch(() => { throw new Error('Run npm run prepare:dsh using the npm bundled with Node.js.'); });
+  // npm starts pnpm separately, so propagate system trust to that tool as well.
+  await execute(process.execPath, ['--use-system-ca', npm, 'exec', '--yes', '--', packageManager, ...args], directory,
+    { ...process.env, NODE_USE_SYSTEM_CA: '1' });
+}
 
 /** Prepare the exact upstream, not a registry package sharing its version label. */
 export async function prepareDsh({ build = false } = {}) {
@@ -30,17 +41,11 @@ export async function prepareDsh({ build = false } = {}) {
   if (changed) throw new Error('Fixed DSH source has local edits; refusing to treat it as the pinned runtime.');
   const metadata = JSON.parse(await readFile(path.join(directory, 'package.json'), 'utf8'));
   if (metadata.packageManager !== 'pnpm@11.28.5') throw new Error('Unexpected upstream dependency manager');
-  const args = ['--yes', metadata.packageManager, '--filter', '*',
+  await executePackageManager(metadata.packageManager, ['--filter', '*',
     '--filter', '!@deepseek-ai/dsh-client-ui-sidebar-documentpreview',
-    'install', '--frozen-lockfile', '--ignore-scripts', '--reporter=append-only'];
-  // These are fixed developer setup arguments, not model-supplied shell text.
-  if (process.platform === 'win32') await execute('cmd.exe', ['/d', '/s', '/c', ['npx', ...args].join(' ')], directory);
-  else await execute('npx', args, directory);
-  if (build) {
-    const compile = ['--yes', metadata.packageManager, 'exec', 'tsx', 'scripts/compile-referenced-projects.ts', 'host-libraries'];
-    if (process.platform === 'win32') await execute('cmd.exe', ['/d', '/s', '/c', ['npx', ...compile].join(' ')], directory);
-    else await execute('npx', compile, directory);
-  }
+    'install', '--frozen-lockfile', '--ignore-scripts', '--reporter=append-only']);
+  if (build) await executePackageManager(metadata.packageManager,
+    ['exec', 'tsx', 'scripts/compile-referenced-projects.ts', 'host-libraries']);
   return { directory, commit: head, upstreamVersion: metadata.version, packageManager: metadata.packageManager, built: build };
 }
 
