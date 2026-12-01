@@ -14,13 +14,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - name: Use non-8.3 Windows temp directory
+      - name: Use canonical Windows temp directory
+        shell: pwsh
         run: |
-          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
-          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
-          "TEMP=$ciTemp" >> $env:GITHUB_ENV
-          "TMP=$ciTemp" >> $env:GITHUB_ENV
-          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
+          $resolved = (Resolve-Path -LiteralPath $env:TEMP).Path
+          $sig = '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+          $k32 = Add-Type -MemberDefinition $sig -Name 'K32LongPath' -Namespace 'PinhaoCi' -PassThru
+          $sb = [System.Text.StringBuilder]::new(1024)
+          $len = $k32::GetLongPathName($resolved, $sb, $sb.Capacity)
+          $longTemp = if ($len -gt 0 -and $len -lt $sb.Capacity) { $sb.ToString() } else { $resolved }
+          Write-Host "Canonical TEMP=$longTemp"
+          "TEMP=$longTemp" >> $env:GITHUB_ENV
+          "TMP=$longTemp" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -47,13 +52,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
-      - name: Use non-8.3 Windows temp directory
+      - name: Use canonical Windows temp directory
+        shell: pwsh
         run: |
-          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
-          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
-          "TEMP=$ciTemp" >> $env:GITHUB_ENV
-          "TMP=$ciTemp" >> $env:GITHUB_ENV
-          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
+          $resolved = (Resolve-Path -LiteralPath $env:TEMP).Path
+          $sig = '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+          $k32 = Add-Type -MemberDefinition $sig -Name 'K32LongPath' -Namespace 'PinhaoCi' -PassThru
+          $sb = [System.Text.StringBuilder]::new(1024)
+          $len = $k32::GetLongPathName($resolved, $sb, $sb.Capacity)
+          $longTemp = if ($len -gt 0 -and $len -lt $sb.Capacity) { $sb.ToString() } else { $resolved }
+          Write-Host "Canonical TEMP=$longTemp"
+          "TEMP=$longTemp" >> $env:GITHUB_ENV
+          "TMP=$longTemp" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -89,13 +99,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - name: Use non-8.3 Windows temp directory
+      - name: Use canonical Windows temp directory
+        shell: pwsh
         run: |
-          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
-          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
-          "TEMP=$ciTemp" >> $env:GITHUB_ENV
-          "TMP=$ciTemp" >> $env:GITHUB_ENV
-          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
+          $resolved = (Resolve-Path -LiteralPath $env:TEMP).Path
+          $sig = '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+          $k32 = Add-Type -MemberDefinition $sig -Name 'K32LongPath' -Namespace 'PinhaoCi' -PassThru
+          $sb = [System.Text.StringBuilder]::new(1024)
+          $len = $k32::GetLongPathName($resolved, $sb, $sb.Capacity)
+          $longTemp = if ($len -gt 0 -and $len -lt $sb.Capacity) { $sb.ToString() } else { $resolved }
+          Write-Host "Canonical TEMP=$longTemp"
+          "TEMP=$longTemp" >> $env:GITHUB_ENV
+          "TMP=$longTemp" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -134,13 +149,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - name: Use non-8.3 Windows temp directory
+      - name: Use canonical Windows temp directory
+        shell: pwsh
         run: |
-          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
-          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
-          "TEMP=$ciTemp" >> $env:GITHUB_ENV
-          "TMP=$ciTemp" >> $env:GITHUB_ENV
-          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
+          $resolved = (Resolve-Path -LiteralPath $env:TEMP).Path
+          $sig = '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+          $k32 = Add-Type -MemberDefinition $sig -Name 'K32LongPath' -Namespace 'PinhaoCi' -PassThru
+          $sb = [System.Text.StringBuilder]::new(1024)
+          $len = $k32::GetLongPathName($resolved, $sb, $sb.Capacity)
+          $longTemp = if ($len -gt 0 -and $len -lt $sb.Capacity) { $sb.ToString() } else { $resolved }
+          Write-Host "Canonical TEMP=$longTemp"
+          "TEMP=$longTemp" >> $env:GITHUB_ENV
+          "TMP=$longTemp" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

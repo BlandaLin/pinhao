@@ -122,7 +122,15 @@ test('file bridge tracks authenticated rewrites rather than rereading an unchang
   const rewrite = async (text, atomic = false) => {
     now += 1000;
     await writeFile(atomic ? stateFile + '.tmp' : stateFile, text);
-    if (atomic) await rename(stateFile + '.tmp', stateFile);
+    if (atomic) {
+      for (let attempt = 0; ; attempt++) {
+        try { await rename(stateFile + '.tmp', stateFile); break; }
+        catch (error) {
+          if (attempt >= 8 || !['EPERM', 'EBUSY'].includes(error?.code)) throw error;
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
+    }
     await new Promise(resolve => setTimeout(resolve, 300));
   };
   await rewrite(payload);
