@@ -178,3 +178,26 @@ test('Claude stream cancellation reaches the native body', async () => {
   await reader.cancel(reason);
   assert.equal(await cancellation.promise, reason);
 });
+
+
+test('Claude splits stable Pinhao user prompt prefix into a cached block without altering combined text', () => {
+  const stable = '【交稿方式】\n' + '规则说明。'.repeat(100);
+  const dynamic = '\n【待处理文字】\n[u1]\n原文：\nHello';
+  const full = stable + dynamic;
+  const req = buildAnthropicRequest({
+    baseUrl: 'https://api.anthropic.com/v1',
+    apiKey: 'sk-ant-test',
+    body: {
+      model: 'claude-sonnet-4-6',
+      messages: [
+        { role: 'system', content: '你是资深游戏本地化译者。' },
+        { role: 'user', content: full },
+      ],
+    },
+  });
+  assert.equal(req.body.messages.length, 1);
+  assert.equal(req.body.messages[0].content.length, 2);
+  assert.deepEqual(req.body.messages[0].content[0].cache_control, { type: 'ephemeral' });
+  assert.equal(req.body.messages[0].content[1].cache_control, undefined);
+  assert.equal(req.body.messages[0].content.map(b => b.text).join(''), full);
+});

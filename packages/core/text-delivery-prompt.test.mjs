@@ -56,8 +56,8 @@ function commonPrefixLength(left, right) {
 
 const voiceScenarios = [['empty', 0, 0], ['one', 1, 1], ['full', 8, 8], ['over cap', 12, 8]];
 const prefixBaselines = [
-  ['translation', 1316, 1335, 1317, '31747c7f19172b296c48323cf114c0db38c71552409c826e80150edc8a68f0f6'],
-  ['proofreading', 1342, 1361, 1343, '0f967da1c653397865e1c62415aed3f1cbf69be45c7dfba90b0dac0d3b2380f8'],
+  ['translation', 1093, 1112, 1094, '613fff9abc0a1980c0edd18afb5e7f194cfd982270b0e6533ece7a3ed3aaf2be'],
+  ['proofreading', 1049, 1068, 1050, '23f2513ee948657f465255649b2a055ad123a28df52242dbe78d43972532752b'],
 ];
 for (const [role, fixedLength, ordinaryLength, repairLength, fixedHash, scenario, count, expected]
   of prefixBaselines.flatMap(baseline => voiceScenarios.map(variant => [...baseline, ...variant]))) test(`${role} ${scenario} voice cards preserve the fixed prefix and both longest common prefixes`, t => {

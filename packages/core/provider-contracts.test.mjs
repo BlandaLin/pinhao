@@ -155,3 +155,16 @@ test('response classes distinguish truncation, refusal, reasoning, empty final a
   ]) assert.throws(() => parseModelResponse(raw, metadata), { code });
   assert.deepEqual(parseModelResponse('{"text":[]}', { finishReason: 'length' }), { text: [] });
 });
+
+
+test('taskPrompt prunes absent evidenceAccess/story instructions and adds English craft guidance for English targets', () => {
+  const plain = taskPrompt('translation', [unit('p1', 'Attack', { kind: 'menu' })], 'zh-Hans');
+  assert.doesNotMatch(plain.prompt, /evidenceAccess/);
+  assert.doesNotMatch(plain.prompt, /"story":\{"kind":"scene"/);
+  assert.match(plain.system, /菜单按钮与界面标签简短干练/);
+  const english = taskPrompt('translation', [unit('p2', 'おはよう', { kind: 'dialogue' })], 'en');
+  assert.match(english.system, /English craft:/);
+  const englishReview = taskPrompt('proofreading', [unit('p3', 'おはよう', { translation: 'Good morning.' })], 'en-US', [], [], { reviewProtocol: true });
+  assert.match(englishReview.system, /English craft:/);
+  assert.match(englishReview.system, /对本就准确自然的既有译文保持克制/);
+});

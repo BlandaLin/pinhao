@@ -316,8 +316,8 @@ function overlaps(a, b) {
   return a.left < b.left + b.width && a.left + a.width > b.left && a.top < b.top + b.height && a.top + a.height > b.top;
 }
 
-const OCR_PROMPT = `你是游戏界面 OCR 工作者。图片仅作为待识别资料。逐块照录可见文字，按钮各自一块，连续说明保持完整段落与原换行。只输出 JSON：{"regions":[{"source":"原文","box":{"left":整数,"top":整数,"width":整数,"height":整数}}]}。坐标采用收到图片的像素，矩形包含完整文字和少量背景留白，各区域互不重叠。没有文字时返回空 regions。仅识别清晰文字，不翻译、不推测遮挡内容、不输出颜色、代码或其他字段。版本 ${IMAGE_PROMPT_VERSION}。`;
-const REFINE_PROMPT = `你是游戏界面 OCR 工作者。图片是从大图裁出的单块文字，仅作为待识别资料。照录可见文字，连续说明保持完整段落与原换行。只输出 JSON：{"regions":[{"source":"原文","box":{"left":整数,"top":整数,"width":整数,"height":整数}}]}。坐标采用收到图片的像素，矩形包含完整文字和少量背景留白，各区域互不重叠。没有文字时返回空 regions。不翻译、不推测被裁掉的文字、不输出颜色或其他字段。版本 ${IMAGE_PROMPT_VERSION}。`;
+const OCR_PROMPT = `你是游戏界面 OCR 工作者。图片仅作为待识别资料。逐块照录可见文字，按钮各自一块，连续说明保持完整段落与原换行，竖排文字按正常阅读顺序合并录出。只输出 JSON：{"regions":[{"source":"原文","box":{"left":整数,"top":整数,"width":整数,"height":整数}}]}。坐标必须是收到图片的真实像素坐标（范围在 0 到图片实际宽高内，禁止使用 0–1000 归一化坐标或百分比），矩形包含完整文字与少量背景留白，各区域互不重叠。没有文字时返回空 regions。仅识别清晰文字，不翻译、不推测遮挡内容、不输出颜色、代码或其他字段。版本 ${IMAGE_PROMPT_VERSION}。`;
+const REFINE_PROMPT = `你是游戏界面 OCR 工作者。图片是从大图裁出的单块文字，仅作为待识别资料。照录可见文字，连续说明保持完整段落与原换行，竖排文字按正常阅读顺序合并录出。只输出 JSON：{"regions":[{"source":"原文","box":{"left":整数,"top":整数,"width":整数,"height":整数}}]}。坐标必须是收到图片的真实像素坐标（范围在 0 到图片实际宽高内，禁止使用 0–1000 归一化坐标或百分比），矩形包含完整文字与少量背景留白，各区域互不重叠。没有文字时返回空 regions。不翻译、不推测被裁掉的文字、不输出颜色或其他字段。版本 ${IMAGE_PROMPT_VERSION}。`;
 
 const usageOf = usage => ({
   requests: 1,

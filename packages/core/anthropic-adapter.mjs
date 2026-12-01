@@ -54,8 +54,34 @@ function assistantBlocks(message, thinkingByToolCallId) {
   return [...thinking, ...contentBlocks(message.content), ...tools];
 }
 
+const cachedUserPrefixBoundaries = [
+  '\n【本次需要修正的问题】\n',
+  '\n【本次补充材料】\n',
+  '\n【逐句锁名疑点】\n',
+  '\n【已读页面收据】\n',
+  '\n【累计阅读笔记】\n',
+  '\n【参考文字，只读】\n',
+  '\n【本批人物用语依据，只读】\n',
+  '\n【待处理文字】\n',
+];
+
+function splitCachedUserText(text) {
+  if (!text.startsWith('【交稿方式】\n')) return [{ type: 'text', text }];
+  let cut = -1;
+  for (const boundary of cachedUserPrefixBoundaries) {
+    const index = text.indexOf(boundary);
+    if (index >= 400 && (cut < 0 || index < cut)) cut = index;
+  }
+  if (cut < 0 || cut >= text.length - 1) return [{ type: 'text', text }];
+  return [
+    { type: 'text', text: text.slice(0, cut), cache_control: cacheControl() },
+    { type: 'text', text: text.slice(cut) },
+  ];
+}
+
 function formatMessages(messages, thinkingByToolCallId) {
   const turns = [], system = [];
+  let cachedUserPrefix = false;
   for (const message of messages) {
     if (message.role === 'system' || message.role === 'developer') {
       system.push(...contentBlocks(message.content).filter(block => block.type === 'text').map(block => block.text));
@@ -64,7 +90,14 @@ function formatMessages(messages, thinkingByToolCallId) {
     const role = message.role === 'assistant' ? 'assistant' : 'user';
     const content = message.role === 'tool'
       ? [{ type: 'tool_result', tool_use_id: message.tool_call_id, content: typeof message.content === 'string' ? message.content : contentBlocks(message.content) }]
-      : role === 'assistant' ? assistantBlocks(message, thinkingByToolCallId) : contentBlocks(message.content);
+      : role === 'assistant' ? assistantBlocks(message, thinkingByToolCallId)
+        : (!cachedUserPrefix && typeof message.content === 'string'
+          ? (() => {
+            const parts = splitCachedUserText(message.content);
+            if (parts.length > 1) cachedUserPrefix = true;
+            return parts;
+          })()
+          : contentBlocks(message.content));
     if (!content.length) continue;
     const last = turns.at(-1);
     if (last?.role === role) last.content.push(...content);

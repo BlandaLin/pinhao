@@ -229,8 +229,8 @@ export function createTextWire(payload, previous = {}) {
       details.message ? `上次未通过原因：${mapped(details.message)}` : '',
       ...rows.map(unit => `${marker(register(unit.id, true))}：${rejected.has(unit.id) ? mapped(rejected.get(unit.id)) : '尚未收到可接纳的本条结果。请按本条标记重新交付。'}`
         + `${unit.tokens?.length ? ` 必须原样保留的保护标记及顺序：${unit.tokens.join(' → ')}。` : ''}`),
-      review ? `逐条审完后写 ${marker('完成')}；无须修改的条目不抄写现译，但仍须明确完成。`
-        : `${mixed ? '本次待处理文字' : '以上'}每条各交一次，最后独占一行写 ${marker('完成')}。`].filter(Boolean).join('\n');
+      review ? `逐条审完后独占一行写 ${marker('完成')}；无须修改的条目不抄写现译，但仍须明确完成。正确写法：先独占一行写目标标记，下一行起写完整改文，末尾独占一行写 ${marker('完成')}，不加代码围栏或说明。`
+        : `${mixed ? '本次待处理文字' : '以上'}每条各交一次，最后独占一行写 ${marker('完成')}。正确写法：先独占一行写目标标记，下一行起写完整译文，末尾独占一行写 ${marker('完成')}，不加代码围栏或说明。`].filter(Boolean).join('\n');
   })();
   const format = review
     ? `逐条审阅本次目标，只交需修改项：照抄该项独立标记行，下一行起写完整改文，每项一次。本批审完后独占一行写 ${marker('完成')}；没有修改也必须明确完成，未审完不得声称完成。`
