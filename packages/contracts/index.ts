@@ -57,6 +57,7 @@ export interface Settings {
   processImages: boolean;
   proofreading: boolean;
   lowRiskMenuReviewPercent?: number;
+  translationStyle?: string;
   targetLanguage: string;
   fontPath: string;
 }

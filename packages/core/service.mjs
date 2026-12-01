@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, applyTextRepair, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, runTextRequestBudget } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, applyTextRepair, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, runTextRequestBudget, normalizeTranslationStyle } from './provider.mjs';
 import { createTextWire, selectVoiceCards } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
@@ -99,7 +99,7 @@ const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
 const isTextRepairFailure = error => textStructureFailure(error) && !asError(error).global && !stopsTextWindow(error);
 const windowStopMessage = remaining => `技术适配测试预算已用完，剩余 ${remaining} 项资源未解决。请明确追加测试预算后继续。`;
 const menuReviewPercent = value => Number.isInteger(value) && value >= 1 && value <= 100 ? value : 0;
-export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget({}, { auto: true }) });
+export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, translationStyle: '', targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget({}, { auto: true }) });
 const capabilityFallback = [
   ['mv', 'RPG Maker MV', true], ['mz', 'RPG Maker MZ', true], ['vxace', 'RPG Maker VX Ace', true],
   ['vx', 'RPG Maker VX', true], ['xp', 'RPG Maker XP', true], ['rpg2000', 'RPG Maker 2000/2003', false], ['wolf', 'WOLF RPG Editor', false],
@@ -832,6 +832,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   if (!deferCatalog) await catalogReady;
 
   const voiceLanguage = project => project.runConfig?.targetLanguage ?? project.targetLanguage ?? settings.targetLanguage;
+  const projectStyle = project => normalizeTranslationStyle(project?.runConfig?.translationStyle ?? settings.translationStyle);
   const voiceContext = unit => unit?.voiceSourceContext ?? unit?.context?.sourceContext;
   const voiceResourceReads = new Map();
   const unchangedVoiceRevisions = new WeakMap();
@@ -1541,6 +1542,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         allUnits: units, referenceSelector: textSnapshot(projectId).references, glossaryForUnits: batch => relevantGlossary(glossary, batch),
         story: projectStory(projectId, units),
         promptOptions: batch => ({ reviewProtocol: role === 'proofreading', preparation,
+          ...(projectStyle(project) ? { translationStyle: projectStyle(project) } : {}),
           ...voicePromptOptions(requiredProject(projectId), batch),
           terminologyCandidates: incrementalTerminologyCandidates(units, batch, glossary, project.runConfig?.targetLanguage ?? settings.targetLanguage) }) })) {
         if (!current()) { wake(); return; }
@@ -2244,6 +2246,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const optionsForUnits = batch => {
           const reason = [scope.reason, ...priorQuestions(batch)].filter(Boolean).join('；');
           return { reviewProtocol: true, maxCharacters: limits.maxCharacters,
+            ...(projectStyle(requiredProject(projectId)) ? { translationStyle: projectStyle(requiredProject(projectId)) } : {}),
             ...voicePromptOptions(requiredProject(projectId), batch, task.targetLanguage),
             reviewScope: { id: scope.reviewPage?.sceneId ?? scope.id, stage, version: task.reviewScopeVersion, title: scope.title,
               readCount: scope.reviewPage?.readCount ?? scope.readIds.length, ...(reason ? { reason } : {}),
@@ -2544,6 +2547,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         const referencesForPending = groups => selectReferences(groups).filter(unit => !accepted.has(unit.id));
         const sharedGlossary = relevantGlossary(requiredProject(projectId).nameGlossary, units);
         const optionsForUnits = batch => ({ reviewProtocol: task.role === 'proofreading', maxCharacters: limits.maxCharacters,
+          ...(projectStyle(requiredProject(projectId)) ? { translationStyle: projectStyle(requiredProject(projectId)) } : {}),
           ...voicePromptOptions(requiredProject(projectId), batch, task.targetLanguage),
           story: storyMaterialEntrypoints(projectStory(projectId), batch.map(unit => unit.id)),
           preparation: freshSemanticPreparation(requiredProject(projectId).semanticPreparation, textSnapshot(projectId)),
@@ -4112,6 +4116,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       next.pauseOnLocalFailure = Boolean(input.pauseOnLocalFailure);
       next.processImages = Boolean(input.processImages);
       next.proofreading = input.proofreading !== false;
+      next.translationStyle = normalizeTranslationStyle(input.translationStyle ?? settings.translationStyle) ?? '';
       next.targetLanguage = input.targetLanguage?.trim() || defaultTargetLanguage;
       next.fontPath = typeof input.fontPath === 'string' ? input.fontPath : '';
       settings = next; configureRequestSlots(settings.concurrency); store.put('settings', settings); emit(); wake(); return publicSettings(settings);
@@ -4385,7 +4390,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           semanticPreparation: languageChanged ? undefined : project.semanticPreparation,
           textRound: resuming ? previous.textRound : undefined,
           nameGlossary: glossary, runConfig: { windowId, runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(),
-            reviewRoundId: resuming ? previous.textRound?.id ?? null : null, mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, proofreading, processImages: settings.processImages,
+            reviewRoundId: resuming ? previous.textRound?.id ?? null : null, mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: settings.targetLanguage, translationStyle: settings.translationStyle || '', proofreading, processImages: settings.processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : settings.lowRiskMenuReviewPercent) : 0,
             textRequestBudget: runTextRequestBudget(settings.textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
         return true;

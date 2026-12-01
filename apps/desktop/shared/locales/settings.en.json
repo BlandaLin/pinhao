@@ -216,5 +216,17 @@
   "模型 API 协议不受支持": "Unsupported model API protocol",
   "模型推理请选择跟随模型默认、开启、关闭或最低推理": "Choose model default, enabled, disabled, or minimal reasoning",
   "推理接口格式无效": "Invalid reasoning format",
-  "此接口尚未识别推理协议，请在设置中为该自定义接口选择“推理接口格式”，或将“模型推理”设为“跟随模型默认”。": "This endpoint's reasoning protocol is unknown. Select a Reasoning format for this custom endpoint in Settings, or set Model reasoning to Model default."
+  "此接口尚未识别推理协议，请在设置中为该自定义接口选择“推理接口格式”，或将“模型推理”设为“跟随模型默认”。": "This endpoint's reasoning protocol is unknown. Select a Reasoning format for this custom endpoint in Settings, or set Model reasoning to Model default.",
+  "译文风格偏好（可选）": "Translation style preference (optional)",
+  "点选风格标签或手写一句要求（如保留敬称、偏古风、不玩现代梗），发给模型时自动生效。": "Pick a quick tone preset or add a short note (such as honorifics or register); it applies automatically to model prompts.",
+  "译文风格预设": "Translation style presets",
+  "译文风格偏好": "Translation style preference",
+  "自然流畅（默认）": "Natural (default)",
+  "二次元 / 轻小说": "Anime / Light novel",
+  "贴合二次元与轻小说语感，对白生动有角色个性，适度保留日系称呼感，避免生硬直译。": "Use expressive anime and light-novel pacing with distinct character voice, keeping appropriate honorific nuance without stiff literalism.",
+  "典雅古风 / 奇幻": "Classical / High fantasy",
+  "偏向古风或史诗奇幻语感，用词典雅凝练，招式、道具与地名富有韵味，对白不过度现代口语化。": "Use refined, evocative high-fantasy wording for skills, items, places, and dialogue, avoiding modern slang.",
+  "简洁贴近原文": "Concise & faithful",
+  "忠实贴近原文语义与句式，尽量少做自由发挥，界面与系统提示保持简洁明确。": "Stay close to the source wording and structure with minimal embellishment, keeping UI and system messages crisp and clear.",
+  "留空则按游戏类型自然本地化，例如：保留“前辈/大人”称呼，对白口语自然，禁止现代网络梗": "Leave blank for automatic natural localization, or add a note like: keep honorifics natural, avoid modern internet slang"
 }

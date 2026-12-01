@@ -92,6 +92,25 @@ const productionProfiles: {
   },
 ];
 
+const translationStylePresets: { id: string; label: string; value: string }[] = [
+  { id: "default", label: tr("自然流畅（默认）"), value: "" },
+  {
+    id: "acg",
+    label: tr("二次元 / 轻小说"),
+    value: tr("贴合二次元与轻小说语感，对白生动有角色个性，适度保留日系称呼感，避免生硬直译。"),
+  },
+  {
+    id: "classical",
+    label: tr("典雅古风 / 奇幻"),
+    value: tr("偏向古风或史诗奇幻语感，用词典雅凝练，招式、道具与地名富有韵味，对白不过度现代口语化。"),
+  },
+  {
+    id: "literal",
+    label: tr("简洁贴近原文"),
+    value: tr("忠实贴近原文语义与句式，尽量少做自由发挥，界面与系统提示保持简洁明确。"),
+  },
+];
+
 const reasoningProtocolChoices: { value: ReasoningProtocol; label: string }[] = [
   { value: "auto", label: tr("自动识别（已知官方域名）") },
   { value: "thinking-object", label: tr("DeepSeek / 火山方舟 / 智谱 / Kimi (thinking)") },
@@ -511,6 +530,41 @@ export default function SettingsPage({
                 </button>
               );
             })}
+          </div>
+          <div className="style-preference">
+            <div className="style-preference-head">
+              <div>
+                <strong>{tr("译文风格偏好（可选）")}</strong>
+                <small>{tr("点选风格标签或手写一句要求（如保留敬称、偏古风、不玩现代梗），发给模型时自动生效。")}</small>
+              </div>
+              {Boolean(draft.translationStyle?.trim()) && (
+                <span className="style-count">{(draft.translationStyle ?? "").length} / 300</span>
+              )}
+            </div>
+            <div className="style-chips" role="group" aria-label={tr("译文风格预设")}>
+              {translationStylePresets.map((preset) => {
+                const active = (draft.translationStyle ?? "").trim() === preset.value.trim();
+                return (
+                  <button
+                    type="button"
+                    key={preset.id}
+                    aria-pressed={active}
+                    className={`style-chip ${active ? "active" : ""}`}
+                    onClick={() => update({ ...draft, translationStyle: preset.value })}
+                  >
+                    <span>{preset.label}</span>
+                    {active && <Check size={12} />}
+                  </button>
+                );
+              })}
+            </div>
+            <input
+              aria-label={tr("译文风格偏好")}
+              maxLength={300}
+              value={draft.translationStyle ?? ""}
+              placeholder={tr("留空则按游戏类型自然本地化，例如：保留“前辈/大人”称呼，对白口语自然，禁止现代网络梗")}
+              onChange={(event) => update({ ...draft, translationStyle: event.target.value })}
+            />
           </div>
           <div className="preferences">
             <label className="toggle-line">

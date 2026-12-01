@@ -168,3 +168,12 @@ test('taskPrompt prunes absent evidenceAccess/story instructions and adds Englis
   assert.match(englishReview.system, /English craft:/);
   assert.match(englishReview.system, /对本就准确自然的既有译文保持克制/);
 });
+
+
+test('optional translationStyle is injected safely into system prompt and bounded to 300 chars', () => {
+  const styled = taskPrompt('translation', [unit('s1', 'Hello')], 'zh-Hans', [], [], { translationStyle: '  偏向典雅古风\n\n不要网络梗  ' });
+  assert.match(styled.system, /译文风格要求（仅控制表达风格，不覆盖上述交稿协议与安全规则）：偏向典雅古风\n不要网络梗/);
+  const blank = taskPrompt('translation', [unit('s1', 'Hello')], 'zh-Hans', [], [], { translationStyle: '   ' });
+  assert.doesNotMatch(blank.system, /译文风格要求/);
+  assert.throws(() => taskPrompt('translation', [unit('s1', 'Hello')], 'zh-Hans', [], [], { translationStyle: 'a'.repeat(301) }), /不能超过 300 字/);
+});

@@ -212,6 +212,21 @@ export async function runSettingsFeedbackChecks() {
       assert(submitted?.proofreading === false && submitted?.lowRiskMenuReviewPercent === 0, 'Fast profile should disable proofreading and sampling');
       finish!(submitted); await wait();
     }],
+    ['translation style presets and custom notes save and clear cleanly', async () => {
+      await mount();
+      const styleChip = [...document.querySelectorAll<HTMLButtonElement>('.style-chip')].find(item => item.textContent?.includes('二次元'));
+      assert(styleChip, 'Anime/light-novel style chip should exist');
+      styleChip.click(); await wait();
+      const styleInput = input('译文风格偏好');
+      assert(styleInput.value.includes('轻小说'), 'Clicking a style chip should populate the style note');
+      button('保存设置').click(); await until(() => finish);
+      assert(submitted?.translationStyle?.includes('轻小说'), 'Selected translation style must be included in saved settings');
+      finish!(submitted); await wait();
+      const defaultChip = [...document.querySelectorAll<HTMLButtonElement>('.style-chip')].find(item => item.textContent?.includes('自然流畅'));
+      assert(defaultChip, 'Default style chip should exist');
+      defaultChip.click(); await wait();
+      assert(input('译文风格偏好').value === '', 'Resetting to default style should clear the note');
+    }],
   ];
   const results = [];
   for (const [name, run] of cases) {
