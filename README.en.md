@@ -11,25 +11,26 @@
 <p align="center"><a href="README.md">中文</a> · English</p>
 
 <p align="center">
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.6.1"><strong>Download English</strong></a> ·
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.6.1">中文版</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0"><strong>Download English</strong></a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">中文版</a> ·
   <a href="#get-started">Get started</a> ·
+  <a href="docs/release-notes/v0.7.0.md#english">Release notes</a> ·
   <a href="https://github.com/BlandaLin/pinhao/issues">Report an issue</a>
 </p>
 
-<p align="center">0.6.1 Public Beta · Windows 10 / 11 x64 · Free software; bring your own model API</p>
+<p align="center">0.7.0 Public Beta · Windows 10 / 11 x64 · Free software; bring your own model API</p>
 
-![Pinhao 0.5.8 English interface: project overview for The Lighthouse Letter](.github/media/overview-en.jpg)
+![Pinhao 0.7.0 English interface: project overview for The Lighthouse Letter](.github/media/overview-en.jpg)
 
-<p align="center"><sub>Original sample project with prefilled translations, shown in the 0.5.8 interface.</sub></p>
+<p align="center"><sub>Original sample project with prefilled translations, shown in the 0.7.0 interface.</sub></p>
 
 ## From One Game to a Workbench
 
 While localizing games, I ran into text that existing tools could not extract. The rest of the work stopped with it. Pinhao brings extraction, technical investigation, translation, proofreading, and assembly into the same project.
 
-- **Build a standalone localized copy.** Import a game, connect your model, translate, proofread, and build. The finished copy runs without Pinhao.
-- **Investigate missing text.** Native parsers handle known formats. A technical Agent examines remaining resources, runs tools, and writes adapters. Text enters the workbench after its adapter passes the checks.
-- **Keep and exchange your work.** Translations and progress stay on your computer. Edit them in the workbench, or export a text package for another AI tool or a human translator and import the results.
+- **Build a standalone localized copy.** Import a game, connect your cloud or local model in one click, translate, proofread, and build. The finished copy runs without Pinhao.
+- **Investigate missing text.** Native parsers handle known formats. The technical assistant examines remaining resources, runs tools, and writes adapters. Text enters the workbench after its adapter passes the checks.
+- **Keep, carry over, and exchange your work.** Translations, character voice notes, and progress stay on your computer. Carry verified translations across game updates, or export a text package for another AI tool or a human translator and import the results.
 
 **Import → Extract → Translate and proofread → Build → Check in the game**
 
@@ -37,17 +38,19 @@ While localizing games, I ran into text that existing tools could not extract. T
 
 | Interface | Windows download | Default target for new settings |
 | --- | --- | --- |
-| English | [pinhao-0.6.1-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.6.1/pinhao-0.6.1-en-Windows-x64.zip) | English |
-| 中文 | [pinhao-0.6.1-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.6.1/pinhao-0.6.1-Windows-x64.zip) | Simplified Chinese |
+| English | [pinhao-0.7.0-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-en-Windows-x64.zip) | English |
+| 中文 | [pinhao-0.7.0-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-Windows-x64.zip) | Simplified Chinese |
 
 1. **Extract the whole archive and run `PinhaoWorkbench.exe`.** Use any writable folder. Keep the other files beside the executable.
-2. **Connect a model in Settings.** Enter an OpenAI-compatible API endpoint, model name, and key; save and test the connection. Technical work and text work can use different models. Translation and proofreading share the text model. You can change the target language here.
-3. **Drag in a game folder or executable.** Check the extracted text, then choose **Start translation & review**. Try a small project first to check the results and API costs.
+2. **Connect a model in Settings.** Pick from **20 built-in provider presets** across China, Global, and Local endpoints (supporting both OpenAI-compatible APIs and native **Anthropic Claude `/v1/messages`**), enter your key, and click **Fetch models**; local servers (Ollama / LM Studio / vLLM) connect without an API key. Optionally choose a production preset (**Fast & budget / Balanced / Full review**) and **Translation style preference**, then save and test the connection. Text and technical tasks can use different models.
+3. **Drag in a game folder or executable.** Check the extracted text, then choose **Start translation & review**. Set optional request/cost caps and review local reference cost estimates; try a small project first to verify quality.
 4. **Generate a localized copy in Builds & Export.** Open it and check dialogue, choices, fonts, and save/load. Export a sharing ZIP when it is ready.
+
+![Pinhao 0.7.0 English Settings: 20 provider presets and live model discovery](.github/media/settings-en.jpg)
 
 Settings and the project index live in `data` beside the app. Projects and localized copies default to folders beside the original game. Keep `data` and your project folders when updating. [Project storage](docs/product/PROJECT_STORAGE.md)
 
-**Official builds are free. Do not pay to buy the official package. API costs follow your model provider's pricing.** You can also connect a compatible [local model server](docs/product/LOCAL_MODELS.md).
+**Official builds are free. Do not pay to buy the official package. API costs follow your provider's pricing; the app shows local reference estimates for DeepSeek, Anthropic, OpenAI, Gemini, and DashScope (always check your provider invoice).** You can also connect a compatible [local model server](docs/product/LOCAL_MODELS.md).
 
 ## Engines and Formats
 
@@ -55,52 +58,54 @@ The following engines have integrated extraction, writeback, and build tools. Cu
 
 | Engine | Resources handled |
 | --- | --- |
-| RPG Maker MV / MZ | JSON data, bound script display text, fonts, and standalone assembly |
-| RPG Maker XP / VX / VX Ace | Ruby Marshal data, RGSS scripts and archives |
-| RPG Maker 2000 / 2003 | LCF data; Chinese builds use EasyRPG |
-| WOLF RPG Editor | Archives, native WolfTL writeback, and font configuration |
+| RPG Maker MV / MZ | JSON data, bound script display text, incremental rebuild cache, fonts, and standalone assembly |
+| RPG Maker XP / VX / VX Ace | Ruby Marshal data, RGSS scripts, lossless `RGSS3A` repacking, and explicit CP932 writeback |
+| RPG Maker 2000 / 2003 | LCF data detection and writeback; Chinese builds use EasyRPG |
+| WOLF RPG Editor | Archives, legacy `Game.dat` resealing, encoding diagnostics, native WolfTL writeback, and font configuration |
 | TyranoScript / KiriKiri KAG | Scenario scripts, display names, buttons, and supported ASAR / XP3 archives |
-| Ren'Py | RPY, static RPYC recovery, RPA2 / RPA3 |
-| Godot / Unity | Supported resource packs, scenes, scripts, and structured text resources |
-| Pixel Game Maker MV / SMILE GAME BUILDER / RPG Developer Bakin | Integrated project formats, resource containers, and display-event text |
+| Ren'Py | RPY, static RPYC recovery, corrupt script isolation, RPA2 / RPA3 |
+| Godot / Unity | Godot 3/4 scenes, `.tres`, `.mo`, and single-pass play assistance; Unity TMP dynamic Chinese fallback, external chapter bundles, incremental rebuilds, and noise filtering |
+| Pixel Game Maker MV / SMILE GAME BUILDER / RPG Developer Bakin | Integrated project formats, resource containers, font slots, and display-event text |
 
 For supported resources and limits, see [native engine routes](docs/product/NATIVE_ENGINES.md). Identification, extraction, writeback, and in-game verification are different results.
 
 ## Translation, Proofreading, and the Text Workbench
 
-Translation requests carry complete text units and available scene, character, and terminology references. Requests and replies use short-marked plain-text blocks; engineering locations stay on your computer. Scene proofreading follows the first translation pass; the final terminology check handles actual disagreements. There is no separate full-glossary preparation pass before translation.
+Translation requests carry complete text units with kind-aware localization craft (compact UI buttons, punchy item/skill names, natural dialogue, clear system text) plus your optional **Translation style preference**. Requests and replies use short-marked plain-text blocks while engineering locations stay on your computer; native Anthropic connections attach dual-breakpoint prompt caching automatically. Scene proofreading follows the first translation pass, the final terminology check resolves actual disagreements, and identical UI buttons are reused automatically across files.
 
-Search source text and translations, filter by status, jump to a page, and inspect context. **Scene Reviewed** counts text with saved scene reviews. **Proofread** counts text that has passed final checks and been committed. Validated results survive interruptions and pauses, and resumed work requests only what remains.
+Evidence-bound **Character voice cards** capture recurring character tone and pronouns and can be confirmed, locked, revoked, or rebound in the workbench. When a game releases an update, **Carry over previous translations** reuses verified translations instead of translating everything again.
+
+Search source text and translations, filter by status, jump to a page, and inspect context. Every model call is recorded in a local SQLite request ledger with page deduplication, optional budget caps, and resume protection; validated results survive interruptions and pauses, and resumed work requests only what remains. When a mandatory-thinking model rejects disabling reasoning, Pinhao automatically steps down to minimal reasoning instead of failing.
 
 After three consecutive format attempts without progress, partially successful tasks retain valid work and park remaining items for explicit retry; other tasks continue by default. Entirely ineffective delivery, global blockers, or strict-pause settings still pause work while sent requests drain and save.
 
 Players, translators, and coordinators work on the same project. When taking over an existing translation, use the current translations as the baseline for edits. Work on a separate copy; do not overwrite the original game or personal saves. Play assistance that changes gameplay or saves is separate from translation.
 
-![Pinhao 0.5.8 English Text Workbench: source text, translation, and context](.github/media/text-workbench-en.jpg)
+![Pinhao 0.7.0 English Text Workbench: source text, translation, and context](.github/media/text-workbench-en.jpg)
 
 ZIP text packages carry source text, translations, and scene references for external AI tools and human translators. On import, Pinhao checks revisions and flags conflicting edits. [Text packages](docs/product/TEXT_PACKAGE.md) · [Open read/write library](packages/exchange/README.md)
 
 ## Fonts and Play Assistance
 
-- Use Source Han Serif, Source Han Sans, LXGW WenKai, the game's font, or your own TTF / OTF.
+- Use Source Han Serif, Source Han Sans, LXGW WenKai, the game's font, or your own TTF / OTF; Unity builds support single-font TMP dynamic Chinese fallback to prevent missing-glyph boxes and bundle bloat.
 - Engine-specific play assistance includes characters, inventory, money, movement, switches, and variables. Gallery unlocks need the game's actual unlock conditions.
 - RPG Maker MV / MZ builds can export JoiPlay `.rga` packages with resource compatibility reports. Check actual play on the target device.
-- Optional image-text processing supports flat-background PNG regions.
+- Optional image-text processing supports flat-background PNG regions with pixel-accurate coordinates and vertical-text grouping.
 
 <details>
-<summary>Font settings and the first-launch guide</summary>
+<summary>First-launch guide and font settings</summary>
 
-![Pinhao 0.5.8 English font settings](.github/media/font-choices-en.jpg)
+![Pinhao 0.7.0 English Getting Started guide](.github/media/welcome-en.jpg)
 
-![Pinhao 0.5.8 English Getting Started guide](.github/media/welcome-en.jpg)
+![Pinhao English font settings](.github/media/font-choices-en.jpg)
 
 </details>
 
 [Play assistance](docs/product/PLAY_ASSIST.md) · [Mobile play](docs/product/GAME_TYPES_AND_MOBILE.md)
 
-## Technical Agent and Script Permissions
+## Technical Assistant and Script Permissions
 
-Technical tasks use [DeepSeek Harness](docs/product/DSH_RUNTIME.md) with the model you choose. The Agent reads resources, calls tools, writes adapters, and corrects them using validation results. Validated adapters stay with the project for reuse.
+Technical tasks use [DeepSeek Harness](docs/product/DSH_RUNTIME.md) with the model you choose. The technical assistant reads resources, calls tools, writes adapters, and corrects them using validation results. Validated adapters stay with the project for reuse.
 
 Script execution requires permission for each project. **Scripts run with your Windows user's file and network access.** The host keeps API keys and does not pass them to scripts. Pause a project before revoking permission. [Technical adaptation](docs/product/AUTONOMOUS_ADAPTATION.md)
 
@@ -110,7 +115,7 @@ This version is in public beta. Complex plugins, encrypted resources, dynamic te
 
 Report issues in [GitHub Issues](https://github.com/BlandaLin/pinhao/issues) with the version, steps, error message, and relevant screenshots. For missing text, identify the dialogue or menu; for terminology, include a few lines of context. **Redact keys and personal information. Keep complete games, private projects, and saves out of public reports.**
 
-[0.6.1 changes and known issues](docs/release-notes/v0.6.1.md#known-issues) · [Release notes](docs/release-notes/v0.6.1.md#english) · [Contributing](docs/CONTRIBUTING.md)
+[0.7.0 changes and known issues](docs/release-notes/v0.7.0.md#known-issues) · [Release notes](docs/release-notes/v0.7.0.md#english) · [Contributing](docs/CONTRIBUTING.md)
 
 ## Development
 
