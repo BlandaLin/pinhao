@@ -113,3 +113,26 @@ test('WO-11A aggregate controls keep historical billing and reference totals sep
     assert.equal(estimate.unpricedAttempts, 0);
   }
 });
+
+
+test('expanded reference catalog covers Anthropic cache writes, OpenAI GPT-5 mini, Gemini Flash, and DashScope Qwen-Flash', () => {
+  const claude = estimateReferencePricing([{
+    host: 'api.anthropic.com',
+    model: 'claude-sonnet-4-6',
+    sentAt,
+    usage: { promptTokens: 100_000, cacheReadTokens: 60_000, cacheWriteTokens: 10_000, completionTokens: 20_000, cost: null },
+  }]);
+  assert.equal(claude.coveredAttempts, 1);
+  assert.deepEqual(claude.totals, usd(0.4455));
+
+  const others = estimateReferencePricing([
+    { host: 'api.openai.com', model: 'gpt-5-mini', sentAt, usage: { promptTokens: 100_000, cacheReadTokens: 20_000, completionTokens: 10_000, cost: null } },
+    { host: 'api.openai.com', model: 'gpt-5.4-mini', sentAt, usage: { promptTokens: 100_000, cacheReadTokens: 20_000, completionTokens: 10_000, cost: null } },
+    { host: 'generativelanguage.googleapis.com', model: 'gemini-3-flash', sentAt, usage: { promptTokens: 100_000, cacheReadTokens: 20_000, completionTokens: 10_000, cost: null } },
+    { host: 'dashscope-intl.aliyuncs.com', model: 'qwen-flash', sentAt, usage: { promptTokens: 100_000, cacheReadTokens: 20_000, completionTokens: 10_000, cost: null } },
+  ]);
+  assert.equal(others.coveredAttempts, 4);
+  assert.equal(others.unpricedAttempts, 0);
+  // 0.0405 (gpt-5-mini) + 0.1065 (gpt-5.4-mini) + 0.071 (gemini-3-flash) + 0.0082 (qwen-flash) = 0.2262
+  assert.deepEqual(others.totals, usd(0.2262));
+});
