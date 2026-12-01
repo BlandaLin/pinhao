@@ -23,7 +23,7 @@ export function rememberWelcome() {
 const steps = [
   {
     title: tr("连接模型"),
-    text: tr("在“设置”填写接口地址、模型名和 API 密钥，保存后点击“测试已保存连接”。"),
+    text: tr("在“设置”一键选服务商、填密钥并点击“获取模型”，按需选择译文风格，保存后测试连接。"),
     icon: PlugZap,
   },
   {
