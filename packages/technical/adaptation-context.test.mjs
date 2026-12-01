@@ -124,7 +124,7 @@ test('a resumed SDK request reports provider cooldown and returns to requesting 
     for await (const _ of request) { /* consume the neutral request */ }
     requests++;
     if (requests === 1) {
-      response.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '0.001' });
+      response.writeHead(503, { 'Content-Type': 'application/json', 'Retry-After': '0.25' });
       response.end(JSON.stringify({ error: { message: 'This request would exceed your available credits given your current in-flight requests. Retry after in-flight requests settle, or add credits.' } }));
     } else {
       response.writeHead(200, { 'Content-Type': 'application/json' });
