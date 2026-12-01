@@ -521,26 +521,55 @@ export function ProgressPanel({
       >
         <span style={{ width: `${percent}%` }} />
       </div>}
-      {measurableReview && review.total === null && <p className="status-progress-meta">{tr("正在读取校对进度")}</p>}
-      {meta.length > 0 && <p className="status-progress-meta">
-        {meta.join(" · ")}
-        {clock && !review && !covered && !progress.paused && (
-          <span>{tr("（预计 ")}{clock}{tr(" 前后）")}</span>
-        )}
-      </p>}
-      {!idle && !review && !covered && progress.phaseLabel && <p className="status-progress-meta">{progress.phaseLabel}</p>}
-      {concurrency && <p className="status-progress-meta">{concurrency}</p>}
-      {(review || progress.sceneProgress) && <p className="status-progress-meta">
-        {!sceneInHeading && progress.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
-        {tr`已定稿 ${progress.phases.proofread.toLocaleString(uiLocale)}`}
-      </p>}
+      {measurableReview && review.total === null && !compact && <p className="status-progress-meta">{tr("正在读取校对进度")}</p>}
+      {compact && (review || progress.sceneProgress) ? (
+        <p className="status-progress-meta">
+          {[
+            ...meta,
+            !sceneInHeading && progress.sceneProgress ? sceneReviewProgressLabel(progress.sceneProgress) : "",
+            tr`已定稿 ${progress.phases.proofread.toLocaleString(uiLocale)}`,
+            concurrency,
+          ].filter(Boolean).join(" · ")}
+        </p>
+      ) : (
+        <>
+          {meta.length > 0 && <p className="status-progress-meta">
+            {meta.join(" · ")}
+            {clock && !review && !covered && !progress.paused && (
+              <span>{tr("（预计 ")}{clock}{tr(" 前后）")}</span>
+            )}
+          </p>}
+          {!idle && !review && !covered && progress.phaseLabel && <p className="status-progress-meta">{progress.phaseLabel}</p>}
+          {concurrency && <p className="status-progress-meta">{concurrency}</p>}
+          {(review || progress.sceneProgress) && <p className="status-progress-meta">
+            {!sceneInHeading && progress.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
+            {tr`已定稿 ${progress.phases.proofread.toLocaleString(uiLocale)}`}
+          </p>}
+        </>
+      )}
       <p className="status-progress-note">{review
         ? review.stage === "committed" ? tr("校对结果已保存。") : tr("审阅结果自动保存。定稿后的译文会更新到工作台。")
         : tr("统计范围：已提取文字。")}</p>
-      <ReviewCoverageStatus coverage={progress.reviewCoverage} />
-      {review && review.stage !== "committed" && onViewSceneReview && <Button
-        variant="ghost" onClick={onViewSceneReview}
-      >{tr("查看场景审阅结果")}</Button>}
+      {compact ? (
+        <div className="status-progress-compact-foot">
+          {reviewCoverageLine(progress.reviewCoverage) ? (
+            <details className="review-coverage-details">
+              <summary>{tr("查看校对覆盖明细")}</summary>
+              <ReviewCoverageStatus coverage={progress.reviewCoverage} />
+            </details>
+          ) : <span />}
+          {review && review.stage !== "committed" && onViewSceneReview && <Button
+            variant="ghost" onClick={onViewSceneReview}
+          >{tr("查看场景审阅结果")}</Button>}
+        </div>
+      ) : (
+        <>
+          <ReviewCoverageStatus coverage={progress.reviewCoverage} />
+          {review && review.stage !== "committed" && onViewSceneReview && <Button
+            variant="ghost" onClick={onViewSceneReview}
+          >{tr("查看场景审阅结果")}</Button>}
+        </>
+      )}
       {review && review.skipped > 0 && <p className="status-progress-note">{tr("本阶段跳过 ")}{review.skipped.toLocaleString()}{tr(" 条，保留当前译文")}</p>}
       {!review && progress.phases.skipped > 0 && (
         <p className="status-progress-note">{tr("其中 ")}{progress.phases.skipped.toLocaleString()}{tr(" 条待重试，保留当前文字")}</p>

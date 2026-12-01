@@ -346,7 +346,7 @@ export default function Assist({
       )}
       {nativeDesktop && canManage && saveMode && (
         <section className="panel">
-          <div className="panel-heading"><h2><FileArchive size={18} />{tr(" 游戏存档")}</h2>
+          <div className="panel-heading"><h2><FileArchive size={18} />{tr("游戏存档")}</h2>
             <div className="row-actions">
               <Button onClick={() => void openSave()} busy={busy === "open-save"} disabled={Boolean(busy)}>{tr("选择存档")}</Button>
               {project.builds.length > 0 && <Button onClick={() => void launch()} busy={busy === "launch"} disabled={Boolean(busy)}>{tr("启动成品")}</Button>}

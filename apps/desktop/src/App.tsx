@@ -616,6 +616,7 @@ export default function App() {
             <Release
               project={project}
               onLocate={location => setPage("workbench", location)}
+              onOpenAssist={() => setPage("assist")}
               error={error}
               busy={busy}
               action={action}
@@ -694,11 +695,6 @@ export default function App() {
                             : tr`点击“${adaptationAction}”，从保存的进度继续。`}</span>}
                         </>}
                         {continueAvailable && <span>{tr("也可先处理已提取文字，其余资源保留原文。")}</span>}
-                        {!project.adaptationPending && /预算|上限|币种|计费资料|budget|limit|billing/i.test(productionStopReason ?? "") && (
-                          <div className="button-row" style={{ marginTop: 8 }}>
-                            <Button onClick={() => setPage("settings")}>{tr("打开预算设置")}</Button>
-                          </div>
-                        )}
                       </span>
                     </div>
                   )}
@@ -770,6 +766,12 @@ export default function App() {
                     {project.status === "completed" && project.builds.length > 0 && (
                       <Button variant="primary" onClick={() => setPage("release")}>
                         <Gamepad2 size={17} />{project.builds.at(-1)?.launchPath ? tr("查看成品与试玩") : tr("查看输出文件")}
+                      </Button>
+                    )}
+                    {!active && !project.adaptationPending && /预算|上限|币种|计费资料|budget|limit|billing/i.test(productionStopReason ?? "") && (
+                      <Button onClick={() => setPage("settings")}>
+                        <Settings2 size={17} />
+                        {tr("打开预算设置")}
                       </Button>
                     )}
                     <Button onClick={() => setPage("workbench")}>
@@ -1274,6 +1276,7 @@ type Action = <T>(
 function Release({
   project,
   onLocate,
+  onOpenAssist,
   busy,
   action,
   onError,
@@ -1281,6 +1284,7 @@ function Release({
 }: {
   project: ProjectDetail;
   onLocate: (location: WolfLocation) => void;
+  onOpenAssist: () => void;
   busy: string;
   action: Action;
   error: string;
@@ -1432,10 +1436,15 @@ function Release({
             <span>{tr("VX Ace 资源交付方式")}</span>
             <select value={rgssMode ?? (project.assistEnabled === false ? "original" : "loose")}
               onChange={event => setRgssMode(event.target.value === "original" ? "original" : "loose")}>
-              <option value="original">{tr("原格式包（RGSS3A）")}</option>
+              <option value="original">{project.assistEnabled !== false ? tr("原格式包（RGSS3A · 需先关闭实时辅助）") : tr("原格式包（RGSS3A）")}</option>
               <option value="loose">{tr("松散资源文件")}</option>
             </select>
-            {project.assistEnabled !== false && <small>{tr("生成原格式包前，请在游玩辅助中关闭实时辅助。")}</small>}
+            {project.assistEnabled !== false && (
+              <div className="button-row" style={{ marginTop: 6, alignItems: "center" }}>
+                <small>{tr("生成原格式包前，请在游玩辅助中关闭实时辅助。")}</small>
+                <Button variant="ghost" onClick={onOpenAssist}>{tr("前往关闭实时辅助")}</Button>
+              </div>
+            )}
           </label>
         )}
         {latest ? (

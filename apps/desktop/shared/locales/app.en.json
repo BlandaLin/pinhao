@@ -720,5 +720,8 @@
   "无法沿用": "Cannot reuse",
   "本版已沿用的译文仍然保留。": "The translation already reused in this version is preserved.",
   "不沿用": "Don't reuse",
-  "旧版修订 {0}": "Older revision {0}"
+  "旧版修订 {0}": "Older revision {0}",
+  "查看校对覆盖明细": "View review coverage breakdown",
+  "原格式包（RGSS3A · 需先关闭实时辅助）": "Original archive (RGSS3A · turn off live assistance first)",
+  "前往关闭实时辅助": "Go to Play Assistance"
 }

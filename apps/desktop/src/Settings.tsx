@@ -255,7 +255,22 @@ export default function SettingsPage({
             ))}
           </div>
           <details className="advanced">
-            <summary>{tr("翻译与校对预算")}</summary>
+            <summary>
+              <span className="budget-summary-row">
+                <span>{tr("翻译与校对预算")}</span>
+                <span className="tag">
+                  {(() => {
+                    const b = draft.textRequestBudget;
+                    const tags = [
+                      b?.maxCost !== undefined ? tr`费用上限 ${b.currency || ""} ${b.maxCost}`.trim() : "",
+                      b?.maxTokens !== undefined ? tr`Token 上限 ${b.maxTokens.toLocaleString()}` : "",
+                      b?.maxActualSends !== undefined ? tr`请求上限 ${b.maxActualSends}` : "",
+                    ].filter(Boolean);
+                    return tags.length ? tags.join(" · ") : tr("自动控流 · 未设费用上限");
+                  })()}
+                </span>
+              </span>
+            </summary>
             <p className="muted">{tr("按每个文字任务累计。留空时由程序按进度自动控制；填写数字则达到上限后自动暂停并保留进度，调高上限后可继续。")}</p>
             <div className="settings-grid">
               <label className="field">

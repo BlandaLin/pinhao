@@ -668,6 +668,17 @@ export default function Workbench({
                   </Button>}
                   {!viewingReview && <Button
                     variant="ghost"
+                    title={tr("将此条译文和备注更新为已保存的最新版本")}
+                    disabled={saving || loading}
+                    onClick={() =>
+                      dirty ? setReloadConfirm(true) : void readLatest()
+                    }
+                  >
+                    <RefreshCw size={15} />
+                    <span className="reload-text">{tr("读取已保存版本")}</span>
+                  </Button>}
+                  {!viewingReview && <Button
+                    variant="ghost"
                     disabled={saving || loading}
                     onClick={() => void save('confirm')}
                   >
@@ -684,26 +695,19 @@ export default function Workbench({
                     await onRefresh();
                   }}
                 />}
-                {!viewingReview && <Button
-                  variant="ghost"
-                  title={tr("将此条译文和备注更新为已保存的最新版本")}
-                  disabled={saving || loading}
-                  onClick={() =>
-                    dirty ? setReloadConfirm(true) : void readLatest()
-                  }
-                >
-                  <RefreshCw size={15} />
-                  <span className="reload-text">{tr("读取已保存版本")}</span>
-                </Button>}
-                <p className="unit-id">{selected.id}</p>
                 <div className="source-block" ref={sourceBlock} tabIndex={-1}>
-                  <h2>{tr("原文")}</h2>
+                  <div className="source-block-head">
+                    <div>
+                      <h2>{tr("原文")}</h2>
+                      <span className="unit-id">{selected.id}</span>
+                    </div>
+                    {!viewingReview && selected.kind === "dialogue" && <Button variant="ghost"
+                      disabled={loading || saving} onClick={() => setVoicePanel({ projectId, unitId: selected.id, create: true })}>
+                      {tr("从原句建卡")}
+                    </Button>}
+                  </div>
                   <p>{selected.source || tr("（空）")}</p>
                 </div>
-                {!viewingReview && selected.kind === "dialogue" && <Button variant="ghost"
-                  disabled={loading || saving} onClick={() => setVoicePanel({ projectId, unitId: selected.id, create: true })}>
-                  {tr("从原句建卡")}
-                </Button>}
                 <label className="field translation-field">
                   <span>
                     {viewingReview ? tr("场景校对译文") : tr("当前译文")}{" "}
