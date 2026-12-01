@@ -153,6 +153,65 @@ export async function runSettingsFeedbackChecks() {
       assert(errorMessage(new Error('fetch failed')).includes('连接模型服务失败'), 'Existing message-only network fallback must stay intact');
       assert(errorMessage('neutral local detail') === 'neutral local detail', 'Unknown local diagnostic text must remain available');
     }],
+    ['provider presets configure Anthropic native protocol, local keyless hint, and custom reasoning dialect', async () => {
+      await mount();
+      const claudeChip = [...document.querySelectorAll<HTMLButtonElement>('.provider-chip')].find(item => item.textContent?.includes('Anthropic Claude'));
+      assert(claudeChip, 'Featured presets should expose Anthropic Claude');
+      claudeChip.click(); await wait();
+      assert(input('共享连接接口地址').value === 'https://api.anthropic.com/v1', 'Selecting Anthropic should populate the official base URL');
+      button('保存设置').click(); await until(() => finish);
+      assert(submitted?.connection.protocol === 'anthropic' && submitted?.connection.presetId === 'anthropic', 'Anthropic preset must persist native protocol');
+      finish!(submitted); await wait();
+
+      const ollamaChip = [...document.querySelectorAll<HTMLButtonElement>('.provider-chip')].find(item => item.textContent?.includes('Ollama'));
+      assert(ollamaChip, 'Featured presets should expose local Ollama');
+      ollamaChip.click(); await wait();
+      assert(document.body.textContent?.includes('本地免填'), 'Local presets should clearly indicate API key is optional');
+
+      change('https://relay.example.com/v1', '共享连接接口地址'); await wait();
+      changeReasoning('disabled'); await wait();
+      const dialectSelect = document.querySelector<HTMLSelectElement>('[aria-label="共享连接推理接口格式"]');
+      assert(dialectSelect, 'Custom endpoints with manual reasoning should reveal the reasoning format selector');
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(dialectSelect, 'thinking-object');
+      dialectSelect.dispatchEvent(new Event('change', { bubbles: true })); await wait();
+      finish = undefined;
+      button('保存设置').click(); await until(() => finish);
+      assert(submitted?.connection.reasoningProtocol === 'thinking-object', 'Selected custom reasoning dialect must be saved');
+      finish!(submitted); await wait();
+    }],
+    ['model discovery lists, filters, and fills selected model names', async () => {
+      await mount();
+      window.pinhao.listModels = async () => ({
+        ok: true,
+        normalizedBaseUrl: 'http://127.0.0.1:1/v1',
+        models: ['deepseek-flash', 'qwen-plus-latest', 'claude-sonnet-4-6'],
+      });
+      const fetchBtn = document.querySelector<HTMLButtonElement>('[aria-label="获取共享连接模型列表"]');
+      assert(fetchBtn, 'Model discovery button must be rendered');
+      fetchBtn.click();
+      await until(() => document.querySelector('.model-picker'));
+      const filterInput = document.querySelector<HTMLInputElement>('[aria-label="筛选共享连接模型"]');
+      assert(filterInput, 'Model picker should include a keyword filter input');
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(filterInput, 'sonnet');
+      filterInput.dispatchEvent(new Event('input', { bubbles: true })); await wait();
+      const items = [...document.querySelectorAll<HTMLButtonElement>('.model-picker-item')];
+      assert(items.length === 1 && items[0].textContent?.trim() === 'claude-sonnet-4-6', 'Filtering models should narrow down the list');
+      items[0].click(); await wait();
+      assert(input().value === 'claude-sonnet-4-6' && !document.querySelector('.model-picker'), 'Selecting a model should fill the field and close the picker');
+    }],
+    ['production profile presets synchronize proofreading and menu review sampling toggles', async () => {
+      await mount();
+      const balanced = [...document.querySelectorAll<HTMLButtonElement>('.mode-preset-card')].find(item => item.textContent?.includes('均衡推荐'));
+      assert(balanced, 'Balanced profile card should exist');
+      balanced.click(); await wait();
+      assert(input('低风险菜单抽审比例（%）').value === '25', 'Balanced profile should set 25% low-risk menu sampling');
+      const fast = [...document.querySelectorAll<HTMLButtonElement>('.mode-preset-card')].find(item => item.textContent?.includes('省钱尝鲜'));
+      assert(fast, 'Fast profile card should exist');
+      fast.click(); await wait();
+      button('保存设置').click(); await until(() => finish);
+      assert(submitted?.proofreading === false && submitted?.lowRiskMenuReviewPercent === 0, 'Fast profile should disable proofreading and sampling');
+      finish!(submitted); await wait();
+    }],
   ];
   const results = [];
   for (const [name, run] of cases) {
