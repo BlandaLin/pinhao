@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, lockedNameMismatches } from './glossary.mjs';
+import { taskPrompt } from './provider.mjs';
 
 const unit = (id, source, translation, patch = {}) => ({ id, source, sourceHash: `hash-${id}`, translation, status: 'translated', kind: 'dialogue', tokens: [], context: {}, ...patch });
 const line = (id, translation = '米娜', patch = {}) => unit(id, `ミナ、場面${id}です。`, `${translation}，这是场景${id}。`, { termChoices: [{ source: 'ミナ', translation }], ...patch, context: { speaker: 'ミナ', ...patch.context } });
@@ -218,6 +219,46 @@ test('newly accepted terminology is advisory and retains matching targets and ev
   assert.deepEqual(relevantGlossary(glossary, [pending]), []);
   assert.deepEqual(terminologyUpdates([accepted, pending], glossary), []);
   assert.equal(Object.hasOwn(candidates[0], 'recommendation'), false);
+});
+
+test('the same effective terminology snapshot produces identical wire slots across traversal orders', () => {
+  const actor = (name, actorId, canonical, ...alternates) => [
+    unit(`${name}-name`, name, canonical, { kind: 'character_name', context: { actorId }, manualLock: true }),
+    ...alternates.map((alternate, index) => unit(`${name}-example-${index}`, `${name} arrived at gate ${index}.`, `${alternate}到了。`, {
+      context: { actorId, speaker: name }, termChoices: [{ source: name, translation: alternate }],
+    })),
+  ];
+  const accepted = [...actor('Zed', 1, '泽德', '泽得', '则德'), ...actor('Alice', 2, '爱丽丝', '艾丽丝')];
+  const target = (id, name, actorId) => unit(id, name, '', { kind: 'character_name', status: 'pending', context: { actorId } });
+  const targets = [target('zed-first', 'Zed', 1), target('alice-only', 'Alice', 2), target('zed-last', 'Zed', 1)];
+  const otherPage = target('later', 'Alice', 2);
+  const material = (observations, traversal, entries) => {
+    const glossary = { ...scan(observations), entries };
+    return { glossary: relevantGlossary(glossary, traversal),
+      terminologyCandidates: incrementalTerminologyCandidates([...observations, ...traversal], traversal, glossary, 'zh-Hans'),
+      terminologyHints: terminologyHints(glossary, traversal),
+    };
+  };
+  const traversal = [...targets, otherPage], { entries } = scan(accepted);
+  const render = ({ glossary, ...options }) => taskPrompt('translation', targets, 'zh-Hans', [], glossary, options);
+  const forward = render(material(accepted, traversal, entries));
+  const reordered = material(accepted.toReversed(), traversal.toReversed(), entries.toReversed());
+  const reverseVariants = rows => rows.map(row => ({ ...row, variants: row.variants.toReversed() }));
+  const reverse = render({ glossary: reordered.glossary.map(entry => ({ ...entry, aliases: entry.aliases.toReversed(),
+    scope: Object.fromEntries(Object.entries(entry.scope).toReversed()) })),
+  terminologyCandidates: reverseVariants(reordered.terminologyCandidates), terminologyHints: reverseVariants(reordered.terminologyHints) });
+  assert.equal(forward.prompt, reverse.prompt);
+  assert.deepEqual(forward.wire.state, reverse.wire.state);
+  const section = title => JSON.parse(forward.prompt.split(`【${title}】\n`)[1].split('\n')[0]);
+  assert.deepEqual(section('统一译名').map(entry => entry.source), ['Alice', 'Zed']);
+  const targetBindings = [['Alice', ['u2']], ['Zed', ['u1', 'u3']]];
+  const candidates = section('已接纳译名候选，只读（非确认规则）').entries;
+  assert.deepEqual(candidates.map(entry => [entry.source, entry.unitIds]), targetBindings);
+  assert.deepEqual(section('译名分歧').map(entry => [entry.source, entry.unitIds]), targetBindings);
+  const refs = new Map(forward.wire.state.entries);
+  assert.deepEqual(candidates.map(entry => entry.variants.map(variant => refs.get(variant.query.ids[0])).sort()),
+    [['Alice-example-0', 'Alice-name'], ['Zed-example-0', 'Zed-example-1', 'Zed-name']]);
+  assert.equal([...refs.values()].includes(otherPage.id), false);
 });
 
 test('incremental terminology excludes pending, skipped and stale term choices', () => {

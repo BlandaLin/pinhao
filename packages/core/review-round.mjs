@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, lockedNameMismatches, samplingTerminologyRiskIds, isNameField, terminologyHints } from './glossary.mjs';
@@ -8,6 +9,7 @@ import { createSemanticContext, provenButtonEquivalence, voiceBindingFresh } fro
 import { createRequestReferenceSelector, createReviewQuestionReader, preparedRequestBatch } from './request-batches.mjs';
 import { confirmedSourceFact } from '../exchange/source-context.mjs';
 import { readVoiceMemory, voiceSourceContext } from './voice-memory.mjs';
+import { readRequestArtifact, textRequestBindingHash } from './request-artifacts.mjs';
 
 export const REVIEW_ROUND_VERSION = 'pinhao-review-round-1';
 export const REVIEW_COVERAGE_VERSION = 'pinhao-menu-review-1';
@@ -84,6 +86,72 @@ export function reviewPageTaskFields(scope, prior, id) {
 const recoveryTargetKey = ({ id, revision, sourceHash }) => JSON.stringify([id, revision, sourceHash]);
 const recoveryTargets = units => new Map(units.map(unit => [recoveryTargetKey(unit), { id: unit.id, revision: unit.revision, sourceHash: unit.sourceHash }]));
 const touchesRecovery = (entry, targets) => entry.targets.some(target => targets.has(recoveryTargetKey(target)));
+
+function retainTextRepair(entries, keep) {
+  return entries.flatMap(entry => {
+    const targets = entry.targets.filter(keep);
+    if (!targets.length) return [];
+    const ids = new Set(targets.map(({ id }) => id));
+    return [{ ...entry, targets, message: targets.length === entry.targets.length ? entry.message : undefined,
+      rejectedEntries: entry.rejectedEntries.filter(row => ids.has(row.unitId)) }];
+  });
+}
+
+/** Only terminal admission retires feedback. An evidence query leaves it intact. */
+export function settleTextRepair(task, pending, candidates, request, failure) {
+  const accepted = pending.filter(unit => candidates.has(unit.id));
+  const needsRepair = failure || request.status === 'received' && !request.evidenceQuery;
+  const failed = needsRepair ? pending.filter(unit => !candidates.has(unit.id)) : [];
+  const replaced = recoveryTargets([...accepted, ...failed]);
+  const textRepair = retainTextRepair(task.textRepair ?? [], target => !replaced.has(recoveryTargetKey(target)));
+  if (failed.length) {
+    const ids = new Set(failed.map(({ id }) => id));
+    textRepair.push({ targets: [...recoveryTargets(failed).values()], code: failure?.code ?? 'INVALID_RESPONSE',
+      message: accepted.length ? undefined : failure?.message, rejectedEntries: (request.rejectedEntries ?? []).filter(row => ids.has(row.unitId)) });
+  }
+  return { textRepair };
+}
+
+/** An old task-wide error can only be recovered through a request's frozen target receipt. */
+export async function restoreTextRepair(task, requestsDirectory, isStructuralFailure) {
+  if (task.textRepair) return task;
+  let state = { textRepair: [] };
+  for (const request of task.requestHistory ?? []) {
+    if (request.evidenceQuery || !['received', 'failed'].includes(request.status)) continue;
+    const accepted = new Set(request.newValidIds ?? []);
+    const failure = request.status === 'failed' && isStructuralFailure({ ...request, statusCode: request.httpStatus, message: request.error })
+      ? { code: request.code, message: request.error } : undefined;
+    if (accepted.size) state.textRepair = retainTextRepair(state.textRepair, target => !accepted.has(target.id));
+    if (!failure && (request.status !== 'received' || !request.newValidIds || accepted.size >= request.requested)) continue;
+    if (!/^[\w-]+$/.test(request.id ?? '')) continue;
+    const directory = path.join(requestsDirectory, request.id);
+    if (directory !== request.artifact?.directory) continue;
+    const saved = await readRequestArtifact({ directory }).catch(() => undefined);
+    if (!saved) continue;
+    const { schema, capturedAt, ...material } = saved;
+    if (schema !== 'pinhao-request-artifact-1' || material.projectId !== task.projectId || material.taskId !== task.id
+        || textRequestBindingHash(material) !== request.recoveryBindingHash || !Array.isArray(material.recoveryBinding?.targets)) continue;
+    state = settleTextRepair(state, material.recoveryBinding.targets, accepted, request, failure);
+  }
+  return { ...task, ...state };
+}
+
+export function remainingNativeRepair(repair, committed) {
+  if (!repair) return;
+  const unitIds = repair.unitIds.filter(id => !committed.has(id));
+  if (unitIds.length === repair.unitIds.length) return repair;
+  if (unitIds.length) return { unitIds };
+}
+
+export function inheritTextRepair(task, predecessor) {
+  if (task.textRepair || task.requestHistory?.length || !predecessor?.textRepair?.length) return task;
+  const owned = recoveryTargets(predecessor.input ?? []), pending = recoveryTargets(task.input ?? []);
+  const textRepair = retainTextRepair(predecessor.textRepair, target => {
+    const key = recoveryTargetKey(target);
+    return owned.has(key) && pending.has(key);
+  });
+  return textRepair.length ? { ...task, textRepair } : task;
+}
 
 function mergeTextRecovery(entries, incoming) {
   const targets = recoveryTargets(incoming.targets);

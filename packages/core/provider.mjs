@@ -538,7 +538,35 @@ export function repairTextPrompt(prompt, message, { missingIds = prompt.wire.tar
   const targets = new Set(prompt.wire.targetIds);
   const repairInstruction = { message, code, missingIds: missingIds.filter(id => targets.has(id)),
     rejectedEntries: rejectedEntries.filter(entry => targets.has(entry.unitId)) };
+  if (!repairInstruction.missingIds.length && !repairInstruction.rejectedEntries.length) return prompt;
   return rebindTextPrompt({ ...prompt, wire: { ...prompt.wire, payload: { ...prompt.wire.payload, repairInstruction } } }, prompt.wire.state);
+}
+
+/** Project saved failure reasons onto the actual delivery page without rebinding its short markers. */
+export function applyTextRepair(prompt, task, pending) {
+  if (!prompt.wire) return prompt;
+  const inputs = new Map(pending.map(unit => [unit.id, unit]));
+  const native = task.nativeRepair;
+  const nativeIds = new Set(native?.unitIds.filter(id => inputs.has(id)));
+  const repairs = (task.textRepair ?? []).flatMap(repair => {
+    const ids = repair.targets.filter(({ id, revision, sourceHash }) => {
+      const input = inputs.get(id);
+      return input && !nativeIds.has(id) && input.revision === revision && input.sourceHash === sourceHash;
+    }).map(({ id }) => id);
+    return ids.length ? [{ ...repair, ids, message: ids.length === repair.targets.length ? repair.message : undefined }] : [];
+  });
+  if (nativeIds.size) {
+    const message = nativeIds.size === native.unitIds.length ? native.message : undefined;
+    const latest = new Map(task.nativeRejections?.map(({ unitId, reason }) => [unitId, { unitId, message: reason }]));
+    repairs.push({ ids: [...nativeIds], message, rejectedEntries: message ? [] : [...nativeIds].map(id => latest.get(id)).filter(Boolean) });
+  }
+  if (!repairs.length) return prompt;
+  const single = repairs.length === 1 ? repairs[0] : undefined;
+  const rejectedEntries = repairs.flatMap(({ ids, message, rejectedEntries }) => {
+    const reasons = new Map(rejectedEntries.map(row => [row.unitId, row]));
+    return ids.map(id => reasons.get(id) ?? (!single && message ? { unitId: id, message } : undefined)).filter(Boolean);
+  });
+  return repairTextPrompt(prompt, single?.message, { missingIds: repairs.flatMap(({ ids }) => ids), rejectedEntries, code: single?.code });
 }
 
 export function retryAfterMilliseconds(value, now = Date.now()) {

@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
-import { compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
+import { applyTextRepair, repairTextPrompt, taskPrompt, compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
 import { setModelSystemFetch } from './model-network.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
@@ -19,6 +19,25 @@ const reviewWire = createTextWire({ task: 'proofreading', responseProtocol: REVI
 const reviewRequest = { ...request, prompt: reviewWire.prompt, wire: reviewWire, responseProtocol: REVIEW_PROTOCOL };
 const plainResponse = (rows = [], auxiliary) => [...rows.map(([ref, text]) => `[${ref}]\n${text}`), '[完成]',
   ...(auxiliary ? [`[附加信息]\n${JSON.stringify(auxiliary)}`] : [])].join('\n');
+
+test('repair feedback stays with the failed revision and never narrows a mixed delivery page', () => {
+  const failed = { id: 'failed-target', source: 'Try again.', sourceHash: 'first', revision: 1 };
+  const fresh = { id: 'fresh-target', source: 'Continue inside.', sourceHash: 'second', revision: 1 };
+  const build = pending => taskPrompt('translation', pending, 'zh-Hans');
+  const task = { error: 'Stale task diagnostic', textRepair: [{ targets: [failed], message: 'Missing the required marker.',
+    rejectedEntries: [{ unitId: failed.id, message: 'Use the original marker.' }] }] };
+  const pending = [fresh, failed], prompt = build(pending);
+  const repaired = applyTextRepair(prompt, task, pending);
+  assert.deepEqual(repaired.wire.targetIds, pending.map(({ id }) => id));
+  assert.deepEqual(repaired.wire.state, prompt.wire.state);
+  assert.match(repaired.prompt, /\[u2\]：Use the original marker\./);
+  assert.doesNotMatch(repaired.prompt, /\[u1\]：|Stale task diagnostic/);
+  assert.match(repaired.prompt, /本次待处理文字每条各交一次/);
+
+  const changed = [fresh, { ...failed, revision: 2 }], ordinary = build(changed);
+  assert.equal(applyTextRepair(ordinary, task, changed), ordinary);
+  assert.equal(repairTextPrompt(ordinary, 'Off-page failure', { missingIds: ['old-target'] }), ordinary);
+});
 
 test('managed fragment boundaries are restored', () => {
   assert.equal(normalizeFragmentTranslation({ id: 'tail', source: 'Ingredients  ', context: { fragment: true } }, '食材'), '食材  ');

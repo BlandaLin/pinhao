@@ -7,7 +7,7 @@ import { createAdaptationBudget, recoverAdaptationBudget } from './adaptation-bu
 import { createAcceptanceLedger, persistAcceptedBatch, readAcceptedBatch, discoverAcceptedBatches, matchesAcceptedBatchOwner } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { PROJECT_LAYOUT, createProjectWorkspace, ownsProjectWorkspace } from './project-layout.mjs';
-import { taskPrompt, rebindTextPrompt, repairTextPrompt, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, runTextRequestBudget } from './provider.mjs';
+import { taskPrompt, rebindTextPrompt, applyTextRepair, sdkProvider, receiveTextResponse, PROMPT_VERSION, configureRequestSlots, compactEvidenceHistory, normalizeFragmentTranslation, assertFormatSlotsPreserved, normalizeTextRequestBudget, normalizeVerifiedBilling, voiceCardCapacityError, runTextRequestBudget } from './provider.mjs';
 import { createTextWire, selectVoiceCards } from './text-wire.mjs';
 import { createPendingReferenceSelector } from './text-references.mjs';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
@@ -47,7 +47,8 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
   isReviewCovered, reviewVoiceScopeVersion, bindReviewPage, reviewPageTask, restorePageCandidates, savedReviewIds,
   finalizeIndependentReview, invalidatedIndependentReviews, isRoundSelfCommit, matchesRoundSelfResult, preserveLegacySceneHistory, carryReviewCandidates, reviewStoryForReading,
   partitionReviewScene, reviewPageTaskFields, createReviewPageLanes, reviewPageFreshness, assertReviewPageCommit, inheritSceneReading, reuseSceneReading,
-  clearTextRecovery, inheritTextRecovery, textRecoveryFailure, textRecoveryExhausted, parkedReviewPage, assertReviewRoundIdentity } from './review-round.mjs';
+  clearTextRecovery, inheritTextRecovery, textRecoveryFailure, textRecoveryExhausted, parkedReviewPage, assertReviewRoundIdentity,
+  restoreTextRepair, settleTextRepair, inheritTextRepair, remainingNativeRepair } from './review-round.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
@@ -92,6 +93,7 @@ const storageFailureMessage = '无法写入工作文件。请检查文件占用�
 const fastFailCodes = Object.freeze(['MODEL_OUTPUT_TRUNCATED', 'READ_NO_PROGRESS', 'ETIMEDOUT', 'TECHNICAL_REQUEST_TIMEOUT', 'MODEL_REASONING_ONLY']);
 const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
   || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
+const isTextRepairFailure = error => textStructureFailure(error) && !asError(error).global && !stopsTextWindow(error);
 const windowStopMessage = remaining => `技术适配测试预算已用完，剩余 ${remaining} 项资源未解决。请明确追加测试预算后继续。`;
 const menuReviewPercent = value => Number.isInteger(value) && value >= 1 && value <= 100 ? value : 0;
 export const defaultSettings = (targetLanguage = 'zh-Hans') => ({ connection: defaultConnection(), roles: Object.fromEntries(roles.map((role) => [role, { useShared: true, connection: defaultConnection() }])), concurrency: 3, pauseOnLocalFailure: false, processImages: false, proofreading: true, lowRiskMenuReviewPercent: 0, targetLanguage, fontPath: '', textRequestBudget: normalizeTextRequestBudget({}, { auto: true }) });
@@ -993,7 +995,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           ...(fresh || predecessor.textStop?.code !== 'TEXT_READING_STOP' ? { textStop: predecessor.textStop } : {}),
           ...renewedReadingWindow(predecessor, selected),
           ...(retained ? { dependencies: retained, dependencyHash: dependencyHash(retained) } : {}) });
-      Object.assign(next, inheritTextRecovery(next, [predecessor]));
+      Object.assign(next, inheritTextRepair(inheritTextRecovery(next, [predecessor]), fresh ? predecessor : undefined));
       store.transaction(projectId, () => {
         const remaining = predecessor.input.filter(item => !owned.has(item.id));
         const previous = { ...predecessor, input: remaining,
@@ -1333,7 +1335,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const carried = prior && !existing
         ? carryReviewCandidates(round, scope, prior, current, version, view, verifiedCandidates, retainFreshCandidates, beforeRefresh) : undefined;
       const { textRequestBudget, targetLanguage, windowId } = requiredProject(projectId).runConfig;
-      const task = inheritTextRecovery({ readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected), textRecoveryWindowId: windowId,
+      const task = inheritTextRepair(inheritTextRecovery({ readNoProgress: 0, ...carried, ...existing, ...renewedReadingWindow(existing, selected), textRecoveryWindowId: windowId,
         id, projectId, role: 'proofreading', kind: `review-${round.stage}`,
         textBudgetVersion: prior ? prior.textBudgetVersion : round.stage === 'scene' && textRequestBudget?.maxActualSends === undefined ? textRequestBudget?.autoVersion : undefined,
         ...reviewPageTaskFields(scope, prior, id),
@@ -1341,7 +1343,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         fingerprint: sha256([round.id, round.stage, scope.id, version]), promptVersion: PROMPT_VERSION,
         reviewReadIds: scope.readIds, unitIds: scope.unitIds, input: scope.unitIds.map(id => byId.get(id)).filter(Boolean).map(({ id, revision, sourceHash }) => ({ id, revision, sourceHash })),
         status: carried?.reviewedUnitIds.length === scope.unitIds.length ? 'succeeded' : 'queued', connection: clone(selected), targetLanguage,
-        attempts: existing?.attempts ?? 0, createdAt: existing?.createdAt ?? now() }, failedPages);
+        attempts: existing?.attempts ?? 0, createdAt: existing?.createdAt ?? now() }, failedPages), prior);
       store.putTask(projectId, task); tasks.push(task); capacity--; if (task.status === 'succeeded') { wake(); continue; }
       dispatchQueued(projectId);
       await new Promise(resolve => setImmediate(resolve));
@@ -1815,14 +1817,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       prompt = taskPrompt(requestContext.role, pending, task.targetLanguage, requestContext.references, requestContext.glossary,
         { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage), readingNotes });
     }
-    prompt = rebindTextPrompt(prompt, task.textWireState);
-    const nativeRepair = task.nativeRepair?.unitIds.some(id => pending.some(unit => unit.id === id)) ? task.nativeRepair.message : undefined;
-    const feedback = { ...task.lastFailure, message: nativeRepair ?? task.error };
-    if (feedback.message && task.requestHistory?.at(-1)?.status !== 'cancelled' && (!feedback.category || feedback.category === 'response_structure')
-        && !asError(feedback).global && !stopsTextWindow(feedback)) prompt = repairTextPrompt(prompt, feedback.message, {
-      missingIds: pending.map(unit => unit.id), code: feedback.code,
-      rejectedEntries: (task.requestHistory?.at(-1)?.rejectedEntries ?? []).filter(entry => pending.some(unit => unit.id === entry.unitId)),
-    });
+    const requestsDirectory = path.join(requiredProject(task.projectId).workspaceDir, 'requests');
+    task = await restoreTextRepair(task, requestsDirectory, isTextRepairFailure);
+    prompt = applyTextRepair(rebindTextPrompt(prompt, task.textWireState), task, pending);
     if (prompt.wire?.voiceLockedOverflow) throw Object.assign(voiceCardCapacityError(pending.map(unit => unit.id)), { voicePageCapacity: true });
     voiceBinding = promptVoiceBinding(prompt, pending);
     if (!task.reviewRoundId && task.dependencies && voiceBinding) {
@@ -1842,7 +1839,6 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       recoveryBinding, projectId: task.projectId, taskId: task.id, logicalStepId, stage, evidenceContinuation: Boolean(staged), targetUnitIds: pending.map(unit => unit.id),
       requestContext: { projectId: task.projectId, taskId: task.id, purpose: task.role } };
     const bindingHash = textRequestBindingHash(requestMaterial);
-    const requestsDirectory = path.join(requiredProject(task.projectId).workspaceDir, 'requests');
     const replay = await recoverTextRequest({ last, requestsDirectory, current: requestMaterial,
       dependenciesFresh: () => taskDependenciesFresh(task), evidenceFresh: evidenceIsFresh });
     if (replay) { voiceBinding = replay.voiceBinding; semanticReceipts = replay.semanticReceipts; }
@@ -2092,7 +2088,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             retainFreshCandidates({ ...task, ...bindings }, currentEvidenceUnits(task, allUnits), candidates);
             task = clearTextRecovery(task, request.newValidIds.filter(id => candidates.has(id) && !task.nativeRepair?.unitIds.includes(id)));
           }
-          save({ candidateRecords: [...candidates.values()], ...bindings, textStop: undefined,
+          save({ ...settleTextRepair(task, pending, candidates, request), candidateRecords: [...candidates.values()], ...bindings, textStop: undefined,
             responseSummary: { requested: pending.length, returned: request.returned, accepted: candidates.size, finishReason: response.finishReason },
             ...(review ? { reviewCandidate: review, reviewedUnitIds: [...new Set([...(task.reviewedUnitIds ?? []),
               ...review.reviewedIds.filter(id => candidates.has(id))])] } : {}),
@@ -2151,6 +2147,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (isTransientRequestFailure(error)) cooldown.defer(connectionKey(connection), error, task.transportWindowAttempts ?? 0);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
       save({ ...(textStructureFailure(error) && !durableTextStop(error) ? deliverStaged() : {}),
+        ...settleTextRepair(task, pending, candidates, request, request.status === 'failed' && isTextRepairFailure(error) ? error : undefined),
         candidateRecords: [...candidates.values()], ...candidateBindings(), error: errorMessage(error), lastFailure: failureDetails(error, request),
         ...(durableTextStop(error) ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason,
           ...(requiresBudgetReconfiguration(error.stopReason) ? { budgetBinding } : {}) } } : {}) });
@@ -2502,7 +2499,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           if (latest.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) });
         }
         const priorCredit = translationTaskCredit(store.one('tasks', task.id) ?? task);
-        task = { ...task, candidateRecords: undefined, commitSummary: { committed: accepted.length, remaining: remaining.length, committedAt: now(),
+        task = { ...task, nativeRepair: remainingNativeRepair(task.nativeRepair, committed), candidateRecords: undefined,
+          commitSummary: { committed: accepted.length, remaining: remaining.length, committedAt: now(),
           unitIds: [...new Set([...priorCredit.unitIds, ...accepted.map(unit => unit.id)])], ...(priorCredit.incomplete ? { creditIncomplete: true } : {}) },
           parkedUnitIds: !retainMissing && !settings.pauseOnLocalFailure && remaining.length ? remaining.map(unit => unit.id) : undefined,
           status: remaining.length ? (retainMissing || settings.pauseOnLocalFailure ? 'paused' : 'skipped') : 'succeeded', finishedAt: now(), error: remaining.length ? message : undefined };

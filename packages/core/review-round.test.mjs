@@ -5,7 +5,7 @@ import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary,
   currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion, textRecoveryFailure, textRecoveryExhausted, clearTextRecovery,
-  inheritTextRecovery, bindReviewPage, mergeReviewPage, parkedReviewPage } from './review-round.mjs';
+  inheritTextRecovery, bindReviewPage, mergeReviewPage, parkedReviewPage, inheritTextRepair, settleTextRepair } from './review-round.mjs';
 import { createVoiceBinding, voiceBindingFresh } from './semantic-state.mjs';
 import { REQUEST_BATCH_LIMITS } from './provider.mjs';
 import { glossaryHash, scanTerminology } from './glossary.mjs';
@@ -51,6 +51,17 @@ test('rotating page IDs and alternating recovery categories cannot revive a fail
     { targets: [beta, gamma], attempts: { network: 2 } }] };
   const bridged = textRecoveryFailure(overlapping, [alpha, beta], 'compatibility:stream', 1).task;
   assert.equal(textRecoveryExhausted(bridged, [alpha]), 'format');
+});
+
+test('a replanned page inherits only unresolved repair for frozen inputs still owned by its predecessor', () => {
+  const a = unit('a', 1), b = unit('b', 1), c = unit('c', 1);
+  const failure = { code: 'INVALID_RESPONSE', message: 'Write the required markers.' };
+  const prior = { input: [a, b, c], ...settleTextRepair({}, [a, b, c], new Set(), { status: 'failed' }, failure) };
+  const saved = settleTextRepair(prior, [a, b], new Set([a.id, b.id]), { status: 'received' });
+  const next = { input: [a, b, c] };
+  assert.deepEqual(inheritTextRepair(next, { ...prior, ...saved }).textRepair.flatMap(repair => repair.targets.map(target => target.id)), [c.id]);
+  assert.equal(inheritTextRepair(next, { ...prior, ...saved, input: [a, b] }), next);
+  assert.equal(inheritTextRepair({ input: [{ ...c, revision: 2 }] }, { ...prior, ...saved }).textRepair, undefined);
 });
 
 test('a valid novel receipt renews its own failed target, while replay and parking leave allowances spent', () => {

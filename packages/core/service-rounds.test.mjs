@@ -12,6 +12,7 @@ import { createStore } from './workspace-store.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, reviewScopes, reviewScopeVersion } from './review-round.mjs';
 import { loadTextRequestLedger } from './request-artifacts.mjs';
+import { receiveTextResponse } from './provider.mjs';
 
 const rootPath = process.env.PINHAO_WO7C_TMP ?? path.resolve('local/core-tests');
 await mkdir(rootPath, { recursive: true });
@@ -216,8 +217,136 @@ test('an incomplete streamed review cannot be promoted to a saved review when it
   assert.ok(final.every(unit => unit.status === 'proofread' && unit.translation.startsWith('已翻译') && unit.notes === ''));
 });
 
+test('a long scene repairs failed pending targets and leaves fresh pages clean', async t => {
+  const units = rows(137, 137), requests = [];
+  units[0].context.evidence = ['Neutral first-page speaker evidence'];
+  const repairHeading = '【本次需要修正的问题】';
+  const marker = (wire, ref) => '['.repeat(wire.state.markerDepth) + ref + ']'.repeat(wire.state.markerDepth);
+  const targetMarker = (wire, id) => marker(wire, wire.state.entries.find(([, key]) => key === id)[0]);
+  const f = await fixture(t, { units, concurrency: 1, capacity: { maxOutputTokens: 820 }, provider: async ({ role, wire, prompt }) => {
+    const { payload, targetIds } = wire;
+    if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `初译 ${unit.source}` })) };
+    if (payload.reviewScope?.stage !== 'scene') return review(payload);
+    const index = requests.push({ wire, prompt }) - 1;
+    const receive = raw => receiveTextResponse(raw, { wire, finishReason: 'stop' });
+    if (index === 0) return receive('未按文字标记交付的修改');
+    if (index === 1) {
+      const [ref] = wire.state.entries.find(([, key]) => key === targetIds[0]);
+      return receive(`${marker(wire, '附加信息')}\n${JSON.stringify({ read: [{ evidence: { unitId: ref, section: 'evidence' } }] })}`);
+    }
+    const edits = payload.units.map(unit => `${targetMarker(wire, unit.id)}\n校订 ${unit.source}`);
+    if (index === 4) return receive([...edits, `${targetMarker(wire, targetIds.at(-1))}\n重复改文`].join('\n'));
+    return receive([...edits, marker(wire, '完成')].join('\n'));
+  } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id });
+  await until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    if (current.status === 'paused') throw new Error(current.lastError);
+    return current.status === 'completed';
+  }, 'The long scene did not finish');
+  const [first, retry, evidence, secondPage, partial, patch] = requests;
+  assert.ok(patch && partial.wire.targetIds.length > 1, JSON.stringify(requests.map(({ wire }) => wire.targetIds.length)));
+  assert.equal(new Set(requests.map(({ wire }) => wire.payload.reviewScope.id)).size, 1);
+  assert.equal(first.wire.payload.repairInstruction, undefined);
+  for (const next of [retry, evidence]) {
+    assert.deepEqual(next.wire.targetIds, first.wire.targetIds);
+    assert.deepEqual(next.wire.payload.repairInstruction?.missingIds, first.wire.targetIds);
+    assert.ok(next.prompt.includes(repairHeading));
+    for (const id of next.wire.targetIds) {
+      const original = targetMarker(first.wire, id);
+      assert.equal(targetMarker(next.wire, id), original);
+      assert.ok(next.prompt.includes(`${original}：`));
+    }
+  }
+  assert.equal(evidence.wire.payload.evidenceResults?.[0]?.query.evidence.unitId, first.wire.targetIds[0]);
+  assert.ok(evidence.prompt.includes('Neutral first-page speaker evidence'));
+  const visited = new Set(first.wire.targetIds), fresh = [];
+  for (const request of requests.slice(3)) {
+    if (request.wire.targetIds.every(id => !visited.has(id))) fresh.push(request);
+    for (const id of request.wire.targetIds) visited.add(id);
+  }
+  assert.deepEqual(fresh.slice(0, 2), [secondPage, partial]);
+  const staleRepairs = fresh.filter(({ prompt }) => prompt.includes(repairHeading)).length;
+  assert.equal(staleRepairs, 0, 'Fresh pages must never carry old repair feedback');
+
+  const failedId = partial.wire.targetIds.at(-1), failedMarker = targetMarker(partial.wire, failedId);
+  assert.ok(patch.wire.targetIds.includes(failedId));
+  assert.ok(patch.wire.targetIds.some(id => !partial.wire.targetIds.includes(id)), 'The next page also has new targets');
+  assert.ok(partial.wire.targetIds.slice(0, -1).every(id => !patch.wire.targetIds.includes(id)));
+  assert.deepEqual(patch.wire.payload.repairInstruction?.missingIds, [failedId]);
+  assert.deepEqual(patch.wire.payload.repairInstruction?.rejectedEntries.map(entry => entry.unitId), [failedId]);
+  assert.equal(targetMarker(patch.wire, failedId), failedMarker);
+  const repair = patch.prompt.split(`${repairHeading}\n`)[1].split('\n【')[0];
+  assert.deepEqual(repair.match(/^\[+u\d+\]+：/gm), [`${failedMarker}：`]);
+  const final = (await f.service.listText({ projectId: project.id, limit: 200 })).units;
+  assert.equal(final.length, units.length);
+  assert.ok(final.every(unit => unit.status === 'proofread' && unit.translation === `校订 ${unit.source}`));
+  const store = createStore(path.join(f.root, 'data'));
+  try {
+    const scene = store.tasks(project.id).find(task => task.reviewStage === 'scene' && task.status === 'succeeded');
+    assert.equal(scene.requestHistory.filter(request => request.status === 'failed' && request.code === 'INVALID_RESPONSE').length, 2);
+    assert.equal(scene.textRepair?.length ?? 0, 0, 'Saved targets clear the repair binding while failure history stays available');
+  } finally { store.close(); }
+  t.diagnostic(`Fresh pages after structural failures carrying old repair feedback = ${staleRepairs}`);
+});
+
+test('reopening a legacy failed review task restores feedback from its saved target receipt', async t => {
+  const units = rows(12, 12), requests = [];
+  for (const unit of units) unit.source += ' A complete neutral scene context.'.repeat(8);
+  let reopened = false;
+  const provider = async ({ role, wire, prompt }) => {
+    const payload = wire.payload;
+    if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: `初译 ${unit.source}` })) };
+    if (payload.reviewScope?.stage === 'scene') {
+      requests.push({ wire, prompt });
+      if (!reopened) return receiveTextResponse('未按文字标记交付的修改', { wire, finishReason: 'stop' });
+    }
+    return review(payload);
+  };
+  const f = await fixture(t, { units, provider, concurrency: 1, strict: true, capacity: { maxOutputTokens: 650 } });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  await f.service.startProject({ projectId: project.id });
+  await until(async () => {
+    const current = await f.service.getProject({ projectId: project.id });
+    return current.status === 'paused' && !current.runtime.active;
+  }, 'The failed review was not saved');
+  await f.service.close();
+  const dataDir = path.join(f.root, 'data'), store = createStore(dataDir);
+  const unbound = '这条旧任务错误没有目标回执';
+  let failureMessage;
+  try {
+    const task = store.tasks(project.id).find(item => item.reviewStage === 'scene' && item.status === 'paused');
+    const failure = task.requestHistory.at(-1);
+    assert.equal(failure.code, 'INVALID_RESPONSE');
+    assert.ok(failure.recoveryBindingHash);
+    failureMessage = failure.error;
+    store.putTask(project.id, { ...task, textRepair: undefined, error: unbound });
+  } finally { store.close(); }
+
+  const failed = requests.at(-1).wire, before = requests.length;
+  reopened = true;
+  const service = await createService({ dataDir, worker: fixtureWorker(units), provider, secrets, scriptTools: null });
+  f.beforeCleanup.push(() => service.close());
+  await service.startProject({ projectId: project.id });
+  await until(async () => {
+    const current = await service.getProject({ projectId: project.id });
+    if (current.status === 'paused') throw new Error(current.lastError);
+    return current.status === 'completed';
+  }, 'The reopened review did not finish');
+  const [retry, ...fresh] = requests.slice(before);
+  assert.deepEqual(retry.wire.targetIds, failed.targetIds);
+  assert.deepEqual(retry.wire.payload.repairInstruction?.missingIds, failed.targetIds);
+  assert.equal(retry.wire.payload.repairInstruction.message, failureMessage);
+  assert.ok(retry.prompt.includes('【本次需要修正的问题】'));
+  assert.ok(!retry.prompt.includes(unbound));
+  assert.ok(fresh.length > 0);
+  assert.ok(fresh.every(({ wire }) => wire.targetIds.every(id => !failed.targetIds.includes(id))
+    && wire.payload.repairInstruction === undefined));
+});
+
 test('a failed later review page retains paid earlier pages and pauses without falsely stamping drafts as reviewed', async t => {
-  const reviewPages = [], referencePages = [], units = rows(20, 20);
+  const reviewPages = [], referencePages = [], repairPages = [], units = rows(20, 20);
   for (const unit of units) unit.source += ' A complete neutral scene context.'.repeat(20);
   let badId;
   const f = await fixture(t, { units, concurrency: 1, strict: true, provider: async ({ role, wire }) => {
@@ -227,6 +356,7 @@ test('a failed later review page retains paid earlier pages and pauses without f
     const bad = payload.units.find(unit => unit.source.startsWith('Neutral line 19.'));
     reviewPages.push(payload.units.map(unit => unit.id));
     referencePages.push(payload.referenceOnly.map(unit => unit.id));
+    repairPages.push(payload.repairInstruction);
     if (bad) badId = bad.id;
     return review(payload, [{ id: bad?.id ?? payload.units[0].id, translation: bad ? '错误新增 {{invented}}' : '已验证的首屏校订' }]);
   } });
@@ -240,6 +370,9 @@ test('a failed later review page retains paid earlier pages and pauses without f
   assert.ok(badPage > 0, `A capacity-limited page succeeds before the later failed page. Last error: ${completed.lastError}`);
   assert.ok(reviewPages.slice(badPage + 1).length >= 1);
   assert.ok(reviewPages.slice(badPage + 1).every(ids => ids.length === 1 && ids[0] === badId), 'Independent good receipts from the failed page are not bought again');
+  assert.equal(repairPages[badPage], undefined);
+  assert.deepEqual(repairPages[badPage + 1]?.missingIds, [badId]);
+  assert.deepEqual(repairPages[badPage + 1]?.rejectedEntries.map(entry => entry.unitId), [badId]);
   const acceptedEarlier = new Set(reviewPages.slice(0, badPage).flat());
   assert.ok(referencePages.slice(badPage).every(ids => ids.every(id => !acceptedEarlier.has(id))), 'Accepted pages are excluded from later reference lists in the same scene');
   const final = (await f.service.listText({ projectId: project.id })).units;
