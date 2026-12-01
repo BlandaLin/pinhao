@@ -11,18 +11,30 @@
 <p align="center">中文 · <a href="README.en.md">English</a></p>
 
 <p align="center">
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0"><strong>下载中文版</strong></a> ·
+  <a href="https://blandalin.github.io/pinhao/"><strong>官网下载</strong></a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">下载中文版</a> ·
   <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">Download English</a> ·
-  <a href="#开始使用">开始使用</a> ·
-  <a href="docs/release-notes/v0.7.0.md">更新说明</a> ·
+  <a href="CHANGELOG.md">更新日志</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/discussions">讨论区</a> ·
   <a href="https://github.com/BlandaLin/pinhao/issues">反馈问题</a>
 </p>
 
-<p align="center">0.7.0 公开测试版 · Windows 10 / 11 x64 · 软件免费，自备模型 API</p>
+<p align="center">
+  <a href="https://github.com/BlandaLin/pinhao/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/BlandaLin/pinhao/check.yml?branch=main&style=flat-square&label=CI&color=4c9a68" alt="Build and Check"></a>
+  <a href="https://github.com/BlandaLin/pinhao/releases/latest"><img src="https://img.shields.io/github/v/release/BlandaLin/pinhao?style=flat-square&label=Release&color=c45a3d" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-3b6ea5?style=flat-square" alt="Windows 10 / 11 x64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0%20%2F%20MIT-7a6c5d?style=flat-square" alt="License GPL-3.0 / MIT"></a>
+</p>
 
-![拼好汉化 0.7.0 中文界面：灯塔来信示例工程的制作总览](.github/media/overview.jpg)
+<p align="center"><sub>软件免费开源，自备云端或本地模型 API · 随系统自动切换亮 / 暗色预览</sub></p>
 
-<p align="center"><sub>自写示例工程，使用预先填写的译文；截图来自 0.7.0 界面。</sub></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/overview-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/overview.jpg">
+  <img alt="拼好汉化 0.7.0 中文界面：灯塔来信示例工程的制作总览" src=".github/media/overview.jpg">
+</picture>
+
+<p align="center"><sub>自写示例工程，使用预先填写的译文；截图来自 0.7.0 界面（自动适配 GitHub 亮/暗主题）。</sub></p>
 
 ## 从一款游戏开始
 
@@ -33,6 +45,13 @@
 - **保留、沿用并交换成果。** 译文、人物用语与进度保存在本地；游戏更新版本时可核验并沿用旧版译文，也可导出文字工作包交给其他 AI 工具或译者处理后再导回。
 
 **导入游戏 → 提取文字 → 翻译与校对 → 生成成品 → 打开游戏检查**
+
+<details>
+<summary>20 秒流程速览：总览 → 20 家模型一键连接 → 文字工作台 → 独立成品</summary>
+
+![拼好汉化 0.7.0 完整流程演示](.github/media/demo-tour.webp)
+
+</details>
 
 ## 开始使用
 
@@ -46,7 +65,11 @@
 3. **拖入游戏目录或启动程序。** 查看提取的文字，点击“开始翻译与校对”。支持设置请求/费用上限与查看本地参考估算花费，建议先用小项目确认效果。
 4. **在“成品与导出”生成汉化版。** 打开成品检查对白、选项、字体和存读档，确认后导出分享 ZIP。
 
-![拼好汉化 0.7.0 中文设置页：20 家服务商预设与一键获取模型](.github/media/settings.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/settings-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/settings.jpg">
+  <img alt="拼好汉化 0.7.0 中文设置页：20 家服务商预设与一键获取模型" src=".github/media/settings.jpg">
+</picture>
 
 设置和项目索引保存在程序旁的 `data` 文件夹；工程与成品默认放在原游戏旁边。更新程序时保留 `data` 和工程目录。[文件存储说明](docs/product/PROJECT_STORAGE.md)
 
@@ -81,7 +104,11 @@
 
 自己制作、接手续修或分工校对都使用同一工程；已有译文以当前版本为基线，不因重试整批覆盖。默认在独立副本施工，保留原游戏和私人存档。汉化与修改玩法或存档是两项不同授权。
 
-![拼好汉化 0.7.0 中文文字工作台：原文、译文与上下文](.github/media/text-workbench.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/text-workbench-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/text-workbench.jpg">
+  <img alt="拼好汉化 0.7.0 中文文字工作台：原文、译文与上下文" src=".github/media/text-workbench.jpg">
+</picture>
 
 导出的 ZIP 文字工作包包含原文、译文和场景参考，可交给外部 AI 或人工处理。回导时核对版本并提示修改冲突。[工作包说明](docs/product/TEXT_PACKAGE.md) · [开放读写库](packages/exchange/README.md)
 
@@ -115,7 +142,7 @@
 
 遇到问题，请在 [Issues](https://github.com/BlandaLin/pinhao/issues) 提供版本、操作步骤、错误提示和相关截图。漏字时指出具体对白或菜单；译名问题附几句上下文即可。**遮盖密钥和个人信息，不要公开上传整款游戏、私人工程或存档。**
 
-[0.7.0 更新与已知问题](docs/release-notes/v0.7.0.md#known-issues) · [English release notes](docs/release-notes/v0.7.0.md#english) · [反馈与贡献](docs/CONTRIBUTING.md)
+[0.7.0 更新与已知问题](docs/release-notes/v0.7.0.md#known-issues) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [反馈与贡献](docs/CONTRIBUTING.md)
 
 ## 开发
 

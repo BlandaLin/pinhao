@@ -11,18 +11,30 @@
 <p align="center"><a href="README.md">中文</a> · English</p>
 
 <p align="center">
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0"><strong>Download English</strong></a> ·
+  <a href="https://blandalin.github.io/pinhao/"><strong>Website</strong></a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">Download English</a> ·
   <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">中文版</a> ·
-  <a href="#get-started">Get started</a> ·
-  <a href="docs/release-notes/v0.7.0.md#english">Release notes</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/discussions">Discussions</a> ·
   <a href="https://github.com/BlandaLin/pinhao/issues">Report an issue</a>
 </p>
 
-<p align="center">0.7.0 Public Beta · Windows 10 / 11 x64 · Free software; bring your own model API</p>
+<p align="center">
+  <a href="https://github.com/BlandaLin/pinhao/actions/workflows/check.yml"><img src="https://img.shields.io/github/actions/workflow/status/BlandaLin/pinhao/check.yml?branch=main&style=flat-square&label=CI&color=4c9a68" alt="Build and Check"></a>
+  <a href="https://github.com/BlandaLin/pinhao/releases/latest"><img src="https://img.shields.io/github/v/release/BlandaLin/pinhao?style=flat-square&label=Release&color=c45a3d" alt="Latest Release"></a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-3b6ea5?style=flat-square" alt="Windows 10 / 11 x64">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0%20%2F%20MIT-7a6c5d?style=flat-square" alt="License GPL-3.0 / MIT"></a>
+</p>
 
-![Pinhao 0.7.0 English interface: project overview for The Lighthouse Letter](.github/media/overview-en.jpg)
+<p align="center"><sub>Free &amp; open-source software; bring your own cloud or local model API · Screenshots adapt to light / dark mode</sub></p>
 
-<p align="center"><sub>Original sample project with prefilled translations, shown in the 0.7.0 interface.</sub></p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/overview-en-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/overview-en.jpg">
+  <img alt="Pinhao 0.7.0 English interface: project overview for The Lighthouse Letter" src=".github/media/overview-en.jpg">
+</picture>
+
+<p align="center"><sub>Original sample project with prefilled translations, shown in the 0.7.0 interface (adapts to GitHub light/dark theme).</sub></p>
 
 ## From One Game to a Workbench
 
@@ -33,6 +45,13 @@ While localizing games, I ran into text that existing tools could not extract. T
 - **Keep, carry over, and exchange your work.** Translations, character voice notes, and progress stay on your computer. Carry verified translations across game updates, or export a text package for another AI tool or a human translator and import the results.
 
 **Import → Extract → Translate and proofread → Build → Check in the game**
+
+<details>
+<summary>20-second workflow preview: Overview → 20 Provider Presets → Workbench → Standalone Build</summary>
+
+![Pinhao 0.7.0 workflow tour](.github/media/demo-tour-en.webp)
+
+</details>
 
 ## Get Started
 
@@ -46,7 +65,11 @@ While localizing games, I ran into text that existing tools could not extract. T
 3. **Drag in a game folder or executable.** Check the extracted text, then choose **Start translation & review**. Set optional request/cost caps and review local reference cost estimates; try a small project first to verify quality.
 4. **Generate a localized copy in Builds & Export.** Open it and check dialogue, choices, fonts, and save/load. Export a sharing ZIP when it is ready.
 
-![Pinhao 0.7.0 English Settings: 20 provider presets and live model discovery](.github/media/settings-en.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/settings-en-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/settings-en.jpg">
+  <img alt="Pinhao 0.7.0 English Settings: 20 provider presets and live model discovery" src=".github/media/settings-en.jpg">
+</picture>
 
 Settings and the project index live in `data` beside the app. Projects and localized copies default to folders beside the original game. Keep `data` and your project folders when updating. [Project storage](docs/product/PROJECT_STORAGE.md)
 
@@ -81,7 +104,11 @@ After three consecutive format attempts without progress, partially successful t
 
 Players, translators, and coordinators work on the same project. When taking over an existing translation, use the current translations as the baseline for edits. Work on a separate copy; do not overwrite the original game or personal saves. Play assistance that changes gameplay or saves is separate from translation.
 
-![Pinhao 0.7.0 English Text Workbench: source text, translation, and context](.github/media/text-workbench-en.jpg)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/media/text-workbench-en-dark.jpg">
+  <source media="(prefers-color-scheme: light)" srcset=".github/media/text-workbench-en.jpg">
+  <img alt="Pinhao 0.7.0 English Text Workbench: source text, translation, and context" src=".github/media/text-workbench-en.jpg">
+</picture>
 
 ZIP text packages carry source text, translations, and scene references for external AI tools and human translators. On import, Pinhao checks revisions and flags conflicting edits. [Text packages](docs/product/TEXT_PACKAGE.md) · [Open read/write library](packages/exchange/README.md)
 
@@ -115,7 +142,7 @@ This version is in public beta. Complex plugins, encrypted resources, dynamic te
 
 Report issues in [GitHub Issues](https://github.com/BlandaLin/pinhao/issues) with the version, steps, error message, and relevant screenshots. For missing text, identify the dialogue or menu; for terminology, include a few lines of context. **Redact keys and personal information. Keep complete games, private projects, and saves out of public reports.**
 
-[0.7.0 changes and known issues](docs/release-notes/v0.7.0.md#known-issues) · [Release notes](docs/release-notes/v0.7.0.md#english) · [Contributing](docs/CONTRIBUTING.md)
+[0.7.0 changes and known issues](docs/release-notes/v0.7.0.md#known-issues) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](docs/CONTRIBUTING.md)
 
 ## Development
 
