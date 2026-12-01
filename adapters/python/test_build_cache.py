@@ -1,5 +1,6 @@
 """Acceptance through the native build and assembly entry points."""
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -47,6 +48,14 @@ class CarrierBuildTests(unittest.TestCase):
         for a, b in zip(left[:2], right[:2]):
             before, after = snapshot(a), snapshot(b)
             self.assertEqual(before.keys(), after.keys())
+            name = 'PinHao-build-report.json'
+            if name in before:
+                reports = [json.loads(files[name]) for files in (before, after)]
+                if reports[0].get('engine') == 'Godot':
+                    for report, files in zip(reports, (before, after)):
+                        timing = report.pop('godotAssemblyTiming')
+                        self.assertEqual(set(timing), {'extract', 'write', 'gdre', 'verify', 'copy_tree'})
+                        files[name] = report
             self.assertEqual([name for name in before if before[name] != after[name]], [])
 
     def receipts(self, result):

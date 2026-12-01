@@ -11,6 +11,7 @@ function options(result, extra = {}) {
   return { pythonPath: 'fixture', workerPath: 'fixture.py', toolkitPath: '.', ...extra,
     spawnProcess() {
       const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
+      if (extra.onInput) child.stdin.on('data', chunk => extra.onInput(JSON.parse(chunk)));
       queueMicrotask(() => { child.stdout.write(JSON.stringify(result)); child.emit('close', 0); });
       return child;
     } };
@@ -21,6 +22,42 @@ test('disabled assist does not invoke the installer after successful assembly', 
   const worker = productWorker(options({ ok: true, result: { outputDir: 'neutral-output' } }, { assistInstaller: async () => { calls++; throw new Error('must not run'); } }));
   const result = await worker('assemble', { assistEnabled: false });
   assert.equal(calls, 0); assert.equal(result.assist.status, 'disabled');
+});
+
+const templateSha256 = '1'.repeat(64);
+const configSha256 = '2'.repeat(64);
+const godotReceipt = { engine: 'Godot', requested: true, enabled: true, supported: true, verified: true, status: 'installed',
+  transport: 'file', templateSha256, memberReadback: { 'project.godot': configSha256, '.pinhao/assist.gd': templateSha256 } };
+
+test('Godot assembly skips independent install for installed, disabled and recovered readback receipts', async () => {
+  const requests = [];
+  const base = { ...godotReceipt, enabled: false, supported: false, templateSha256: null, transport: undefined,
+    memberReadback: { 'project.binary': configSha256 } };
+  for (const [input, receipt] of [[{}, godotReceipt],
+    [{ assistEnabled: false }, { ...base, requested: false, status: 'disabled' }],
+    [{ assistEnabled: true }, { ...base, status: 'install_failed', restored: true }]]) {
+    const worker = productWorker(options({ ok: true, result: { engine: 'Godot', outputDir: 'godot-output', godotAssistReceipt: receipt } }, {
+      onInput: body => requests.push(body.assistEnabled),
+      assistInstaller: async () => assert.fail('a verified Godot assembly receipt already handled the preference'),
+    }));
+    const result = await worker('assemble', input);
+    assert.deepEqual(result.assist, result.godotAssistReceipt);
+    assert.equal(result.assist.status, receipt.status);
+  }
+  assert.deepEqual(requests, [true, false, true]);
+});
+
+test('Godot builds without a same-stage receipt use independent install while malformed readback blocks publication', async () => {
+  let installations = 0;
+  const base = { engine: 'Godot', outputDir: 'godot-output' };
+  const assistInstaller = async () => { installations++; return { supported: true, status: 'installed' }; };
+  const legacy = productWorker(options({ ok: true, result: base }, { assistInstaller }));
+  assert.equal((await legacy('assemble', {})).assist.status, 'installed');
+  const invalid = productWorker(options({ ok: true, result: { ...base, godotAssistReceipt: {
+    ...godotReceipt, memberReadback: { 'project.godot': configSha256, '.pinhao/assist.gd': configSha256 },
+  } } }, { assistInstaller }));
+  await assert.rejects(invalid('assemble', {}), { code: 'ASSIST_INSTALL_RECOVERY_REQUIRED', hostFailure: true });
+  assert.equal(installations, 1);
 });
 
 test('only verified restored assist failures can continue as a normal assembled game', async () => {

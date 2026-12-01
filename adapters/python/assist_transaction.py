@@ -102,9 +102,9 @@ class InstallTransaction:
             directory.rmdir()
         return self.receipt('restored')
 
-    def run(self, action):
+    def run(self, action, *, scratch=None):
         try:
-            self.directory = Path(tempfile.mkdtemp(prefix='pinhao-assist-rollback-'))
+            self.directory = Path(tempfile.mkdtemp(prefix='pinhao-assist-rollback-', dir=scratch))
             result = action(self)
         except Exception as error:
             try:

@@ -177,7 +177,8 @@ export function createServiceBuild({
         const requestedParent = outputParent ? await realpath(outputParent) : undefined;
         const runnable = latest?.launchPath && await stat(latest.launchPath).then((info) => info.isFile(), () => false);
         const sameLocation = !requestedParent || latest && path.dirname(path.resolve(latest.path)) === requestedParent;
-        const outputProof = !project.wolfNative && !outputDir && sameLocation && latest?.inputHash === inputHash && runnable ? await verifyOutput(latest.path, latest.outputManifest) : undefined;
+        const outputProof = !project.wolfNative && !outputDir && sameLocation && latest?.inputHash === inputHash && runnable
+          && latest.godotAssistReceipt?.status !== 'install_failed' ? await verifyOutput(latest.path, latest.outputManifest) : undefined;
         if (outputProof && !outputProof.valid) {
           store.put('builds', { ...latest, outputModified: true, runtimeVerified: false,
             checks: [...latest.checks.filter(check => check.name !== '成品内容核验'), { name: '成品内容核验', status: 'pending', detail: outputProof.reason }] }, projectId);
@@ -358,6 +359,8 @@ export function createServiceBuild({
           createdAt: now(), changed: units.filter((u) => !wolfDecisions.has(u.id) && u.translation !== u.source).length, checks, inputHash,
           ...(outputOwner && path.resolve(resultPath) === output ? { managedOwner: outputOwner } : {}),
           ...(carrierManifest ? { carrierCache: carrierManifest } : {}),
+          ...(project.engine === 'Godot' && assembly.godotAssemblyTiming ? { godotAssemblyTiming: assembly.godotAssemblyTiming } : {}),
+          ...(project.engine === 'Godot' && assembly.godotAssistReceipt ? { godotAssistReceipt: assembly.godotAssistReceipt } : {}),
           outputManifest: finalManifest, runtimeVerified: runtime?.kind === 'gameplay' && runtime.status === 'passed', ...(runtime ? { runtime } : {}), ...(nameIdentity ? { nameIdentity } : {}) };
         const buildProofs = [
           ...(data.buildReceiptId ? [{ workspaceDir: project.workbenchDir, buildDir: data.buildDir ?? buildDir, buildReceiptId: data.buildReceiptId,

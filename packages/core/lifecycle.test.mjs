@@ -324,6 +324,28 @@ const synchronizedUnits = () => [
   { id: 'healthy', kind: 'message', source: 'neutral line', tokens: [], context: { file: 'c.json' } },
 ];
 
+test('a Godot build recovered without assist can retry installation without changing text', async t => {
+  let attempts = 0;
+  const f = await fixture(t, { worker: async (command, args) => {
+    if (command === 'probe') return { engine: 'Godot' };
+    if (command !== 'assemble') return;
+    const supported = ++attempts > 1;
+    const assist = { supported, status: supported ? 'installed' : 'install_failed' };
+    const launchPath = path.join(args.outputDir, 'Game.exe');
+    await mkdir(args.outputDir, { recursive: true });
+    await writeFile(launchPath, 'neutral executable');
+    return { outputDir: args.outputDir, launchPath, assist, godotAssistReceipt: { ...assist, verified: true } };
+  } });
+  const { id: projectId } = await f.service.createProject({ gameDir: f.gameDir });
+  const recovered = await f.service.buildProject({ projectId });
+  assert.equal(recovered.assistance.status, 'install_failed');
+  const retried = await f.service.buildProject({ projectId });
+  assert.equal(retried.assistance.status, 'installed');
+  assert.equal(retried.inputHash, recovered.inputHash);
+  assert.equal((await f.service.buildProject({ projectId })).id, retried.id);
+  assert.equal(attempts, 2);
+});
+
 test('proven Godot cancel buttons share one initial send and export three independent revisions after reopen', { timeout: 90000 }, async t => {
   const dependencyDir = path.resolve('local/dependencies');
   const gdre = process.env.PINHAO_GDRE ?? path.join(dependencyDir, 'gdre', 'gdre_tools.exe');
@@ -439,6 +461,12 @@ test('proven Godot cancel buttons share one initial send and export three indepe
   await waitFor('completed');
   assert.deepEqual(translationSends, [[representativeId]], 'Reopen and incremental rerun buy no initial targets');
   const exported = await service.buildProject({ projectId, outputDir: path.join(root, 'export') });
+  assert.equal(exported.assistance.status, 'installed');
+  assert.equal(exported.godotAssistReceipt.verified, true);
+  assert.equal(exported.godotAssemblyTiming.gdre.calls, 1);
+  const report = JSON.parse(await readFile(path.join(exported.path, 'PinHao-build-report.json'), 'utf8'));
+  assert.deepEqual(exported.godotAssistReceipt, report.godotAssistReceipt);
+  assert.deepEqual(exported.godotAssemblyTiming, report.godotAssemblyTiming);
   const readback = path.join(root, 'readback');
   const unpacked = await worker('native_unpack', { archive: path.join(exported.path, 'Game.pck'), outputDir: readback, format: 'pck', files });
   assert.equal(Boolean(unpacked.error), false, JSON.stringify(unpacked.error));

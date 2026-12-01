@@ -1,4 +1,5 @@
 """Neutral script bridge installation and optional real Godot/TJS runtime checks."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ import assist_transaction
 import godot_native
 import xp3_archive
 from test_godot_native import simple_pack
+from test_worker import snapshot
 
 
 def tagged(value):
@@ -28,6 +30,145 @@ def tagged(value):
         raw = value.encode('utf-8')
         return b's' + str(len(raw)).encode() + b':' + raw
     return b'o' + str(len(value)).encode() + b':' + b''.join(tagged(key) + tagged(item) for key, item in value.items())
+
+
+class GodotAssemblyAssistTests(unittest.TestCase):
+    helper = '.pinhao/assist.gd'
+    config = 'project.godot'
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='pinhao-godot-assembly-assist-')))
+        self.game, self.work, self.built, self.output = (self.root / name for name in ('game', 'work', 'build', 'output'))
+        self.game.mkdir()
+        self.carrier = 'Fixture.pck'
+        self.source = {self.config: b'config_version=5\n[application]\nconfig/name="Neutral"\n',
+                       'asset.bin': b'unchanged asset'}
+        simple_pack(self.game / self.carrier, self.source)
+        (self.game / 'Fixture.exe').write_bytes(b'MZ neutral fixture')
+        (self.game / 'README.txt').write_bytes(b'unchanged loose file')
+        self.original = snapshot(self.game)
+        self.pack_attempts = []
+        self.corrupted_payloads = set()
+        self.corrupted_digests = set()
+        tool = self.root / 'gdre_tools.exe'
+        for name in (tool.name, 'gdre_tools.pck', 'GodotMonoDecompNativeAOT.dll'):
+            (self.root / name).write_bytes(b'MZ neutral tool fixture')
+        self.enterContext(mock.patch.object(godot_native, 'executable', return_value=tool))
+        self.enterContext(mock.patch.object(godot_native, 'run', side_effect=self.run_gdre))
+        result = worker.extract({'gameDir': str(self.game), 'workspaceDir': str(self.work)})
+        row, = [row for row in result['units'] if row['source'] == 'Neutral']
+        worker.build({'workspaceDir': str(self.work), 'outputDir': str(self.built),
+                      'translations': [{'id': row['id'], 'translation': '本地化'}]})
+
+    def run_gdre(self, exe, args, **kwargs):
+        command, source = args[0].split('=', 1)
+        output = Path(next(arg.split('=', 1)[1] for arg in args if arg.startswith('--output=')))
+        if command == '--recover':
+            godot_native.unpack(Path(source), output, worker)
+        elif command == '--pck-create':
+            files = snapshot(Path(source))
+            self.pack_attempts.append(set(files))
+            for rel in self.corrupted_payloads & files.keys():
+                data = files[rel]
+                files[rel] = bytes([data[0] ^ 1]) + data[1:]
+            simple_pack(output, files)
+            for rel in self.corrupted_digests & files.keys():
+                digest = hashlib.md5(files[rel]).digest()
+                packed = output.read_bytes()
+                self.assertEqual(packed.count(digest), 1)
+                output.write_bytes(packed.replace(digest, bytes([digest[0] ^ 1]) + digest[1:]))
+        else:
+            self.fail(f'Unexpected GDRE command {command}')
+        return ''
+
+    def assemble(self, enabled):
+        result = worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(self.work),
+                                  'buildDir': str(self.built), 'outputDir': str(self.output),
+                                  'share': False, 'assistEnabled': enabled})
+        self.assertEqual(snapshot(self.game), self.original)
+        report = json.loads(Path(result['reportPath']).read_text(encoding='utf-8'))
+        self.assertEqual(report['godotAssistReceipt'], result['godotAssistReceipt'])
+        self.assertEqual(report['godotAssemblyTiming'], result['godotAssemblyTiming'])
+        timing = result['godotAssemblyTiming']
+        self.assertEqual(set(timing), {'extract', 'write', 'gdre', 'verify', 'copy_tree'})
+        for phase in timing.values():
+            self.assertGreaterEqual(phase['ms'], 0)
+            self.assertGreater(phase['bytes'], 0)
+        self.assertEqual(timing['gdre']['calls'], len(self.pack_attempts))
+        self.assertEqual(timing['copy_tree']['bytes'], sum(len(data) for rel, data in self.original.items()
+                                                         if rel != self.carrier))
+        return result['godotAssistReceipt']
+
+    def read_product(self, receipt, name='readback'):
+        unpacked = self.root / name
+        godot_native.unpack(self.output / self.carrier, unpacked, worker)
+        files = snapshot(unpacked)
+        self.assertEqual(files['asset.bin'], self.source['asset.bin'])
+        self.assertIn('本地化'.encode(), files[self.config])
+        self.assertTrue(receipt['verified'])
+        self.assertIn(self.config, receipt['memberReadback'])
+        self.assertEqual(receipt['memberReadback'], {rel: hashlib.sha256(files[rel]).hexdigest()
+                                                    for rel in receipt['memberReadback']})
+        return files
+
+    def test_enabled_uses_one_pack_with_template_and_config_proven_in_readback(self):
+        receipt = self.assemble(True)
+        self.assertEqual(len(self.pack_attempts), 1)
+        self.assertEqual((receipt['requested'], receipt['enabled'], receipt['status']), (True, True, 'installed'))
+        self.assertEqual(receipt['templateSha256'], receipt['memberReadback'][self.helper])
+        files = self.read_product(receipt)
+        self.assertEqual(files[self.helper], assist_script.godot_source(4).encode('utf-8'))
+        self.assertIn(b'PinHaoAssist="*res://.pinhao/assist.gd"', files[self.config])
+
+    def test_disabled_build_can_be_assisted_by_the_independent_installer(self):
+        receipt = self.assemble(False)
+        self.assertEqual(len(self.pack_attempts), 1)
+        self.assertEqual((receipt['requested'], receipt['enabled'], receipt['status']), (False, False, 'disabled'))
+        files = self.read_product(receipt)
+        self.assertNotIn(self.helper, files)
+        self.assertNotIn(b'PinHaoAssist', files[self.config])
+        installed = worker.assist_install({'outputDir': str(self.output)})
+        self.assertEqual(installed['status'], 'installed')
+        self.assertEqual(len(self.pack_attempts), 2)
+        unpacked = self.root / 'independent-readback'
+        godot_native.unpack(self.output / self.carrier, unpacked, worker)
+        self.assertEqual((unpacked / self.helper).read_bytes(), assist_script.godot_source(4).encode('utf-8'))
+        self.assertEqual((unpacked / 'asset.bin').read_bytes(), files['asset.bin'])
+        self.assertIn('本地化', (unpacked / self.config).read_text(encoding='utf-8'))
+
+    def assert_recovered(self, receipt):
+        self.assertEqual((receipt['requested'], receipt['enabled'], receipt['status']), (True, False, 'install_failed'))
+        self.assertTrue(receipt['restored'])
+        files = self.read_product(receipt)
+        self.assertNotIn(self.helper, files)
+        self.assertNotIn(b'PinHaoAssist', files[self.config])
+
+    def test_write_failure_after_staging_restores_the_localized_config_before_packing(self):
+        stage_assist = assist_script.stage_godot_assist
+
+        def fail_after_write(*args, **kwargs):
+            stage_assist(*args, **kwargs)
+            raise OSError('injected assist stage write failure')
+
+        with mock.patch.object(assist_script, 'stage_godot_assist', side_effect=fail_after_write):
+            receipt = self.assemble(True)
+        self.assertEqual(len(self.pack_attempts), 1)
+        self.assertNotIn(self.helper, self.pack_attempts[0])
+        self.assert_recovered(receipt)
+
+    def test_assist_pack_with_wrong_member_md5_is_discarded_before_verified_fallback(self):
+        self.corrupted_digests = {self.helper}
+        receipt = self.assemble(True)
+        self.assertEqual([self.helper in members for members in self.pack_attempts], [True, False])
+        self.assert_recovered(receipt)
+
+    def test_wrong_payloads_with_valid_md5_do_not_publish_a_product(self):
+        self.corrupted_payloads = {self.helper, 'asset.bin'}
+        with self.assertRaises((worker.WorkerError, ValueError)):
+            self.assemble(True)
+        self.assertEqual([self.helper in members for members in self.pack_attempts], [True, False])
+        self.assertFalse(self.output.exists())
+        self.assertEqual(snapshot(self.game), self.original)
 
 
 class ScriptAssistTests(unittest.TestCase):
@@ -171,9 +312,10 @@ class ScriptAssistTests(unittest.TestCase):
         (directory / 'commands.txt').write_text(token + '\n' + '\t'.join([ident, 'setNamedVariable', '', '', 'tagged', tagged(payload).hex()]), encoding='ascii')
 
     def test_real_godot_two_three_and_four_read_write_script_properties(self):
+        godot4 = Path(os.environ.get('PINHAO_TEST_GODOT') or worker.ROOT / 'local/dependencies/godot/Godot_v4.4.1-stable_win64_console.exe')
         for major, executable in ((2, worker.ROOT / 'local/dependencies/godot2/Godot_v2.1.6-stable_win64.exe'),
                                    (3, worker.ROOT / 'local/dependencies/godot3/Godot_v3.6.1-stable_win64.exe'),
-                                   (4, worker.ROOT / 'local/dependencies/godot/Godot_v4.4.1-stable_win64_console.exe')):
+                                   (4, godot4)):
             if not executable.is_file():
                 continue
             with self.subTest(major=major):

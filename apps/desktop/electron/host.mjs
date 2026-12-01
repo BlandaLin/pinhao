@@ -108,6 +108,23 @@ export async function nativePipelineRevision({ workerPath, toolkitPath, toolVers
   return digest.digest('hex');
 }
 
+function verifiedGodotAssist(result, requested) {
+  const receipt = result.godotAssistReceipt;
+  if (result.engine !== 'Godot' || receipt === undefined) return;
+  const sha256 = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+  const { enabled, verified, supported, status, transport, templateSha256, memberReadback, restored } = receipt ?? {};
+  const script = memberReadback?.['.pinhao/assist.gd'];
+  const config = ['project.godot', 'engine.cfg'].some(file => sha256(memberReadback?.[file]));
+  const binaryConfig = ['project.binary', 'engine.cfb'].some(file => sha256(memberReadback?.[file]));
+  if (receipt?.engine === 'Godot' && receipt.requested === requested && verified === true) {
+    if (requested && enabled === true && supported === true && status === 'installed' && transport === 'file'
+        && sha256(templateSha256) && script === templateSha256 && config) return receipt;
+    if (enabled === false && supported === false && script === undefined && (config || binaryConfig)
+        && (requested ? status === 'install_failed' && restored === true : status === 'disabled')) return receipt;
+  }
+  throw Object.assign(new Error('Godot 游玩辅助回执缺少可核验的成员记录。请重新生成成品。'), { code: 'ASSIST_INSTALL_RECOVERY_REQUIRED' });
+}
+
 export function productWorker(options) {
   const worker = makeWorker(options);
   let revision;
@@ -116,8 +133,9 @@ export function productWorker(options) {
       const embeddedText = await discoverNativeEmbedded({ gameDir: input.gameDir, signal: requestOptions?.signal });
       if (embeddedText) input = { ...input, embeddedText };
     }
-    if (command === 'assemble' && input.assistEnabled !== false) {
-      input = { ...input, rgssArchiveMode: input.rgssArchiveMode ?? 'loose', installAssist: true };
+    if (command === 'assemble') {
+      const assistEnabled = input.assistEnabled !== false;
+      input = { ...input, assistEnabled, ...(assistEnabled ? { rgssArchiveMode: input.rgssArchiveMode ?? 'loose', installAssist: true } : {}) };
     }
     const result = await worker(command, command === 'assemble' ? { ...input, deferRgssFinalize: true } : input, requestOptions);
     if (command === 'catalog') result.nativeRevision = createHash('sha256').update(await (revision ??= nativePipelineRevision(options))).update(JSON.stringify(result.engines)).update(result.dependencyHealth?.fingerprint ?? '').digest('hex');
@@ -127,9 +145,9 @@ export function productWorker(options) {
         if ((result.rgssFinalizePending || result.rgssArchive?.archiveVersion === 3) && input.assistEnabled !== false) {
           throw Object.assign(new Error('游玩辅助需要松散脚本才能恢复。请关闭实时辅助或选择松散交付。'), { code: 'RGSS_ARCHIVE_ASSIST_CONFLICT' });
         }
-        assist = input.assistEnabled === false
+        assist = verifiedGodotAssist(result, input.assistEnabled) ?? (input.assistEnabled === false
           ? { supported: false, status: 'disabled', detail: '实时辅助已关闭，未安装辅助插件' }
-          : await (options.assistInstaller ?? installAssistPlugin)(result.outputDir, { worker });
+          : await (options.assistInstaller ?? installAssistPlugin)(result.outputDir, { worker }));
         if (assist.status === 'install_failed' && assist.restored !== true) throw Object.assign(new Error('辅助安装失败，原文件恢复状态未确认。请保留恢复记录，暂勿启动成品。'), { code: 'ASSIST_INSTALL_RECOVERY_REQUIRED' });
       } catch (error) {
         error.hostFailure = true;

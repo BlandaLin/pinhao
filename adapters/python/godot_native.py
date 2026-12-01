@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+from contextlib import contextmanager
 import csv
 import errno
 import hashlib
@@ -15,6 +16,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+from time import perf_counter_ns
 
 import rpgmaker as core
 import text_formats as formats
@@ -35,6 +37,7 @@ from godot_scene_bindings import (ATTRIBUTES, CHAPTER_CALL, HEADER_FIELDS, QUOTE
 import godot_source_trace
 import godot_csv_sources
 from carrier_cache import CarrierCache
+from assist_transaction import InstallTransaction
 from native_attempt import NativeAttempt
 
 READY = 'native_godot_pack_roundtrip'
@@ -2148,13 +2151,18 @@ def runtime_script(major, catalog, font_name, keep_locale=False, fallback_locale
     return '\n'.join(script) + '\n'
 
 
-def packed_sha256(stream, entry):
+def packed_sha256(stream, entry, *, check_md5=False):
     stream.seek(entry['offset'])
     remaining, digest = entry['bytes'], hashlib.sha256()
+    md5 = hashlib.md5() if check_md5 else None
     while remaining:
         data = exact(stream, min(remaining, 1024 * 1024))
         digest.update(data)
+        if md5 is not None:
+            md5.update(data)
         remaining -= len(data)
+    if md5 is not None and md5.hexdigest() != entry['md5']:
+        raise ValueError('Godot resource checksum mismatch: ' + entry['file'])
     return digest.hexdigest()
 
 
@@ -2342,6 +2350,10 @@ def main_carrier_entry(cache, pack, exe, config, font, built, files, manifest, m
     sources = {**carrier_codec(exe), 'original': (pack, original_sha),
                'configuration': (config, godot['configurationSha256']),
                'copyPolicy': Path(__file__).with_name('private-paths.json')}
+    if args.get('assistEnabled') is True:
+        from assist_script import TEMPLATES
+        sources.update(assistTemplate=TEMPLATES / 'assist_script.gd',
+                       assistRenderer=Path(__file__).with_name('assist_script.py'))
     if font:
         sources['font'] = font
     for rel, digest in main_files.items():
@@ -2388,11 +2400,131 @@ def install_chapter_packs(cache, chapter_edits, game, output, exe, metadata, man
             rebuilt.replace(chapter_output)
 
 
+class AssemblyTiming:
+    def __init__(self):
+        self.phases = {phase: {'ns': 0, 'bytes': 0}
+                       for phase in ('extract', 'write', 'gdre', 'verify', 'copy_tree')}
+        self.phases['gdre']['calls'] = 0
+
+    def record(self, phase, start, size=0):
+        row = self.phases[phase]
+        row['ns'] += perf_counter_ns() - start
+        row['bytes'] += size
+
+    @contextmanager
+    def measure(self, phase, size=0):
+        start = perf_counter_ns()
+        try:
+            yield self.phases[phase]
+        finally:
+            self.record(phase, start, size)
+
+    def report(self):
+        return {phase: {'ms': round(row['ns'] / 1_000_000, 3),
+                        **{key: value for key, value in row.items() if key != 'ns'}}
+                for phase, row in self.phases.items()}
+
+
+def verify_staged_pack(target, files, helpers):
+    index = pack_index(target, helpers.safe_member)
+    indexed = {row['file']: row for row in index['entries']}
+    expected = {rel: helpers.digest_file(path) for rel, path in files}
+    if index['removed'] or set(indexed) != set(expected):
+        raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed file inventory differs')
+    with target.open('rb') as stream:
+        for rel, digest in expected.items():
+            if packed_sha256(stream, indexed[rel], check_md5=True) != digest:
+                raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed payload differs: ' + rel)
+    return expected
+
+
+def copy_bypass(game, output, inventory, timing, helpers, **options):
+    with timing.measure('copy_tree') as phase:
+        helpers.copy_tree(game, output, inventory, **options)
+        copied = list(helpers.files_in(output))
+        for rel, path in copied:
+            key = 'packBytes' if rel.lower().endswith('.pck') else 'bytes'
+            phase[key] = phase.get(key, 0) + path.stat().st_size
+    return copied
+
+
+def pack_stage(stage, candidate, pack, godot, exe, timing, helpers):
+    files = list(helpers.files_in(stage))
+    size = sum(path.stat().st_size for _, path in files)
+    embedded = pack and godot['embedded']
+    packed = candidate.with_suffix('.pck') if embedded else candidate
+    candidate.unlink(missing_ok=True)
+    if embedded:
+        packed.unlink(missing_ok=True)
+    with timing.measure('gdre', size) as phase:
+        phase['calls'] += 1
+        run(exe, ['--pck-create=' + str(stage), '--output=' + str(packed),
+                  '--pck-version=' + str(godot['format']),
+                  '--pck-engine-version=' + '.'.join(map(str, godot['version']))])
+    with timing.measure('verify', size * 2):
+        if embedded:
+            embed_pack(pack, packed, candidate)
+            packed.unlink()
+        return verify_staged_pack(candidate, files, helpers)
+
+
+def assist_readback(expected, receipt, config):
+    return {'engine': 'Godot', 'verified': True, 'enabled': False, 'supported': False,
+            'templateSha256': None, **receipt,
+            'memberReadback': {rel: expected[rel] for rel in (config, 'project.binary', 'engine.cfb') if rel in expected}}
+
+
+def pack_with_assist(stage, config, major, build_pack, timing, helpers):
+    from assist_script import godot_source, stage_godot_assist
+
+    template_sha, expected = None, None
+
+    def install(transaction):
+        nonlocal template_sha, expected
+        with timing.measure('write') as phase:
+            script = godot_source(major).encode('utf-8')
+            template_sha = hashlib.sha256(script).hexdigest()
+            try:
+                members = stage_godot_assist(stage, major, config, script, transaction)
+            finally:
+                phase['bytes'] += sum(path.stat().st_size for path in transaction.files if path.is_file())
+        expected = build_pack()
+        if (any(expected.get(rel) != digest for rel, digest in members.items())
+                or ('engine.cfb' if major == 2 else 'project.binary') in expected):
+            raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot staged assistance differs from the verified pack')
+        return {'engine': 'Godot', 'enabled': True, 'requested': True, 'verified': True,
+                'supported': True, 'transport': 'file', 'templateSha256': template_sha, 'memberReadback': members,
+                'detail': '游玩辅助已随 Godot 游戏打包。'}
+
+    receipt = InstallTransaction(stage, helpers).run(install, scratch=stage.parent)
+    if receipt['status'] == 'install_failed':
+        expected = build_pack()
+        if '.pinhao/assist.gd' in expected:
+            raise helpers.WorkerError('ASSIST_INSTALL_RECOVERY_REQUIRED', 'Godot baseline already contains the assistance script')
+        receipt = assist_readback(expected, {**receipt, 'requested': True, 'templateSha256': template_sha}, config.name)
+    return expected, receipt
+
+
 def assemble(args, helpers):
     game = helpers.clean_path(helpers.path_arg(args, 'gameDir'))
     work = helpers.clean_path(helpers.path_arg(args, 'workspaceDir', 'workDir'))
     built = helpers.clean_path(helpers.path_arg(args, 'buildDir'))
-    output = helpers.fresh(helpers.path_arg(args, 'outputDir', 'outDir'), (game, work, built))
+    protected = (game, work, built)
+    output = helpers.fresh(helpers.path_arg(args, 'outputDir', 'outDir'), protected)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # Stage on the destination volume so a failed pack leaves no partial game.
+    with tempfile.TemporaryDirectory(prefix='.pinhao-godot-', dir=output.parent) as pending:
+        staged = Path(pending) / 'game'
+        result = assemble_staged(args, helpers, game, work, built, staged)
+        helpers.fresh(output, protected)
+        staged.rename(output)
+    return {**result, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
+            'launchPath': str(output / result['launchers'][0])}
+
+
+def assemble_staged(args, helpers, game, work, built, output):
+    timing = AssemblyTiming()
+    extract_start = perf_counter_ns()
     manifest, _ = core.load_work(work)
     metadata = core.read(work / 'technical/product-source.json')
     helpers.source_unchanged(game, metadata)
@@ -2409,6 +2541,10 @@ def assemble(args, helpers):
     config = source / metadata['godot'].get('configuration', 'project.godot')
     if helpers.digest_file(config) != metadata['godot']['configurationSha256']:
         raise helpers.WorkerError('SOURCE_CHANGED', 'Recovered Godot configuration changed')
+    # Logical payload bytes for original/built validation and verified extraction.
+    extract_bytes = (sum(destination(game, rel).stat().st_size for rel in metadata['sourceFiles'])
+                     + sum(destination(built, rel).stat().st_size for rel in files)
+                     + (work / 'manifest.json').stat().st_size + config.stat().st_size)
     exe = executable(helpers.ROOT)
     if not exe:
         raise helpers.WorkerError('CODEC_MISSING', 'GDRETools is required for Godot resources')
@@ -2432,11 +2568,21 @@ def assemble(args, helpers):
     cache = CarrierCache(args.get('carrierCache'), 'godot')
     entry, original_index = main_carrier_entry(cache, pack, exe, config, font, built, edits,
                                                manifest, metadata, args, helpers)
+    assist = args.get('assistEnabled')
+    assist_receipt = None
     with tempfile.TemporaryDirectory(prefix='pinhao-godot-', dir=work.parent) as temp:
         temp = Path(temp)
         stage, reused = temp / 'pack', temp / 'reused-pack'
-        main_proof = entry.restore(reused) if entry is not None else None
+        timing.record('extract', extract_start, extract_bytes)
+        main_proof = None
+        if entry is not None:
+            with timing.measure('verify') as phase:
+                main_proof = entry.restore(reused)
+                if main_proof is not None:
+                    phase['bytes'] += reused.stat().st_size
         if main_proof is not None:
+            write_start = perf_counter_ns()
+            touched = set()
             chapter_members = {rel for members in godot.get('chapterPacks', {}).values() for rel in members}
             changed = copy_pack_edits(built, stage, {rel: digest for rel, digest in edits.items()
                                                      if rel in chapter_members}, helpers)
@@ -2449,11 +2595,14 @@ def assemble(args, helpers):
         else:
             main_index = {'entries': []}
             if pack:
-                main_index = unpack(pack, stage, helpers)
+                with timing.measure('extract') as phase:
+                    main_index = unpack(pack, stage, helpers)
+                    phase['bytes'] += sum(row['bytes'] for row in main_index['entries'])
             else:
                 stage.mkdir()
-                helpers.copy_tree(game, stage, inventory)
+                copy_bypass(game, stage, inventory, timing, helpers)
             # Only edited source resources replace their compiled/remapped counterparts.
+            write_start = perf_counter_ns()
             changed = copy_pack_edits(built, stage, edits, helpers)
             touched = {name for rel in edits for name in (rel, rel + '.remap')}
             line_targets = {row['file'] for row in args.get('adapterOverlayFiles', ())
@@ -2464,10 +2613,13 @@ def assemble(args, helpers):
             for rel in adapted:
                 Path(str(destination(stage, rel)) + '.remap').unlink(missing_ok=True)
                 changed.add('res://' + rel)
-            godot_direct_scene.stage_remap(stage, godot.get('directMainScene'), changed, manifest, helpers)
-            for scene in godot.get('directScenes', ()):
-                if not scene.get('binaryOverride'):
-                    godot_direct_scene.stage_remap(stage, scene, changed, manifest, helpers)
+                touched.add(rel)
+            scenes = [godot.get('directMainScene'), *(scene for scene in godot.get('directScenes', ())
+                                                    if not scene.get('binaryOverride'))]
+            for scene in scenes:
+                godot_direct_scene.stage_remap(stage, scene, changed, manifest, helpers)
+                if scene and 'res://' + scene.get('editable', '') in changed:
+                    touched.add(scene['original'] + '.remap')
             chapter_edits = take_chapter_edits(game, stage, Path(temp) / 'chapters', changed,
                                                main_index, metadata, manifest, helpers)
             godot_chapter_scene_build.stage_scene_edits(
@@ -2518,6 +2670,7 @@ def assemble(args, helpers):
             for rel, png in overlays:
                 texture = '.pinhao/images/' + hashlib.sha256(rel.encode('utf-8')).hexdigest()[:20] + '.tres'
                 convert_image(exe, png, destination(stage, texture), godot['version'][0], Path(temp))
+                touched.update((rel, texture, rel + '.remap'))
                 if godot['version'][0] == 2:
                     original = godot.get('legacyRemaps', {}).get('all', [])
                     pairs = [value for index in range(0, len(original), 2) if original[index] not in changed
@@ -2533,9 +2686,14 @@ def assemble(args, helpers):
                 (stage / config.name).write_text(configuration, encoding='utf-8')
                 (stage / ('engine.cfb' if godot['version'][0] == 2 else 'project.binary')).unlink(missing_ok=True)
                 touched.update((config.name, 'project.binary'))
+        timing.record('write', write_start, sum(path.stat().st_size for rel in touched
+                                               if (path := destination(stage, rel)).is_file())
+                      + sum(path.stat().st_size for changes, _ in chapter_edits.values()
+                            for _, path in helpers.files_in(changes)))
         output.mkdir(parents=True)
-        helpers.copy_tree(game, output, inventory, omitted=metadata['archives'], replacement_files=chapter_edits)
-        launchers = [rel for rel, _ in helpers.files_in(output) if '/' not in rel and rel.lower().endswith('.exe')
+        copied = copy_bypass(game, output, inventory, timing, helpers,
+                             omitted=metadata['archives'], replacement_files=chapter_edits)
+        launchers = [rel for rel, _ in copied if '/' not in rel and rel.lower().endswith('.exe')
                      and not re.search(r'console|crash|install|unins|setup|redist', rel, re.I)]
         if pack and godot['embedded']:
             target = output / pack.name
@@ -2547,7 +2705,8 @@ def assemble(args, helpers):
         else:
             target = output / 'PinHaoGame.pck'
             launch = output / 'PinHaoGame.exe'
-            shutil.copyfile(configured_runtime, launch)
+            with timing.measure('copy_tree', Path(configured_runtime).stat().st_size):
+                shutil.copyfile(configured_runtime, launch)
         if launch is None:
             raise helpers.WorkerError('GODOT_RUNTIME_MISSING', 'Godot pack has no Windows game executable')
         if main_proof is not None:
@@ -2561,32 +2720,32 @@ def assemble(args, helpers):
                     raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Copied cached Godot pack differs from verified bytes')
             inventory['excluded'].extend(main_proof['excluded'])
             expected = main_proof['members']
+            assist_receipt = main_proof.get('assist') if assist is True else None
         else:
-            packed = temp / 'localized.pck' if pack and godot['embedded'] else target
-            packed_excluded = []
-            for rel, path in helpers.files_in(stage):
-                if helpers.excluded(rel):
-                    path.unlink()
-                    packed_excluded.append(rel)
+            with timing.measure('write'):
+                packed_excluded = []
+                for rel, path in helpers.files_in(stage):
+                    if helpers.excluded(rel):
+                        path.unlink()
+                        packed_excluded.append(rel)
             inventory['excluded'].extend(packed_excluded)
-            run(exe, ['--pck-create=' + str(stage), '--output=' + str(packed),
-                      '--pck-version=' + str(godot['format']),
-                      '--pck-engine-version=' + '.'.join(map(str, godot['version']))])
-            if pack and godot['embedded']:
-                embed_pack(pack, packed, target)
-            final_index = pack_index(target, helpers.safe_member)
-            indexed = {row['file']: row for row in final_index['entries']}
-            # Check every packaged payload against the staged bytes, including unchanged assets.
-            expected = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(stage)}
-            if set(indexed) != set(expected):
-                raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed file inventory differs')
-            with target.open('rb') as stream:
-                for rel, digest in expected.items():
-                    if packed_sha256(stream, indexed[rel]) != digest:
-                        raise helpers.WorkerError('GODOT_PACK_MISMATCH', 'Godot packed payload differs: ' + rel)
-            if entry is not None and entry.key and pack_preserves_members(pack, original_index, expected, touched):
+            with tempfile.TemporaryDirectory(prefix='.pinhao-pack-', dir=output) as pending:
+                candidate = Path(pending) / target.name
+
+                def build_pack():
+                    return pack_stage(stage, candidate, pack, godot, exe, timing, helpers)
+
+                if assist is True:
+                    expected, assist_receipt = pack_with_assist(stage, config, godot['version'][0], build_pack, timing, helpers)
+                else:
+                    expected = build_pack()
+                candidate.replace(target)
+            if assist_receipt and assist_receipt['enabled']:
+                touched.update((*assist_receipt['memberReadback'], 'project.binary'))
+            if (entry is not None and entry.key and (not assist_receipt or assist_receipt['enabled'])
+                    and pack_preserves_members(pack, original_index, expected, touched)):
                 packed_sha = helpers.digest_file(target)
-                entry.seal(target, {'members': expected, 'excluded': packed_excluded,
+                entry.seal(target, {'members': expected, 'excluded': packed_excluded, 'assist': assist_receipt,
                                     'font': inventory.get('font'), 'runtime': inventory.get('runtime'),
                                     'sha256': packed_sha}, expected_sha256=packed_sha)
         if chapter_edits:
@@ -2595,11 +2754,16 @@ def assemble(args, helpers):
     inventory.update(status='assembled_structurally_checked', launchers=[launch.name],
                      pack=target.name, packFormat=godot['format'], godotVersion=godot['version'],
                      sourceOnly=False, packagedFiles=len(expected))
+    if assist is False:
+        assist_receipt = assist_readback(expected, {'status': 'disabled', 'requested': False,
+                                                   'detail': '本次生成未开启游玩辅助。'}, config.name)
+    if assist_receipt:
+        inventory['godotAssistReceipt'] = assist_receipt
+    inventory['godotAssemblyTiming'] = timing.report()
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
         (output / '\u4f7f\u7528\u8bf4\u660e-\u62fc\u597d\u6c49\u5316.txt').write_text(
             '\u672c\u6c49\u5316\u6210\u679c\u7531\u62fc\u597d\u6c49\u5316\u514d\u8d39\u5206\u4eab\u3002\n'
             '\u5207\u52ff\u4ed8\u8d39\u8d2d\u4e70\uff1b\u5982\u5df2\u4ed8\u6b3e\uff0c\u8bf7\u8054\u7cfb\u4ea4\u6613\u5e73\u53f0\u7533\u8bf7\u9000\u6b3e\u3002\n'
             '\u542f\u52a8 ' + launch.name + ' \u5373\u53ef\u6e38\u73a9\u3002\n', encoding='utf-8')
-    return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
-            'launchPath': str(launch), 'carrierCacheReceipts': cache.receipts}
+    return {**inventory, 'carrierCacheReceipts': cache.receipts}

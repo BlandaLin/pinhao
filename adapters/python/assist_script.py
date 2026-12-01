@@ -172,6 +172,29 @@ def godot_source(major):
     return text
 
 
+def stage_godot_assist(stage, major, fallback_config, script, transaction=None):
+    config = stage / ('engine.cfg' if major == 2 else 'project.godot')
+    source = config if config.is_file() else fallback_config
+    if not source.is_file():
+        raise ValueError('Godot project configuration recovery failed')
+    text = godot_native.config_setting(source.read_text(encoding='utf-8-sig'), 'autoload',
+                                       'PinHaoAssist', '"*res://.pinhao/assist.gd"')
+    files = {'.pinhao/assist.gd': script, config.name: text.encode('utf-8')}
+    binary = stage / ('engine.cfb' if major == 2 else 'project.binary')
+    for rel, raw in files.items():
+        target = stage / rel
+        if transaction is None:
+            target.parent.mkdir(exist_ok=True)
+            target.write_bytes(raw)
+        else:
+            transaction.write(target, raw)
+    if transaction is None:
+        binary.unlink(missing_ok=True)
+    elif binary.exists():
+        transaction.remove(binary)
+    return {rel: hashlib.sha256(raw).hexdigest() for rel, raw in files.items()}
+
+
 def install_godot(game, helpers, transaction):
     info, major = godot_info(game)
     pack = game / info['archives'][0] if info.get('packed') else None
@@ -189,19 +212,7 @@ def install_godot(game, helpers, transaction):
             recovered = temporary / 'recovered'
             godot_native.run(godot_native.executable(), ['--recover=' + str(pack), '--output=' + str(recovered)])
             config = recovered / config_name
-        if not config.is_file():
-            raise ValueError('Godot project configuration recovery failed')
-        text = godot_native.config_setting(config.read_text(encoding='utf-8-sig'), 'autoload', 'PinHaoAssist', '"*res://.pinhao/assist.gd"')
-        support = stage / '.pinhao'
-        if pack:
-            support.mkdir(exist_ok=True)
-            (support / 'assist.gd').write_text(godot_source(major), encoding='utf-8')
-            (stage / config_name).write_text(text, encoding='utf-8')
-            (stage / ('engine.cfb' if major == 2 else 'project.binary')).unlink(missing_ok=True)
-        else:
-            transaction.write(support / 'assist.gd', godot_source(major).encode('utf-8'))
-            transaction.write(stage / config_name, text.encode('utf-8'))
-            transaction.remove(stage / ('engine.cfb' if major == 2 else 'project.binary'))
+        stage_godot_assist(stage, major, config, godot_source(major).encode('utf-8'), None if pack else transaction)
         if pack:
             rebuilt = temporary / 'assisted.pck'
             godot_native.run(godot_native.executable(), ['--pck-create=' + str(stage), '--output=' + str(rebuilt),
@@ -211,15 +222,7 @@ def install_godot(game, helpers, transaction):
                 godot_native.embed_pack(pack, rebuilt, result)
             else:
                 os.replace(rebuilt, result)
-            actual = godot_native.pack_index(result, helpers.safe_member)
-            expected = {rel: helpers.digest_file(path) for rel, path in helpers.files_in(stage)}
-            if {entry['file'] for entry in actual['entries']} != set(expected):
-                raise ValueError('Godot assist pack inventory differs')
-            with result.open('rb') as stream:
-                for entry in actual['entries']:
-                    stream.seek(entry['offset'])
-                    if hashlib.sha256(godot_native.exact(stream, entry['bytes'])).hexdigest() != expected[entry['file']]:
-                        raise ValueError('Godot assist pack payload differs: ' + entry['file'])
+            godot_native.verify_staged_pack(result, list(helpers.files_in(stage)), helpers)
             transaction.copy(result, pack)
 
 
