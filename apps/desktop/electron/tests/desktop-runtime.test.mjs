@@ -104,7 +104,7 @@ test('isolated packaged QuickJS retains host IO, interruption, cancellation and 
 
   const beforeQuickJS = await inventory(path.join(before, 'node_modules'));
   const afterQuickJS = await inventory(path.join(after, 'node_modules'));
-  const electronRuntime = process.env.PINHAO_ELECTRON_RUNTIME || path.join(root, 'node_modules/electron/dist');
+  const electronRuntime = process.env.PINHAO_ELECTRON_RUNTIME || path.dirname((await import('electron')).default);
   await cp(path.join(electronRuntime, 'locales'), path.join(after, 'locales'), { recursive: true });
   const beforeLocales = await inventory(path.join(after, 'locales'));
   const pruned = await pruneDesktopLocales(after);

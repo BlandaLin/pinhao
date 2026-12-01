@@ -1085,6 +1085,32 @@ class ArchiveToolTests(unittest.TestCase):
             archive_tools.unpack({'archive': str(archive), 'outputDir': str(output)}, worker)
         self.assertFalse(output.exists())
 
+    def test_zip_inspection_accepts_windows_83_short_path_and_keeps_symlink_rejection(self):
+        if os.name != 'nt':
+            self.skipTest('Windows 8.3 short-path test')
+        import ctypes
+        from ctypes import wintypes
+
+        folder = self.root / 'long directory name for 83 test'
+        folder.mkdir()
+        archive = folder / 'sample archive.zip'
+        with zipfile.ZipFile(archive, 'w') as stream:
+            stream.writestr('dialogue.txt', 'Hello from 8.3 path')
+        kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+        get_short = kernel.GetShortPathNameW
+        get_short.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+        get_short.restype = wintypes.DWORD
+        size = get_short(str(archive), None, 0)
+        buf = ctypes.create_unicode_buffer(size)
+        written = get_short(str(archive), buf, size)
+        target = buf.value if written and written < size else str(archive)
+        result = archive_tools.unpack({'archive': target, 'indexOnly': True}, worker)
+        self.assertEqual([row['path'] for row in result['members']], ['dialogue.txt'])
+        with mock.patch.object(zip_inspection, '_windows_long_path', return_value=str(self.root / 'other.zip')):
+            with self.assertRaises(worker.WorkerError) as error:
+                archive_tools.unpack({'archive': str(archive), 'indexOnly': True}, worker)
+            self.assertEqual(error.exception.code, 'SOURCE_CHANGED')
+
 
 if __name__ == '__main__':
     unittest.main()

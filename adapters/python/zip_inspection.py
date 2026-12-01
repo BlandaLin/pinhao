@@ -88,6 +88,25 @@ def _without_windows_prefix(value):
     return value
 
 
+def _windows_long_path(value):
+    """Expand Windows 8.3 short path segments without resolving symlinks or junctions."""
+    if os.name != 'nt':
+        return value
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    get_long = kernel.GetLongPathNameW
+    get_long.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
+    get_long.restype = wintypes.DWORD
+    required = get_long(value, None, 0)
+    if not required:
+        return value
+    buffer = ctypes.create_unicode_buffer(required)
+    written = get_long(value, buffer, required)
+    return buffer.value if written and written < required else value
+
+
 def _file_identity(info):
     return info.st_dev, info.st_ino
 
@@ -114,7 +133,7 @@ class _PathBinding:
 def _path_binding(source, host):
     host.clean_path(source)
     canonical = _without_windows_prefix(os.path.realpath(filesystem_path(source), strict=True))
-    lexical = _without_windows_prefix(str(source))
+    lexical = _without_windows_prefix(_windows_long_path(str(filesystem_path(source))))
     parent = filesystem_path(source.parent).stat()
     entry = filesystem_path(source).stat()
     if (not stat.S_ISREG(entry.st_mode) or not stat.S_ISDIR(parent.st_mode) or not entry.st_ino or not parent.st_ino

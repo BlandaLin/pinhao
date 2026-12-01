@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+env:
+  # GitHub's Windows runner defaults TEMP/TMP to a DOS 8.3 short path (RUNNER~1),
+  # which disagrees with realpath/canonical comparisons in path-identity checks.
+  TEMP: ${{ runner.temp }}
+  TMP: ${{ runner.temp }}
+
 jobs:
   windows:
     runs-on: windows-latest
@@ -26,12 +32,15 @@ jobs:
         with:
           python-version: '3.12.10'
       - run: npm ci
+      - name: Build the pinned DSH SDK for the service integration fixture
+        run: npm run prepare:dsh -- --build
       - run: npm run build
       - run: npm run check:public
       - run: npm run test:ci
         env:
           PINHAO_PYTHON: ${{ steps.python.outputs.python-path }}
           PINHAO_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+          PINHAO_DSH_TEST_RUNTIME: ${{ github.workspace }}/local/upstream/deepseek-harness
 
   windows-extended:
     runs-on: windows-latest
