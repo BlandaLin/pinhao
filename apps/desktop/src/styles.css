@@ -586,8 +586,12 @@ main > * {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 18px;
+  flex-wrap: wrap;
+  gap: 14px 18px;
   margin-bottom: 24px;
+}
+.heading > div {
+  min-width: 0;
 }
 .heading p {
   margin-top: 6px;
@@ -601,7 +605,8 @@ main > * {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
-  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 .banner {
   display: flex;
@@ -1846,12 +1851,15 @@ main > * {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 8px 10px;
 }
 .editor-topline > div {
   display: flex;
   align-items: center;
-  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  gap: 8px 10px;
 }
 .editor-topline small {
   font-size: 10px;
@@ -2383,8 +2391,19 @@ main > * {
   }
   .brand-copy,
   .project-switch,
-  .sidebar-bottom {
+  .sidebar-bottom .seal-line,
+  .sidebar-bottom small,
+  .theme-toggle span {
     display: none;
+  }
+  .sidebar-bottom {
+    padding: 12px 0 0;
+    align-items: center;
+  }
+  .theme-toggle {
+    width: 44px;
+    height: 44px;
+    padding: 0;
   }
   .sidebar nav {
     margin-top: 26px;

@@ -1,4 +1,4 @@
-import { tr } from "../shared/ui-language.js";
+import { tr, uiLocale } from "../shared/ui-language.js";
 import {
   useEffect,
   useId,
@@ -219,14 +219,17 @@ export function Progress({
   done: number;
   skipped: number;
 }) {
+  const completed = done + skipped;
   const progress =
-    total > 0 ? Math.min(100, ((done + skipped) / total) * 100) : 0;
+    total > 0 ? Math.min(100, (completed / total) * 100) : 0;
+  const displayPercent =
+    total > 0 ? (completed >= total ? 100 : Math.min(99, Math.floor(progress))) : 0;
   return (
     <div className="progress-wrap">
       <div
         className="progress"
         role="progressbar"
-        aria-valuenow={done + skipped}
+        aria-valuenow={completed}
         aria-valuemin={0}
         aria-valuemax={total || 1}
         aria-label={tr("文字处理进度")}
@@ -235,9 +238,9 @@ export function Progress({
       </div>
       <div className="progress-caption">
         <span>
-          {done.toLocaleString()} / {total.toLocaleString()}{tr(" 条")}</span>
+          {done.toLocaleString(uiLocale)} / {total.toLocaleString(uiLocale)}{tr(" 条")}</span>
         <span>
-          {skipped > 0 ? tr`${skipped} 条保留原文` : `${Math.round(progress)}%`}
+          {skipped > 0 ? tr`${skipped} 条保留原文` : `${displayPercent}%`}
         </span>
       </div>
     </div>

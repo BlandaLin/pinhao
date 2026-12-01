@@ -40,6 +40,10 @@ test('English build separates Close, Off and Disabled and leaves original conten
     assert.equal(trc('switch','关闭'),'Off');
     assert.equal(trc('reasoning','关闭'),'Disabled');
     assert.equal(uiMessage('已保存技术成果 12 批'),'12 technical batches saved');
+    assert.equal(uiMessage('独立副本组装'),'Standalone copy assembly');
+    assert.equal(uiMessage('已回读全部成员，替换 14 个成员'),'Verified all archive members; replaced 14 members');
+    assert.equal(uiMessage('统一 38 项；2 条文字、1 项术语待核对'),'Unified 38 entries; 2 text items and 1 terms need review');
+    assert.equal(uiMessage('游玩辅助需要松散脚本才能恢复。请关闭实时辅助或选择松散交付。'),'Live assistance requires loose scripts to restore. Turn off live assistance or choose loose resource files.');
     assert.equal(uiMessage('原始对白、角色名称和玩家输入'), '原始对白、角色名称和玩家输入');
     console.log('ok');
   `], { env: { ...process.env, PINHAO_UI_LANGUAGE: 'en' }, encoding: 'utf8', windowsHide: true });

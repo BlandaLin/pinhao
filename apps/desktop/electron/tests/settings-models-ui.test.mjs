@@ -83,8 +83,8 @@ test('the text budget renders the configured limits and the billing guarantee fo
   configured.roles.translation.connection.verifiedBilling = { maxInputTokens: 44444, outputLimitField: 'max_completion_tokens',
     currency: 'USD', inputPerMillion: 1.25, outputPerMillion: 2.5 };
   const html = renderToStaticMarkup(createElement(view.default, { settings: configured, fonts: [], busy: '', onSave() {}, onTest() {}, onError() {} }));
-  assert.match(html, /实际发送次数上限.*placeholder="32" value="48"/);
-  assert.match(html, /补查续询次数上限.*placeholder="24" value="33"/);
+  assert.match(html, /实际发送次数上限.*placeholder="自动（按进度控制）" value="48"/);
+  assert.match(html, /补查续询次数上限.*placeholder="不限制（可选）" value="33"/);
   assert.match(html, /Token 上限（可选）.*value="89000"/);
   assert.match(html, /硬金额上限（可选）.*value="0.125"/);
   assert.match(html, /经核实的单次输入上限（tokens）.*value="44444"/);

@@ -256,17 +256,17 @@ export default function SettingsPage({
           </div>
           <details className="advanced">
             <summary>{tr("翻译与校对预算")}</summary>
-            <p className="muted">{tr("按每个文字任务累计。达到上限时保留进度，提高额度后可继续。")}</p>
+            <p className="muted">{tr("按每个文字任务累计。留空时由程序按进度自动控制；填写数字则达到上限后自动暂停并保留进度，调高上限后可继续。")}</p>
             <div className="settings-grid">
               <label className="field">
                 <span>{tr("实际发送次数上限")}</span>
-                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder="32"
+                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder={tr("自动（按进度控制）")}
                   value={draft.textRequestBudget?.maxActualSends ?? ""}
                   onChange={event => updateTextBudget({ maxActualSends: optionalNumber(event.target.value) })} />
               </label>
               <label className="field">
                 <span>{tr("补查续询次数上限")}</span>
-                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder="24"
+                <input type="number" min="0" step="1" max={Number.MAX_SAFE_INTEGER} placeholder={tr("不限制（可选）")}
                   value={draft.textRequestBudget?.maxEvidenceContinuations ?? ""}
                   onChange={event => updateTextBudget({ maxEvidenceContinuations: optionalNumber(event.target.value) })} />
               </label>

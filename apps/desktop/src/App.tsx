@@ -843,9 +843,12 @@ export default function App() {
                 <div className="panel-heading">
                   <h2>{tr("分阶段制作")}</h2>
                   <span className="muted">
-                    {tr("待翻译")} {(project.pending || 0).toLocaleString(uiLocale)} {tr("· 已翻译")} {(project.translated || 0).toLocaleString(uiLocale)} ·
-                    {progress?.sceneProgress && <>{sceneReviewProgressLabel(progress.sceneProgress)}{" · "}</>}
-                    {tr`终审完成 ${(project.proofread ?? 0).toLocaleString(uiLocale)}`}
+                    {[
+                      `${tr("待翻译")} ${(project.pending || 0).toLocaleString(uiLocale)}`,
+                      `${tr("已翻译")} ${(project.translated || 0).toLocaleString(uiLocale)}`,
+                      progress?.sceneProgress ? sceneReviewProgressLabel(progress.sceneProgress) : "",
+                      tr`终审完成 ${(project.proofread ?? 0).toLocaleString(uiLocale)}`,
+                    ].filter(Boolean).join(" · ")}
                   </span>
                 </div>
                 <NameCheckSummary project={project} />
