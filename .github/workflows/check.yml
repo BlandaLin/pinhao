@@ -9,17 +9,16 @@ on:
 permissions:
   contents: read
 
-env:
-  # GitHub's Windows runner defaults TEMP/TMP to a DOS 8.3 short path (RUNNER~1),
-  # which disagrees with realpath/canonical comparisons in path-identity checks.
-  TEMP: ${{ runner.temp }}
-  TMP: ${{ runner.temp }}
-
 jobs:
   windows:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      - name: Use non-8.3 Windows temp directory
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -46,6 +45,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
+      - name: Use non-8.3 Windows temp directory
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -81,6 +85,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
+      - name: Use non-8.3 Windows temp directory
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -119,6 +128,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
+      - name: Use non-8.3 Windows temp directory
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
+          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
