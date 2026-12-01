@@ -7,11 +7,45 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, recoverTextRequest, textReplayContext, textRequestBindingHash, loadRequestUsageSummary, loadTextRequestLedger } from './request-artifacts.mjs';
+import { fetchModel } from './model-network.mjs';
+import { createRequestArtifact, readRequestArtifact, resolveRequestMaterial, redactRequestMaterial, readUnfinishedTextArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadRequestUsageSummary, loadTextRequestLedger } from './request-artifacts.mjs';
 import { createStore } from './store.mjs';
 import { receiveTextResponse, sdkProvider } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { mergeTextRequest, resetUsage, textRequestAwaiting, usageEntries, usageSummary } from './usage.mjs';
+
+test('a bound pre-write proof survives interruption between journal append and ledger update', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pinhao-no-write-proof-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const server = createServer();
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  const artifact = await createRequestArtifact({ directory, requestId: 'bound', request: { role: 'translation', projectId: 'project' },
+    onLedger(patch) { if (patch.notWritten) throw new Error('ledger write interrupted'); } });
+  await artifact.observe({ type: 'send-intent', index: 1 });
+  await artifact.observe({ type: 'send', index: 1, dispatched: true });
+  await artifact.observe({ type: 'send-intent', index: 2 });
+  await artifact.observe({ type: 'send', index: 2, dispatched: true });
+  let proof;
+  await assert.rejects(fetchModel(`http://127.0.0.1:${port}`, { method: 'POST', body: '{}' },
+    { requestId: 'bound', sendIndex: 2, onPreWriteFailure: value => { proof = value; } }));
+  assert.deepEqual(proof, { requestId: 'bound', sendIndex: 2, stage: 'tcp', code: 'ECONNREFUSED' });
+  await artifact.observe({ type: 'send-not-written', index: 2, proof: { ...proof } });
+  await artifact.observe({ type: 'send-not-written', index: 1, proof });
+  await assert.rejects(artifact.observe({ type: 'send-not-written', index: 2, proof }), /ledger write interrupted/);
+
+  const eventsText = await readFile(path.join(artifact.reference().directory, 'events.jsonl'), 'utf8');
+  const events = eventsText.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.filter(event => event.type === 'send-not-written').map(({ index, proof }) => ({ index, proof })), [{ index: 2, proof }]);
+  const { entries } = await loadTextRequestLedger(directory, { projectId: 'project' });
+  assert.equal(entries.length, 1);
+  const [entry] = entries;
+  assert.deepEqual(entry.sends[2].notWritten, proof);
+  assert.equal(textRequestAwaiting(entry), true);
+  assert.deepEqual(textReplaySettlement({ complete: true, index: 2 }, entry), {});
+  assert.deepEqual(textReplaySettlement({ complete: true, index: 1 }, entry), { index: 1, sendTerminal: 'response', resolvedSendIndex: 1 });
+});
 
 test('unfinished capture replays only the verified exact prefix bound to this request', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-crash-capture-'));

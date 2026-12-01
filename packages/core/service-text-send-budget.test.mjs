@@ -1,16 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import dns from 'node:dns';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { sdkProvider } from './provider.mjs';
 import { createService, defaultSettings } from './service.mjs';
 import { createStore } from './workspace-store.mjs';
 import { sha256 } from '../exchange/index.mjs';
 import { assertProjectDidNotStop } from './service-test-status.mjs';
+import { createNetworkFixture } from '../../apps/desktop/electron/tests/fixtures/network-fixture.mjs';
 
 const original = 'Immutable synthetic game resource';
 const line = index => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
@@ -48,9 +53,9 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
     try { return read(store); } finally { store.close(); }
   };
   const sceneTasks = () => inspect(store => store.tasks(projectId).filter(task => task.reviewStage === 'scene'));
-  const inspectWorkspace = read => inspect(store => {
+  const inspectWorkspace = (read, { readOnly = true } = {}) => inspect(store => {
     const { workspaceDir } = store.one('projects', projectId);
-    const db = new DatabaseSync(path.join(workspaceDir, 'pinhao.sqlite'), { readOnly: true });
+    const db = new DatabaseSync(path.join(workspaceDir, 'pinhao.sqlite'), { readOnly });
     try { return read(db); } finally { db.close(); }
   });
   const planFor = logicalStepId => inspectWorkspace(db => {
@@ -99,14 +104,15 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
       store.addRevision(projectId, translated);
     }
   }));
-  return { projectId, originalPath, sceneSends, sceneTasks, inspect, inspectWorkspace, settings, planFor,
+  return { dataDir, projectId, originalPath, sceneSends, sceneTasks, inspect, inspectWorkspace, settings, planFor,
     readProject: () => inspect(store => store.one('projects', projectId)),
     start: () => service.startProject({ projectId, mode: 'proofreading' }),
     pause: () => service.pauseProject({ projectId }),
     cancel: () => service.cancelProject({ projectId }),
     run: () => wait('completed', 'paused', 'failed'),
     saveSettings: value => service.saveSettings(value),
-    async reopen(beforeOpen) { await service.close(); await beforeOpen?.(); service = await open(); },
+    async close() { await service?.close(); service = undefined; },
+    async reopen(beforeOpen) { await service?.close(); await beforeOpen?.(); service = await open(); },
     usage: logicalStepId => inspect(store => store.textRequestUsage(projectId, logicalStepId).total.httpAttempts) };
 }
 
@@ -296,13 +302,188 @@ async function serveText(t, respond) {
     requests.push({ method: request.method, input });
     respond(response, input);
   });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => {
+  const listen = async port => {
+    server.listen(port, '127.0.0.1');
+    await once(server, 'listening');
+  };
+  const close = async () => {
+    if (!server.listening) return;
+    const closed = new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     server.closeAllConnections();
-    return new Promise(resolve => server.close(resolve));
-  });
-  return { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, requests };
+    await closed;
+  };
+  await listen(0);
+  t.after(close);
+  const { port } = server.address();
+  return { baseUrl: `http://127.0.0.1:${port}/v1`, requests, close, relisten: () => listen(port) };
 }
+
+function completeReview(response, input) {
+  response.setHeader('content-type', 'application/json');
+  response.end(JSON.stringify({ id: 'synthetic-pre-write', object: 'chat.completion', created: 1, model: input.model,
+    choices: [{ index: 0, message: { role: 'assistant', content: '[完成]' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 11, completion_tokens: 1, total_tokens: 12, cost: 0.01, cost_currency: 'USD' } }));
+}
+
+const ledgerEntry = (f, requestId) => f.inspectWorkspace(db => {
+  const row = db.prepare('SELECT body FROM text_request_ledger WHERE project_id=? AND request_id=?').get(f.projectId, requestId);
+  return row && JSON.parse(row.body);
+});
+const ledgerTotals = f => f.inspect(store => store.textRequestUsage(f.projectId).total);
+const awaiting = f => f.inspect(store => store.textRequestAwaiting(f.projectId));
+const readEvents = async request => (await readFile(path.join(request.artifact.directory, 'events.jsonl'), 'utf8'))
+  .trim().split('\n').map(line => JSON.parse(line));
+
+const verifiedBilling = { maxInputTokens: 1200, outputLimitField: 'max_tokens', currency: 'USD', inputPerMillion: 8, outputPerMillion: 8 };
+
+for (const [stage, code, setup] of [
+  ['tls', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', async t => {
+    const https = await createNetworkFixture(t);
+    const originalRoots = getCACertificates('default');
+    t.after(() => setDefaultCACertificates(originalRoots));
+    return { baseUrl: `${https.urls.trusted}/json`, requests: https.requests,
+      repair: async () => setDefaultCACertificates([...originalRoots, await readFile(https.root, 'utf8')]) };
+  }],
+  ['tcp', 'ECONNREFUSED', async t => {
+    const http = await serveText(t, completeReview);
+    await http.close();
+    return { ...http, repair: http.relisten };
+  }],
+  ['dns', 'ENOTFOUND', async t => {
+    const http = await serveText(t, completeReview);
+    const hostname = 'pinhao-lookup-fixture.localhost';
+    const lookup = dns.lookup;
+    let restored = false;
+    t.mock.method(dns, 'lookup', (host, options, callback) => {
+      if (!restored && host === hostname) {
+        process.nextTick(callback, Object.assign(new Error('Synthetic local lookup failure'), { code: 'ENOTFOUND', syscall: 'getaddrinfo' }));
+        return;
+      }
+      return lookup(host === hostname ? '127.0.0.1' : host, options, callback);
+    });
+    return { ...http, baseUrl: http.baseUrl.replace('127.0.0.1', hostname), repair: () => { restored = true; } };
+  }],
+]) test(`${stage} failure before HTTP write settles only the reservation and permits one POST after reopen`, async t => {
+  const endpoint = await setup(t);
+  const legacyBudget = { maxActualSends: 1, maxTokens: 2700, maxCost: 0.025, currency: 'USD' };
+  const f = await fixture(t, { count: 1, baseUrl: endpoint.baseUrl, verifiedBilling, legacyBudget });
+  await f.start();
+  const stopped = await f.run();
+  assert.equal(stopped.status, 'paused', stopped.lastError);
+  const [task] = f.sceneTasks();
+  assert.equal(task.textStop?.code, 'TEXT_SEND_NOT_WRITTEN', task.error);
+  assert.match(task.textStop.message, /网络连接或证书.*继续/);
+  const request = task.requestHistory.at(-1);
+  const proof = { requestId: request.id, sendIndex: 1, stage, code };
+  assert.equal(endpoint.requests.length, 0);
+  const event = (await readEvents(request)).find(event => event.type === 'send-not-written');
+  assert.equal(event?.index, 1);
+  assert.deepEqual(event.proof, proof);
+  const entry = ledgerEntry(f, request.id);
+  assert.deepEqual(Object.keys(entry.sends), ['1']);
+  assert.deepEqual(entry.sends[1].notWritten, proof);
+  assert.deepEqual(entry.sends[1].reservation, { tokens: 2600, cost: 0.0208, currency: 'USD' });
+  assert.equal(entry.locallyResolved, undefined);
+  assert.deepEqual(awaiting(f), []);
+  assert.equal(f.usage(), 0);
+  assert.equal(ledgerTotals(f).uncertainDispatchAttempts, 0);
+  assert.equal(ledgerTotals(f).knownCost, null);
+
+  await f.reopen(async () => {
+    // Exercise replay from the durable journal even if the current ledger row was lost.
+    f.inspectWorkspace(db => db.prepare('DELETE FROM text_request_ledger WHERE project_id=? AND request_id=?')
+      .run(f.projectId, request.id), { readOnly: false });
+    await endpoint.repair();
+  });
+  assert.deepEqual(ledgerEntry(f, request.id).sends[1].notWritten, proof);
+  assert.deepEqual(awaiting(f), []);
+  assert.equal(f.usage(), 0);
+  await f.start();
+  const completed = await f.run();
+  assert.equal(completed.status, 'completed', completed.lastError);
+  assert.equal(completed.proofread, 1);
+  assert.deepEqual(endpoint.requests.map(request => request.method), ['POST']);
+  assert.equal(f.usage(), 1);
+  assert.equal(ledgerTotals(f).totalTokens, 12);
+});
+
+for (const sse of [false, true]) test(`POST body received before disconnect ${sse ? 'without SSE terminal' : 'without headers'} stays locked`, async t => {
+  const http = await serveText(t, (response, input) => {
+    if (!sse) return response.destroy();
+    response.setHeader('content-type', 'text/event-stream');
+    response.write(`data: ${JSON.stringify({ id: 'synthetic-interruption', object: 'chat.completion.chunk', created: 1, model: input.model,
+      choices: [{ index: 0, delta: { content: 'incomplete' }, finish_reason: null }] })}\n\n`);
+    void delay(100).then(() => response.destroy());
+  });
+  const f = await fixture(t, { count: 1, baseUrl: http.baseUrl, verifiedBilling });
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  const [entry] = awaiting(f);
+  assert.ok(entry);
+  assert.equal(entry.sends[1].notWritten, undefined);
+  assert.equal(Boolean(entry.sends[1].headers), sse);
+  assert.ok(Array.isArray(http.requests[0]?.input.messages));
+  for (const reopen of [false, true]) {
+    if (reopen) await f.reopen();
+    await f.start();
+    assert.equal((await f.run()).status, 'paused');
+    assert.equal(f.sceneTasks()[0].textStop.code, 'TEXT_REQUEST_AWAITING');
+    assert.deepEqual(awaiting(f).map(entry => entry.requestId), [entry.requestId]);
+    assert.deepEqual(http.requests.map(request => request.method), ['POST']);
+    assert.equal(f.usage(), 1);
+  }
+});
+
+test('process killed after durable reservation and before transport stays locked on reopen', async t => {
+  const http = await serveText(t, completeReview);
+  const f = await fixture(t, { count: 1, baseUrl: http.baseUrl, sceneTransport: sdkProvider });
+  await f.close();
+  const source = `
+    import assert from 'node:assert/strict';
+    import { createService } from ${JSON.stringify(new URL('./service.mjs', import.meta.url).href)};
+    const [dataDir, projectId] = process.argv.slice(1);
+    const service = await createService({ dataDir, scriptTools: null,
+      worker: async command => { throw new Error('Unexpected worker command: ' + command); },
+      provider: async ({ onTransport, reserveSend }) => {
+        await onTransport({ type: 'send-intent', index: 1 });
+        assert.equal(reserveSend({ index: 1 }).ok, true);
+        process.send('reserved');
+        await new Promise(resolve => process.once('message', resolve));
+      },
+    });
+    await service.startProject({ projectId, mode: 'proofreading' });
+  `;
+  const child = spawn(process.execPath, ['--input-type=module', '--eval', source, f.dataDir, f.projectId], {
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'], windowsHide: true,
+  });
+  const exited = once(child, 'close');
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
+  let request;
+  try {
+    const checkpoint = await Promise.race([once(child, 'message').then(([message]) => message), exited, delay(10_000, null, { ref: false })]);
+    assert.equal(checkpoint, 'reserved', stderr);
+    request = f.sceneTasks()[0].requestHistory.at(-1);
+    const pending = awaiting(f);
+    assert.deepEqual(pending.map(entry => entry.requestId), [request.id]);
+    assert.deepEqual(pending[0].sends[1], { intent: true });
+    assert.deepEqual((await readEvents(request)).filter(event => event.type.startsWith('send')).map(({ type, index }) => [type, index]),
+      [['send-intent', 1]]);
+    assert.equal(http.requests.length, 0);
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+  }
+  await assert.rejects(readFile(path.join(request.artifact.directory, 'result.json')), { code: 'ENOENT' });
+  await f.reopen();
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  assert.equal(f.sceneTasks()[0].textStop.code, 'TEXT_REQUEST_AWAITING');
+  assert.deepEqual(awaiting(f).map(entry => entry.requestId), [request.id]);
+  assert.equal(ledgerTotals(f).uncertainDispatchAttempts, 1);
+  assert.equal(f.usage(), 0);
+  assert.equal(http.requests.length, 0);
+});
 
 for (const { budget, higher, reason } of [
   { budget: { maxTokens: 2800 }, higher: { maxTokens: 30_000 }, reason: 'text-token-limit' },

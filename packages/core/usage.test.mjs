@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { awaitingTextSendIndexes, mergeUsage, mergeTextRequest, normalizeUsage, summarizeRequestArtifacts, textSendStopReason, recordUsage, resetUsage, usageSummary } from './usage.mjs';
+import { awaitingTextSendIndexes, mergeUsage, mergeTextRequest, normalizeUsage, summarizeRequestArtifacts, textRequestFromArtifact, textSendStopReason, recordUsage, resetUsage, usageSummary } from './usage.mjs';
 import { loadRequestUsageSummary } from './request-artifacts.mjs';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import os from 'node:os';
@@ -139,6 +139,53 @@ test('an unfinished send-intent is reconstructed as pending unless later evidenc
     { id: 'rejected-before-result', events: [intent, rejection, { type: 'body-end', index: 1 }] },
     { id: 'blocked', events: [intent], result: { status: 'failed', summary: { transportRequests: 0 } } }]);
   assert.deepEqual([total.httpAttempts, total.uncertainDispatchAttempts, total.unresolvedRequests], [1, 1, 1]);
+});
+
+test('pre-write proof excludes only its own send from locks and hard limits', () => {
+  const reservation = { tokens: 10, cost: 0.1, currency: 'USD' };
+  const proof = { requestId: 'compatibility', sendIndex: 2, stage: 'tls', code: 'ERR_TLS_CERT_ALTNAME_INVALID' };
+  const intent = index => ({ type: 'send-intent', index, reservedTokens: 10, reservedCost: 0.1, reservedCurrency: 'USD' });
+  const send = index => ({ type: 'send', index, dispatched: true });
+  const noWrite = { type: 'send-not-written', index: 2, proof };
+  const artifact = { id: 'compatibility', result: { status: 'failed', error: { category: 'transport' }, summary: { transportRequests: 2 } },
+    events: [intent(1), send(1), intent(2), send(2), noWrite] };
+  const entry = textRequestFromArtifact(artifact);
+  assert.deepEqual(awaitingTextSendIndexes(entry), [1]);
+  assert.deepEqual(entry.sends[2].notWritten, proof);
+  assert.deepEqual(Object.keys(entry.sends), ['1', '2']);
+  assert.equal(entry.locallyResolved, undefined);
+  const { total } = summarizeRequestArtifacts([artifact]);
+  assert.deepEqual([total.httpAttempts, total.unknownCostAttempts, total.unresolvedRequests], [1, 1, 1]);
+  const check = budget => textSendStopReason([entry], {}, { index: 1, reservation, budget });
+  assert.equal(check({ maxActualSends: 2, maxTokens: 20, maxCost: 0.2, currency: 'USD' }), undefined);
+  assert.equal(check({ maxActualSends: 1 }), 'text-send-limit');
+  assert.equal(check({ maxTokens: 19 }), 'text-token-limit');
+  assert.equal(check({ maxCost: 0.19, currency: 'USD' }), 'text-cost-limit');
+
+  const received = { type: 'send-terminal', index: 1, terminal: 'rejection', usage: { inputTokens: 3, outputTokens: 0, cost: 0.01 }, costCurrency: 'USD' };
+  const completed = { ...artifact, events: [intent(1), send(1), received, intent(2), send(2), noWrite] };
+  const accounted = summarizeRequestArtifacts([completed]).total;
+  assert.deepEqual([accounted.httpAttempts, accounted.totalTokens, accounted.knownCost, accounted.unresolvedRequests], [1, 3, 0.01, 0]);
+});
+
+test('replay ignores unbound or contradictory pre-write proof', () => {
+  const intent = { type: 'send-intent', index: 1 }, send = { type: 'send', index: 1, dispatched: true };
+  const proof = { requestId: 'bound', sendIndex: 1, stage: 'tcp', code: 'ECONNREFUSED' };
+  const observed = { type: 'send-not-written', index: 1, proof };
+  const replay = (events, result) => textRequestFromArtifact({ id: 'bound', events, result });
+  for (const events of [
+    [send, observed], [observed, intent, send], [intent, send, { ...observed, index: undefined }],
+    [intent, send, { ...observed, proof: { ...proof, requestId: 'different' } }],
+    [intent, send, { ...observed, proof: { ...proof, sendIndex: 2 } }],
+    [intent, send, { ...observed, proof: { ...proof, stage: 'dns' } }],
+    [intent, send, { ...observed, proof: { ...proof, code: 'ETIMEDOUT' } }],
+    [intent, send, { type: 'failure', index: 1, code: 'ECONNREFUSED', transportRequests: 1 }],
+    [intent, send, { type: 'headers', index: 1, statusCode: 200 }, observed],
+    [intent, send, observed, { type: 'body-start', index: 1 }],
+  ]) assert.deepEqual(awaitingTextSendIndexes(replay(events)), [1]);
+  assert.deepEqual(awaitingTextSendIndexes(replay([intent, send, observed], { id: 'elsewhere' })), [1]);
+  assert.deepEqual(awaitingTextSendIndexes(replay([intent, send, observed], { status: 'failed', summary: { statusCode: 503 } })), [1]);
+  assert.deepEqual(awaitingTextSendIndexes(replay([intent, send, observed])), []);
 });
 
 test('applying one parsed send leaves unrelated unconfirmed sends and reservations locked', () => {

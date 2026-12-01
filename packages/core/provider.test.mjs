@@ -1,12 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
 import { compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
+import { setModelSystemFetch } from './model-network.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
-import { usageEntries } from './usage.mjs';
+import { awaitingTextSendIndexes, textRequestFromArtifact, usageEntries } from './usage.mjs';
+import { createNetworkFixture } from '../../apps/desktop/electron/tests/fixtures/network-fixture.mjs';
 
 const units = [{ id: 'u1', source: 'Start', revision: 1 }, { id: 'u2', source: 'Continue', revision: 1 }];
 const wire = createTextWire({ task: 'translation', units, referenceOnly: [], glossary: [] });
@@ -234,7 +238,16 @@ async function localEndpoint(t, respond) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-  return { connection: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'neutral-stream-model' }, requests };
+  return { connection: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'neutral-stream-model' }, requests, server };
+}
+
+function fixtureProxyEnvironment(t, overrides = {}) {
+  const entries = () => Object.entries(process.env).filter(([key]) => /^(?:https?_proxy|all_proxy|no_proxy)$/i.test(key));
+  const original = entries();
+  const clear = () => { for (const [key] of entries()) delete process.env[key]; };
+  clear();
+  Object.assign(process.env, overrides);
+  t.after(() => { clear(); Object.assign(process.env, Object.fromEntries(original)); });
 }
 
 test('draining an unsent request never buys a call or leaks an acquired model slot', async t => {
@@ -442,6 +455,82 @@ test('exhausted stream compatibility stops locally and preserves the preceding H
     return true;
   });
   assert.deepEqual(requests.map(body => body.stream), [true]);
+});
+
+test('a refused compatibility connection proves only its second send index was unwritten', async t => {
+  const usage = { prompt_tokens: 50, completion_tokens: 10 };
+  const { connection, requests, server } = await localEndpoint(t, response => {
+    server.close();
+    response.writeHead(400, { 'content-type': 'application/json', connection: 'close', 'x-request-id': 'remote-rejection' });
+    response.end(JSON.stringify({ error: { message: 'stream is not supported' }, usage }));
+  });
+  const events = [], admitted = [];
+  await assert.rejects(sdkProvider({ connection, ...request, localRequestId: 'local-compatibility',
+    textRequestBudget: normalizeTextRequestBudget({ maxActualSends: 2 }), onTransport: event => events.push(event),
+    reserveSend: ({ index }) => { admitted.push(index); return { ok: true }; },
+  }), { code: 'TEXT_SEND_NOT_WRITTEN', category: 'transport', transportRequests: 2 });
+  assert.deepEqual(requests.map(body => body.stream), [true]);
+  assert.deepEqual(admitted, [1, 2]);
+  assert.deepEqual(events.filter(event => event.type === 'send-not-written').map(event => [event.index, event.proof]),
+    [[2, { requestId: 'local-compatibility', sendIndex: 2, stage: 'tcp', code: 'ECONNREFUSED' }]]);
+  const terminals = events.filter(event => event.type === 'send-terminal');
+  assert.ok(terminals.length > 0 && terminals.every(event => event.index === 1 && event.terminal === 'rejection'));
+  assert.deepEqual(terminals.find(event => event.rawUsage)?.rawUsage, usage);
+});
+
+test('concurrent HTTPS requests through one proxy keep rejection proof on the TLS-failed request', { timeout: 15000 }, async t => {
+  const fixture = await createNetworkFixture(t);
+  fixtureProxyEnvironment(t, { HTTPS_PROXY: fixture.proxyUrl });
+  const roots = getCACertificates('default');
+  setDefaultCACertificates([...roots, await readFile(fixture.root, 'utf8')]);
+  t.after(() => setDefaultCACertificates(roots));
+
+  const sentEvents = [], failedEvents = [], controller = new AbortController();
+  const posted = Promise.withResolvers(), releaseHeaders = Promise.withResolvers();
+  const args = { ...request, textRequestBudget: normalizeTextRequestBudget({ maxActualSends: 1 }), reserveSend: () => ({ ok: true }) };
+  const sent = sdkProvider({ ...args, connection: { baseUrl: `${fixture.proxyTargets.trusted}/sse`, model: 'fixture' },
+    signal: controller.signal, localRequestId: 'local-proxied-post', async onTransport(event) {
+      sentEvents.push(event);
+      if (event.type === 'headers') { posted.resolve(); await releaseHeaders.promise; }
+    },
+  });
+  void sent.catch(posted.reject);
+  const aborted = assert.rejects(sent, { name: 'AbortError' });
+  void aborted.catch(() => {});
+  try {
+    await assert.rejects(sdkProvider({ ...args, connection: { baseUrl: fixture.proxyTargets.wrong, model: 'fixture' },
+      localRequestId: 'local-proxied-tls-failure', async onTransport(event) {
+        failedEvents.push(event);
+        if (event.type === 'send-intent') await posted.promise;
+      },
+    }), { code: 'TEXT_SEND_NOT_WRITTEN' });
+  } finally {
+    controller.abort();
+    releaseHeaders.resolve();
+  }
+  await aborted;
+  assert.deepEqual(fixture.requests.map(({ name, method }) => [name, method]), [['trusted', 'POST']]);
+  assert.deepEqual(fixture.tunnels, [fixture.proxyTargets.trusted, fixture.proxyTargets.wrong].map(url => new URL(url).host));
+  assert.equal(sentEvents.filter(event => event.type === 'send-not-written' || event.type === 'send-terminal').length, 0);
+  assert.deepEqual(failedEvents.filter(event => event.type === 'send-not-written').map(event => [event.index, event.proof]),
+    [[1, { requestId: 'local-proxied-tls-failure', sendIndex: 1, stage: 'tls', code: 'ERR_TLS_CERT_ALTNAME_INVALID' }]]);
+  const replay = (id, events) => awaitingTextSendIndexes(textRequestFromArtifact({ id, events, request: { role: 'translation' } }, 'project'));
+  assert.deepEqual(replay('local-proxied-post', sentEvents), [1]);
+  assert.deepEqual(replay('local-proxied-tls-failure', failedEvents), []);
+});
+
+test('opaque transport cannot settle a send with a connection failure code', async t => {
+  fixtureProxyEnvironment(t);
+  const events = [], cause = Object.assign(new Error('failed before writing HTTP'), { code: 'ECONNREFUSED' });
+  let calls = 0;
+  setModelSystemFetch(() => { calls++; throw cause; });
+  t.after(() => setModelSystemFetch(undefined));
+  await assert.rejects(sdkProvider({ ...request, connection: { baseUrl: 'https://opaque-transport.invalid', model: 'fixture' },
+    localRequestId: 'local-opaque', reserveSend: () => ({ ok: true }), onTransport: event => events.push(event),
+  }), error => error.category === 'transport' && error.code !== 'TEXT_SEND_NOT_WRITTEN');
+  assert.equal(calls, 1);
+  assert.deepEqual(events.filter(event => event.type === 'send').map(event => event.index), [1]);
+  assert.equal(events.some(event => event.type === 'send-not-written'), false);
 });
 
 test('continuing a saved run carries every zero and legacy hard cap across global budget changes', () => {

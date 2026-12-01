@@ -2,6 +2,8 @@
 // dialects (AI SDK camelCase, OpenAI snake_case, and per-step agent aggregates), so this module is the
 // only place allowed to translate them. Budget admission uses the same durable send observations.
 
+import { modelPreWriteFailureStage } from './model-network.mjs';
+
 export const USAGE_ROLES = ['glossary', 'translation', 'proofreading', 'technical', 'recollection'];
 const MAX_ENTRIES = 5000;
 const TOKEN_KEYS = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens'];
@@ -120,8 +122,15 @@ export function resetUsage() {
 const nonnegative = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : undefined;
 const sendIndex = value => Number.isSafeInteger(value) && value > 0 ? value : undefined;
-const actuallySent = send => send.dispatched === true || send.headers === true;
-const occupied = send => actuallySent(send) || send.intent === true && !send.cancelledBeforeSend;
+const dispatchObserved = send => send.dispatched === true || send.headers === true;
+const occupiedSends = entry => Object.entries(entry?.sends ?? {}).filter(([index, send]) =>
+  (dispatchObserved(send) || send.intent === true && !send.cancelledBeforeSend) && !textSendProvenNotWritten(entry, index));
+
+export function textSendNotWrittenProof(proof, requestId, index) {
+  if (!sendIndex(index) || typeof requestId !== 'string' || !requestId || proof?.requestId !== requestId || proof.sendIndex !== index
+      || typeof proof.stage !== 'string' || modelPreWriteFailureStage(proof.code) !== proof.stage) return;
+  return { requestId, sendIndex: index, stage: proof.stage, code: proof.code };
+}
 export const TEXT_SEND_BUDGET_VERSION = 1;
 const microUnits = 1_000_000;
 const safeCost = value => nonnegative(value) && value <= Number.MAX_SAFE_INTEGER / microUnits;
@@ -132,16 +141,18 @@ const costUnits = (value, upper) => {
 
 export function mergeTextRequest(prior = {}, evidence) {
   const { index, intent, dispatched, headers, sendStatusCode, sendTerminal, sendUsage, sendCostCurrency,
-    cancelledBeforeSend, resolvedSendIndex, reservation, budgetCharge,
+    cancelledBeforeSend, notWritten, resolvedSendIndex, reservation, budgetCharge,
     transportRequests, fetchStarted, sends: observations, usage, costCurrency, evidenceContinuation, artifactFinalized,
     evidenceRounds, evidenceQueries, localPages, pageHits, ...fields } = evidence;
   const sends = { ...prior.sends };
-  const mark = (key, value) => {
+  const mark = (key, { notWritten: proof, ...value }) => {
     if (!sendIndex(Number(key))) return;
     const previous = sends[key];
+    const settled = (previous?.intent === true || value.intent === true) && textSendNotWrittenProof(proof, fields.requestId ?? prior.requestId, Number(key));
     const conflictingCurrency = previous?.costCurrency === null || value.costCurrency === null
       || previous?.costCurrency && value.costCurrency && previous.costCurrency !== value.costCurrency;
     sends[key] = { ...previous, ...value,
+      ...(settled ? { notWritten: settled } : {}),
       ...(conflictingCurrency ? { costCurrency: null } : {}),
       ...(previous?.usage && value.usage ? { usage: mergeUsage(previous.usage, value.usage) } : {}),
     };
@@ -156,14 +167,15 @@ export function mergeTextRequest(prior = {}, evidence) {
     ...(sendUsage ? { usage: sendUsage } : {}),
     ...(sendCostCurrency !== undefined ? { costCurrency: sendCostCurrency } : {}),
     ...(cancelledBeforeSend ? { cancelledBeforeSend: true } : {}),
+    notWritten,
     ...(reservation ? { reservation } : {}),
     ...(budgetCharge ? { budgetCharge } : {}),
   });
   const declared = count(transportRequests) ?? (typeof fetchStarted === 'boolean' ? Number(fetchStarted) : undefined);
   if (declared !== undefined) {
-    // Indexed observations take precedence. Older terminal summaries can supply the missing indexes.
-    let missing = declared - Object.values(sends).filter(actuallySent).length;
-    for (const key of Object.keys(sends).filter(key => !actuallySent(sends[key]) && !sends[key].cancelledBeforeSend)) {
+    // This legacy count includes fetch invocations which later proved they never wrote HTTP.
+    let missing = declared - Object.values(sends).filter(dispatchObserved).length;
+    for (const key of Object.keys(sends).filter(key => !dispatchObserved(sends[key]) && !sends[key].cancelledBeforeSend)) {
       if (missing > 0) { mark(key, { dispatched: true, journalOnly: false }); missing--; }
       // A durable reservation needs its own proof that fetch was never invoked.
       else if (sends[key].journalOnly) mark(key, { cancelledBeforeSend: true });
@@ -173,7 +185,7 @@ export function mergeTextRequest(prior = {}, evidence) {
     }
   }
   const resolved = sends[resolvedSendIndex];
-  if (resolved && actuallySent(resolved) && hasTextSendReceipt({ ...prior, ...fields }, String(resolvedSendIndex), resolved, lastActualSend({ sends }))) {
+  if (resolved && dispatchObserved(resolved) && hasTextSendReceipt({ ...prior, ...fields }, String(resolvedSendIndex), resolved, lastObservedDispatch({ sends }))) {
     mark(resolvedSendIndex, { locallyResolved: true });
   }
   // A currency belongs to its amount. Duplicate receipts with conflicting currencies cannot
@@ -195,14 +207,23 @@ export function mergeTextRequest(prior = {}, evidence) {
   };
 }
 
-function lastActualSend(entry) {
-  return Object.entries(entry.sends ?? {}).findLast(([, send]) => actuallySent(send))?.[0];
+function lastObservedDispatch(entry) {
+  return Object.entries(entry.sends ?? {}).findLast(([, send]) => dispatchObserved(send))?.[0];
 }
 
 const interruptedTextRequest = entry => ['transport', 'timeout', 'cancelled'].includes(entry.errorCategory)
   || entry.status === 'cancelled' || entry.status === 'failed' && !entry.errorCategory;
 const reportedSendIndex = (entry, last) => entry.parsedSendIndex === undefined ? last
   : sendIndex(entry.parsedSendIndex) ? String(entry.parsedSendIndex) : undefined;
+
+export function textSendProvenNotWritten(entry, index) {
+  const send = entry.sends?.[index];
+  if (send?.intent !== true || send.headers || send.statusCode !== undefined || send.terminal || send.usage
+      || !textSendNotWrittenProof(send.notWritten, entry.requestId, Number(index))) return false;
+  // Keep an aggregate receipt attached to the last observed dispatch, even when its proof conflicts.
+  return !(String(index) === reportedSendIndex(entry, lastObservedDispatch(entry))
+    && (entry.transportCompleted || entry.status === 'received' || entry.statusCode !== undefined || entry.usage));
+}
 
 function hasTextSendReceipt(entry, index, send, last) {
   return ['response', 'rejection'].includes(send.terminal) || index === reportedSendIndex(entry, last) && (entry.transportCompleted || entry.status === 'received'
@@ -219,10 +240,9 @@ function textSendReceipt(entry, index, send, last) {
 }
 
 export function awaitingTextSendIndexes(entry) {
-  const last = lastActualSend(entry);
-  return Object.entries(entry.sends ?? {}).filter(([index, send]) => {
-    if (!occupied(send)) return false;
-    if (!actuallySent(send) || !hasTextSendReceipt(entry, index, send, last)) return true;
+  const last = lastObservedDispatch(entry);
+  return occupiedSends(entry).filter(([index, send]) => {
+    if (!dispatchObserved(send) || !hasTextSendReceipt(entry, index, send, last)) return true;
     if (send.terminal === 'rejection' || send.locallyResolved) return false;
     // Legacy cancellation could mark the whole request locally resolved before the provider replied.
     if (entry.locallyResolved && !interruptedTextRequest(entry)) return false;
@@ -253,11 +273,10 @@ export function summarizeTextRequests(entries, { basis = 'persistent-text-reques
   const total = emptyTextTotals(), byProject = Object.create(null), byTask = Object.create(null);
   for (const entry of entries) {
     const { projectId = 'unknown', taskId = 'unknown', status, errorCategory, usage } = entry;
-    const sends = Object.values(entry.sends ?? {});
-    const attempts = sends.filter(actuallySent).length, exposed = sends.filter(occupied).length;
-    const reportedIndex = reportedSendIndex(entry, lastActualSend(entry));
-    const reports = Object.entries(entry.sends ?? {}).filter(([, send]) => actuallySent(send))
-      .map(([index, send]) => send.usage ?? (index === reportedIndex ? usage : undefined)).filter(Boolean);
+    const sends = occupiedSends(entry), dispatched = sends.filter(([, send]) => dispatchObserved(send));
+    const attempts = dispatched.length, exposed = sends.length;
+    const reportedIndex = reportedSendIndex(entry, lastObservedDispatch(entry));
+    const reports = dispatched.map(([index, send]) => send.usage ?? (index === reportedIndex ? usage : undefined)).filter(Boolean);
     const groups = [total, byProject[projectId] ??= emptyTextTotals(), byTask[JSON.stringify([projectId, taskId])] ??= emptyTextTotals()];
     for (const group of groups) {
       group.requests++; group.httpAttempts += attempts;
@@ -294,11 +313,11 @@ export function summarizeTextRequests(entries, { basis = 'persistent-text-reques
 export function textSendStopReason(entries, current, { index, evidenceContinuation, budget = {}, reservation } = {}) {
   const { maxActualSends, maxEvidenceContinuations, maxTokens, maxCost, currency } = budget;
   if (current?.sends?.[index]) return 'text-send-already-reserved';
-  const checkEvidence = maxEvidenceContinuations !== undefined && evidenceContinuation && !Object.values(current?.sends ?? {}).some(occupied);
+  const checkEvidence = maxEvidenceContinuations !== undefined && evidenceContinuation && !occupiedSends(current).length;
   if (maxActualSends !== undefined || checkEvidence) {
     let sends = 0, continuations = 0;
     for (const entry of entries) {
-      const reserved = Object.values(entry.sends ?? {}).filter(occupied).length;
+      const reserved = occupiedSends(entry).length;
       sends += reserved;
       if (reserved && entry.evidenceContinuation) continuations++;
     }
@@ -311,9 +330,8 @@ export function textSendStopReason(entries, current, { index, evidenceContinuati
   let tokens = maxTokens === undefined ? 0n : BigInt(reservation.tokens);
   let cost = maxCost === undefined ? 0n : costUnits(reservation.cost, true);
   for (const entry of entries) {
-    const last = lastActualSend(entry);
-    for (const [key, send] of Object.entries(entry.sends ?? {})) {
-      if (!occupied(send)) continue;
+    const last = lastObservedDispatch(entry);
+    for (const [key, send] of occupiedSends(entry)) {
       const { usage: terminalUsage, currency: receiptCurrency } = textSendReceipt(entry, key, send, last);
       if (maxTokens !== undefined) {
         // A partial usage report can have an inferred total; keep the bound unless both components exist.
@@ -351,13 +369,17 @@ export function textRequestFromArtifact(artifact, fallbackProjectId) {
     .find(value => typeof value === 'string' && value.length);
   if (typeof requestId !== 'string') throw new Error('持久用量汇总需要请求工件身份');
   const summary = result.summary ?? {};
-  const sends = {};
+  const sends = {}, intents = new Set(), responseBodies = new Set();
+  const artifactRequestId = artifact.id?.split('/').at(-1);
+  const proofIdentityMatches = [artifactRequestId, result.id, request.requestId].every(id => id === undefined || id === requestId);
   for (const event of events) {
     const index = event.index ?? 1;
     if (!sendIndex(index)) continue;
+    if (event.index === index && ['body-start', 'body-end'].includes(event.type)) responseBodies.add(index);
     const { reservedTokens, reservedCost, reservedCurrency } = event;
     const send = sends[index];
     if (['send-intent', 'send', 'headers'].includes(event.type)) {
+      if (event.type === 'send-intent' && event.index === index) intents.add(index);
       sends[index] = { ...send, ...(event.type === 'headers' ? { headers: true } : { intent: true }),
         journalOnly: event.type !== 'headers' && !event.dispatched && (send?.journalOnly ?? true),
         ...(event.type === 'headers' && count(event.statusCode) !== undefined ? { statusCode: event.statusCode } : {}),
@@ -369,13 +391,19 @@ export function textRequestFromArtifact(artifact, fallbackProjectId) {
       };
     } else if (event.type === 'send-cancelled-before-dispatch') {
       sends[index] = { ...send, cancelledBeforeSend: true, journalOnly: false };
+    } else if (event.type === 'send-not-written' && proofIdentityMatches && intents.has(index)) {
+      const proof = textSendNotWrittenProof(event.proof, requestId, event.index);
+      if (proof) sends[index] = { ...send, dispatched: true, journalOnly: false, notWritten: proof };
     } else if (event.type === 'send-terminal' || event.type === 'body-end' && send?.statusCode >= 300) {
       const usage = mergeUsage(event.rawUsage, event.usage);
       sends[index] = { ...send, dispatched: true, journalOnly: false, terminal: event.terminal ?? 'rejection',
         ...(usage ? { usage } : {}), ...(event.costCurrency ? { costCurrency: event.costCurrency } : {}) };
-    } else if (event.type === 'locally-resolved' && event.index && send && actuallySent(send)) {
+    } else if (event.type === 'locally-resolved' && event.index && send && dispatchObserved(send)) {
       sends[index] = { ...send, locallyResolved: true };
     }
+  }
+  for (const index of responseBodies) {
+    if (sends[index]?.notWritten) sends[index].headers = true;
   }
   const terminal = events.findLast(event => ['failure', 'parsed'].includes(event.type));
   const failure = result.status !== 'received' && terminal?.type === 'failure' ? terminal : undefined;

@@ -550,7 +550,7 @@ export function retryAfterMilliseconds(value, now = Date.now()) {
 }
 
 export async function sdkProvider({ connection, role = 'unknown', system, prompt, wire, responseProtocol, signal, queueSignal = signal, onProgress, onTransport,
-  textRequestBudget: budget, reserveSend, onDispatched, maxResponseBytes = 32 * 1024 * 1024, timeout = { firstChunkMs: 120000, chunkMs: 120000, totalMs: 600000 } }) {
+  textRequestBudget: budget, reserveSend, onDispatched, localRequestId, maxResponseBytes = 32 * 1024 * 1024, timeout = { firstChunkMs: 120000, chunkMs: 120000, totalMs: 600000 } }) {
   if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) throw new Error('Invalid response byte bound');
   if (budget && !reserveSend) throw textBudgetStop('missing-reservation');
   if (wire?.voiceLockedOverflow) throw voiceCardCapacityError(wire.targetIds);
@@ -563,7 +563,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   // cooldown wait happens first: a channel that is cooling down must not sit inside a slot.
   const key = modelConnectionKey(connection);
   const releaseSlot = await acquireModelRequestSlot({ key, signal: queueSignal, onWait: notice => onTransport?.({ type: 'cooldown', ...notice }) });
-  let requestId, transportRequests = 0, responseHeaders, statusCode, rawUsage, capacityFailure, receiveFailure, explicitRefusal = false;
+  let requestId, transportRequests = 0, responseHeaders, statusCode, rawUsage, capacityFailure, receiveFailure, preWriteFailure, explicitRefusal = false;
   const receiveAbort = new AbortController();
   const emit = async event => {
     try { return await onTransport?.({ at: new Date().toISOString(), ...event }); }
@@ -609,7 +609,10 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         }
         requestId = responseHeaders = statusCode = rawUsage = capacityFailure = undefined;
         transportRequests = index;
-        const pending = fetchModel(url, requestOptions);
+        let proof;
+        const pending = fetchModel(url, requestOptions, reserveSend && localRequestId && onTransport ? {
+          requestId: localRequestId, sendIndex: index, onPreWriteFailure: observation => { proof = observation; },
+        } : undefined);
         if (reserveSend) {
           // Preserve the durable reservation if execution stops between it and the dispatch evidence.
           void pending.catch(() => {});
@@ -622,7 +625,13 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
             throw error;
           }
         }
-        let response = await pending;
+        let response = await pending.catch(async cause => {
+          if (!proof || requestOptions.signal?.aborted || queueSignal?.aborted) throw cause;
+          await emit({ type: 'send-not-written', index, proof });
+          preWriteFailure = Object.assign(new Error('本次请求在写入 HTTP 前连接失败。请修复网络连接或证书后继续。', { cause }),
+            { code: 'TEXT_SEND_NOT_WRITTEN', stopReason: 'pre-write-connection-failure' });
+          throw preWriteFailure;
+        });
         requestId = response.headers.get('x-request-id') ?? response.headers.get('request-id') ?? undefined;
         responseHeaders = Object.fromEntries(response.headers); statusCode = response.status;
         await emit({ type: 'headers', index, statusCode, requestId, contentType: response.headers.get('content-type') });
@@ -836,7 +845,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
     }
     const preflightCauses = []; for (let value = error; value && !preflightCauses.includes(value); value = value.cause) preflightCauses.push(value);
     const preflight = preflightCauses.find(value => ['TEXT_REQUEST_CAPACITY_EXCEEDED', 'TEXT_REQUEST_BUDGET_STOP', 'TEXT_RECOVERY_STOP'].includes(value.code));
-    const failure = signal?.aborted ? signal.reason : firstOutput.signal.aborted ? firstOutput.signal.reason : preflight ?? receiveFailure ?? capacityFailure ?? error;
+    const failure = signal?.aborted ? signal.reason : firstOutput.signal.aborted ? firstOutput.signal.reason : preflight ?? receiveFailure ?? preWriteFailure ?? capacityFailure ?? error;
     if (capacityFailure && failure === capacityFailure) failure.cause = error;
     if (failure && typeof failure === 'object') {
       if (error.invalidatedIds?.length) failure.invalidatedIds = error.invalidatedIds;

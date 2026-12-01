@@ -122,7 +122,7 @@ const renewedReadingWindow = (task, selected) => task?.textStop?.code === 'TEXT_
   ? { textStop: undefined, readNoProgress: 0 } : {};
 const combineReceipts = (...lists) => [...new Map(lists.flat().map(receipt => [sha256(receipt), receipt])).values()];
 const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });
-const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_READING_STOP', 'TEXT_RECOVERY_STOP'].includes(error?.code);
+const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_SEND_NOT_WRITTEN', 'TEXT_READING_STOP', 'TEXT_RECOVERY_STOP'].includes(error?.code);
 const requiresBudgetReconfiguration = reason => ['unbounded-output', 'unverified-input-bound', 'unverified-pricing', 'unverified-transport'].includes(reason);
 const textCapacityFailure = error => {
   if (!['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error?.code)) return;
@@ -1608,7 +1608,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const info = asError(error);
     let stage = '文字结果需要检查', lastError = errorMessage(error);
     if (durableTextStop(error)) {
-      stage = { TEXT_REQUEST_BUDGET_STOP: '文字请求预算已停止', TEXT_REQUEST_AWAITING: '等待核对已发文字请求', TEXT_READING_STOP: '补查没有新材料', TEXT_RECOVERY_STOP: '文字任务等待继续' }[error.code];
+      stage = { TEXT_REQUEST_BUDGET_STOP: '文字请求预算已停止', TEXT_REQUEST_AWAITING: '等待核对已发文字请求', TEXT_SEND_NOT_WRITTEN: '请检查网络连接或证书', TEXT_READING_STOP: '补查没有新材料', TEXT_RECOVERY_STOP: '文字任务等待继续' }[error.code];
     } else if (storageFailure(error)) {
       stage = '工作文件或磁盘需要处理'; lastError = storageFailureMessage;
     } else if (hostFailure(error)) {
@@ -2001,7 +2001,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           throw textStopError('TEXT_REQUEST_BUDGET_STOP', '当前文字提供方无法核验硬预算。', 'unverified-transport');
         }
         try { response = await provider({ role: task.role, connection, ...prompt, signal, queueSignal, textRequestBudget: budget, reserveSend, onDispatched,
-          onTransport: observeTransport,
+          onTransport: observeTransport, localRequestId: provider === sdkProvider ? request.id : undefined,
           onProgress: progress => {
             request.receivedCharacters = progress.receivedCharacters;
             request.textCharacters = progress.textCharacters ?? 0;

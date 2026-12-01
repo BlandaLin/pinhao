@@ -8,6 +8,7 @@ import { Worker } from 'node:worker_threads';
 import os from 'node:os';
 import path from 'node:path';
 import { createStore } from './store.mjs';
+import { awaitingTextSendIndexes, textRequestFromArtifact } from './usage.mjs';
 
 async function fixture(t) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pinhao-store-test-'));
@@ -210,6 +211,40 @@ test('legacy ledger indexing preserves uncertain dispatches and excludes settled
       settleSceneSend(store, `fresh-${opening}`);
     } finally { store.close(); }
   }
+});
+
+test('reopen and backfill release a proven pre-write reservation with saved hard caps and an unrelated pending send', async t => {
+  const directory = await fixture(t), task = autoSceneTask('proof-owner'), other = autoSceneTask('other-owner');
+  const intent = sceneSend(task, 'not-written', ['a']), unrelated = sceneSend(other, 'crashed', ['b']);
+  const reservation = { tokens: 10, cost: 0.1, currency: 'USD' };
+  const store = createStore(directory);
+  try {
+    store.put('projects', { id: 'project', runConfig: { textRequestBudget: { maxActualSends: 1, maxTokens: 10, maxCost: 0.1, currency: 'USD' } } });
+    store.putTask('project', task);
+    store.putTask('project', other);
+    for (const send of [intent, unrelated]) assert.deepEqual(store.reserveTextSend('project', { ...send, reservation }), { ok: true });
+    store.observeTextRequest('project', { requestId: intent.requestId, index: 1, dispatched: true });
+  } finally { store.close(); }
+
+  const proof = { requestId: intent.requestId, sendIndex: 1, stage: 'tcp', code: 'ECONNREFUSED' };
+  const entry = textRequestFromArtifact({ id: intent.requestId, request: { ...intent, projectId: 'project' }, events: [
+    { type: 'send-intent', index: 1 }, { type: 'send', index: 1, dispatched: true }, { type: 'send-not-written', index: 1, proof },
+  ] });
+  const reopened = createStore(directory);
+  try {
+    assert.deepEqual(reopened.textRequestAwaiting('project').map(row => row.requestId), ['not-written', 'crashed']);
+    for (let replay = 0; replay < 2; replay++) reopened.backfillTextRequests('project', { entries: [entry] });
+    const awaiting = reopened.textRequestAwaiting('project');
+    assert.deepEqual(awaiting.map(row => [row.requestId, awaitingTextSendIndexes(row)]), [['crashed', [1]]]);
+    assert.equal(reopened.textRequestUsage('project').total.httpAttempts, 0);
+    assert.deepEqual(reopened.reserveTextSend('project', { ...unrelated, requestId: 'crash-duplicate', reservation }),
+      { ok: false, reason: 'text-target-awaiting' });
+    assert.deepEqual(reopened.reserveTextSend('project', { ...intent, requestId: 'retry', reservation }), { ok: true });
+    settleSceneSend(reopened, 'retry');
+    assert.deepEqual(reopened.reserveTextSend('project', { ...intent, requestId: 'extra', targetUnitIds: ['c'], reservation }),
+      { ok: false, reason: 'text-send-limit' });
+    assert.equal(reopened.textRequestUsage('project').total.httpAttempts, 1);
+  } finally { reopened.close(); }
 });
 
 test('legacy issue history upgrades in place and keeps strict four-field deduplication, order and filters', async t => {

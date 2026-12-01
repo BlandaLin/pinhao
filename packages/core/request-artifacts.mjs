@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile, readFile, appendFile, rename, unlink, lstat, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { mergeUsage, summarizeRequestArtifacts, textRequestFromArtifact } from './usage.mjs';
+import { isObservedModelPreWriteFailure } from './model-network.mjs';
+import { mergeUsage, summarizeRequestArtifacts, textRequestFromArtifact, textSendNotWrittenProof, textSendProvenNotWritten } from './usage.mjs';
 
 const privateField = /^(?:authorization|proxy-authorization|cookie|set-cookie|api[-_]?key|access[-_]?token|refresh[-_]?token|password|secret)$/i;
 const contentHash = value => createHash('sha256').update(value).digest('hex');
@@ -169,10 +170,12 @@ export async function recoverTextRequest({ last, requestsDirectory, current, dep
 /** A complete capture supplies a terminal receipt only for its positively identified HTTP send. */
 export function textReplaySettlement(replay, entry) {
   if (!replay?.complete || !entry) return {};
-  const occupied = Object.entries(entry.sends ?? {}).filter(([, send]) => send.dispatched || send.headers || send.intent && !send.cancelledBeforeSend);
+  const occupied = Object.entries(entry.sends ?? {}).filter(([index, send]) =>
+    (send.dispatched || send.headers || send.intent && !send.cancelledBeforeSend) && !textSendProvenNotWritten(entry, index));
   const index = replay.index ?? (occupied.length === 1 ? Number(occupied[0][0]) : undefined);
   const send = entry.sends?.[index];
-  return send?.dispatched || send?.headers ? { index, sendTerminal: 'response', resolvedSendIndex: index } : {};
+  return (send?.dispatched || send?.headers) && !textSendProvenNotWritten(entry, index)
+    ? { index, sendTerminal: 'response', resolvedSendIndex: index } : {};
 }
 
 async function loadRequestEvidence(directory, { roles } = {}) {
@@ -369,6 +372,9 @@ export async function createRequestArtifact({ directory, contentDirectory = path
   const observe = event => serial(async () => {
     if (closed) throw new Error('请求工件已结束');
     const at = event.at ?? clock(), { type, text, ...details } = event;
+    const notWritten = type === 'send-not-written' && isObservedModelPreWriteFailure(event.proof)
+      ? textSendNotWrittenProof(event.proof, requestId, event.index) : undefined;
+    if (type === 'send-not-written' && !notWritten) return;
     if (type === 'raw-chunk') {
       if (diagnostics) await sink(`transport-${event.index ?? 1}.txt`)(String(text ?? ''));
     }
@@ -397,6 +403,7 @@ export async function createRequestArtifact({ directory, contentDirectory = path
         await sinks.get('final.txt')('', true);
       }
       const record = clean({ type, at, ...summary, ...(diagnostics ? details : {}) });
+      if (notWritten) record.proof = notWritten;
       await appendFile(path.join(root, 'events.jsonl'), `${JSON.stringify(diagnostics ? await storeRequestMaterial(record, contentStore) : record)}\n`, 'utf8');
       const index = summary.index ?? 1;
       if (type === 'queued') await onLedger?.({});
@@ -406,6 +413,7 @@ export async function createRequestArtifact({ directory, contentDirectory = path
       if (type === 'send-terminal') await onLedger?.({ index, dispatched: true, sendTerminal: summary.terminal ?? 'response',
         sendUsage: summary.usage, sendCostCurrency: summary.costCurrency });
       if (type === 'send-cancelled-before-dispatch') await onLedger?.({ index, cancelledBeforeSend: true });
+      if (notWritten) await onLedger?.({ index, dispatched: true, notWritten });
       if (type === 'parsed' || type === 'failure') {
         const { usage, transportRequests, fetchStarted, statusCode, costCurrency } = summary;
         await onLedger?.({ usage, transportRequests, fetchStarted, statusCode, costCurrency, artifactFinalized: false,
