@@ -371,7 +371,7 @@ export async function runDshAdaptation(options) {
       signal, diagnostics, requestTimeoutMs, onFailure: stopRuntime,
       onWait: details => onProgress({ status: 'running', phase: details.phase, ...details }),
       onModelPresented: async details => { await bridge.session.control.modelPresented(details); await server.modelPresented(details); } });
-    const instructions = `${adaptationInstructions(bridge.session.tools)}\n\nOnly host acceptance receipts establish completion. Ordinary final text is not a verified result. You may investigate across files, write scripts and use all registered business tools.\n\n${renderEngineOperations(engineOperations(project.engine, trustedCatalog))}`;
+    const instructions = `${adaptationInstructions(bridge.session.tools, { coverage, failure })}\n\nOnly host acceptance receipts establish completion. Ordinary final text is not a verified result. You may investigate across files, write scripts and use all registered business tools.\n\n${renderEngineOperations(engineOperations(project.engine, trustedCatalog))}`;
     const env = runtimeEnvironment({ relay, server, sessionId: binding.sessionId, instructions, contextWindow, maxTokens,
       pendingPromptDigest: state.backend.pendingPrompt?.settled === false ? state.backend.pendingPrompt.digest : undefined });
     const pluginPatch = path.join(state.backend.runtimeHome, 'pinhao-plugin.patch.json');

@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
-import { readAdaptationState, runAdaptation } from './adaptation.mjs';
+import { adaptationInstructions, readAdaptationState, runAdaptation } from './adaptation.mjs';
 import { engineOperations } from './engine-operations.mjs';
 
 async function temporary(fn) {
@@ -347,3 +347,32 @@ test('an actual SDK unknown-tool error is saved and shared before the next reque
     assert.equal(index.some(observation => observation.tool === 'run_tool'), false, 'typed calls never appear as an incompatible argv route');
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }));
+
+
+test('adaptationInstructions trims irrelevant optional sections for focused jobs and includes them when applicable', () => {
+  const focused = adaptationInstructions(
+    { write_adapter: true, write_text_adapter: true },
+    { coverage: { resources: [{ file: 'data/story.json' }], dynamicCandidates: [] }, failure: undefined },
+  );
+  assert.ok(focused.length < 2600, `Expected slim focused instructions, got ${focused.length} chars`);
+  assert.doesNotMatch(focused, /write_embedded_text_adapter/);
+  assert.doesNotMatch(focused, /write_table_adapter/);
+  assert.doesNotMatch(focused, /native_archive_index/);
+  assert.doesNotMatch(focused, /read_failure/);
+  assert.doesNotMatch(focused, /record_coverage_decisions/);
+
+  const full = adaptationInstructions(
+    { write_embedded_text_adapter: true, write_table_adapter: true, record_coverage_decisions: true },
+    {
+      coverage: {
+        resources: [{ file: 'data.xp3' }],
+        dynamicCandidates: [{ kind: 'table-cell', container: { file: 'data.xp3' } }],
+        unknownClusters: [{ id: 'c1' }],
+      },
+      failure: { repairBundle: { available: true } },
+    },
+  );
+  for (const token of ['write_embedded_text_adapter', 'write_table_adapter', 'native_archive_index', 'read_failure', 'record_coverage_decisions']) {
+    assert.ok(full.includes(token), `Expected ${token} in full contextual instructions`);
+  }
+});
