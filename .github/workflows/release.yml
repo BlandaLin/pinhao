@@ -1,0 +1,134 @@
+name: Build Draft Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.7.1). Leave empty to use v<package.json version>.'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  package-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Use canonical Windows temp directory
+        shell: pwsh
+        run: |
+          $resolved = (Resolve-Path -LiteralPath $env:TEMP).Path
+          $sig = '[DllImport("kernel32.dll", CharSet=CharSet.Unicode)] public static extern uint GetLongPathName(string s, System.Text.StringBuilder b, uint n);'
+          $k32 = Add-Type -MemberDefinition $sig -Name 'K32LongPath' -Namespace 'PinhaoCi' -PassThru
+          $sb = [System.Text.StringBuilder]::new(1024)
+          $len = $k32::GetLongPathName($resolved, $sb, $sb.Capacity)
+          $longTemp = if ($len -gt 0 -and $len -lt $sb.Capacity) { $sb.ToString() } else { $resolved }
+          "TEMP=$longTemp" >> $env:GITHUB_ENV
+          "TMP=$longTemp" >> $env:GITHUB_ENV
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24.16.0'
+          cache: npm
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+
+      - run: npm ci
+
+      - name: Prepare .NET Framework 2.0 references for managed tools
+        shell: powershell
+        run: |
+          $framework = Join-Path $env:WINDIR 'Microsoft.NET/Framework/v2.0.50727/mscorlib.dll'
+          if (-not (Test-Path -LiteralPath $framework)) {
+            Enable-WindowsOptionalFeature -Online -FeatureName NetFx3 -All -NoRestart
+          }
+          if (-not (Test-Path -LiteralPath $framework)) { throw 'Managed tools require .NET Framework 2.0 references.' }
+
+      - name: Prepare pinned engine tools, fonts, and embedded Python
+        run: |
+          npm run prepare:tools
+          npm run prepare:runtime
+
+      - name: Prepare managed Node 24.16.0 and pinned DSH runtime
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force 'local/managed-node' | Out-Null
+          Copy-Item -LiteralPath (node -p 'process.execPath') -Destination 'local/managed-node/node.exe'
+          Invoke-WebRequest -Uri 'https://nodejs.org/dist/v24.16.0/SHASUMS256.txt' -OutFile 'local/managed-node/SHASUMS256.txt'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/nodejs/node/v24.16.0/LICENSE' -OutFile 'local/managed-node/LICENSE'
+          npm run prepare:dsh -- --build
+
+      - name: Verify public source boundary
+        run: npm run check:public
+
+      - name: Package Chinese and English portable builds
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -LiteralPath 'package.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          $version = $pkg.version
+          $tag = if ("${{ inputs.tag }}".Trim()) { "${{ inputs.tag }}".Trim() } elseif ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$version" }
+          $outDir = Join-Path $env:RUNNER_TEMP "pinhao-release-$version"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          Remove-Item Env:PINHAO_UI_LANGUAGE -ErrorAction SilentlyContinue
+          $zhLines = npm run package 2>&1
+          if ($LASTEXITCODE -ne 0) { $zhLines; exit $LASTEXITCODE }
+          $zhInfo = ($zhLines | ForEach-Object { "$_" } | Where-Object { $_ -match '^\{"version":' } | Select-Object -Last 1) | ConvertFrom-Json
+          Copy-Item -LiteralPath $zhInfo.archives[0].path -Destination (Join-Path $outDir "pinhao-$version-Windows-x64.zip")
+          Copy-Item -LiteralPath (Join-Path $zhInfo.packaged[0] 'SOURCE-CODE.zip') -Destination (Join-Path $outDir "pinhao-$version-source.zip")
+          Remove-Item -LiteralPath (Split-Path -Parent $zhInfo.archives[0].path) -Recurse -Force
+
+          $env:PINHAO_UI_LANGUAGE = 'en'
+          $enLines = npm run package 2>&1
+          if ($LASTEXITCODE -ne 0) { $enLines; exit $LASTEXITCODE }
+          $enInfo = ($enLines | ForEach-Object { "$_" } | Where-Object { $_ -match '^\{"version":' } | Select-Object -Last 1) | ConvertFrom-Json
+          Copy-Item -LiteralPath $enInfo.archives[0].path -Destination (Join-Path $outDir "pinhao-$version-en-Windows-x64.zip")
+          Remove-Item -LiteralPath (Split-Path -Parent $enInfo.archives[0].path) -Recurse -Force
+          Remove-Item Env:PINHAO_UI_LANGUAGE -ErrorAction SilentlyContinue
+
+          $files = @("pinhao-$version-Windows-x64.zip", "pinhao-$version-en-Windows-x64.zip", "pinhao-$version-source.zip")
+          $sums = foreach ($f in $files) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $outDir $f)).Hash.ToLowerInvariant()
+            "$h  $f"
+          }
+          [System.IO.File]::WriteAllText((Join-Path $outDir 'SHA256SUMS.txt'), (($sums -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$tag" >> $env:GITHUB_ENV
+          "RELEASE_OUT_DIR=$outDir" >> $env:GITHUB_ENV
+
+      - name: Publish Draft GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $outDir = $env:RELEASE_OUT_DIR
+          $notesFile = "docs/release-notes/$tag.md"
+          $assets = @(
+            (Join-Path $outDir "pinhao-$version-Windows-x64.zip"),
+            (Join-Path $outDir "pinhao-$version-en-Windows-x64.zip"),
+            (Join-Path $outDir "pinhao-$version-source.zip"),
+            (Join-Path $outDir 'SHA256SUMS.txt')
+          )
+          $exists = gh release view $tag --repo $env:GITHUB_REPOSITORY 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @assets --repo $env:GITHUB_REPOSITORY --clobber
+          } elseif (Test-Path -LiteralPath $notesFile) {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "拼好汉化 / Pinhao $version" --notes-file $notesFile --draft
+          } else {
+            gh release create $tag @assets --repo $env:GITHUB_REPOSITORY --title "拼好汉化 / Pinhao $version" --generate-notes --draft
+          }
