@@ -19,6 +19,7 @@ export const MODEL_PROVIDER_PRESETS = Object.freeze([
   providerPreset('minimax-cn', 'MiniMax · 国内', 'china', 'https://api.minimaxi.com/v1', 'reasoning-effort', 'MiniMax-M2.7', mandatorySplitReasoning),
   providerPreset('openrouter', 'OpenRouter', 'global', 'https://openrouter.ai/api/v1', 'openrouter', 'deepseek/deepseek-v4.1-flash'),
   providerPreset('openai', 'OpenAI 官方', 'global', 'https://api.openai.com/v1', 'reasoning-effort', 'gpt-5.4-mini'),
+  providerPreset('anthropic', 'Anthropic Claude', 'global', 'https://api.anthropic.com/v1', 'anthropic', 'claude-sonnet-4-6', { protocol: 'anthropic' }),
   providerPreset('gemini', 'Google Gemini', 'global', 'https://generativelanguage.googleapis.com/v1beta/openai', 'reasoning-effort', 'gemini-3.8-flash'),
   providerPreset('xai', 'xAI Grok', 'global', 'https://api.x.ai/v1', 'reasoning-effort', 'grok-4.7', { noDisableReasoning: true }),
   providerPreset('dashscope-intl', '阿里百炼 · 国际', 'global', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', 'enable-thinking', 'qwen-plus-latest'),
@@ -40,7 +41,7 @@ export function normalizeBaseUrl(raw) {
   const value = String(raw ?? '').trim();
   const url = parseHttpUrl(value);
   if (!url) return value;
-  const path = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|models)$/, '').replace(/\/+$/, '');
+  const path = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|models|messages)$/, '').replace(/\/+$/, '');
   return `${url.origin}${path}${url.search}${url.hash}`;
 }
 
@@ -60,4 +61,11 @@ export function inferPresetByBaseUrl(baseUrl) {
     return MODEL_PROVIDER_PRESETS.find(preset => preset.group === 'local' && new URL(preset.baseUrl).port === url.port);
   }
   return MODEL_PROVIDER_PRESETS.find(preset => preset.group !== 'local' && preset.hostnames.includes(hostname));
+}
+
+export const MODEL_CONNECTION_PROTOCOLS = Object.freeze(['openai-compatible', 'anthropic']);
+
+export function resolveConnectionProtocol(connection = {}) {
+  if (MODEL_CONNECTION_PROTOCOLS.includes(connection.protocol)) return connection.protocol;
+  return inferPresetByBaseUrl(connection.baseUrl)?.protocol ?? 'openai-compatible';
 }

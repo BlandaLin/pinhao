@@ -5,11 +5,11 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { sdkProvider, receiveTextResponse, retryAfterMilliseconds, REVIEW_PROTOCOL, acquireModelRequestSlot, acquireRequestSlot, configureRequestSlots, liveRequestSlots, sharedCooldown, normalizeFragmentTranslation, assertFormatSlotsPreserved } from './provider.mjs';
-import { applyTextRepair, repairTextPrompt, taskPrompt, compactEvidenceHistory, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
+import { applyTextRepair, repairTextPrompt, taskPrompt, compactEvidenceHistory, modelCompatibilityKey, modelConnectionKey, normalizeTextRequestBudget, normalizeVerifiedBilling, runTextRequestBudget } from './provider.mjs';
 import { setModelSystemFetch } from './model-network.mjs';
 import { providerCapacityFailure } from './request-recovery.mjs';
 import { createTextWire } from './text-wire.mjs';
-import { awaitingTextSendIndexes, textRequestFromArtifact, usageEntries } from './usage.mjs';
+import { awaitingTextSendIndexes, mergeTextRequest, mergeUsage, textRequestFromArtifact, textSendStopReason, usageEntries } from './usage.mjs';
 import { createNetworkFixture } from '../../apps/desktop/electron/tests/fixtures/network-fixture.mjs';
 
 const units = [{ id: 'u1', source: 'Start', revision: 1 }, { id: 'u2', source: 'Continue', revision: 1 }];
@@ -252,13 +252,179 @@ async function localEndpoint(t, respond) {
     let body = '';
     for await (const part of request) body += part;
     const input = JSON.parse(body); requests.push(input);
-    try { await respond(response, input); }
+    try { await respond(response, input, request); }
     catch (error) { if (!response.destroyed) response.destroy(error); }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   return { connection: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'neutral-stream-model' }, requests, server };
 }
+
+function rejectAnthropic(response, message, usage, status = 400) {
+  response.writeHead(status, { 'content-type': 'application/json' });
+  response.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message }, usage }));
+}
+
+function finishAnthropic(response, model, text = plainResponse(), stop_reason = 'end_turn') {
+  response.writeHead(200, { 'content-type': 'application/json', 'request-id': 'anthropic-json-fixture' });
+  response.end(JSON.stringify({ id: 'msg_json', type: 'message', role: 'assistant', model, stop_reason,
+    content: [{ type: 'text', text }] }));
+}
+
+function writeAnthropicEvent(response, type, event = {}) {
+  response.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...event })}\n\n`);
+}
+
+test('native disabled reasoning retries low through admission and records both cache counters in the ledger receipt', async t => {
+  const requestsOnWire = [];
+  const { connection, requests } = await localEndpoint(t, (response, body, incoming) => {
+    requestsOnWire.push({ url: incoming.url, headers: incoming.headers });
+    if (incoming.url.endsWith('/chat/completions')) {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: plainResponse() }, finish_reason: 'stop' }] }));
+      return;
+    }
+    if (body.thinking?.type === 'disabled') {
+      rejectAnthropic(response, '"thinking.type.disabled" is not supported for this model.');
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'request-id': 'anthropic-sse-fixture' });
+    const send = (type, event) => writeAnthropicEvent(response, type, event);
+    send('message_start', { message: { id: 'msg_sse', model: body.model,
+      usage: { input_tokens: 27, cache_creation_input_tokens: 19, cache_read_input_tokens: 41, output_tokens: 1 } } });
+    send('content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+    send('content_block_delta', { index: 0, delta: { type: 'text_delta', text: plainResponse([['u1', '开始']]) } });
+    send('content_block_stop', { index: 0 });
+    send('message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } });
+    send('message_stop', {});
+    response.end();
+  });
+  const native = { ...connection, baseUrl: `${connection.baseUrl}/messages/`, protocol: 'anthropic', apiKey: 'synthetic-native-key', reasoning: 'disabled' };
+  const reservations = [], terminalEvents = [];
+  const result = await sdkProvider({ ...request, connection: native, textRequestBudget: normalizeTextRequestBudget({ maxActualSends: 2 }),
+    reserveSend: intent => { reservations.push([intent.index, intent.compatibilityField]); return { ok: true }; },
+    onTransport: event => { if (event.type === 'send-terminal') terminalEvents.push(event); } });
+  assert.deepEqual(reservations, [[1, undefined], [2, 'reasoning']]);
+  assert.deepEqual(requests.map(({ thinking, output_config }) => [thinking, output_config]),
+    [[{ type: 'disabled' }, undefined], [{ type: 'adaptive' }, { effort: 'low' }]]);
+  for (const { url, headers } of requestsOnWire) {
+    assert.equal(url, '/v1/messages');
+    assert.equal(headers['x-api-key'], 'synthetic-native-key');
+    assert.equal(headers['anthropic-version'], '2023-06-01');
+    assert.equal(headers.authorization, undefined);
+  }
+  assert.deepEqual(requests[0].system, [{ type: 'text', text: request.system, cache_control: { type: 'ephemeral' } }]);
+  assert.equal(result.requestId, 'anthropic-sse-fixture');
+  assert.equal(result.reasoningFallback, 'low');
+  assert.deepEqual(result.records, [{ id: 'u1', translation: '开始', notes: '' }]);
+  const terminal = terminalEvents.find(event => event.terminal === 'response');
+  assert.equal(terminal.index, 2);
+  const { promptTokens, completionTokens, totalTokens, cacheReadTokens, cacheWriteTokens } = mergeUsage(terminal.rawUsage, terminal.usage);
+  assert.deepEqual({ promptTokens, completionTokens, totalTokens, cacheReadTokens, cacheWriteTokens },
+    { promptTokens: 87, completionTokens: 5, totalTokens: 92, cacheReadTokens: 41, cacheWriteTokens: 19 });
+
+  const reused = await sdkProvider({ ...request, connection: { ...native, baseUrl: connection.baseUrl } });
+  assert.equal(reused.transportRequests, 1);
+  assert.equal(requests.at(-1).thinking.type, 'adaptive');
+  const compatible = { ...connection, protocol: 'openai-compatible', reasoning: 'disabled', reasoningProtocol: 'thinking-object' };
+  assert.notEqual(modelCompatibilityKey(native), modelCompatibilityKey(compatible));
+  await sdkProvider({ ...request, connection: compatible });
+  assert.equal(requestsOnWire.at(-1).url, '/v1/chat/completions');
+  assert.deepEqual(requests.at(-1).thinking, { type: 'disabled' });
+});
+
+for (const [maxOutputTokens, acceptsLegacy, expected] of [
+  [4096, true, ['adaptive', 'enabled']], [4096, false, ['adaptive', 'enabled', undefined]], [1024, false, ['adaptive', undefined]],
+]) test(`native enabled reasoning retries ${expected.slice(1).map(mode => mode ?? 'omit').join(' then ')} with a ${maxOutputTokens}-token fuse`, async t => {
+  const { connection, requests } = await localEndpoint(t, (response, body) => {
+    if (body.thinking?.type === 'adaptive') return rejectAnthropic(response, 'adaptive thinking is not supported on this model');
+    if (body.thinking?.type === 'enabled' && !acceptsLegacy) return rejectAnthropic(response, 'Unsupported parameter: thinking.budget_tokens');
+    finishAnthropic(response, body.model);
+  });
+  Object.assign(connection, { protocol: 'anthropic', reasoning: 'enabled', maxOutputTokens });
+  const result = await sdkProvider({ ...request, connection });
+  assert.deepEqual(requests.map(body => body.thinking?.type), expected);
+  assert.deepEqual(requests[0].output_config, { effort: 'high' });
+  assert.ok(requests.every(body => body.max_tokens === maxOutputTokens));
+  if (maxOutputTokens === 4096) assert.deepEqual(requests[1].thinking, { type: 'enabled', budget_tokens: 2048 });
+  assert.equal(result.reasoningFallback, acceptsLegacy ? 'legacy-enabled' : 'omit');
+});
+
+test('native reasoning recovery honors the hard send cap and retains rejected-send usage', async t => {
+  const { connection, requests } = await localEndpoint(t, response => rejectAnthropic(response,
+    'adaptive thinking is not supported on this model', { input_tokens: 6, cache_creation_input_tokens: 5, cache_read_input_tokens: 3, output_tokens: 0 }, 422));
+  const budget = normalizeTextRequestBudget({ maxActualSends: 1, maxTokens: 6000 });
+  Object.assign(connection, { protocol: 'anthropic', reasoning: 'enabled', verifiedBilling: { maxInputTokens: 1200, outputLimitField: 'max_tokens' } });
+  const compatibleVerification = normalizeVerifiedBilling({ ...connection, protocol: 'openai-compatible' });
+  assert.equal(normalizeVerifiedBilling({ ...connection, verifiedBilling: compatibleVerification }), undefined);
+  await assert.rejects(sdkProvider({ ...request, textRequestBudget: budget,
+    connection: { ...connection, verifiedBilling: { ...connection.verifiedBilling, outputLimitField: 'max_completion_tokens' } },
+    reserveSend: () => assert.fail('an OpenAI-only field cannot verify the native bound'),
+  }), { code: 'TEXT_REQUEST_BUDGET_STOP', stopReason: 'unbounded-output', transportRequests: 0 });
+  const intents = [];
+  let ledger = {};
+  await assert.rejects(sdkProvider({ ...request, connection, textRequestBudget: budget,
+    reserveSend: intent => {
+      intents.push(intent);
+      const reason = textSendStopReason([ledger], ledger, { ...intent, budget });
+      if (!reason) ledger = mergeTextRequest(ledger, { ...intent, intent: true });
+      return { ok: !reason, reason };
+    },
+    onTransport: event => {
+      if (event.type === 'send-terminal') ledger = mergeTextRequest(ledger, { index: event.index, dispatched: true,
+        sendTerminal: event.terminal, sendUsage: mergeUsage(event.rawUsage, event.usage) });
+    },
+  }), { code: 'TEXT_REQUEST_BUDGET_STOP', stopReason: 'text-send-limit', transportRequests: 1 });
+  assert.equal(requests.length, 1);
+  assert.deepEqual(intents, [{ index: 1, reservation: { tokens: 5296 } },
+    { index: 2, reservation: { tokens: 5296 }, compatibilityField: 'reasoning' }]);
+  assert.equal(ledger.sends[1].usage.totalTokens, 14);
+  assert.equal(ledger.sends[1].usage.cacheWriteTokens, 5);
+  assert.equal(ledger.sends[1].usage.cacheReadTokens, 3);
+});
+
+test('native refusal is recognized even when the visible content parses as a response', async t => {
+  const { connection, requests } = await localEndpoint(t, (response, body) => finishAnthropic(response, body.model, '{"records":[]}', 'refusal'));
+  await assert.rejects(sdkProvider({ ...request, wire: undefined, connection: { ...connection, protocol: 'anthropic' } }),
+    { code: 'MODEL_REFUSAL', category: 'model_refusal', transportRequests: 1 });
+  assert.equal(requests.length, 1);
+});
+
+test('an interrupted native stream preserves reported cache usage while leaving the send unsettled', async t => {
+  const { connection } = await localEndpoint(t, (response, body) => {
+    response.writeHead(200, { 'content-type': 'text/event-stream' });
+    writeAnthropicEvent(response, 'message_start', { message: { id: 'msg_interrupted', model: body.model,
+      usage: { input_tokens: 2, cache_creation_input_tokens: 3, cache_read_input_tokens: 7, output_tokens: 1 } } });
+    response.end();
+  });
+  const events = [];
+  await assert.rejects(sdkProvider({ ...request, connection: { ...connection, protocol: 'anthropic' },
+    reserveSend: () => ({ ok: true }), onTransport: event => events.push(event) }), error => {
+    assert.equal(error.code, 'ECONNRESET');
+    assert.equal(error.rawUsage.prompt_tokens, 12);
+    assert.equal(error.rawUsage.cache_creation_input_tokens, 3);
+    assert.equal(error.rawUsage.cache_read_input_tokens, 7);
+    return true;
+  });
+  assert.ok(events.some(event => event.type === 'send' && event.dispatched));
+  assert.ok(events.every(event => event.type !== 'send-terminal'));
+});
+
+for (const streaming of [false, true]) test(`native ${streaming ? 'SSE' : 'HTTP'} overload activates the shared cooldown`, async t => {
+  const { connection } = await localEndpoint(t, (response, body) => {
+    const error = { type: 'overloaded_error', message: 'Fixture overloaded' };
+    if (!streaming) {
+      response.writeHead(529, { 'content-type': 'application/json', 'retry-after': '3' }).end(JSON.stringify({ error }));
+      return;
+    }
+    response.writeHead(200, { 'content-type': 'text/event-stream', 'retry-after': '3' });
+    writeAnthropicEvent(response, 'message_start', { message: { id: 'msg_overloaded', model: body.model } });
+    writeAnthropicEvent(response, 'error', { error });
+    response.end();
+  });
+  await assert.rejects(sdkProvider({ ...request, connection: { ...connection, protocol: 'anthropic' } }), { statusCode: 529, transportRequests: 1 });
+  assert.ok(sharedCooldown.remaining(modelConnectionKey(connection)) > 0);
+});
 
 function fixtureProxyEnvironment(t, overrides = {}) {
   const entries = () => Object.entries(process.env).filter(([key]) => /^(?:https?_proxy|all_proxy|no_proxy)$/i.test(key));

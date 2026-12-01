@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { isLocalBaseUrl } from '../core/model-presets.mjs';
+import { isLocalBaseUrl, resolveConnectionProtocol } from '../core/model-presets.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
 import { dshModelCapacity } from './dsh-capacity.mjs';
 
@@ -18,7 +18,8 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   }
   const { apiKey } = connection;
   const { maxTokens } = dshModelCapacity(connection, capacity);
-  const upstream = new URL(`${connection.baseUrl.replace(/\/+$/, '')}/chat/completions`);
+  const anthropic = resolveConnectionProtocol(connection) === 'anthropic';
+  const upstream = new URL(anthropic ? connection.baseUrl : `${connection.baseUrl.replace(/\/+$/, '')}/chat/completions`);
   if (!['http:', 'https:'].includes(upstream.protocol) || upstream.username || upstream.password) throw fault('TECHNICAL_CONFIGURATION_ERROR', 'Invalid model endpoint');
   const token = randomBytes(32).toString('hex'), controller = new AbortController();
   const lifetime = AbortSignal.any([controller.signal, signal].filter(Boolean));
@@ -69,12 +70,12 @@ export async function createDshModelRelay({ connection, capacity, requestContext
         body[body.max_tokens != null ? 'max_tokens' : 'max_completion_tokens'] = maxTokens;
       }
       // Include usage on streams while preserving the provider's original completion shape.
-      if (body.stream) body.stream_options = { ...body.stream_options, include_usage: true };
+      if (body.stream && !anthropic) body.stream_options = { ...body.stream_options, include_usage: true };
       const event = { preparedAt: startedAt, model: body.model, streaming: Boolean(body.stream), messages: body.messages.length };
       requests.push(event);
       const presentations = [];
       response = await presentationContext.run(presentations, () => transport.fetch(upstream, { method: 'POST', headers: {
-        'content-type': 'application/json', ...(apiKey && { authorization: `Bearer ${apiKey}` }),
+        'content-type': 'application/json', ...(apiKey && !anthropic && { authorization: `Bearer ${apiKey}` }),
       }, body: JSON.stringify(body), signal: AbortSignal.any([lifetime, call.signal]) }));
       event.responseAt = new Date().toISOString(); event.statusCode = response.status;
       const overflow = [400, 413, 422].includes(response.status) && contextOverflow(await response.clone().text());
@@ -89,7 +90,9 @@ export async function createDshModelRelay({ connection, capacity, requestContext
         }
       }
       const headers = {};
-      for (const name of ['content-type', 'cache-control', 'x-request-id']) if (response.headers.has(name)) headers[name] = response.headers.get(name);
+      const headerNames = ['content-type', 'cache-control', 'x-request-id'];
+      if (anthropic) headerNames.push('request-id');
+      for (const name of headerNames) if (response.headers.has(name)) headers[name] = response.headers.get(name);
       output.writeHead(response.status, headers);
       if (response.body) {
         const reader = response.body.getReader();

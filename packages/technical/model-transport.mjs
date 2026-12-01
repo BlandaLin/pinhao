@@ -1,19 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createRequestArtifact } from '../core/request-artifacts.mjs';
-import { rejectsStream, fieldRejected, markFieldRejected, modelCompatibilityKey, modelConnectionKey, sharedCooldown, acquireModelRequestSlot } from '../core/provider.mjs';
+import { rejectsStream, fieldRejected, markFieldRejected, modelCompatibilityKey, modelConnectionKey, sharedCooldown, acquireModelRequestSlot, nextReasoningFallback } from '../core/provider.mjs';
 import { providerCapacityFailure } from '../core/request-recovery.mjs';
 import { recordUsage } from '../core/usage.mjs';
-import { applyModelReasoning } from '../core/model-reasoning.mjs';
+import { applyModelReasoning, reasoningPreference, rejectsReasoningParam } from '../core/model-reasoning.mjs';
+import { resolveConnectionProtocol } from '../core/model-presets.mjs';
 import { fetchModel, validateModelTarget } from '../core/model-network.mjs';
+import { adaptAnthropicResponse, anthropicStreamErrorStatus, buildAnthropicRequest } from '../core/anthropic-adapter.mjs';
 
 const stamp = () => new Date().toISOString();
 const isJson = response => /^application\/(?:[^;]+\+)?json(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '');
 
 // Other technical channels retain their existing fuse. DSH supplies its effective model capacity.
 const OUTPUT_TOKEN_LIMIT = 65536;
+const MIN_LEGACY_THINKING_BUDGET = 1024;
 const BACKOFF_STATUS = [429, 500, 502, 503, 504];
 const confirmedOutputLimits = new Map();
+const confirmedReasoningFallbacks = new Map();
 const outputTiers = [32768, 16384, 8192, 4096, 2048, 1024];
 const unsupportedCeiling = /\b(?:unsupported|unknown|unrecognized|unexpected)\s+(?:(?:request|keyword)\s+)?(?:(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*)?['"]?max_tokens\b|\bmax_tokens\b['"]?(?:\s+(?:field|parameter))?\s+(?:is\s+)?(?:unsupported|not (?:supported|allowed|permitted))\b|\bdoes not support\s+['"]?max_tokens\b/i;
 
@@ -27,7 +31,8 @@ function lowerOutputLimit(error, field, current) {
   if (error?.param ? error.param !== field : !message.toLowerCase().includes(field)) return;
   // Prompt + completion overflows belong to SDK compaction, never to the model capability cache.
   if (/context[_ -](?:length|window|limit|size)|(?:input|prompt)[_ -](?:length|too[_ -]long)|上下文|输入.{0,8}(?:太长|过长)/i.test(message + ' ' + (error?.code ?? ''))) return;
-  const bound = message.match(/(?:at most|up to|limited to|less than or equal to|(?:cannot|must not) be (?:greater|higher|more) than|<=|≤)\s*(\d[\d,]*)/i)
+  const bound = message.match(/\bmax_tokens\s*:\s*\d[\d,]*\s*>\s*(\d[\d,]*),\s*which is the maximum allowed number of output tokens\b/i)
+    ?? message.match(/(?:at most|up to|limited to|less than or equal to|(?:cannot|must not) be (?:greater|higher|more) than|<=|≤)\s*(\d[\d,]*)/i)
     ?? message.match(/\bmaximum(?: allowed)?(?: (?:output|completion) tokens| value)?(?: is| of)?\s*[:=]?\s*(\d[\d,]*)/i)
     ?? message.match(/(?:最大(?:允许)?(?:输出)?(?:值|长度|数量)?|上限)\s*(?:为|是)?\s*[:：]?\s*(\d[\d,]*)/)
     ?? message.match(/(?:\[\s*\d+\s*,|\bbetween\s+\d+\s+and)\s*(\d[\d,]*)/i);
@@ -41,12 +46,15 @@ function lowerOutputLimit(error, field, current) {
 }
 
 // Preserve the original bytes when the caller already supplies a supported request.
-function withOutputCeiling(input, body, host, connection, defaultOutputTokens) {
+function withOutputCeiling(input, body, host, connection, defaultOutputTokens, anthropic) {
   if (!Array.isArray(body?.messages)) return { input, body };
-  const reasoned = applyModelReasoning(body, connection);
+  const reasoned = anthropic ? body : applyModelReasoning(body, connection);
   const next = { ...reasoned };
   let ceiling = false;
-  if (next.max_tokens === undefined && next.max_completion_tokens === undefined && !fieldRejected(host, 'ceiling')) {
+  if (anthropic) {
+    next.max_tokens = next.max_tokens ?? next.max_completion_tokens ?? defaultOutputTokens;
+    delete next.max_completion_tokens;
+  } else if (next.max_tokens === undefined && next.max_completion_tokens === undefined && !fieldRejected(host, 'ceiling')) {
     next.max_tokens = defaultOutputTokens; ceiling = true;
   }
   const field = next.max_tokens != null ? 'max_tokens' : 'max_completion_tokens';
@@ -76,9 +84,14 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
   role = 'technical', model, onWait, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
+  const protocol = resolveConnectionProtocol(connection), anthropic = protocol === 'anthropic';
+  const reasoning = anthropic ? reasoningPreference(connection).reasoning : undefined;
+  const apiKey = anthropic ? connection?.apiKey ?? secrets[0] : secrets[0];
+  const thinkingByToolCallId = anthropic ? new Map() : undefined;
   let lastFailure, persistenceError;
-  const send = async (url, input, key, retryOf) => {
+  const send = async (url, input, key, retryOf, nativeRequest) => {
     if (persistenceError) throw persistenceError;
+    if (nativeRequest) url = validateModelTarget(nativeRequest.url, connection.baseUrl);
     const preparationStartedAt = stamp(), completion = Promise.withResolvers();
     pending.add(completion.promise);
     let material = input.body, artifact, reader, idleTimer, totalTimer, releaseSlot, settled = false, captureError, headersReceived = false;
@@ -89,6 +102,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
     const callerSignal = typeof signalForCall === 'function' ? signalForCall() : signalForCall;
     const signal = AbortSignal.any([controller.signal, input.signal, callerSignal].filter(Boolean));
     try { if (typeof material === 'string') material = JSON.parse(material); } catch {}
+    const sentBody = nativeRequest?.body ?? material;
     const observe = event => {
       // Timestamp at the event, before queued disk writes or unrelated progress callbacks.
       const write = artifact?.observe({ at: stamp(), ...event });
@@ -136,12 +150,20 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       idleTimer = setTimeout(() => expire(headersReceived ? 'body-idle' : 'headers'), requestTimeoutMs);
       idleTimer.unref?.();
     };
+    const observeBytes = length => {
+      if (!length) return;
+      if (!receivedBytes) observe({ type: 'body-start' });
+      receivedBytes += length;
+      refreshIdle();
+    };
     const observeFinish = (choice, response) => {
       finishReason = choice?.finish_reason ?? finishReason;
       if (choice?.finish_reason !== 'error' || upstreamFailure) return;
       const detail = response.error ?? choice.error;
+      const errorStatus = anthropic ? anthropicStreamErrorStatus(detail?.type) : undefined;
       upstreamFailure = Object.assign(new Error(`技术模型接口返回错误，未完成本次响应，已保存进度${detail?.message ? `：${detail.message}` : ''}`),
-        { code: 'MODEL_UPSTREAM_ERROR', finishReason: 'error', statusCode, ...(detail ? { providerError: detail } : {}) });
+        { code: 'MODEL_UPSTREAM_ERROR', finishReason: 'error', statusCode: errorStatus ?? statusCode, ...(detail ? { providerError: detail } : {}) });
+      if (errorStatus) sharedCooldown.defer(key, upstreamFailure);
       lastFailure = upstreamFailure;
       observe({ type: 'upstream-error', error: { code: upstreamFailure.code, message: upstreamFailure.message, finishReason: 'error', ...(detail ? { providerError: detail } : {}) } });
     };
@@ -203,24 +225,31 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
           artifactDirectory: directory ? path.join(directory, httpAttemptId) : undefined });
       }
       artifact = directory ? await artifactFactory({ directory, contentDirectory, requestId: httpAttemptId, requestContext: reservation,
-        request: { preparationStartedAt, url: String(url), body: material }, secrets, diagnostics }) : null;
+        request: { preparationStartedAt, url: String(url), body: sentBody }, secrets, diagnostics }) : null;
       signal.throwIfAborted();
       observe({ type: 'prepared' });
       signal.addEventListener('abort', onAbort, { once: true });
       lastFailure = undefined;
-      observe({ type: 'send', index: 1, url: String(url), body: material });
+      observe({ type: 'send', index: 1, url: String(url), body: sentBody });
       refreshIdle();
       totalTimer = setTimeout(() => expire('total'), requestTotalTimeoutMs); totalTimer.unref?.();
       if (reservation) context.owner.markSent(httpAttemptId);
       let response = await abortable(async () => {
+        const options = { ...input, signal, redirect: 'manual' };
+        if (nativeRequest) { options.method = 'POST'; options.headers = nativeRequest.headers; options.body = JSON.stringify(sentBody); }
         fetchStarted = true;
-        const sent = fetchImpl(url, { ...input, signal, redirect: 'manual' });
+        const sent = nativeRequest ? fetchImpl(url, options, { requestId: httpAttemptId, sendIndex: 1,
+          onPreWriteFailure: proof => observe({ type: 'send-not-written', index: 1, proof }) }) : fetchImpl(url, options);
         const presented = onModelPresented?.({ modelRequestId: httpAttemptId, messages: material?.messages ?? [] });
         return (await Promise.all([sent, presented]))[0];
       }, signal);
       statusCode = response.status;
       headersReceived = true; refreshIdle();
-      observe({ type: 'headers', statusCode: response.status, requestId: response.headers.get('x-request-id') });
+      observe({ type: 'headers', statusCode: response.status,
+        requestId: response.headers.get('x-request-id') ?? (nativeRequest ? response.headers.get('request-id') : undefined) });
+      let nativeBodyObserved = false;
+      if (nativeRequest) response = adaptAnthropicResponse(response, { thinkingByToolCallId,
+        onChunk: chunk => { nativeBodyObserved = true; observeBytes(chunk.byteLength); } });
       streaming = response.headers.get('content-type')?.includes('text/event-stream');
       if (!response.body) { responseCompletion.complete = true; observe({ type: 'body-end', receivedBytes }); await complete(); return { response, httpAttemptId, responseCompletion }; }
       reader = response.body.getReader();
@@ -234,10 +263,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
               if (upstreamFailure) output.error(upstreamFailure); else output.close();
               return;
             }
-            if (value.byteLength) {
-              if (!receivedBytes) observe({ type: 'body-start' });
-              receivedBytes += value.byteLength; refreshIdle();
-            }
+            if (!nativeBodyObserved) observeBytes(value.byteLength);
             capture(decoder.decode(value, { stream: true }));
             output.enqueue(value);
           } catch (error) { await complete(error); output.error(error); }
@@ -251,12 +277,22 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
   const request = async (url, input = {}) => {
     validateModelTarget(url, connection?.baseUrl);
     let material; try { material = JSON.parse(input.body); } catch {}
-    const host = modelCompatibilityKey({ url, model: material?.model ?? connection?.model ?? model });
-    const key = modelConnectionKey({ url, model: material?.model ?? model, apiKey: secrets[0] });
+    const host = modelCompatibilityKey({ url, protocol: connection ? protocol : undefined,
+      ...(anthropic && { baseUrl: connection.baseUrl }), model: material?.model ?? connection?.model ?? model });
+    const key = modelConnectionKey({ url, model: material?.model ?? model, apiKey });
     // The same backoff the translation channel obeys: a technical or recollection request waits
     // behind a 429 that any channel on this connection already recorded.
-    const prepared = withOutputCeiling(input, material, host, connection, defaultOutputTokens);
-    let body = prepared.body, sent = await send(url, prepared.input, key), response = sent.response;
+    const prepared = withOutputCeiling(input, material, host, connection, defaultOutputTokens, anthropic);
+    const allowsLegacy = body => reasoning === 'enabled' && body?.max_tokens >= MIN_LEGACY_THINKING_BUDGET + 1;
+    const reasoningKey = body => JSON.stringify([host, reasoning, allowsLegacy(body)]);
+    let reasoningFallback = anthropic ? confirmedReasoningFallbacks.get(reasoningKey(prepared.body)) : undefined;
+    const dispatch = (sdkInput, body, retryOf) => {
+      const nativeRequest = anthropic ? buildAnthropicRequest({ baseUrl: connection.baseUrl, apiKey, headers: sdkInput.headers,
+        body: applyModelReasoning(body, connection, { fallback: reasoningFallback }), defaultMaxTokens: defaultOutputTokens,
+        thinkingByToolCallId }) : undefined;
+      return send(url, sdkInput, key, retryOf, nativeRequest);
+    };
+    let body = prepared.body, sent = await dispatch(prepared.input, body), response = sent.response;
     let negotiated, reductions = 0;
     while ([400, 422].includes(response.status)) {
       const raw = await response.clone().text();
@@ -268,25 +304,35 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       if (lower !== undefined) {
         negotiated = lower; reductions++;
         body = { ...body, [field]: lower };
+        if (reasoningFallback === 'legacy-enabled' && !allowsLegacy(body)) reasoningFallback = 'omit';
       } else if (prepared.ceiling && body.max_tokens !== undefined && unsupportedCeiling.test(message)) {
         markFieldRejected(host, 'ceiling');
         body = { ...body }; delete body.max_tokens; negotiated = undefined;
       } else if (body?.stream && rejectsStream(raw)) {
         body = { ...body, stream: false }; delete body.stream_options;
+      } else if (anthropic && reasoning && rejectsReasoningParam(raw)) {
+        const fallback = nextReasoningFallback(reasoning, reasoningFallback, protocol, { allowLegacy: allowsLegacy(body) });
+        if (!fallback || fallback === reasoningFallback) break;
+        reasoningFallback = fallback;
       } else break;
-      sent = await send(url, { ...input, body: JSON.stringify(body) }, key, sent.httpAttemptId); response = sent.response;
+      sent = await dispatch({ ...input, body: JSON.stringify(body) }, body, sent.httpAttemptId); response = sent.response;
     }
     if (response.ok && negotiated !== undefined) confirmedOutputLimits.set(host, Math.min(confirmedOutputLimits.get(host) ?? Infinity, negotiated));
+    if (response.ok && reasoningFallback) confirmedReasoningFallbacks.set(reasoningKey(body), reasoningFallback);
     if (response.status === 402) {
       const failure = providerCapacityFailure({ statusCode: response.status, responseHeaders: response.headers, body: await response.clone().text() });
       if (failure) { lastFailure = failure; sharedCooldown.defer(key, failure); }
     }
-    if (BACKOFF_STATUS.includes(response.status)) sharedCooldown.defer(key, { responseHeaders: new Headers(response.headers) });
+    if (BACKOFF_STATUS.includes(response.status) || (anthropic && response.status === 529)) sharedCooldown.defer(key, { responseHeaders: new Headers(response.headers) });
     // A compatible server may return its successful JSON completion despite stream:true.
     // Reuse that response rather than issuing the model request a second time.
     if (material?.stream && response.ok && isJson(response)) {
       const completion = await response.json();
-      const chunk = { ...completion, object: 'chat.completion.chunk', choices: completion.choices?.map(({ message, ...choice }) => ({ ...choice, delta: message ?? {}, finish_reason: choice.finish_reason ?? 'unknown' })) };
+      const chunk = { ...completion, object: 'chat.completion.chunk', choices: completion.choices?.map(({ message, ...choice }) => {
+        const delta = message ?? {};
+        if (anthropic && delta.tool_calls) delta.tool_calls = delta.tool_calls.map((call, index) => ({ ...call, index }));
+        return { ...choice, delta, finish_reason: choice.finish_reason ?? 'unknown' };
+      }) };
       const headers = new Headers(response.headers);
       headers.set('content-type', 'text/event-stream'); headers.delete('content-length'); headers.delete('content-encoding');
       response = new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { status: response.status, headers });

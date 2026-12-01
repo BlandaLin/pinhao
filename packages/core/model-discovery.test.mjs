@@ -32,10 +32,63 @@ test('base URL normalization removes endpoint suffixes and keeps the provider pa
     ['https://dashscope.aliyuncs.com/compatible-mode/v1/models', 'https://dashscope.aliyuncs.com/compatible-mode/v1'],
     ['https://generativelanguage.googleapis.com/v1beta/openai/chat/completions', 'https://generativelanguage.googleapis.com/v1beta/openai'],
     ['https://model.example.test/v1/models?api-version=stable', 'https://model.example.test/v1?api-version=stable'],
+    ['https://api.anthropic.com/v1/messages/', 'https://api.anthropic.com/v1'],
     ['file:///local/path/models', 'file:///local/path/models'],
     [withCredentials.href, withCredentials.href],
     [' missing scheme ', 'missing scheme'],
   ]) assert.equal(normalizeBaseUrl(input), expected);
+});
+
+test('Anthropic model discovery sends native headers, paginates by ID and respects explicit protocol overrides', async t => {
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    requests.push([url, init.method, init.headers.get('x-api-key'), init.headers.get('anthropic-version'), init.headers.get('authorization')]);
+    if (init.headers.has('authorization')) return Response.json({ models: ['compatible-model'] });
+    const target = new URL(url);
+    return Response.json(target.searchParams.has('after_id')
+      ? { data: [{ id: 'claude-new' }, { id: 'claude-old' }], has_more: false }
+      : { data: [{ id: 'claude-old' }, { name: 'ignored' }], has_more: true, last_id: 'claude-old' });
+  });
+  const baseUrl = 'https://api.anthropic.com/v1/messages';
+  assert.deepEqual(await listProviderModels({ baseUrl, apiKey: ' fixture-key ' }), {
+    ok: true, models: ['claude-new', 'claude-old'], normalizedBaseUrl: 'https://api.anthropic.com/v1',
+  });
+  assert.deepEqual((await listProviderModels({ baseUrl, apiKey: 'fixture-key', protocol: 'openai-compatible' })).models, ['compatible-model']);
+  assert.deepEqual(requests, [
+    ['https://api.anthropic.com/v1/models', 'GET', 'fixture-key', '2023-06-01', null],
+    ['https://api.anthropic.com/v1/models?after_id=claude-old', 'GET', 'fixture-key', '2023-06-01', null],
+    ['https://api.anthropic.com/v1/models', 'GET', null, null, 'Bearer fixture-key'],
+  ]);
+});
+
+test('Anthropic saved credentials stay on the same origin, including when model discovery receives a redirect', async t => {
+  const requests = [], decryptions = [];
+  const other = await listen(t, (req, res) => {
+    requests.push(['other', req.url, req.headers['x-api-key'], req.headers.authorization]);
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"fixture"}]}');
+  });
+  const origin = await listen(t, (req, res) => {
+    requests.push(['saved', req.url, req.headers['x-api-key'], req.headers.authorization]);
+    if (req.url === '/redirect/models') return res.writeHead(302, { location: `${other}/v1/models` }).end();
+    res.writeHead(200, { 'content-type': 'application/json' }).end('{"data":[{"id":"fixture"}]}');
+  });
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'pinhao-anthropic-model-discovery-'));
+  const service = await createService({ dataDir, worker: async () => ({ engines: [] }), secrets: {
+    encrypt: () => 'ciphertext-fixture', decrypt: value => { decryptions.push(value); return 'saved-fixture-key'; },
+  } });
+  t.after(async () => { await service.close(); await rm(dataDir, { recursive: true, force: true }); });
+  await service.saveSettings({ ...defaultSettings(), connection: { baseUrl: `${origin}/v1/messages`,
+    model: 'fixture', protocol: 'anthropic', apiKey: 'saved-fixture-key' } });
+  assert.equal((await service.listModels()).ok, true);
+  assert.equal((await service.listModels({ baseUrl: `${other}/v1`, protocol: 'anthropic' })).ok, true);
+  assert.equal((await service.listModels({ baseUrl: `${origin}/redirect` })).statusCode, 302);
+  assert.equal((await service.listModels({ protocol: 'invalid' })).code, 'MODEL_LIST_INVALID_PROTOCOL');
+  assert.deepEqual(decryptions, ['ciphertext-fixture', 'ciphertext-fixture']);
+  assert.deepEqual(requests, [
+    ['saved', '/v1/models', 'saved-fixture-key', undefined],
+    ['other', '/v1/models', undefined, undefined],
+    ['saved', '/redirect/models', 'saved-fixture-key', undefined],
+  ]);
 });
 
 test('models GET handles OpenAI, alternative, and bare arrays with sorting and a keyless localhost request', async t => {

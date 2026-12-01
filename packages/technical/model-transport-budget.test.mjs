@@ -67,6 +67,31 @@ test('unsupported streaming cannot sneak a second HTTP attempt past the cumulati
   await transport.flush(); assert.equal(calls, 1); assert.equal(owner.snapshot().unknownCostAttempts, 1);
 });
 
+test('failed Anthropic streams record observed cache counts and keep missing receipts unknown', async t => {
+  const { owner, context } = budget(t, 2);
+  const connection = { baseUrl: 'https://native-partial-usage.invalid/v1', protocol: 'anthropic' };
+  let attempts = 0;
+  const transport = createTechnicalTransport({ connection, requestContext: context, fetchImpl: async () => {
+    const usage = ++attempts === 2 ? { input_tokens: 2, cache_read_input_tokens: 5, cache_creation_input_tokens: 7, output_tokens: 1 } : undefined;
+    const events = [{ type: 'message_start', message: { id: 'msg_fixture', model: 'fixture', usage } },
+      { type: 'error', error: { type: 'overloaded_error', message: 'Upstream ended early' } }];
+    return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } });
+  } });
+  for (const attempt of [1, 2]) {
+    const response = await transport.fetch(`${connection.baseUrl}/chat/completions`, { body: JSON.stringify({ ...JSON.parse(body.body), stream: true }) });
+    await assert.rejects(response.text(), { code: 'MODEL_UPSTREAM_ERROR' });
+    await transport.flush();
+    const snapshot = owner.snapshot();
+    assert.equal(snapshot.httpUsed, attempt);
+    assert.equal(snapshot.unknownCostAttempts, attempt);
+    assert.equal(snapshot.usageMissingAttempts, 1);
+    assert.equal(snapshot.knownUsage.promptTokens, attempt === 1 ? null : 14);
+    assert.equal(snapshot.knownUsage.completionTokens, attempt === 1 ? null : 1);
+    assert.equal(snapshot.knownUsage.cacheReadTokens, attempt === 1 ? null : 5);
+    assert.equal(snapshot.knownUsage.cacheWriteTokens, attempt === 1 ? null : 7);
+  }
+});
+
 test('cancellation before actual fetch returns its reservation but cancellation after fetch keeps unknown cost', async t => {
   const { owner, context } = budget(t, 1), first = new AbortController(); let calls = 0;
   const wrapped = { ...owner, markSent(id) { owner.markSent(id); first.abort(new Error('Paused before actual fetch')); } };

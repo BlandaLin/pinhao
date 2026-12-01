@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { applyModelReasoning, modelConnectionIdentityFields, reasoningPreference, rejectsReasoningParam, resolveReasoningProtocol } from './model-reasoning.mjs';
-import { inferPresetByBaseUrl, isLocalBaseUrl, MODEL_PROVIDER_PRESETS } from './model-presets.mjs';
+import { inferPresetByBaseUrl, isLocalBaseUrl, MODEL_PROVIDER_PRESETS, resolveConnectionProtocol } from './model-presets.mjs';
 import { sdkProvider } from './provider.mjs';
 import { createTechnicalTransport } from '../technical/model-transport.mjs';
 
@@ -60,11 +60,12 @@ test('all 19 OpenAI-compatible presets infer their dialect from exact hostnames 
     ['vllm', 'http://localhost:8000/v1', 'chat-template-kwargs'],
   ];
   assert.ok(Object.isFrozen(MODEL_PROVIDER_PRESETS));
-  assert.equal(MODEL_PROVIDER_PRESETS.length, presets.length);
+  const compatible = MODEL_PROVIDER_PRESETS.filter(preset => preset.protocol === 'openai-compatible');
+  assert.equal(compatible.length, presets.length);
   for (const [index, [id, url, reasoningProtocol]] of presets.entries()) {
     const group = index < 7 ? 'china' : index < 16 ? 'global' : 'local';
     const preset = inferPresetByBaseUrl(`${url}/chat/completions`);
-    assert.equal(preset, MODEL_PROVIDER_PRESETS[index]);
+    assert.equal(preset, compatible[index]);
     assert.equal(preset.id, id);
     assert.equal(preset.baseUrl, url);
     assert.equal(preset.group, group);
@@ -82,6 +83,38 @@ test('all 19 OpenAI-compatible presets infer their dialect from exact hostnames 
   assert.equal(inferPresetByBaseUrl('ftp://openrouter.ai'), undefined);
   for (const url of ['http://localhost:8888', 'http://127.200.0.3', 'http://[::1]/gateway']) assert.equal(isLocalBaseUrl(url), true);
   for (const url of ['http://localhost.evil.test', 'http://127.0.0.1.evil.test', 'http://192.168.0.10', 'http://local@localhost', 'bad url']) assert.equal(isLocalBaseUrl(url), false);
+});
+
+test('native Anthropic protocol is inferred only on its preset host or selected explicitly', () => {
+  const baseUrl = 'https://api.anthropic.com/v1';
+  const preset = inferPresetByBaseUrl(`${baseUrl}/messages`);
+  assert.deepEqual(preset, { id: 'anthropic', name: 'Anthropic Claude', group: 'global', protocol: 'anthropic',
+    baseUrl, hostnames: ['api.anthropic.com'], reasoningProtocol: 'anthropic', requiresKey: true,
+    supportsModelList: true, placeholderModel: 'claude-sonnet-4-6' });
+  assert.equal(resolveConnectionProtocol({ baseUrl }), 'anthropic');
+  assert.equal(resolveConnectionProtocol({ baseUrl: 'https://api.anthropic.com.example.test/v1' }), 'openai-compatible');
+  assert.equal(resolveConnectionProtocol({ baseUrl, protocol: 'openai-compatible' }), 'openai-compatible');
+  assert.equal(resolveReasoningProtocol({ baseUrl, protocol: 'openai-compatible' }), undefined);
+  assert.equal(resolveConnectionProtocol({ baseUrl: 'https://relay.example.test', protocol: 'anthropic' }), 'anthropic');
+  assert.deepEqual(modelConnectionIdentityFields({ baseUrl }), [['protocol', 'anthropic']]);
+  assert.deepEqual(modelConnectionIdentityFields({ baseUrl: 'https://api.openai.com/v1' }), []);
+});
+
+test('native Anthropic reasoning uses adaptive effort and bounds the legacy budget', () => {
+  const connection = { baseUrl: 'https://relay.example.test/v1', protocol: 'anthropic' };
+  const body = { messages: [], max_tokens: 9001 };
+  const apply = (reasoning, fallback, maxTokens) => applyModelReasoning(body, { ...connection, reasoning }, { fallback, maxTokens });
+  assert.equal(apply('auto'), body);
+  assert.deepEqual(apply('disabled'), { ...body, thinking: { type: 'disabled' } });
+  const low = { ...body, thinking: { type: 'adaptive' }, output_config: { effort: 'low' } };
+  assert.deepEqual(apply('disabled', 'low'), low);
+  assert.deepEqual(apply('minimal'), low);
+  assert.deepEqual(apply('enabled'), { ...body, thinking: { type: 'adaptive' }, output_config: { effort: 'high' } });
+  for (const [maxTokens, budget] of [[undefined, 4096], [2001, 1024], [5001, 2500]]) {
+    assert.deepEqual(apply('enabled', 'legacy-enabled', maxTokens), { ...body, thinking: { type: 'enabled', budget_tokens: budget } });
+  }
+  assert.equal(applyModelReasoning({}, { ...connection, reasoning: 'enabled' }, { fallback: 'legacy-enabled' }).thinking.budget_tokens, 2048);
+  for (const reasoning of ['disabled', 'minimal', 'enabled']) assert.equal(apply(reasoning, 'omit'), body);
 });
 
 test('the five dialects use explicit per-connection mappings, including low and omit', () => {
@@ -136,6 +169,11 @@ test('reasoning rejections require a parameter or enumerated value diagnosis', (
     'Invalid value for parameter "reasoning": "none".', 'reasoning.effort must be one of low, medium, high.',
     'The model cannot disable thinking.', 'The "chat_template_kwargs" field is not permitted.', 'Unknown parameter: thinking_budget',
     'Unsupported value: "none".', 'Invalid parameter value: "disabled".', '"minimal" is not supported for this model.',
+    'adaptive thinking is not supported on this model', 'thinking cannot be disabled for this model',
+    '"thinking.type.disabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.',
+    'To turn thinking off on this model, send "thinking": {"type": "between_tools"} instead of {"type": "disabled"}.',
+    'output_config: Extra inputs are not permitted', 'budget_tokens must be greater than or equal to 1024',
+    "output_config.effort 'low' is not supported on this model.",
     JSON.stringify({ error: { param: 'reasoning_effort', code: 'unsupported_value', message: 'Use a valid option.' } }),
     JSON.stringify({ detail: [{ loc: ['body', 'chat_template_kwargs', 'enable_thinking'], msg: 'Extra inputs are not permitted', type: 'extra_forbidden' }] }),
     JSON.stringify({ error: { message: 'Provider returned error', metadata: { raw: '{"error":{"message":"Unknown parameter: reasoning"}}' } } }),
@@ -145,9 +183,14 @@ test('reasoning rejections require a parameter or enumerated value diagnosis', (
     'The reasoning setting is unsupported by this model.', 'Unsupported reasoning model ID.', 'Unknown parameter: max_tokens',
     'Invalid value for temperature: "none".', "Unsupported value 'none' for temperature", 'The "disabled" account is invalid.', 'Invalid API key for reasoning_effort.',
     'Rate limit exceeded for a reasoning request.', 'Context length exceeded for reasoning effort.',
+    'prompt is too long: 250000 tokens > 200000 maximum for adaptive thinking',
+    'Invalid `signature` in `thinking` block. The block is bound to a different conversation.',
+    '`thinking` or `redacted_thinking` blocks in the latest assistant message cannot be modified.',
     'Unknown parameter: reasoning_content', 'The assistant message must have reasoning_content when thinking is enabled.',
     JSON.stringify({ error: { param: 'reasoning_effort', code: 'context_length_exceeded', message: 'Invalid value for reasoning_effort.' } }),
     JSON.stringify({ error: { param: 'reasoning', code: 'rate_limit_exceeded', message: 'Unsupported value: "none".' } }),
+    JSON.stringify({ error: { type: 'rate_limit_error', message: 'Unsupported field: output_config.' } }),
+    JSON.stringify({ error: { type: 'authentication_error', message: 'Invalid thinking.type.adaptive.' } }),
     JSON.stringify({ error: { type: 'authentication_error', metadata: { raw: 'Unknown parameter: reasoning' } } }),
     JSON.stringify({ detail: [{ loc: ['body', 'max_tokens'], msg: 'Extra inputs are not permitted', input: { reasoning_effort: 'minimal' } }] }),
     JSON.stringify({ error: { param: { toString: null }, message: { toString: null } } }),

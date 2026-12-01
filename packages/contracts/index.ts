@@ -15,16 +15,17 @@ export interface VerifiedModelBilling {
   outputPerMillion?: number;
 }
 export type ReasoningMode = 'auto' | 'enabled' | 'disabled' | 'minimal';
-export type ReasoningProtocol = 'auto' | 'thinking-object' | 'enable-thinking' | 'reasoning-effort' | 'openrouter' | 'chat-template-kwargs';
+export type ReasoningProtocol = 'auto' | 'thinking-object' | 'enable-thinking' | 'reasoning-effort' | 'openrouter' | 'chat-template-kwargs' | 'anthropic';
+export type ModelConnectionProtocol = 'openai-compatible' | 'anthropic';
 export interface ModelConnection {
   baseUrl: string; model: string; apiKey?: string; hasKey?: boolean;
-  presetId?: string; protocol?: 'openai-compatible'; reasoning?: ReasoningMode; reasoningProtocol?: ReasoningProtocol;
+  presetId?: string; protocol?: ModelConnectionProtocol; reasoning?: ReasoningMode; reasoningProtocol?: ReasoningProtocol;
   contextWindow?: number; maxOutputTokens?: number; verifiedBilling?: VerifiedModelBilling;
 }
 export interface ConnectionTestResult {
   ok: boolean; message: string; note?: string; code?: string; statusCode?: number; category?: string; retryAfterMs?: number;
 }
-export interface ModelListInput { baseUrl?: string; apiKey?: string; role?: Role | 'shared'; }
+export interface ModelListInput { baseUrl?: string; apiKey?: string; protocol?: ModelConnectionProtocol; role?: Role | 'shared'; }
 export type ModelListResult = { ok: true; models: string[]; normalizedBaseUrl: string }
   | { ok: false; message: string; code?: string; statusCode?: number; category?: string };
 export interface TextRequestBudget {

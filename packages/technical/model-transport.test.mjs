@@ -8,7 +8,7 @@ import { createTechnicalTransport } from './model-transport.mjs';
 import { runAdaptation } from './adaptation.mjs';
 import { createRequestArtifact, readRequestArtifact } from '../core/request-artifacts.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { configureRequestSlots, acquireRequestSlot, liveRequestSlots } from '../core/provider.mjs';
+import { configureRequestSlots, acquireRequestSlot, liveRequestSlots, modelConnectionKey, sharedCooldown } from '../core/provider.mjs';
 
 test('technical transport sends reasoning fields even with a caller-provided output ceiling', async () => {
   const baseUrl = 'https://dialects.invalid/v1';
@@ -25,6 +25,45 @@ test('technical transport sends reasoning fields even with a caller-provided out
     } });
     const response = await transport.fetch(`${connection.baseUrl}/chat/completions`, { body: JSON.stringify(body) });
     await response.json();
+    await transport.flush();
+  }
+});
+
+test('native technical reasoning fallback preserves the requested ceiling and isolates short-output discoveries', async () => {
+  const connection = { baseUrl: 'https://legacy-thinking.invalid/v1', model: 'claude-fixture', protocol: 'anthropic', reasoning: 'enabled' };
+  const attempts = [];
+  const transport = createTechnicalTransport({ connection, fetchImpl: async (_url, input) => {
+    const { max_tokens, thinking, output_config } = JSON.parse(input.body);
+    attempts.push([max_tokens, thinking, output_config]);
+    if (thinking?.type === 'adaptive') return Response.json({ error: { message: "thinking.type: 'adaptive' is not supported" } }, { status: 400 });
+    return Response.json({ content: [{ type: 'text', text: 'accepted' }], stop_reason: 'end_turn' });
+  } });
+  for (const max_tokens of [1024, 2048, 1024, 2048]) {
+    const response = await transport.fetch(`${connection.baseUrl}/chat/completions`, { body: JSON.stringify({
+      model: connection.model, messages: [{ role: 'user', content: 'Neutral prompt.' }], max_tokens,
+    }) });
+    assert.equal((await response.json()).choices[0].message.content, 'accepted');
+  }
+  await transport.flush();
+  assert.deepEqual(attempts, [
+    [1024, { type: 'adaptive' }, { effort: 'high' }], [1024, undefined, undefined],
+    [2048, { type: 'adaptive' }, { effort: 'high' }], [2048, { type: 'enabled', budget_tokens: 1024 }, undefined],
+    [1024, undefined, undefined], [2048, { type: 'enabled', budget_tokens: 1024 }, undefined],
+  ]);
+});
+
+test('native technical overloads activate the same cooldown as the text channel', async () => {
+  for (const streaming of [false, true]) {
+    const connection = { baseUrl: `https://overload-${streaming}.invalid/v1`, model: 'claude-fixture', protocol: 'anthropic' };
+    const error = { type: 'overloaded_error', message: 'Fixture overloaded' };
+    const transport = createTechnicalTransport({ connection, fetchImpl: async () => streaming
+      ? new Response(`event: error\ndata: ${JSON.stringify({ type: 'error', error })}\n\n`, { headers: { 'content-type': 'text/event-stream' } })
+      : Response.json({ error }, { status: 529 }) });
+    const response = await transport.fetch(connection.baseUrl, { body: JSON.stringify({ model: connection.model,
+      messages: [{ role: 'user', content: 'Neutral prompt.' }], stream: streaming }) });
+    if (streaming) await assert.rejects(response.text(), { statusCode: 529 });
+    else { assert.equal(response.status, 529); await response.text(); }
+    assert.ok(sharedCooldown.remaining(modelConnectionKey(connection)) > 0);
     await transport.flush();
   }
 });
@@ -68,6 +107,7 @@ test('output limit negotiation accepts explicit provider bounds in English and C
     'max_tokens cannot be greater than 6144',
     'Invalid max_tokens: the maximum output tokens is 6144',
     'max_tokens 超出模型允许的最大值 6144',
+    'max_tokens: 16384 > 6144, which is the maximum allowed number of output tokens for claude-fixture',
   ].entries()) {
     const attempts = [];
     const transport = createTechnicalTransport({ fetchImpl: async (_url, input) => {

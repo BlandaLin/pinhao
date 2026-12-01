@@ -3,7 +3,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { createRequestCooldown, providerCapacityFailure } from './request-recovery.mjs';
 import { recordUsage, TEXT_SEND_BUDGET_VERSION } from './usage.mjs';
 import { applyModelReasoning, rejectsReasoningParam } from './model-reasoning.mjs';
-import { inferPresetByBaseUrl } from './model-presets.mjs';
+import { inferPresetByBaseUrl, resolveConnectionProtocol } from './model-presets.mjs';
+import { adaptAnthropicResponse, anthropicStreamErrorStatus, anthropicUsage, buildAnthropicRequest } from './anthropic-adapter.mjs';
 import { createTextWire, decodeTextResponse, TEXT_WIRE_VERSION } from './text-wire.mjs';
 import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
@@ -20,14 +21,22 @@ export const REQUEST_BATCH_LIMITS = Object.freeze({ maxCharacters: 14000, maxUni
 // Reasoning stays at the model default unless the user explicitly selects a supported override.
 const rejectedFields = { ceiling: new Set(), reasoningMode: new Map() };
 export const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
-export function modelCompatibilityKey({ baseUrl, url, model } = {}) {
+export function modelCompatibilityKey({ baseUrl, url, model, protocol } = {}) {
   let endpoint = String(baseUrl ?? url ?? '');
+  const native = resolveConnectionProtocol({ baseUrl: endpoint, protocol }) === 'anthropic';
   try { const parsed = new URL(endpoint); parsed.username = ''; parsed.password = ''; parsed.search = ''; parsed.hash = '';
-    parsed.pathname = parsed.pathname.replace(/\/chat\/completions\/?$/, '').replace(/\/+$/, ''); endpoint = parsed.toString(); } catch {}
-  return JSON.stringify(['openai-chat-1', endpoint, model ?? '']);
+    parsed.pathname = parsed.pathname.replace(native ? /\/messages\/*$/ : /\/chat\/completions\/?$/, '').replace(/\/+$/, ''); endpoint = parsed.toString(); } catch {}
+  return JSON.stringify([native ? 'anthropic' : 'openai-chat-1', endpoint, model ?? '']);
 }
 export function fieldRejected(host, field) { return rejectedFields[field]?.has(host) ?? false; }
 export function markFieldRejected(host, field) { rejectedFields[field]?.add(host); }
+
+export function nextReasoningFallback(reasoning, current, protocol, { allowLegacy = true } = {}) {
+  if (protocol !== 'anthropic') return current === 'low' || reasoning === 'enabled' ? 'omit' : 'low';
+  if (current) return 'omit';
+  if (reasoning === 'enabled' && allowLegacy) return 'legacy-enabled';
+  return reasoning === 'disabled' ? 'low' : 'omit';
+}
 
 const countLimit = value => Number.isSafeInteger(value) && value >= 0;
 const currencyCode = value => typeof value === 'string' ? value.trim().toUpperCase() : '';
@@ -104,7 +113,9 @@ export function normalizeVerifiedBilling(connection) {
   const endpoint = String(connection.baseUrl ?? '').trim().replace(/\/+$/, '');
   const model = String(connection.model ?? '').trim();
   if (!endpoint || !model) return undefined;
-  const binding = createHash('sha256').update(JSON.stringify([endpoint, model])).digest('hex');
+  const protocol = resolveConnectionProtocol(connection);
+  const identity = protocol === 'anthropic' ? [endpoint, model, protocol] : [endpoint, model];
+  const binding = createHash('sha256').update(JSON.stringify(identity)).digest('hex');
   if (value.binding && value.binding !== binding) return undefined;
   const maxInputTokens = optionalSetting(value.maxInputTokens), outputLimitField = optionalSetting(value.outputLimitField);
   if (maxInputTokens !== undefined && (!countLimit(maxInputTokens) || maxInputTokens === 0)) {
@@ -155,7 +166,7 @@ function textSendReservation(body, budget, verified) {
     throw textBudgetStop('unverified-pricing');
   }
   // Round each per-million rate and the resulting currency amount upwards. Use the full input
-  // bound and full output ceiling, including reasoning, without a cache discount.
+  // bound and full output ceiling, including reasoning. The verified input rate covers cache writes.
   const scale = BigInt(microUnits);
   const numerator = BigInt(verified.maxInputTokens) * ceilingMicros(verified.inputPerMillion)
     + BigInt(output) * ceilingMicros(verified.outputPerMillion);
@@ -595,13 +606,15 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const capacity = textRequestLimits(connection);
   const hardLimit = budget?.maxTokens !== undefined || budget?.maxCost !== undefined;
   const verified = hardLimit ? normalizeVerifiedBilling(connection) : undefined;
+  const protocol = resolveConnectionProtocol(connection);
+  const anthropic = protocol === 'anthropic';
   const [{ streamText }, { createOpenAICompatible }] = await Promise.all([import('ai'), import('@ai-sdk/openai-compatible')]);
   // The slot is held for the whole call so the shared pool counts one live request per batch, and the
   // cooldown wait happens first: a channel that is cooling down must not sit inside a slot.
   const key = modelConnectionKey(connection);
   const releaseSlot = await acquireModelRequestSlot({ key, signal: queueSignal, onWait: notice => onTransport?.({ type: 'cooldown', ...notice }) });
   let requestId, transportRequests = 0, responseHeaders, statusCode, rawUsage, capacityFailure, receiveFailure, preWriteFailure, explicitRefusal = false;
-  let responseModel;
+  let responseModel, streamErrorStatus;
   const observeResponseModel = model => {
     if (typeof model !== 'string' || !model) return;
     responseModel = responseModel === undefined || responseModel === model ? model : null;
@@ -623,19 +636,36 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const compatibilityKey = modelCompatibilityKey(connection);
   const { reasoning } = connection;
   const explicitReasoning = reasoning && reasoning !== 'auto';
-  let reasoningFallback = explicitReasoning ? rejectedFields.reasoningMode.get(compatibilityKey) : undefined;
-  if (!reasoningFallback && reasoning === 'disabled' && inferPresetByBaseUrl(baseUrl)?.noDisableReasoning) reasoningFallback = 'low';
+  const allowLegacy = capacity.maxOutputTokens > 1024;
+  const reasoningKey = anthropic ? JSON.stringify([compatibilityKey, reasoning, allowLegacy]) : compatibilityKey;
+  let reasoningFallback = explicitReasoning ? rejectedFields.reasoningMode.get(reasoningKey) : undefined;
+  if (!anthropic && !reasoningFallback && reasoning === 'disabled' && inferPresetByBaseUrl(baseUrl)?.noDisableReasoning) reasoningFallback = 'low';
+  const rejectionUsage = text => {
+    try {
+      const usage = JSON.parse(text)?.usage;
+      if (!anthropic || !usage || usage.prompt_tokens !== undefined) return usage;
+      return anthropicUsage(usage, { partial: true });
+    } catch { /* The rejection may be plain text. */ }
+  };
   const provider = createOpenAICompatible({
     name: 'user-provider', baseURL: baseUrl.replace(/\/+$/, ''), apiKey: connection.apiKey || undefined,
     fetch: async (url, options) => {
       validateModelTarget(url, baseUrl);
       const send = async (requestOptions, compatibilityField) => {
         queueSignal?.throwIfAborted();
-        const body = JSON.parse(requestOptions.body);
+        let body = JSON.parse(requestOptions.body);
         assertTextRequestCapacity({ connection, messages: body.messages, unitIds: wire?.targetIds });
+        let target = url;
+        if (anthropic) {
+          const native = buildAnthropicRequest({ baseUrl, apiKey: connection.apiKey, body, headers: requestOptions.headers,
+            defaultMaxTokens: capacity.maxOutputTokens });
+          target = validateModelTarget(native.url, baseUrl).href;
+          body = native.body;
+          requestOptions = { ...requestOptions, headers: native.headers, body: JSON.stringify(body) };
+        }
         const index = transportRequests + 1;
         const reservation = textSendReservation(body, budget, verified);
-        const sendEvent = { index, url: String(url), body };
+        const sendEvent = { index, url: String(target), body };
         await emit({ type: reserveSend ? 'send-intent' : 'send', ...sendEvent });
         queueSignal?.throwIfAborted();
         requestOptions.signal?.throwIfAborted();
@@ -656,7 +686,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         requestId = responseHeaders = statusCode = rawUsage = responseModel = capacityFailure = undefined;
         transportRequests = index;
         let proof;
-        const pending = fetchModel(url, requestOptions, reserveSend && localRequestId && onTransport ? {
+        const pending = fetchModel(target, requestOptions, reserveSend && localRequestId && onTransport ? {
           requestId: localRequestId, sendIndex: index, onPreWriteFailure: observation => { proof = observation; },
         } : undefined);
         if (reserveSend) {
@@ -708,7 +738,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         } else await finishRejection();
         if (hardLimit && [400, 422].includes(statusCode)) {
           const text = await response.clone().text();
-          if (rejectsCeiling(text)) {
+          if (rejectsCeiling(text) && (!anthropic || !rejectsReasoningParam(text))) {
             await rememberRejectedUsage(text);
             throw textBudgetStop('unbounded-output');
           }
@@ -720,7 +750,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         return response;
       };
       const rememberRejectedUsage = async text => {
-        try { rawUsage = JSON.parse(text)?.usage; } catch { /* The rejection may be plain text. */ }
+        rawUsage = rejectionUsage(text);
         if (reserveSend && rawUsage) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'rejection',
           rawUsage, costCurrency: reportedCostCurrency(rawUsage), referenceCurrency: referenceUsageCurrency(rawUsage) });
       };
@@ -731,7 +761,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         try { body = JSON.parse(requestOptions.body); } catch { return { requestOptions, ceiling: false }; }
         if (!body || typeof body !== 'object' || Array.isArray(body)) return { requestOptions, ceiling: false };
         const declared = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
-        const ceiling = !declared && (hardLimit ? Boolean(verified?.outputLimitField) : !fieldRejected(compatibilityKey, 'ceiling'));
+        const ceiling = !declared && (anthropic || (hardLimit ? Boolean(verified?.outputLimitField) : !fieldRejected(compatibilityKey, 'ceiling')));
         if (ceiling) body[verified?.outputLimitField ?? 'max_tokens'] = capacity.maxOutputTokens;
         if (streamFallback) { body.stream = false; delete body.stream_options; }
         const defaultBody = applyModelReasoning(body, connection, { fallback: 'omit' });
@@ -745,21 +775,27 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       while ([400, 422].includes(response.status)) {
         const text = await response.clone().text();
         let rejected;
-        if (!ceilingFallback && prepared.ceiling && rejectsCeiling(text)) {
+        if (!anthropic && !ceilingFallback && prepared.ceiling && rejectsCeiling(text)) {
           rejected = 'ceiling'; ceilingFallback = true;
           markFieldRejected(compatibilityKey, rejected);
         } else if (prepared.reasoningOverride && rejectsReasoningParam(text)) {
           rejected = 'reasoning';
-          reasoningFallback = reasoningFallback === 'low' || reasoning === 'enabled' ? 'omit' : 'low';
+          reasoningFallback = nextReasoningFallback(reasoning, reasoningFallback, protocol, { allowLegacy });
         } else if (!streamFallback && rejectsStream(text) && JSON.parse(prepared.requestOptions.body).stream === true) {
           rejected = 'stream'; streamFallback = true;
         } else break;
         await rememberRejectedUsage(text);
         prepared = withBudget(options);
         response = await send(prepared.requestOptions, rejected);
-        if (rejected === 'reasoning' && rejectedFields.reasoningMode.get(compatibilityKey) !== 'omit') {
-          rejectedFields.reasoningMode.set(compatibilityKey, reasoningFallback);
+        if (!anthropic && rejected === 'reasoning' && rejectedFields.reasoningMode.get(reasoningKey) !== 'omit') {
+          rejectedFields.reasoningMode.set(reasoningKey, reasoningFallback);
         }
+      }
+      if (anthropic) {
+        if (response.ok && reasoningFallback && rejectedFields.reasoningMode.get(reasoningKey) !== 'omit') {
+          rejectedFields.reasoningMode.set(reasoningKey, reasoningFallback);
+        }
+        response = await adaptAnthropicResponse(response);
       }
       if (response.ok && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') && response.body) {
         const decoder = new TextDecoder();
@@ -773,6 +809,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
               try {
                 const event = JSON.parse(line.replace(/^data:\s*/, ''));
                 if (event.usage) rawUsage = event.usage;
+                if (anthropic && event.error) streamErrorStatus = anthropicStreamErrorStatus(event.error.type);
                 observeResponseModel(event.model);
                 explicitRefusal ||= Boolean(event.choices?.some(choice => choice.delta?.refusal));
               } catch { /* The SDK owns stream syntax errors. */ }
@@ -790,6 +827,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       // Some compatible servers ignore stream:true. Adapt their existing response instead of charging for a second request.
       const completion = await response.json();
       rawUsage = completion.usage;
+      if (anthropic && completion.error) streamErrorStatus = anthropicStreamErrorStatus(completion.error.type);
       observeResponseModel(completion.model);
       explicitRefusal ||= Boolean(completion.choices?.some(choice => choice.message?.refusal));
       requestId ??= completion.id;
@@ -806,6 +844,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const parseTerminal = finishReason => {
     parseAttempted = true;
     const raw = wire ? text : text.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+    if (anthropic && explicitRefusal) return receiveTextResponse('', { finishReason, explicitRefusal });
     return receiveTextResponse(raw, { wire, finishReason, reasoningCharacters, explicitRefusal,
       responseProtocol: wire ? TEXT_WIRE_VERSION : responseProtocol, review: wire?.review, markerDepth: wire?.state.markerDepth ?? 1 });
   };
@@ -908,12 +947,10 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       const causes = []; for (let value = failure; value && !causes.includes(value); value = value.cause) causes.push(value);
       if (statusCode >= 400 && rawUsage == null) {
         const responseBody = causes.find(value => typeof value.responseBody === 'string')?.responseBody;
-        if (responseBody) {
-          try { rawUsage = JSON.parse(responseBody)?.usage; } catch { /* Non-JSON errors carry no structured usage. */ }
-        }
+        if (responseBody) rawUsage = rejectionUsage(responseBody);
       }
       // A missing stream terminator is a broken provider response, not JSON the model can repair.
-      if (causes.some(value => /response stream ended without a finish reason/i.test(value.message ?? ''))) failure.code = 'ECONNRESET';
+      if (causes.some(value => /response stream ended (?:without a finish reason|before message_stop)/i.test(value.message ?? ''))) failure.code = 'ECONNRESET';
       else if (!failure.code && causes.some(value => /TypeValidation|InvalidResponseData|JSONParse/.test(value.name ?? ''))) failure.code = 'INVALID_RESPONSE';
       failure.transportRequests = transportRequests;
       if (requestId) failure.requestId ??= requestId;
@@ -924,7 +961,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       if (costCurrency) failure.costCurrency = costCurrency;
       if (terminal.providerMetadata) failure.providerMetadata = terminal.providerMetadata;
       if (responseHeaders) failure.responseHeaders ??= responseHeaders;
-      if (statusCode >= 400) failure.statusCode ??= statusCode;
+      if (statusCode >= 400 || streamErrorStatus) failure.statusCode ??= streamErrorStatus ?? statusCode;
       const retryAfterMs = retryAfterMilliseconds(responseHeaders?.['retry-after']);
       if (retryAfterMs !== undefined) failure.retryAfterMs = retryAfterMs;
       failure.completedIds = [...completedIds];
@@ -940,7 +977,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       if (!reserveSend) recordUsage({ role, model: connection.model, usage: failure.usage, rawUsage, outcome: 'failed' });
       // A failed attempt already paid for its tokens, so the shared backoff covers it too; the next
       // request from any channel on this connection waits instead of hammering the endpoint.
-      if (failure.code === 'PROVIDER_CAPACITY' || [429, 500, 502, 503, 504].includes(failure.statusCode)) sharedCooldown.defer(key, failure);
+      if (failure.code === 'PROVIDER_CAPACITY' || [429, 500, 502, 503, 504].includes(failure.statusCode)
+          || (anthropic && failure.statusCode === 529)) sharedCooldown.defer(key, failure);
       try {
         await emit({ type: 'failure', code: failure.code, category: failure.category, ...(failure.statusCode !== undefined ? { statusCode: failure.statusCode } : {}),
           transportRequests, textCharacters, reasoningCharacters,

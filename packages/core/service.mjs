@@ -56,7 +56,7 @@ import { loadReferenceEstimate } from './reference-pricing.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, modelConnectionIdentityFields, reasoningPreference } from './model-reasoning.mjs';
 import { listModelsForConnection, sameModelOrigin } from './model-discovery.mjs';
-import { normalizeBaseUrl } from './model-presets.mjs';
+import { MODEL_CONNECTION_PROTOCOLS, normalizeBaseUrl, resolveConnectionProtocol } from './model-presets.mjs';
 import { groupUnits, createRunScope, shrinkTextPage, textRetryPage, textTargetGroups, textPageCapacityFailure, retainTaskUnits } from './unit-grouping.mjs';
 import { createButtonEquivalence, sameButtonProof } from './button-equivalence.mjs';
 import { createServiceEditing } from './service-editing.mjs';
@@ -703,8 +703,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
   const connectionFor = async (role, fixed) => {
     const selected = fixed ?? configuredConnection(role);
+    const protocol = resolveConnectionProtocol(selected);
     const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected),
-      ...(selected.protocol && { protocol: selected.protocol }), ...(selected.presetId && { presetId: selected.presetId }),
+      ...((selected.protocol || protocol === 'anthropic') && { protocol }), ...(selected.presetId && { presetId: selected.presetId }),
       verifiedBilling: normalizeVerifiedBilling(selected) };
     if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术助手选择已配置的共享连接' : '请在设置中填写模型名称');
     const url = new URL(connection.baseUrl);
@@ -4088,8 +4089,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget, { auto: true }) };
       const persistConnection = async (incoming, previous) => {
         const result = { baseUrl: normalizeBaseUrl(incoming?.baseUrl), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
-        if (incoming?.protocol !== undefined && incoming.protocol !== 'openai-compatible') throw new Error('模型 API 协议不受支持');
-        if (incoming?.protocol) result.protocol = incoming.protocol;
+        if (incoming?.protocol !== undefined && !MODEL_CONNECTION_PROTOCOLS.includes(incoming.protocol)) throw new Error('模型 API 协议不受支持');
+        const protocol = resolveConnectionProtocol({ ...result, protocol: incoming?.protocol });
+        if (incoming?.protocol || protocol === 'anthropic') result.protocol = protocol;
         if (typeof incoming?.presetId === 'string' && incoming.presetId.trim()) result.presetId = incoming.presetId.trim();
         const url = new URL(result.baseUrl);
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('API 地址格式无效');
@@ -4138,6 +4140,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         if (!valid || result.responseRepair || result.evidenceRequests?.length) throw Object.assign(
           new Error('接口已响应，但短文字交稿未通过，请检查模型返回格式后重试'), { code: 'INVALID_RESPONSE', category: 'response_structure' });
         const note = result.reasoningFallback === 'low' ? '已自动切换为最低推理模式'
+          : result.reasoningFallback === 'legacy-enabled' ? '已自动切换为兼容推理模式'
           : result.reasoningFallback === 'omit' ? '接口拒绝了推理参数，已改用模型默认设置' : undefined;
         return { ok: true, message: wire ? '接口连接与短文字交稿测试通过' : '接口连接与基础返回测试通过', ...(note && { note }) };
       } catch (error) {

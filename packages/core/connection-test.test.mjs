@@ -173,6 +173,59 @@ test('connection probe remembers a model-specific low fallback and restores its 
   ]);
 });
 
+test('Anthropic native connection tests exercise the short text wire before and after reopening settings', async t => {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    requests.push({ url: request.url, headers: request.headers, body });
+    const system = body.system[0].text;
+    const text = system.includes('逐条校对现译') ? '[完成]\n'
+      : system.includes('短文字连接测试') ? '[u1]\n连接正常\n[完成]\n' : '{"records":[]}';
+    response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      type: 'message', id: 'msg_probe', role: 'assistant', model: body.model,
+      content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 100, output_tokens: 20 },
+    }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const parent = path.resolve('local', 'connection-test-fixtures'); await mkdir(parent, { recursive: true });
+  const directory = await mkdtemp(path.join(parent, 'anthropic-'));
+  const options = { dataDir: directory, worker: async () => ({ engines: [] }), secrets: {
+    encrypt: () => 'encrypted-anthropic-fixture', decrypt: value => {
+      assert.equal(value, 'encrypted-anthropic-fixture'); return 'anthropic-fixture-key';
+    },
+  } };
+  let service = await createService(options);
+  t.after(async () => { await service.close(); await rm(directory, { recursive: true, force: true }); });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/relay/v1`;
+  const settings = await service.saveSettings({ ...defaultSettings(), connection: {
+    baseUrl: `${baseUrl}/messages/`, model: 'claude-sonnet-4-6', protocol: 'anthropic', reasoning: 'minimal', apiKey: 'anthropic-fixture-key',
+  } });
+  assert.deepEqual(settings.connection, { baseUrl, model: 'claude-sonnet-4-6', protocol: 'anthropic', reasoning: 'minimal', hasKey: true });
+  assert.equal((await service.testConnection({ role: 'shared' })).ok, true);
+  await service.close(); service = await createService(options);
+  assert.deepEqual((await service.snapshot()).settings.connection, settings.connection);
+  for (const role of ['translation', 'proofreading', 'technical']) assert.equal((await service.testConnection({ role })).ok, true, role);
+  assert.equal(requests.length, 4);
+  for (const { url, headers, body } of requests) {
+    assert.equal(url, '/relay/v1/messages');
+    assert.equal(headers['x-api-key'], 'anthropic-fixture-key');
+    assert.equal(headers['anthropic-version'], '2023-06-01');
+    assert.equal(headers.authorization, undefined);
+    assert.equal(body.model, 'claude-sonnet-4-6');
+    assert.deepEqual(body.thinking, { type: 'adaptive' });
+    assert.deepEqual(body.output_config, { effort: 'low' });
+    assert.deepEqual(body.system[0].cache_control, { type: 'ephemeral' });
+  }
+  const inferred = await service.saveSettings({ ...settings, connection: { model: 'claude-sonnet-4-6', baseUrl: 'https://api.anthropic.com/v1/messages' } });
+  assert.equal(inferred.connection.protocol, 'anthropic');
+  assert.equal(inferred.connection.hasKey, false);
+  await assert.rejects(service.saveSettings({ ...inferred, connection: { ...inferred.connection, protocol: 'invalid' } }), /协议不受支持/);
+  assert.deepEqual((await service.snapshot()).settings.connection, inferred.connection);
+});
+
 test('text connection probes exercise one real short-tag target and explicit review coverage without changing technical JSON', async t => {
   const parent = path.resolve('local', 'connection-test-fixtures'); await mkdir(parent, { recursive: true });
   const directory = await mkdtemp(path.join(parent, 'protocol-')), requests = [];

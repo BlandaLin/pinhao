@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { jsonSchema, stepCountIs, tool, ToolLoopAgent } from 'ai';
+import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { createDshModelRelay } from './dsh-model-relay.mjs';
 import { createAdaptationBudget } from '../core/adaptation-budget.mjs';
 
@@ -16,6 +19,92 @@ function owner(maxHttpAttempts = 2) {
 }
 const response = () => new Response(JSON.stringify({ id: 'completion', model, choices: [{ message: { role: 'assistant', content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5, cost: 0.001 } }), { headers: { 'content-type': 'application/json' } });
 const send = (relay, body = {}, token = relay.apiKey) => fetch(`${relay.baseUrl}/chat/completions`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Investigate the source.' }], stream: false, ...body }) });
+
+for (const format of ['event-stream', 'json']) {
+  test(`native Anthropic ${format} tool turns survive the SDK relay with exact thinking and cache accounting`, async t => {
+    const context = owner(3), upstream = [], clientHeaders = [], presented = [];
+    const reasoning = { type: 'thinking', thinking: 'Inspect source. ', signature: 'fixture-signed-thinking' };
+    const toolUse = { type: 'tool_use', id: 'toolu_fixture', name: 'inspect_source', input: { file: 'dialogue.txt' } };
+    const firstUsage = { input_tokens: 7, cache_read_input_tokens: 11, cache_creation_input_tokens: 13, output_tokens: 2 };
+    const source = createServer(async (req, res) => {
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      upstream.push({ url: req.url, headers: req.headers, body: JSON.parse(Buffer.concat(parts)) });
+      const headers = { 'cache-control': 'no-cache', 'request-id': `req_fixture_${upstream.length}` };
+      const json = (value, status = 200) => {
+        res.writeHead(status, { ...headers, 'content-type': 'application/json' });
+        res.end(JSON.stringify(value));
+      };
+      if (upstream.length === 1) return json({ error: { type: 'invalid_request_error', message: 'Cannot disable thinking.' } }, 400);
+      if (upstream.length === 3) return json({ id: 'msg_fixture_finish', model, content: [{ type: 'text', text: 'Found the dialogue.' }],
+        stop_reason: 'end_turn', usage: { input_tokens: 17, cache_read_input_tokens: 19, cache_creation_input_tokens: 23, output_tokens: 5 } });
+      const message = { id: 'msg_fixture_tool', model, role: 'assistant', type: 'message' };
+      if (format === 'json') return json({ ...message, content: [reasoning, toolUse], stop_reason: 'tool_use', usage: { ...firstUsage, output_tokens: 3 } });
+      res.writeHead(200, { ...headers, 'content-type': 'text/event-stream' });
+      const emit = (type, value = {}) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...value })}\n\n`);
+      emit('message_start', { message: { ...message, content: [], usage: firstUsage } });
+      emit('content_block_start', { index: 0, content_block: { type: 'thinking', thinking: '' } });
+      emit('content_block_delta', { index: 0, delta: { type: 'thinking_delta', thinking: reasoning.thinking } });
+      emit('content_block_delta', { index: 0, delta: { type: 'signature_delta', signature: reasoning.signature } });
+      emit('content_block_stop', { index: 0 });
+      emit('content_block_start', { index: 1, content_block: { ...toolUse, input: {} } });
+      emit('content_block_delta', { index: 1, delta: { type: 'input_json_delta', partial_json: '{"file":"dialogue.txt"}' } });
+      emit('content_block_stop', { index: 1 });
+      emit('message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 3 } });
+      emit('message_stop');
+      res.end();
+    });
+    await new Promise(resolve => source.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise(resolve => { source.close(resolve); source.closeAllConnections(); }));
+    const relay = await createDshModelRelay({ connection: { ...connection, baseUrl: `http://127.0.0.1:${source.address().port}/v1/messages`, protocol: 'anthropic', reasoning: 'disabled' },
+      requestContext: context, onModelPresented: value => presented.push(value) });
+    t.after(() => relay.close());
+    const sdk = createOpenAICompatible({ name: 'fixture', baseURL: relay.baseUrl, apiKey: relay.apiKey,
+      fetch: async (...args) => {
+        const response = await fetch(...args);
+        clientHeaders.push([response.headers.get('cache-control'), response.headers.get('request-id')]);
+        return response;
+      } });
+    const inspect = tool({ inputSchema: jsonSchema({ type: 'object', properties: { file: { type: 'string' } }, required: ['file'] }),
+      execute: ({ file }) => `Read ${file}.` });
+    const agent = new ToolLoopAgent({ model: sdk.chatModel(model), instructions: 'Find display text in the fixture.', tools: { inspect_source: inspect },
+      stopWhen: stepCountIs(2), maxRetries: 0 });
+    const result = await agent.stream({ prompt: 'Investigate the source.' });
+    assert.equal(await result.text, 'Found the dialogue.');
+    await relay.flush();
+    assert.deepEqual(clientHeaders, [['no-cache', 'req_fixture_2'], ['no-cache', 'req_fixture_3']]);
+    assert.equal(upstream.length, 3);
+    for (const { url, body, headers } of upstream) {
+      assert.equal(url, '/v1/messages');
+      assert.equal(headers.authorization, undefined);
+      assert.equal(headers['x-api-key'], connection.apiKey);
+      assert.equal(headers['anthropic-version'], '2023-06-01');
+      assert.equal(body.stream, true);
+      assert.equal(body.stream_options, undefined);
+      assert.deepEqual(body.system[0].cache_control, { type: 'ephemeral' });
+      assert.deepEqual(body.tools.at(-1).cache_control, { type: 'ephemeral' });
+    }
+    assert.deepEqual(upstream[0].body.thinking, { type: 'disabled' });
+    for (const { body } of upstream.slice(1)) {
+      assert.deepEqual(body.thinking, { type: 'adaptive' });
+      assert.deepEqual(body.output_config, { effort: 'low' });
+    }
+    const [, assistant, toolResult] = upstream[2].body.messages;
+    assert.deepEqual(assistant, { role: 'assistant', content: [reasoning, toolUse] });
+    assert.equal(toolResult.role, 'user');
+    assert.equal(toolResult.content[0].type, 'tool_result');
+    assert.equal(toolResult.content[0].tool_use_id, toolUse.id);
+    assert.match(JSON.stringify(toolResult.content[0]), /Read dialogue\.txt/);
+    assert.equal(presented.length, 2);
+    assert.ok(presented[1].messages.some(message => message.role === 'tool'));
+    const snapshot = context.owner.snapshot();
+    assert.equal(snapshot.httpUsed, 3);
+    assert.equal(snapshot.knownUsage.promptTokens, 90);
+    assert.equal(snapshot.knownUsage.completionTokens, 8);
+    assert.equal(snapshot.knownUsage.cacheReadTokens, 30);
+    assert.equal(snapshot.knownUsage.cacheWriteTokens, 36);
+  });
+}
 
 test('SDK context-clamped output is rejected locally for compaction, never charged', async t => {
   const sent = [];

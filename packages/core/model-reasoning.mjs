@@ -1,7 +1,7 @@
-import { inferPresetByBaseUrl } from './model-presets.mjs';
+import { inferPresetByBaseUrl, resolveConnectionProtocol } from './model-presets.mjs';
 
 export const REASONING_MODES = Object.freeze(['auto', 'enabled', 'disabled', 'minimal']);
-export const REASONING_PROTOCOLS = Object.freeze(['auto', 'thinking-object', 'enable-thinking', 'reasoning-effort', 'openrouter', 'chat-template-kwargs']);
+export const REASONING_PROTOCOLS = Object.freeze(['auto', 'thinking-object', 'enable-thinking', 'reasoning-effort', 'openrouter', 'chat-template-kwargs', 'anthropic']);
 
 export function reasoningPreference(connection = {}) {
   const reasoning = connection.reasoning ?? 'auto';
@@ -13,19 +13,22 @@ export function reasoningPreference(connection = {}) {
 
 export function modelConnectionIdentityFields(connection = {}) {
   const { reasoning, reasoningProtocol } = reasoningPreference(connection);
+  const protocol = connection.protocol ?? (resolveConnectionProtocol(connection) === 'anthropic' ? 'anthropic' : undefined);
   return [...(reasoning ? [reasoning] : []), ...(reasoningProtocol ? [['reasoningProtocol', reasoningProtocol]] : []),
-    ...(connection.protocol ? [['protocol', connection.protocol]] : [])];
+    ...(protocol ? [['protocol', protocol]] : [])];
 }
 
 export function resolveReasoningProtocol(connection = {}) {
+  if (resolveConnectionProtocol(connection) === 'anthropic') return 'anthropic';
   const protocol = connection.reasoningProtocol;
   if (protocol !== 'auto' && REASONING_PROTOCOLS.includes(protocol)) return protocol;
-  return inferPresetByBaseUrl(connection.baseUrl)?.reasoningProtocol;
+  const preset = inferPresetByBaseUrl(connection.baseUrl);
+  return preset?.protocol === 'openai-compatible' ? preset.reasoningProtocol : undefined;
 }
 
-export function applyModelReasoning(body, connection = {}, { fallback } = {}) {
+export function applyModelReasoning(body, connection = {}, { fallback, maxTokens = body.max_tokens ?? body.max_completion_tokens } = {}) {
   const { reasoning } = reasoningPreference(connection);
-  const preset = inferPresetByBaseUrl(connection.baseUrl);
+  const preset = resolveConnectionProtocol(connection) === 'anthropic' ? undefined : inferPresetByBaseUrl(connection.baseUrl);
   if (preset?.reasoningSplit && body.reasoning_split === undefined) body = { ...body, reasoning_split: true };
   if (!reasoning) return body;
 
@@ -38,6 +41,14 @@ export function applyModelReasoning(body, connection = {}, { fallback } = {}) {
   const minimal = reasoning === 'minimal';
   const enabled = reasoning === 'enabled';
   switch (protocol) {
+    case 'anthropic': {
+      if (fallback === 'legacy-enabled') {
+        const budget = Math.min(4096, Math.max(1024, Math.floor((maxTokens ?? 4096) / 2)));
+        return { ...body, thinking: { type: 'enabled', budget_tokens: budget } };
+      }
+      if (reasoning === 'disabled' && !low) return { ...body, thinking: { type: 'disabled' } };
+      return { ...body, thinking: { type: 'adaptive' }, output_config: { effort: low || minimal ? 'low' : 'high' } };
+    }
     case 'openrouter':
       return { ...body, reasoning: low || minimal ? { effort: low ? 'low' : 'minimal' } : { enabled } };
     case 'thinking-object':
@@ -52,12 +63,12 @@ export function applyModelReasoning(body, connection = {}, { fallback } = {}) {
   }
 }
 
-const fieldName = String.raw`(?:thinking|enable_thinking|thinking_budget|reasoning[_ ]effort|reasoning|chat_template_kwargs)(?:\.[a-z_]+)*`;
+const fieldName = String.raw`(?:thinking|enable_thinking|thinking_budget|reasoning[_ ]effort|reasoning|chat_template_kwargs|output_config|budget_tokens)(?:\.[a-z_]+)*`;
 const fieldToken = String.raw`['"\x60]?\b${fieldName}\b['"\x60]?`;
 const fieldLabel = '(?:parameter|field|argument|property)';
 const refusal = String.raw`(?:unsupported|unknown|unrecognized|unexpected|invalid|not\s+(?:supported|allowed|accepted|permitted|recognized|implemented))`;
 const rejectedSetting = new RegExp(String.raw`^(?:${fieldName})$`, 'i');
-const rejectedValue = String.raw`['"\x60](?:none|disabled|minimal)['"\x60]`;
+const rejectedValue = String.raw`['"\x60](?:none|disabled|minimal|adaptive)['"\x60]`;
 const parameterMessages = [
   new RegExp(String.raw`\b${refusal}\s+(?:(?:request|keyword)\s+)?${fieldLabel}s?(?:\s+(?:supplied|named))?\s*[:=]?\s*${fieldToken}`, 'i'),
   new RegExp(String.raw`\b${refusal}\s+${fieldToken}(?=\s*(?:[:=.!;]|$))`, 'i'),
@@ -67,8 +78,12 @@ const parameterMessages = [
   new RegExp(String.raw`\b(?:(?:does\s+not|doesn't)\s+support\s+disabling|cannot\s+disable)\s+${fieldToken}(?=\s*(?:[.!;]|$))`, 'i'),
   new RegExp(String.raw`\b${refusal}\s+(?:parameter\s+)?value\s*[:=]?\s*${rejectedValue}(?:\s+for\s+${fieldToken}|(?=\s*(?:[.!;]|$)))`, 'i'),
   new RegExp(String.raw`${rejectedValue}\s+(?:(?:is|are)\s+)?${refusal}(?=\s*(?:[.!;]|$)|\s+for\s+(?:this|the)\s+model\b)`, 'i'),
+  new RegExp(String.raw`\badaptive thinking\s+(?:is\s+)?${refusal}\b|\bthinking\s+(?:cannot|can't)\s+be\s+disabled\b`, 'i'),
+  new RegExp(String.raw`${fieldToken}\s*:\s*(?:extra inputs are not permitted|input should be|input tag.+does not match)\b`, 'i'),
+  new RegExp(String.raw`${fieldToken}\s+['"\x60][\w-]+['"\x60]\s+is\s+${refusal}\b`, 'i'),
+  /\bto turn thinking off on this model, send .+ instead of \{"type":\s*"disabled"\}/i,
 ];
-const nonParameterFailure = /\b(?:auth(?:entication|orization)?(?:[_ ](?:error|failed|required))?|unauthori[sz]ed|permission[_ ]denied|invalid[_ ](?:api[_ ]key|token)|incorrect[_ ]api[_ ]key|rate[_ ]limit(?:[_ ]exceeded)?|too many requests|context[_ ]?(?:length|window)(?:[_ ]?exceeded)?|token[_ ]limit[_ ]exceeded|insufficient[_ ]quota)\b/i;
+const nonParameterFailure = /\b(?:auth(?:entication|orization)?(?:[_ ](?:error|failed|required))?|unauthori[sz]ed|permission[_ ](?:denied|error)|invalid[_ ](?:api[_ ]key|token)|incorrect[_ ]api[_ ]key|rate[_ ]limit(?:[_ ](?:exceeded|error))?|too many requests|context[_ ]?(?:length|window|limit)(?:[_ ]?exceeded)?|token[_ ]limit[_ ]exceeded|(?:prompt|input) is too long|insufficient[_ ]quota)\b/i;
 const parameterFailure = /(?:\b(?:invalid|unsupported|unknown|unrecognized|unexpected|not (?:supported|allowed|permitted)|must be|should be)\b|^(?:unsupported_(?:parameter|value)|unknown_parameter|invalid_(?:parameter|value)|extra_forbidden|literal_error|enum|string_type)$)/i;
 
 function rejectionMessage(error) {

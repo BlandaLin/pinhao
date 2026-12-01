@@ -1,5 +1,6 @@
+import { anthropicHeaders } from './anthropic-adapter.mjs';
 import { fetchModel, validateModelTarget } from './model-network.mjs';
-import { normalizeBaseUrl } from './model-presets.mjs';
+import { MODEL_CONNECTION_PROTOCOLS, normalizeBaseUrl, resolveConnectionProtocol } from './model-presets.mjs';
 
 const failure = (message, code, category, statusCode) => ({
   ok: false, message, code, category, ...(statusCode !== undefined && { statusCode }),
@@ -31,7 +32,10 @@ export function sameModelOrigin(baseUrl, savedBaseUrl) {
   }
 }
 
-export async function listProviderModels({ baseUrl, apiKey, signal } = {}) {
+export async function listProviderModels({ baseUrl, apiKey, protocol, signal = AbortSignal.timeout(15_000) } = {}) {
+  if (protocol !== undefined && !MODEL_CONNECTION_PROTOCOLS.includes(protocol)) {
+    return failure('模型 API 协议不受支持', 'MODEL_LIST_INVALID_PROTOCOL', 'transport');
+  }
   const normalizedBaseUrl = normalizeBaseUrl(baseUrl);
   let target;
   try {
@@ -44,20 +48,31 @@ export async function listProviderModels({ baseUrl, apiKey, signal } = {}) {
 
   try {
     const key = apiKey?.trim();
-    const response = await fetchModel(target.href, { method: 'GET', ...(key && { headers: { Authorization: `Bearer ${key}` } }), signal });
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => {});
-      return httpFailure(response.status);
-    }
-
-    const payload = await response.json();
-    const entries = [payload?.data, payload?.models, payload].find(Array.isArray);
-    if (!entries) return failure('接口返回的模型列表格式无效', 'MODEL_LIST_INVALID_RESPONSE', 'response_structure');
+    const native = resolveConnectionProtocol({ baseUrl: normalizedBaseUrl, protocol }) === 'anthropic';
+    const headers = native ? anthropicHeaders(key) : key ? { Authorization: `Bearer ${key}` } : undefined;
     const models = new Set();
-    for (const entry of entries) {
-      const candidates = typeof entry === 'string' ? [entry] : [entry?.id, entry?.name];
-      const id = candidates.find(value => typeof value === 'string' && value.trim());
-      if (id) models.add(id.trim());
+    const cursors = new Set([target.searchParams.get('after_id')]);
+    const invalid = () => failure('接口返回的模型列表格式无效', 'MODEL_LIST_INVALID_RESPONSE', 'response_structure');
+    while (true) {
+      const response = await fetchModel(target.href, { method: 'GET', headers, signal });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        return httpFailure(response.status);
+      }
+      const payload = await response.json();
+      const entries = native ? payload?.data : [payload?.data, payload?.models, payload].find(Array.isArray);
+      if (!Array.isArray(entries)) return invalid();
+      for (const entry of entries) {
+        const candidates = native ? [entry?.id] : typeof entry === 'string' ? [entry] : [entry?.id, entry?.name];
+        const id = candidates.find(value => typeof value === 'string' && value.trim());
+        if (id) models.add(id.trim());
+      }
+      if (!native || payload.has_more !== true) break;
+      const cursor = payload.last_id;
+      if (typeof cursor !== 'string' || !cursor || cursors.has(cursor)) return invalid();
+      cursors.add(cursor);
+      target.searchParams.delete('before_id');
+      target.searchParams.set('after_id', cursor);
     }
     return { ok: true, models: [...models].sort((a, b) => a.localeCompare(b, 'en')), normalizedBaseUrl };
   } catch (error) {
@@ -65,11 +80,13 @@ export async function listProviderModels({ baseUrl, apiKey, signal } = {}) {
   }
 }
 
-export async function listModelsForConnection({ baseUrl, apiKey } = {}, savedConnection, secrets) {
+export async function listModelsForConnection({ baseUrl, apiKey, protocol } = {}, savedConnection, secrets) {
   const signal = AbortSignal.timeout(15_000);
   const target = baseUrl ?? savedConnection?.baseUrl;
+  const sameOrigin = sameModelOrigin(target, savedConnection?.baseUrl);
   let key = apiKey;
-  if (key === undefined && savedConnection?.keyCipher && sameModelOrigin(target, savedConnection.baseUrl)) {
+  if (key === undefined && savedConnection?.keyCipher && sameOrigin &&
+      (protocol === undefined || MODEL_CONNECTION_PROTOCOLS.includes(protocol))) {
     try {
       if (!secrets?.decrypt) throw new Error('No secret store');
       key = await secrets.decrypt(savedConnection.keyCipher);
@@ -77,5 +94,5 @@ export async function listModelsForConnection({ baseUrl, apiKey } = {}, savedCon
       return failure('无法读取已保存的 API 密钥，请重新填写密钥', 'MODEL_LIST_KEY_UNAVAILABLE', 'authentication');
     }
   }
-  return listProviderModels({ baseUrl: target, apiKey: key, signal });
+  return listProviderModels({ baseUrl: target, apiKey: key, protocol: protocol === undefined && sameOrigin ? savedConnection.protocol : protocol, signal });
 }

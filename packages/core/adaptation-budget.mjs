@@ -5,7 +5,7 @@ import path from 'node:path';
 const SCHEMA = 'pinhao-adaptation-budget-1';
 export const MAX_MALFORMED_RESPONSE_RETRIES = 3;
 const copy = value => structuredClone(value);
-const tokenKeys = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens'];
+const tokenKeys = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 const identity = (value, name) => {
   if (typeof value !== 'string' || !value.trim() || value.length > 512) throw new Error(`Invalid ${name}`);
   return value;
