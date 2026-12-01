@@ -237,12 +237,16 @@ export async function loadRequestUsageSummary(directory, options) {
   return { ...summarizeRequestArtifacts(artifacts), ...quality };
 }
 
-/** Read only evidence from this project's text request directories for an idempotent backfill. */
-export async function loadTextRequestLedger(directory, { projectId }) {
-  const { artifacts, ...quality } = await loadRequestEvidence(directory, { roles: ['translation', 'proofreading'] }).catch(error => {
+export async function loadTextRequestEvidence(directory) {
+  return loadRequestEvidence(directory, { roles: ['translation', 'proofreading'] }).catch(error => {
     if (!['EACCES', 'EPERM', 'EIO', 'ENOTDIR', 'REQUEST_EVIDENCE_DIRECTORY_INVALID'].includes(error.code)) throw error;
     return { artifacts: [], excludedRequests: 0, unassignedRequests: 0, warnings: [{ code: 'REQUEST_EVIDENCE_DIRECTORY_UNAVAILABLE' }] };
   });
+}
+
+/** Read only evidence from this project's text request directories for an idempotent backfill. */
+export async function loadTextRequestLedger(directory, { projectId }) {
+  const { artifacts, ...quality } = await loadTextRequestEvidence(directory);
   const entries = [];
   for (const artifact of artifacts) {
     const entry = textRequestFromArtifact(artifact, projectId);
@@ -306,10 +310,12 @@ function responseSummary(value, secrets, observedFailure) {
 
 function eventSummary(value, secrets) {
   const summary = responseSummary(value, secrets);
-  for (const key of ['index', 'phase', 'code', 'category', 'retryAfterMs', 'until', 'terminal']) {
+  for (const key of ['index', 'phase', 'code', 'category', 'retryAfterMs', 'until', 'terminal', 'responseModel']) {
     if (typeof value?.[key] === 'number') summary[key] = value[key];
     else if (typeof value?.[key] === 'string') summary[key] = redactRequestMaterial(value[key], secrets).slice(0, 1024);
   }
+  if (value.responseModel === null) summary.responseModel = null;
+  if (value.referenceCurrency === null || /^[A-Z]{3}$/.test(value.referenceCurrency ?? '')) summary.referenceCurrency = value.referenceCurrency;
   if (value.error) summary.error = errorSummary(value.error, secrets);
   if (value.dispatched === true) summary.dispatched = true;
   if (value.simulated === true) summary.simulated = true;

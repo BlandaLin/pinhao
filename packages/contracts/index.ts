@@ -144,6 +144,26 @@ export interface CompletionReport {
   reviewCoverage?: ReviewCoverageSummary;
   latestBuild: { id: string; createdAt: string; runtimeVerified: boolean; outputModified: boolean } | null;
 }
+export interface ReferenceEstimate {
+  label: { zh: '按参考单价估算'; en: 'Estimated by reference rates' };
+  coveredAttempts: number;
+  unpricedAttempts: number;
+  totals: { currency: string; amount: number }[];
+  sources: { version: string; source: string; sourceUrl: string; effectiveDate: string; note?: { zh: string; en: string } }[];
+}
+export interface CompletionTextUsage {
+  total: {
+    requests: number; httpAttempts: number; unknownCostRequests: number; unknownUsageAttempts: number;
+    unknownCostAttempts: number; uncertainDispatchAttempts: number; unresolvedRequests: number;
+    evidenceRounds: number; evidenceQueries: number; localPages: number; pageHits: number;
+    paidEvidenceContinuations: number; historicalUnassignedRequests: number; knownCost: number | null;
+    promptTokens: number | null; completionTokens: number | null; reasoningTokens: number | null;
+    cacheReadTokens: number | null; cacheWriteTokens: number | null;
+  };
+  delivery: { acceptedSourceCharacters: number; knownCostPerThousandSourceCharacters: number | null };
+  warnings: { code: string; id?: string; file?: string }[];
+  referenceEstimate?: ReferenceEstimate;
+}
 export interface TaskRecord {
   id: string; role: Role; kind?: string; status: string; unitIds: string[]; attempts: number; error?: string;
   progress?: { receivedCharacters: number; textCharacters?: number; reasoningCharacters?: number; checkpointed: number; requested: number };
@@ -368,7 +388,7 @@ export interface DesktopApi {
   exportPackage(input: { projectId: string; filePath: string; profile?: 'json' | 'text'; taskStage?: 'translation' | 'proofreading' }): Promise<{ path: string }>;
   importPackage(input: { projectId: string; filePath: string }): Promise<ImportResult>;
   buildProject(input: { projectId: string; outputDir?: string; outputParent?: string; rgssArchiveMode?: 'original' | 'loose' }): Promise<Build>;
-  completionReport(input: { projectId: string }): Promise<{ report: CompletionReport; text: string }>;
+  completionReport(input: { projectId: string }): Promise<{ report: CompletionReport; text: string; textUsage?: CompletionTextUsage }>;
   exportRelease(input: { projectId: string; filePath: string; buildId?: string; target?: 'windows' | 'joiplay' }): Promise<{ path: string; warnings?: string[] }>;
   cleanupProject(input: { projectId: string }): Promise<{ removed: number; retained: number; freedBytes: number }>;
   chooseDirectory(input?: { title?: string }): Promise<string | null>;

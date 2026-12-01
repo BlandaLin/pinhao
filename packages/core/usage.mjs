@@ -239,6 +239,13 @@ function textSendReceipt(entry, index, send, last) {
   return { usage: send.usage && requestUsage ? mergeUsage(send.usage, requestUsage) : send.usage ?? requestUsage, currency };
 }
 
+/** Read per-send receipts for display without attributing request-level usage to earlier sends. */
+export function textRequestDispatchedReceipts(entry) {
+  const last = lastObservedDispatch(entry);
+  return occupiedSends(entry).filter(([, send]) => dispatchObserved(send)).map(([index, send]) =>
+    ({ index: Number(index), ...textSendReceipt(entry, index, send, last) }));
+}
+
 export function awaitingTextSendIndexes(entry) {
   const last = lastObservedDispatch(entry);
   return occupiedSends(entry).filter(([index, send]) => {

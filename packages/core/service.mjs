@@ -52,6 +52,7 @@ import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewSc
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
 import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/source-context.mjs';
 import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
+import { loadReferenceEstimate } from './reference-pricing.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
 import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
 import { groupUnits, createRunScope, shrinkTextPage, textRetryPage, textTargetGroups, textPageCapacityFailure, retainTaskUnits } from './unit-grouping.mjs';
@@ -4448,6 +4449,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const latest = store.latestBuild(projectId);
       const report = buildCompletionReport(units, { glossary, issues: store.all('issues', projectId), builds: latest ? [latest] : [] });
       const textUsage = store.textRequestUsage(projectId);
+      textUsage.referenceEstimate = await loadReferenceEstimate(store.textRequestEntries(projectId), path.join(project.workspaceDir, 'requests'));
       const acceptedSourceCharacters = units.filter(unit => ['translated', 'proofread'].includes(unit.status))
         .reduce((count, unit) => count + [...unit.source].length, 0);
       textUsage.delivery = { acceptedSourceCharacters,

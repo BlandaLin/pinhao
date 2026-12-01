@@ -9,7 +9,27 @@ import { renderToStaticMarkup } from 'react-dom/server';
 const require = createRequire(import.meta.url);
 const views = {};
 const previousWindow = globalThis.window;
-globalThis.window = { pinhao: {} };
+const report = { summary: { total: 1, translated: 1, untranslated: 0, skipped: 0, completeness: 100, verdict: 'complete' } };
+const completion = {
+  report,
+  text: '已提取文字检查清单\n  费用未知发送 4\n  提供方报告已知费用（原计价口径）未知',
+  textUsage: {
+    total: { requests: 4, httpAttempts: 4, unknownCostRequests: 4, unknownUsageAttempts: 1, unknownCostAttempts: 4,
+      uncertainDispatchAttempts: 0, unresolvedRequests: 0, evidenceRounds: 0, evidenceQueries: 0, localPages: 0,
+      pageHits: 0, paidEvidenceContinuations: 0, historicalUnassignedRequests: 0, knownCost: null,
+      promptTokens: 1000, completionTokens: 500, reasoningTokens: null, cacheReadTokens: 0, cacheWriteTokens: null },
+    delivery: { acceptedSourceCharacters: 100, knownCostPerThousandSourceCharacters: null },
+    warnings: [],
+    referenceEstimate: {
+      label: { zh: '按参考单价估算', en: 'Estimated by reference rates' },
+      coveredAttempts: 3, unpricedAttempts: 1,
+      totals: [{ currency: 'CNY', amount: 0.0012345678 }, { currency: 'USD', amount: 0.0023 }],
+      sources: [{ version: 'example-1', source: 'Official rate card', sourceUrl: 'https://example.com/prices', effectiveDate: '2026-01-01',
+        note: { zh: '按请求所记录的模型别名匹配单价。', en: 'Rates matched the model alias recorded with the request.' } }],
+    },
+  },
+};
+globalThis.window = { pinhao: { completionReport: async () => completion } };
 try {
   for (const language of ['zh', 'en']) {
     const result = await build({ entryPoints: [fileURLToPath(new URL('../../src/status.tsx', import.meta.url))],
@@ -67,5 +87,19 @@ for (const language of ['zh', 'en']) {
       review: { stage: 'committed', total: 12, reviewed: 12, skipped: 0 } });
     assert.match(html, language === 'zh' ? /校对结果已保存/ : /Proofreading results saved/);
     assert.doesNotMatch(html, /准备生成成品|Preparing the build/);
+  });
+  test(`${language}: the finished checklist exposes reference rates separately from unknown provider charges`, async () => {
+    const view = views[language];
+    const checklist = await view.requestCompletionReport({ projectId: 'project' });
+    const html = renderToStaticMarkup(createElement(view.CompletionCard, { projectId: 'project', completion: checklist.report }));
+    assert.match(html, language === 'zh' ? /查看清单/ : /View checklist/);
+    const [ledger, estimate] = checklist.text.split(language === 'zh' ? '按参考单价估算' : 'Estimated by reference rates');
+    assert.match(ledger, language === 'zh' ? /提供方报告已知费用（原计价口径）未知/ : /Known provider-reported charges \(original billing basis\) Unknown/);
+    assert.match(ledger, language === 'zh' ? /费用未知发送 4/ : /attempts with unknown charges 4/);
+    assert.match(estimate, language === 'zh' ? /覆盖尝试 3 \/ 4.*不可估尝试 1/ : /Covered attempts 3 \/ 4.*unpriced attempts 1/);
+    assert.match(estimate, /CNY 0\.0012345678\n  USD 0\.0023/);
+    assert.match(estimate, language === 'zh' ? /参考单价来源 Official rate card · 生效日 2026-01-01/ : /Reference rate source Official rate card · effective date 2026-01-01/);
+    assert.match(estimate, /example-1\n  https:\/\/example\.com\/prices/);
+    assert.match(estimate, language === 'zh' ? /按请求所记录的模型别名匹配单价/ : /Rates matched the model alias recorded with the request/);
   });
 }

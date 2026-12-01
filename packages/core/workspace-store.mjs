@@ -279,6 +279,7 @@ export function createStore(dataDir) {
     observeTextRequest: (id, patch) => writable(id).observeTextRequest(id, patch),
     backfillTextRequests: (id, history) => writable(id).backfillTextRequests(id, history),
     textRequestUsage: (id, logicalStepId) => get(id)?.textRequestUsage(id, logicalStepId) ?? { ...summarizeTextRequests([]), ...emptyTextEvidenceQuality() },
+    textRequestEntries: id => get(id)?.textRequestEntries(id) ?? [],
     textRequestAwaiting: (id, logicalStepId) => get(id)?.textRequestAwaiting(id, logicalStepId) ?? [],
     taskOrder: id => locate('tasks', id)?.store.taskOrder(id),
     removeBuild: (id, buildId) => writable(id).removeBuild(id, buildId),

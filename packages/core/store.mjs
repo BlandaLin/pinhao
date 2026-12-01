@@ -551,6 +551,7 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
     },
     textRequestUsage: (projectId, logicalStepId) => ({ ...summarizeTextRequests(textRequestRows(projectId, logicalStepId)),
       ...(textEvidenceQuality.get(projectId) ?? emptyTextEvidenceQuality()) }),
+    textRequestEntries: projectId => textRequestRows(projectId),
     textRequestAwaiting: (projectId, logicalStepId) => textRequestRows(projectId, logicalStepId, true),
     rowVersion: (table, id) => { syncExternal(); return versions.get(versionKey(table, id)) ?? externalEpoch; },
     unitVersion: id => { syncExternal(); return versions.get(versionKey('units', id)) ?? externalEpoch; },

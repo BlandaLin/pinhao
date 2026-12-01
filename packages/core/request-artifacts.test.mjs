@@ -330,23 +330,30 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
     { name: 'raw hit with SDK zero', cache: { prompt_cache_hit_tokens: 64 }, expectedRead: 64 },
     { name: 'explicit zero', cache: { prompt_tokens_details: { cached_tokens: 0 } }, expectedRead: 0 },
     { name: 'unreported cache hit', cache: {}, expectedRead: null },
+    { name: 'currency without a reported charge or returned model', cache: {}, expectedRead: null, noCost: true },
     { name: 'paid truncated stream', cache: { prompt_cache_hit_tokens: 23, cache_creation_input_tokens: 4 },
       expectedRead: 23, expectedWrite: 4, failure: 'MODEL_OUTPUT_TRUNCATED' },
   ];
   const rawUsage = { prompt_tokens: 80, completion_tokens: 12, total_tokens: 92,
     completion_tokens_details: { reasoning_tokens: 3 }, cost: 0.125 };
+  const usageFor = scenario => {
+    const usage = { ...rawUsage, ...scenario.cache };
+    if (scenario.noCost) { delete usage.cost; usage.currency = 'CNY'; }
+    return usage;
+  };
   let active, requests = 0, terminal;
   const server = createServer((request, response) => {
     request.resume();
     requests++;
-    const usage = { ...rawUsage, ...active.cache };
+    const usage = usageFor(active);
     if (active.failure) {
       response.writeHead(200, { 'content-type': 'text/event-stream' });
-      response.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: '[u1]\n钟声' } }] })}\n\n`);
+      response.write(`data: ${JSON.stringify({ model: 'neutral-served-model', choices: [{ index: 0, delta: { content: '[u1]\n钟声' } }] })}\n\n`);
       response.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'length' }], usage })}\n\ndata: [DONE]\n\n`);
     } else {
       response.writeHead(200, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ choices: [{ index: 0, message: { content: '[u1]\n钟声响了。\n[完成]' }, finish_reason: 'stop' }], usage }));
+      response.end(JSON.stringify({ model: active.noCost ? undefined : 'neutral-served-model',
+        choices: [{ index: 0, message: { content: '[u1]\n钟声响了。\n[完成]' }, finish_reason: 'stop' }], usage }));
     }
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -399,12 +406,12 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
     } while (Date.now() < deadline);
     assert.equal(project.status, failed ? 'paused' : 'completed', project.lastError ?? project.stage);
     assert.equal(requests, 1);
-    assert.deepEqual(terminal.rawUsage, { ...rawUsage, ...scenario.cache });
+    assert.deepEqual(terminal.rawUsage, usageFor(scenario));
     assert.equal(terminal.usage.inputTokenDetails.cacheReadTokens, 0, 'the SDK normalizes an absent cache count to zero');
     if (failed) assert.equal(terminal.code, scenario.failure);
 
     const expected = { promptTokens: 80, completionTokens: 12, totalTokens: 92, reasoningTokens: 3,
-      cacheReadTokens: scenario.expectedRead, cacheWriteTokens: scenario.expectedWrite ?? null, cost: 0.125 };
+      cacheReadTokens: scenario.expectedRead, cacheWriteTokens: scenario.expectedWrite ?? null, cost: scenario.noCost ? null : 0.125 };
     const entries = usageEntries({ role: 'translation' });
     assert.deepEqual(entries, [], 'project requests use the durable ledger exclusively');
     assert.equal(usageSummary().total.requests, 0);
@@ -417,8 +424,12 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
     assert.equal(receipt.status, failed ? 'failed' : 'received');
     assert.equal(receipt.summary.transportRequests, 1);
     assert.deepEqual(receipt.summary.usage, expected);
+    const events = (await readFile(path.join(receiptDir, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    const terminalEvent = events.find(event => event.type === 'send-terminal' && event.terminal === 'response');
+    assert.equal(terminalEvent.responseModel, scenario.noCost ? undefined : 'neutral-served-model');
+    assert.equal(terminalEvent.referenceCurrency, scenario.noCost ? 'CNY' : undefined);
+    assert.equal(terminalEvent.costCurrency, undefined);
     if (failed) {
-      const events = (await readFile(path.join(receiptDir, 'events.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
       const failures = events.filter(event => event.type === 'failure');
       assert.equal(failures.length, 1);
       assert.equal(receipt.error.code, scenario.failure);
@@ -428,9 +439,11 @@ test('SDK text request usage agrees with its receipt and a fresh-process complet
     const report = await service.completionReport({ projectId });
     const { cost, ...tokens } = expected;
     const counters = { requests: 1, httpAttempts: 1, receivedRequests: failed ? 0 : 1, failedRequests: failed ? 1 : 0,
-      unknownUsageAttempts: 0, unknownCostAttempts: 0, knownCost: cost, ...tokens };
+      unknownUsageAttempts: 0, unknownCostAttempts: Number(scenario.noCost === true), knownCost: cost, ...tokens };
     assert.deepEqual(Object.fromEntries(Object.keys(counters).map(key => [key, report.textUsage.total[key]])), counters);
     assert.equal(report.textUsage.evidenceComplete, true);
+    assert.equal(report.textUsage.referenceEstimate.coveredAttempts, 0);
+    assert.equal(report.textUsage.referenceEstimate.unpricedAttempts, 1);
     assert.match(report.text, new RegExp(`缓存读取 ${scenario.expectedRead ?? '未知'}；`));
     assert.equal(report.textUsage.delivery.acceptedSourceCharacters, failed ? 0 : source.length);
     reports.push({ projectId, report });

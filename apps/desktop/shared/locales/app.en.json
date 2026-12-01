@@ -671,5 +671,7 @@
   "相同人物卡已存在，请查看当前主张": "A matching card already exists. Review its current claim.",
   "人物卡不存在": "The voice card could not be found.",
   "恢复人物卡前需要重新绑定当前依据": "Rebind the current evidence before restoring this card.",
-  "该人物卡状态不允许此操作，或依据已变化": "The card’s status or evidence changed. Review it and try again."
+  "该人物卡状态不允许此操作，或依据已变化": "The card’s status or evidence changed. Review it and try again.",
+  "  覆盖尝试 {0} / {1} · 不可估尝试 {2}": "  Covered attempts {0} / {1} · unpriced attempts {2}",
+  "  参考单价来源 {0} · 生效日 {1} · 版本 {2}": "  Reference rate source {0} · effective date {1} · version {2}"
 }

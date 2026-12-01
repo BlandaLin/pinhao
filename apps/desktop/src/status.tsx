@@ -1,7 +1,7 @@
 import { tr, uiMessage, uiLanguage, uiLocale } from "../shared/ui-language.js";
 import { useState } from "react";
 import { Check, CircleAlert } from "lucide-react";
-import type { ProjectDetail, ReviewCoverageKind, ReviewCoverageSummary, TextUnit } from "../../../packages/contracts/index";
+import type { CompletionTextUsage, ProjectDetail, ReferenceEstimate, ReviewCoverageKind, ReviewCoverageSummary, TextUnit } from "../../../packages/contracts/index";
 import { api, errorMessage } from "./api";
 import { Button, Modal } from "./components";
 
@@ -348,9 +348,42 @@ export function completionFrom(value: unknown): CompletionInfo | null {
 export async function requestCompletionReport(input: {
   projectId: string;
 }): Promise<{ report: CompletionInfo | null; text: string }> {
-  const result = record(await api.completionReport(input));
+  const result = await api.completionReport(input);
   const report = normalizeCompletion(result?.report);
-  return { report, text: uiLanguage === "en" && report ? englishCompletionReport(report) : text(result?.text) };
+  const usage = result?.textUsage;
+  const sections = uiLanguage === "en" && report
+    ? [englishCompletionReport(report), englishTextUsage(usage)] : [text(result?.text)];
+  sections.push(referenceEstimateText(usage?.referenceEstimate));
+  return { report, text: sections.filter(Boolean).join("\n\n") };
+}
+
+function referenceEstimateText(estimate: ReferenceEstimate | undefined): string {
+  if (!estimate) return "";
+  const { coveredAttempts, unpricedAttempts, totals, sources } = estimate;
+  const amountFormat = new Intl.NumberFormat(uiLocale, { maximumSignificantDigits: 12 });
+  const lines = [estimate.label[uiLanguage],
+    tr`  覆盖尝试 ${coveredAttempts} / ${coveredAttempts + unpricedAttempts} · 不可估尝试 ${unpricedAttempts}`];
+  for (const { currency, amount } of totals) lines.push(`  ${currency} ${amountFormat.format(amount)}`);
+  for (const { source, sourceUrl, effectiveDate, version, note } of sources) {
+    lines.push(tr`  参考单价来源 ${source} · 生效日 ${effectiveDate} · 版本 ${version}`, `  ${sourceUrl}`);
+    if (note) lines.push(`  ${note[uiLanguage]}`);
+  }
+  return lines.join("\n");
+}
+
+function englishTextUsage(usage: CompletionTextUsage | undefined): string {
+  if (!usage?.total || !usage.delivery) return "";
+  const { total, delivery, warnings } = usage;
+  const value = (number: number | null) => number == null ? "Unknown" : String(number);
+  const lines = ["Text request usage (project ledger)",
+    `  Requests ${total.requests} · HTTP attempts ${total.httpAttempts} · requests with unknown charges ${total.unknownCostRequests}`,
+    `  Attempts with unknown usage ${total.unknownUsageAttempts} · attempts with unknown charges ${total.unknownCostAttempts} · dispatch intent only ${total.uncertainDispatchAttempts} · unresolved requests ${total.unresolvedRequests}`,
+    `  Evidence rounds ${total.evidenceRounds} · queries ${total.evidenceQueries} · local pages ${total.localPages} · page hits ${total.pageHits} · paid evidence continuations ${total.paidEvidenceContinuations} · historical requests without attribution ${total.historicalUnassignedRequests}`,
+    `  Known provider-reported charges (original billing basis) ${value(total.knownCost)} · known charges per 1,000 accepted source characters ${value(delivery.knownCostPerThousandSourceCharacters)}`,
+    `  Input ${value(total.promptTokens)} · output ${value(total.completionTokens)} · reasoning ${value(total.reasoningTokens)} · cache reads ${value(total.cacheReadTokens)} · cache writes ${value(total.cacheWriteTokens)}`,
+    `  Accepted source characters ${delivery.acceptedSourceCharacters} (Unicode code points). Only accepted translation and proofreading count. Unknown charges are tracked separately.`];
+  if (warnings?.length) lines.push(`  Usage evidence is incomplete for ${warnings.length} records. The ledger totals cover available evidence.`);
+  return lines.join("\n");
 }
 
 function englishCompletionReport(report: CompletionInfo): string {
@@ -627,7 +660,7 @@ export function CompletionCard({
       <ReviewCoverageStatus coverage={completion.reviewCoverage} />
       {completion.blockers.length === 0 ? (
         <p className="completion-clear">
-          <Check size={15} aria-hidden="true" />{tr("已提取的文字条目检查完成")}</p>
+          <Check size={15} aria-hidden="true" />{tr("已提取的文字条目检查完成")}{trigger}</p>
       ) : (
         <>
           <p className="completion-prompt">{tr("需要注意：")}</p>

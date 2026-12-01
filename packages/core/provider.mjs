@@ -171,6 +171,14 @@ function reportedCostCurrency(rawUsage, sdkUsage) {
   if (/^[A-Z]{3}$/.test(currency)) return currency;
 }
 
+function referenceUsageCurrency(rawUsage, sdkUsage) {
+  const currencies = new Set([rawUsage, sdkUsage?.raw, sdkUsage].flatMap(usage =>
+    [usage?.costCurrency, usage?.cost_currency, usage?.currency].map(currencyCode).filter(Boolean)));
+  if (!currencies.size) return;
+  const [currency] = currencies;
+  return currencies.size === 1 && /^[A-Z]{3}$/.test(currency) ? currency : null;
+}
+
 /**
  * One identity per endpoint+model+key, so translation, technical and recollection requests queue
  * behind the same cooldown instead of each keeping a private backoff.
@@ -592,6 +600,11 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   const key = modelConnectionKey(connection);
   const releaseSlot = await acquireModelRequestSlot({ key, signal: queueSignal, onWait: notice => onTransport?.({ type: 'cooldown', ...notice }) });
   let requestId, transportRequests = 0, responseHeaders, statusCode, rawUsage, capacityFailure, receiveFailure, preWriteFailure, explicitRefusal = false;
+  let responseModel;
+  const observeResponseModel = model => {
+    if (typeof model !== 'string' || !model) return;
+    responseModel = responseModel === undefined || responseModel === model ? model : null;
+  };
   const receiveAbort = new AbortController();
   const emit = async event => {
     try { return await onTransport?.({ at: new Date().toISOString(), ...event }); }
@@ -635,7 +648,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
             requestOptions.signal?.throwIfAborted();
           }
         }
-        requestId = responseHeaders = statusCode = rawUsage = capacityFailure = undefined;
+        requestId = responseHeaders = statusCode = rawUsage = responseModel = capacityFailure = undefined;
         transportRequests = index;
         let proof;
         const pending = fetchModel(url, requestOptions, reserveSend && localRequestId && onTransport ? {
@@ -704,7 +717,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       const rememberRejectedUsage = async text => {
         try { rawUsage = JSON.parse(text)?.usage; } catch { /* The rejection may be plain text. */ }
         if (reserveSend && rawUsage) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'rejection',
-          rawUsage, costCurrency: reportedCostCurrency(rawUsage) });
+          rawUsage, costCurrency: reportedCostCurrency(rawUsage), referenceCurrency: referenceUsageCurrency(rawUsage) });
       };
       // Every attempt (including fallbacks) carries the output fuse, so truncation stays bounded.
       const withBudget = requestOptions => {
@@ -750,6 +763,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
               try {
                 const event = JSON.parse(line.replace(/^data:\s*/, ''));
                 if (event.usage) rawUsage = event.usage;
+                observeResponseModel(event.model);
                 explicitRefusal ||= Boolean(event.choices?.some(choice => choice.delta?.refusal));
               } catch { /* The SDK owns stream syntax errors. */ }
             }
@@ -766,6 +780,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
       // Some compatible servers ignore stream:true. Adapt their existing response instead of charging for a second request.
       const completion = await response.json();
       rawUsage = completion.usage;
+      observeResponseModel(completion.model);
       explicitRefusal ||= Boolean(completion.choices?.some(choice => choice.message?.refusal));
       requestId ??= completion.id;
       const chunk = { ...completion, object: 'chat.completion.chunk', choices: completion.choices?.map(({ message, ...choice }) => ({ ...choice, delta: message ?? {}, finish_reason: choice.finish_reason ?? 'unknown' })) };
@@ -824,7 +839,8 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
     Object.assign(terminal, { usage, finishReason });
     requestId ??= metadata?.id;
     const costCurrency = reportedCostCurrency(rawUsage, usage);
-    if (reserveSend) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'response', usage, rawUsage, costCurrency });
+    if (reserveSend) await emit({ type: 'send-terminal', index: transportRequests, terminal: 'response', usage, rawUsage, costCurrency,
+      responseModel, referenceCurrency: referenceUsageCurrency(rawUsage, usage) });
     const parsed = parseTerminal(finishReason);
     if (parsed.readingNotes !== undefined && typeof parsed.readingNotes !== 'string') {
       const error = new Error('阅读笔记需要使用字符串并标明证据 ID，请按本阶段协议继续。'); error.code = 'INVALID_RESPONSE'; throw error;
