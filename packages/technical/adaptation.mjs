@@ -28,7 +28,7 @@ import { createResourceDiscovery } from './adaptation/resource-discovery.mjs';
 import { RESOURCE_ROUTES, resourceRoute } from './resource-routing.mjs';
 import { isPrivateGamePath } from '../core/private-paths.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
-import { reasoningPreference } from '../core/model-reasoning.mjs';
+import { modelConnectionIdentityFields } from '../core/model-reasoning.mjs';
 import { COVERAGE_DECISION_VERSION, displayCandidateIdentity, coverageReadReceipt, coverageListingReceipt, coverageReceiptKey, coverageSourceReadProof, EXPRESSION_DISPOSITIONS, expressionReadProof, resourceReadProof } from './coverage-decisions.mjs';
 import { engineManualId, engineOperations, engineOperationsReference, renderEngineOperations } from './engine-operations.mjs';
 import { distillLessons, mergeLessons, renderLessons, lessonsForSource } from './lessons.mjs';
@@ -282,12 +282,17 @@ const strategySwitchMessage = detail => `必须换策略：${detail}。请更换
 
 function rememberStep(state, messages, clean) {
   if (!Array.isArray(messages) || !messages.length) return;
-  const group = clean(messages.filter(message => ['assistant', 'tool'].includes(message.role)).map(message => ({
-    role: message.role,
-    content: typeof message.content === 'string' ? compact(message.content, 30000) : message.content?.filter(part => ['text', 'tool-call', 'tool-result'].includes(part.type)).map(part => part.type === 'tool-result'
-      ? { ...part, output: compactToolOutput(part.output) }
-      : part.type === 'text' ? { type: 'text', text: compact(part.text, 30000) } : part),
-  })));
+  const group = clean(messages.filter(message => ['assistant', 'tool'].includes(message.role)).map(({ role, content }) => {
+    if (typeof content === 'string') return { role, content: compact(content, 30000) };
+    const retained = ['text', 'tool-call', 'tool-result'];
+    // The SDK serializes these parts as reasoning_content when replaying the tool call.
+    if (role === 'assistant' && content?.some(part => part.type === 'tool-call')) retained.push('reasoning');
+    return { role, content: content?.filter(part => retained.includes(part.type)).map(part => {
+      if (part.type === 'tool-result') return { ...part, output: compactToolOutput(part.output) };
+      if (part.type === 'text') return { type: 'text', text: compact(part.text, 30000) };
+      return part;
+    }) };
+  }));
   if (!group.length || JSON.stringify(group).length > 200000) return;
   state.conversation ??= [];
   state.conversation.push(group);
@@ -1727,8 +1732,13 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
   delete state.blocked;
   delete state.blockedReason;
   state.outputContinuations = 0;
-  const connectionFingerprint = hash([connection?.baseUrl ?? '', connection?.model ?? '', ...Object.values(reasoningPreference(connection))]);
+  const connectionFingerprint = hash([connection?.baseUrl ?? '', connection?.model ?? '', ...modelConnectionIdentityFields(connection)]);
   const connectionChanged = state.connectionFingerprint && state.connectionFingerprint !== connectionFingerprint;
+  // The new model can read the observation receipts for turns tied to the prior model's reasoning.
+  if (connectionChanged && state.conversation) {
+    state.conversation = state.conversation.filter(group => !group.some(message => message.role === 'assistant'
+      && Array.isArray(message.content) && message.content.some(part => part.type === 'reasoning')));
+  }
   const currentInputFingerprint = inputFingerprint({ coverage, failure, inventory, planKey });
   const inputChanged = state.inputFingerprint && state.inputFingerprint !== currentInputFingerprint;
   const strategyChanged = state.promptVersion && state.promptVersion !== ADAPTATION_PROMPT_VERSION;

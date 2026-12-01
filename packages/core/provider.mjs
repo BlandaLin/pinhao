@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createRequestCooldown, providerCapacityFailure } from './request-recovery.mjs';
 import { recordUsage, TEXT_SEND_BUDGET_VERSION } from './usage.mjs';
-import { applyModelReasoning } from './model-reasoning.mjs';
+import { applyModelReasoning, rejectsReasoningParam } from './model-reasoning.mjs';
+import { inferPresetByBaseUrl } from './model-presets.mjs';
 import { createTextWire, decodeTextResponse, TEXT_WIRE_VERSION } from './text-wire.mjs';
 import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
@@ -17,7 +18,7 @@ export const REVIEW_PROTOCOL = 'pinhao-review-1';
 export const REQUEST_BATCH_LIMITS = Object.freeze({ maxCharacters: 14000, maxUnits: 16 });
 
 // Reasoning stays at the model default unless the user explicitly selects a supported override.
-const rejectedFields = { ceiling: new Set() };
+const rejectedFields = { ceiling: new Set(), reasoningMode: new Map() };
 export const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
 export function modelCompatibilityKey({ baseUrl, url, model } = {}) {
   let endpoint = String(baseUrl ?? url ?? '');
@@ -620,6 +621,10 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
   }, firstChunkMs);
   const baseUrl = String(connection.baseUrl ?? '');
   const compatibilityKey = modelCompatibilityKey(connection);
+  const { reasoning } = connection;
+  const explicitReasoning = reasoning && reasoning !== 'auto';
+  let reasoningFallback = explicitReasoning ? rejectedFields.reasoningMode.get(compatibilityKey) : undefined;
+  if (!reasoningFallback && reasoning === 'disabled' && inferPresetByBaseUrl(baseUrl)?.noDisableReasoning) reasoningFallback = 'low';
   const provider = createOpenAICompatible({
     name: 'user-provider', baseURL: baseUrl.replace(/\/+$/, ''), apiKey: connection.apiKey || undefined,
     fetch: async (url, options) => {
@@ -720,6 +725,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
           rawUsage, costCurrency: reportedCostCurrency(rawUsage), referenceCurrency: referenceUsageCurrency(rawUsage) });
       };
       // Every attempt (including fallbacks) carries the output fuse, so truncation stays bounded.
+      let streamFallback = false;
       const withBudget = requestOptions => {
         let body;
         try { body = JSON.parse(requestOptions.body); } catch { return { requestOptions, ceiling: false }; }
@@ -727,28 +733,32 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
         const declared = body.max_tokens !== undefined || body.max_completion_tokens !== undefined;
         const ceiling = !declared && (hardLimit ? Boolean(verified?.outputLimitField) : !fieldRejected(compatibilityKey, 'ceiling'));
         if (ceiling) body[verified?.outputLimitField ?? 'max_tokens'] = capacity.maxOutputTokens;
-        body = applyModelReasoning(body, connection);
-        return { requestOptions: { ...requestOptions, body: JSON.stringify(body) }, ceiling };
+        if (streamFallback) { body.stream = false; delete body.stream_options; }
+        const defaultBody = applyModelReasoning(body, connection, { fallback: 'omit' });
+        const tunedBody = reasoningFallback === 'omit' ? defaultBody : applyModelReasoning(defaultBody, connection, { fallback: reasoningFallback });
+        return { requestOptions: { ...requestOptions, body: JSON.stringify(tunedBody) }, ceiling, reasoningOverride: tunedBody !== defaultBody };
       };
       let prepared = withBudget(options);
       let response = await send(prepared.requestOptions);
       // Reuse only this endpoint/model's diagnosis, never another model on the same host.
-      for (let removed = 0; removed < 1 && [400, 422].includes(response.status); removed++) {
+      let ceilingFallback = false;
+      while ([400, 422].includes(response.status)) {
         const text = await response.clone().text();
-        const rejected = prepared.ceiling && rejectsCeiling(text) ? 'ceiling' : undefined;
-        if (!rejected) break;
-        markFieldRejected(compatibilityKey, rejected);
+        let rejected;
+        if (!ceilingFallback && prepared.ceiling && rejectsCeiling(text)) {
+          rejected = 'ceiling'; ceilingFallback = true;
+          markFieldRejected(compatibilityKey, rejected);
+        } else if (prepared.reasoningOverride && rejectsReasoningParam(text)) {
+          rejected = 'reasoning';
+          reasoningFallback = reasoningFallback === 'low' || reasoning === 'enabled' ? 'omit' : 'low';
+        } else if (!streamFallback && rejectsStream(text) && JSON.parse(prepared.requestOptions.body).stream === true) {
+          rejected = 'stream'; streamFallback = true;
+        } else break;
         await rememberRejectedUsage(text);
         prepared = withBudget(options);
         response = await send(prepared.requestOptions, rejected);
-      }
-      const streamRejection = [400, 422].includes(response.status) ? await response.clone().text() : '';
-      if (rejectsStream(streamRejection)) {
-        const body = JSON.parse(prepared.requestOptions.body);
-        if (body.stream === true) {
-          body.stream = false; delete body.stream_options;
-          await rememberRejectedUsage(streamRejection);
-          response = await send({ ...prepared.requestOptions, body: JSON.stringify(body) }, 'stream');
+        if (rejected === 'reasoning' && rejectedFields.reasoningMode.get(compatibilityKey) !== 'omit') {
+          rejectedFields.reasoningMode.set(compatibilityKey, reasoningFallback);
         }
       }
       if (response.ok && /^text\/event-stream(?:\s*;|$)/i.test(response.headers.get('content-type') ?? '') && response.body) {
@@ -860,7 +870,7 @@ export async function sdkProvider({ connection, role = 'unknown', system, prompt
     }
     // Channels without a project request ledger retain the session's usage instrumentation.
     if (!reserveSend) recordUsage({ role, model: connection.model, usage, rawUsage, outcome: 'succeeded' });
-    return { ...parsed, usage, finishReason, transportRequests, textCharacters, reasoningCharacters,
+    return { ...parsed, usage, finishReason, transportRequests, textCharacters, reasoningCharacters, ...(reasoningFallback ? { reasoningFallback } : {}),
       ...(rawUsage ? { rawUsage } : {}), ...(costCurrency ? { costCurrency } : {}),
       ...(terminal.providerMetadata ? { providerMetadata: terminal.providerMetadata } : {}), ...(requestId ? { requestId } : {}) };
   } catch (error) {

@@ -10,6 +10,25 @@ import { createRequestArtifact, readRequestArtifact } from '../core/request-arti
 import { setTimeout as delay } from 'node:timers/promises';
 import { configureRequestSlots, acquireRequestSlot, liveRequestSlots } from '../core/provider.mjs';
 
+test('technical transport sends reasoning fields even with a caller-provided output ceiling', async () => {
+  const baseUrl = 'https://dialects.invalid/v1';
+  for (const [connection, fields] of [
+    [{ baseUrl, reasoning: 'minimal', reasoningProtocol: 'enable-thinking' }, { enable_thinking: true, thinking_budget: 1024 }],
+    [{ baseUrl, reasoning: 'enabled', reasoningProtocol: 'reasoning-effort' }, { reasoning_effort: 'medium' }],
+    [{ baseUrl, reasoning: 'disabled', reasoningProtocol: 'chat-template-kwargs' }, { chat_template_kwargs: { enable_thinking: false } }],
+    [{ baseUrl: 'https://api.minimax.io/v1' }, { reasoning_split: true }],
+  ]) {
+    const body = { model: 'dialect-fixture', messages: [], max_tokens: 1024 };
+    const transport = createTechnicalTransport({ connection, fetchImpl: async (_url, input) => {
+      assert.deepEqual(JSON.parse(input.body), { ...body, ...fields });
+      return Response.json({ choices: [] });
+    } });
+    const response = await transport.fetch(`${connection.baseUrl}/chat/completions`, { body: JSON.stringify(body) });
+    await response.json();
+    await transport.flush();
+  }
+});
+
 test('output limit negotiation isolates endpoints and models and preserves unrelated provider errors', async () => {
   const attempts = [];
   let reject;

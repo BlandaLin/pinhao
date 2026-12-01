@@ -15,6 +15,7 @@ import { createDshRuntimeBridgeServer } from './dsh-runtime-bridge-server.mjs';
 import { createDshModelRelay } from './dsh-model-relay.mjs';
 import { dshModelCapacity, dshCompactionConfig } from './dsh-capacity.mjs';
 import { reasoningPreference } from '../core/model-reasoning.mjs';
+import { isLocalBaseUrl } from '../core/model-presets.mjs';
 import { MAX_MALFORMED_RESPONSE_RETRIES } from '../core/adaptation-budget.mjs';
 
 export { dshModelCapacity, dshCompactionConfig };
@@ -214,7 +215,9 @@ export async function runDshAdaptation(options) {
     assignment, requestContext, verifyCoverage, requestScopeChange, getExistingUnits,
     research, diagnostics = false, requestTimeoutMs = 300000, dsh = {} } = options;
   if (!lab || !gameDir || !workspaceDir) throw fault('DSH_CONTEXT_REQUIRED', 'Technical adaptation needs a source, workspace and adapter laboratory');
-  if (!connection?.model || !connection?.baseUrl || !connection?.apiKey) throw fault('TECHNICAL_CONNECTION_REQUIRED', 'Configure the technical model before starting');
+  if (!connection?.model || !connection?.baseUrl || (!connection.apiKey && !isLocalBaseUrl(connection.baseUrl))) {
+    throw fault('TECHNICAL_CONNECTION_REQUIRED', 'Configure the technical model before starting');
+  }
   const jobId = assignment?.id ?? requestContext?.jobId ?? 'coordinator', requestId = requestContext?.adaptationRequestId ?? 'local';
   const jobKey = hash([project.id, requestId, jobId]);
   const recheck = incrementalRecheckContext(project.adaptationRequest);
@@ -261,7 +264,8 @@ export async function runDshAdaptation(options) {
     const { contextWindow, maxTokens, capacitySource } = dshModelCapacity(connection, dsh);
     const compactionConfig = dshCompactionConfig({ contextWindow, maxTokens });
     const profileDigest = hash([await readFile(patchFile, 'utf8'), await readFile(pluginFile, 'utf8'), DSH_BACKEND_VERSION,
-      runtime.mode, runtime.artifactDigest, connection.baseUrl, reasoningPreference(connection),
+      runtime.mode, runtime.artifactDigest, connection.baseUrl,
+      { ...reasoningPreference(connection), ...(connection.protocol && { protocol: connection.protocol }) },
       modelProfile({ model: connection.model, contextWindow, maxTokens }), compactionConfig]);
     const sourceIdentity = project.sourceFingerprint ?? initialCoverage?.sourceContextHash;
     if (!sourceIdentity) throw fault('DSH_SOURCE_IDENTITY_REQUIRED', 'The host must bind a real source fingerprint before a runtime can start');

@@ -22,7 +22,7 @@ const line = index => ({ id: `line-${index}`, kind: 'dialogue', tokens: [],
   source: `Nobody crossed the empty platform after the lanterns went out and the rain stopped ${String(index).padStart(3, '0')}.`,
   context: { file: 'dialogue.json', event: 1, page: 0 } });
 
-async function fixture(t, { count, concurrency = 1, failSceneSend = () => false, sceneTransport, legacyBudget, baseUrl, verifiedBilling } = {}) {
+async function fixture(t, { count, concurrency = 1, failSceneSend = () => false, sceneTransport, legacyBudget, baseUrl, verifiedBilling, reasoning } = {}) {
   const units = Array.from({ length: count }, (_, index) => line(index));
   const root = await mkdtemp(path.join(tmpdir(), 'pinhao-scene-budget-'));
   const gameDir = path.join(root, 'original'), dataDir = path.join(root, 'data');
@@ -79,7 +79,7 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
   const settings = defaultSettings();
   settings.concurrency = concurrency;
   settings.connection = { ...settings.connection, baseUrl: baseUrl ?? 'http://localhost:1/v1', model: 'local-scene-budget',
-    maxOutputTokens: 1400, verifiedBilling };
+    maxOutputTokens: 1400, verifiedBilling, ...reasoning };
   if (legacyBudget) inspect(store => store.put('settings', { id: 'global', ...settings, textRequestBudget: legacyBudget }));
   service = await open();
   if (!legacyBudget) await service.saveSettings(settings);
@@ -335,6 +335,36 @@ const readEvents = async request => (await readFile(path.join(request.artifact.d
   .trim().split('\n').map(line => JSON.parse(line));
 
 const verifiedBilling = { maxInputTokens: 1200, outputLimitField: 'max_tokens', currency: 'USD', inputPerMillion: 8, outputPerMillion: 8 };
+
+for (const maxActualSends of [2, 3]) {
+  test(`reasoning fallback uses the review ledger and obeys its ${maxActualSends}-send cap`, async t => {
+    const endpoint = await serveText(t, (response, input) => {
+      if (input.reasoning_effort === undefined) return completeReview(response, input);
+      response.writeHead(422, { 'content-type': 'application/json' });
+      response.end(JSON.stringify({ error: { param: 'reasoning_effort', message: 'Unsupported value for reasoning_effort' } }));
+    });
+    const f = await fixture(t, { count: 1, baseUrl: endpoint.baseUrl, verifiedBilling,
+      reasoning: { reasoning: 'disabled', reasoningProtocol: 'reasoning-effort' }, legacyBudget: { maxActualSends } });
+    await f.start();
+    const result = await f.run();
+    const [task] = f.sceneTasks();
+    assert.equal(f.usage(), maxActualSends);
+    assert.deepEqual(awaiting(f), []);
+    const entry = ledgerEntry(f, task.requestHistory.at(-1).id);
+    assert.deepEqual(Object.keys(entry.sends), Array.from({ length: maxActualSends }, (_, index) => String(index + 1)));
+    if (maxActualSends === 2) {
+      assert.equal(result.status, 'paused');
+      assert.equal(task.textStop?.code, 'TEXT_REQUEST_BUDGET_STOP');
+      assert.equal(task.textStop?.reason, 'text-send-limit');
+      assert.equal(task.textRecovery?.[0]?.attempts['compatibility:reasoning'], 1);
+      assert.deepEqual(endpoint.requests.map(({ input }) => input.reasoning_effort), ['none', 'low']);
+    } else {
+      assert.equal(result.status, 'completed', result.lastError);
+      assert.equal(result.proofread, 1);
+      assert.deepEqual(endpoint.requests.map(({ input }) => input.reasoning_effort), ['none', 'low', undefined]);
+    }
+  });
+}
 
 for (const [stage, code, setup] of [
   ['tls', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', async t => {

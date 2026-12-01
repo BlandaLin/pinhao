@@ -66,7 +66,7 @@ async function provider(t, action) {
     try {
       const chunks = []; for await (const part of input) chunks.push(part);
       const body = JSON.parse(Buffer.concat(chunks)); requests.push(body);
-      const message = await action(body, requests.length);
+      const message = await action(body, requests.length, input.headers);
       if (message._httpError) {
         output.writeHead(message._httpError.status, { 'content-type': 'application/json' });
         output.end(JSON.stringify(message._httpError.body));
@@ -143,16 +143,26 @@ test('T01/T07: actual pinned runtime and tool bridge return quick script output 
   assert.deepEqual(await readFile(f.options.statePath), frozen, 'foreign caller cannot rewrite the owner checkpoint');
 });
 
-test('T01: SDK completes SSE tool calls before upstream EOF without being mistaken for user cancellation', { ...runtimeCheck, timeout: 120000 }, async t => {
-  const local = await provider(t, async (_body, index) => index === 1 ? {
-    _stream: [{ role: 'assistant', tool_calls: [
-      { index: 0, id: 'inspect-context-stream', type: 'function', function: { name: 'inspect_context', arguments: '{}' } },
-      { index: 1, id: 'inspect-coverage-stream', type: 'function', function: { name: 'inspect_coverage', arguments: '{}' } },
-    ] }], _streamFinishReason: 'tool_calls', _afterDoneMs: 750,
-  } : { content: 'The saved context and coverage are available; no adapter has been verified.' });
+test('T01: keyless loopback SDK completes SSE tool calls before EOF and replays their exact reasoning', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const reasoning = ' Inspect the execution context.\nCheck the coverage. ';
+  const upstreamAuthorization = [];
+  const local = await provider(t, async (_body, index, headers) => {
+    upstreamAuthorization.push(headers.authorization);
+    return index === 1 ? {
+      _stream: [{ role: 'assistant', reasoning_content: reasoning.slice(0, 17) },
+        { reasoning_content: reasoning.slice(17), tool_calls: [
+          { index: 0, id: 'inspect-context-stream', type: 'function', function: { name: 'inspect_context', arguments: '{}' } },
+          { index: 1, id: 'inspect-coverage-stream', type: 'function', function: { name: 'inspect_coverage', arguments: '{}' } },
+        ] }], _streamFinishReason: 'tool_calls', _afterDoneMs: 750,
+    } : { content: 'The saved context and coverage are available; no adapter has been verified.' };
+  });
   const f = await fixture(t, local.baseUrl, { name: 'sse-tool-terminal-before-eof' });
+  delete f.options.connection.apiKey;
   const result = await runDshAdaptation(f.options);
   assert.equal(local.requests.length, 2, JSON.stringify({ stopReason: result.stopReason, error: result.error }));
+  assert.deepEqual(upstreamAuthorization, [undefined, undefined]);
+  const assistant = local.requests[1].messages.find(message => message.tool_calls?.some(call => call.id === 'inspect-context-stream'));
+  assert.equal(assistant?.reasoning_content, reasoning);
   const calls = local.requests[1].messages.filter(message => message.role === 'tool');
   assert.ok(calls.some(message => message.tool_call_id === 'inspect-context-stream'), JSON.stringify(calls));
   assert.ok(calls.some(message => message.tool_call_id === 'inspect-coverage-stream'), JSON.stringify(calls));
@@ -420,10 +430,12 @@ for (const scenario of [{ name: 'before-idle', sleep: 0.6, responseDelay: 950 },
 
 test('T04: budget-blocked completion stays not-sent, resumes same session without rerunning script', { ...runtimeCheck, timeout: 180000 }, async t => {
   const code = "from pathlib import Path\nimport time\np=Path('run-count.txt')\np.write_text(str(int(p.read_text())+1) if p.exists() else '1')\ntime.sleep(1.4)\nprint('budget-boundary-result',flush=True)";
+  const reasoning = ' Start the script once and keep its result.\n';
   const local = await provider(t, async (_body, index) => index === 1
-    ? tool('run_workspace', { program: 'python', args: ['-c', code] }, 'one-original-run')
+    ? { ...tool('run_workspace', { program: 'python', args: ['-c', code] }, 'one-original-run'), reasoning_content: reasoning }
     : { content: 'The original process should be used, not run again.' });
   const f = await fixture(t, local.baseUrl, { maxHttp: 2, name: 'completion-resume' });
+  delete f.options.connection.apiKey;
   const options = { ...f.options, dsh: { ...f.options.dsh, initialWaitMs: 10 } };
   const first = await runDshAdaptation(options);
   assert.equal(first.stopReason, 'ADAPTATION_BUDGET_EXHAUSTED', JSON.stringify(first.error));
@@ -438,6 +450,8 @@ test('T04: budget-blocked completion stays not-sent, resumes same session withou
   assert.equal(resumed.state.backend.sessionId, prior.backend.sessionId);
   assert.equal(local.requests.length, 3, JSON.stringify(resumed.error));
   assert.match(JSON.stringify(local.requests[2].messages), /budget-boundary-result/);
+  const originalCall = local.requests[2].messages.find(message => message.tool_calls?.some(call => call.id === 'one-original-run'));
+  assert.equal(originalCall?.reasoning_content, reasoning);
   assert.equal(await readFile(path.join(f.workspaceDir, 'run-count.txt'), 'utf8'), '1');
   assert.equal(resumed.state.backend.pendingRuns[pending[0].runId].delivered, true);
 });

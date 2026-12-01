@@ -960,6 +960,67 @@ test('technical SDK streaming keeps a progressing tool call alive and executes i
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 }));
 
+test('technical tool calls echo reasoning_content on the next request and after checkpoint restart', () => temporary(async directory => {
+  const requests = [];
+  const reasoning = [' Inspect the first resource.\n', ' Check the second resource before finishing. '];
+  const toolReasoning = body => Object.fromEntries(body.messages.flatMap(message => (message.tool_calls ?? []).map(call => [call.id, message.reasoning_content])));
+  const server = http.createServer(async (request, response) => {
+    let raw = ''; for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw), index = requests.push(body) - 1;
+    const history = toolReasoning(body);
+    if (Object.values(history).some(value => !value)
+        || body.model === 'fixture-thinking' && reasoning.slice(0, index).some((value, position) => history[`read-${position}`] !== value)) {
+      response.writeHead(400, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ error: { message: 'The reasoning_content in the assistant tool call is missing or changed.' } }));
+      return;
+    }
+    const completion = { id: `reasoning-${index}`, created: 1, model: 'fixture-thinking' };
+    const toolCall = position => ({ id: `read-${position}`, type: 'function', function: { name: 'read_resource', arguments: JSON.stringify({ file: `${['a', 'b'][position]}.json` }) } });
+    if (index === 0) {
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      const emit = (delta, finish_reason = null) => {
+        const data = { ...completion, object: 'chat.completion.chunk', choices: [{ index: 0, delta, finish_reason }] };
+        response.write(`data: ${JSON.stringify(data)}\n\n`);
+      };
+      emit({ role: 'assistant', reasoning_content: reasoning[0].slice(0, 11) });
+      emit({ reasoning_content: reasoning[0].slice(11), tool_calls: [{ index: 0, ...toolCall(0) }] });
+      emit({}, 'tool_calls');
+      response.end('data: [DONE]\n\n');
+    } else {
+      response.writeHead(200, { 'Content-Type': 'application/json' });
+      response.end(JSON.stringify({ ...completion, object: 'chat.completion', choices: [{ index: 0, finish_reason: index === 1 ? 'tool_calls' : 'stop',
+        message: index === 1 ? { role: 'assistant', content: null, reasoning_content: reasoning[1], tool_calls: [toolCall(1)] }
+          : { role: 'assistant', content: 'Resource reads confirmed.' } }] }));
+    }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const statePath = path.join(directory, 'progress.jsonl');
+    const input = { ...base(fakeLab()), workspaceDir: path.join(directory, 'work'), statePath,
+      connection: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'fixture-thinking', reasoning: 'enabled', reasoningProtocol: 'thinking-object' } };
+    const initial = await runAdaptation({ ...input, maxSteps: 2 });
+    assert.equal(initial.stopReason, 'step-limit', JSON.stringify(initial.error));
+    assert.deepEqual(toolReasoning(requests[1]), { 'read-0': reasoning[0] });
+    const saved = await readAdaptationState(statePath);
+    assert.deepEqual(saved.conversation.flat().filter(message => message.role === 'assistant')
+      .flatMap(message => message.content.filter(part => part.type === 'reasoning').map(part => part.text)), reasoning);
+    const resumed = await runAdaptation({ ...input, maxSteps: 1 });
+    assert.equal(resumed.status, 'needs-review', JSON.stringify(resumed.error));
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every(body => body.thinking?.type === 'enabled'));
+    assert.deepEqual(toolReasoning(requests[2]), { 'read-0': reasoning[0], 'read-1': reasoning[1] });
+    assert.deepEqual(requests[2].messages.filter(message => message.role === 'tool').map(message => message.tool_call_id), ['read-0', 'read-1']);
+    const changed = await runAdaptation({ ...input, maxSteps: 1, connection: { ...input.connection, model: 'other-fixture' } });
+    assert.equal(changed.status, 'needs-review', JSON.stringify(changed.error));
+    assert.equal(requests.length, 4);
+    assert.deepEqual(toolReasoning(requests[3]), {});
+    assert.ok(requests[3].messages.every(message => message.role !== 'tool'));
+    const evidencePrefix = '主机已保存的接续证据：';
+    const evidence = JSON.parse(requests[3].messages.find(message => message.content?.startsWith(evidencePrefix)).content.slice(evidencePrefix.length));
+    assert.equal(evidence.observations.filter(observation => observation.tool === 'read_resource' && observation.evidenceId).length, 2);
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+}));
+
 test('cancelling an incomplete streamed technical tool call saves progress without executing the partial tool', () => temporary(async directory => {
   const partial = Promise.withResolvers(), controller = new AbortController();
   const server = http.createServer(async (request, response) => {

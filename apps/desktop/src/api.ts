@@ -12,7 +12,7 @@ export const nativeDesktop = Boolean(window.pinhao);
 
 function browserApi(): DesktopApi {
   return new Proxy({} as DesktopApi, {
-    get(_target, method: string) {
+    get(_target, method: keyof DesktopApi) {
       if (method === "onChanged") return undefined;
       return async (input: unknown = {}) => {
         const response = await fetch(`/api/${method}`, {

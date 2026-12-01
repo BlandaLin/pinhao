@@ -14,7 +14,19 @@ export interface VerifiedModelBilling {
   inputPerMillion?: number;
   outputPerMillion?: number;
 }
-export interface ModelConnection { baseUrl: string; model: string; apiKey?: string; hasKey?: boolean; reasoning?: 'auto' | 'enabled' | 'disabled'; contextWindow?: number; maxOutputTokens?: number; verifiedBilling?: VerifiedModelBilling; }
+export type ReasoningMode = 'auto' | 'enabled' | 'disabled' | 'minimal';
+export type ReasoningProtocol = 'auto' | 'thinking-object' | 'enable-thinking' | 'reasoning-effort' | 'openrouter' | 'chat-template-kwargs';
+export interface ModelConnection {
+  baseUrl: string; model: string; apiKey?: string; hasKey?: boolean;
+  presetId?: string; protocol?: 'openai-compatible'; reasoning?: ReasoningMode; reasoningProtocol?: ReasoningProtocol;
+  contextWindow?: number; maxOutputTokens?: number; verifiedBilling?: VerifiedModelBilling;
+}
+export interface ConnectionTestResult {
+  ok: boolean; message: string; note?: string; code?: string; statusCode?: number; category?: string; retryAfterMs?: number;
+}
+export interface ModelListInput { baseUrl?: string; apiKey?: string; role?: Role | 'shared'; }
+export type ModelListResult = { ok: true; models: string[]; normalizedBaseUrl: string }
+  | { ok: false; message: string; code?: string; statusCode?: number; category?: string };
 export interface TextRequestBudget {
   maxActualSends?: number;
   maxEvidenceContinuations?: number;
@@ -371,7 +383,8 @@ export interface DesktopApi {
   versionCarryoverDetails(input: VersionCarryoverQuery): Promise<VersionCarryoverPage>;
   listText(input: { projectId: string; unitId?: string; offset?: number; limit?: number; search?: string; filter?: string; reviewRoundId?: string }): Promise<TextPage>;
   saveSettings(input: Settings): Promise<Settings>;
-  testConnection(input: { role?: Role | 'shared' }): Promise<{ ok: boolean; message: string; statusCode?: number; category?: string; retryAfterMs?: number }>;
+  testConnection(input: { role?: Role | 'shared' }): Promise<ConnectionTestResult>;
+  listModels(input?: ModelListInput): Promise<ModelListResult>;
   startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
   continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
   retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean; lcfEngine?: LcfEngine }): Promise<ProjectDetail>;

@@ -131,6 +131,23 @@ test('wrong job token, alternate endpoint and different model never reach upstre
   assert.equal(actual, 0);
 });
 
+test('keyless upstream is limited to loopback and still requires the internal job token', async t => {
+  for (const baseUrl of [connection.baseUrl, 'https://localhost.example/v1']) {
+    await assert.rejects(createDshModelRelay({ connection: { baseUrl, model } }), { code: 'TECHNICAL_CONNECTION_REQUIRED' });
+  }
+  const authorization = [];
+  const relay = await createDshModelRelay({ connection: { baseUrl: 'http://127.0.0.1:1234/v1', model, apiKey: '' },
+    fetchImpl: async (_url, input) => { authorization.push(input.headers.authorization); return response(); } });
+  t.after(() => relay.close());
+  const rejected = await send(relay, {}, 'wrong');
+  assert.equal(rejected.status, 401);
+  assert.equal((await rejected.json()).error.message, 'Invalid job model token');
+  const accepted = await send(relay);
+  assert.equal(accepted.status, 200);
+  await accepted.text();
+  assert.deepEqual(authorization, [undefined]);
+});
+
 test('JSON completion for stream request uses actual paid response instead of another fetch', async t => {
   const context = owner(1); let actual = 0;
   const relay = await createDshModelRelay({ connection, requestContext: context, fetchImpl: async (_url, input) => {

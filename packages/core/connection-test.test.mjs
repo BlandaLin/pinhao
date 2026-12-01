@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
 import { decodeTextResponse } from './text-wire.mjs';
@@ -113,6 +114,63 @@ test('model capacity persists through settings and reaches the selected technica
   await assert.rejects(service.saveSettings({ ...restored, connection: { ...restored.connection, contextWindow: -1 } }), /正整数/);
   const cleared = await service.saveSettings({ ...restored, connection: { ...restored.connection, contextWindow: undefined, maxOutputTokens: undefined } });
   assert.equal(cleared.connection.contextWindow, undefined); assert.equal(cleared.connection.maxOutputTokens, undefined);
+});
+
+test('connection probe remembers a model-specific low fallback and restores its protocol settings after restart', async t => {
+  const requests = [];
+  const server = createServer(async (request, response) => {
+    let raw = ''; for await (const chunk of request) raw += chunk;
+    const body = JSON.parse(raw);
+    requests.push([body.model, body.reasoning_effort, request.headers.authorization]);
+    response.setHeader('content-type', 'application/json');
+    if (body.model === 'mandatory-reasoning' && body.reasoning_effort === 'none') {
+      response.statusCode = 400;
+      response.end(JSON.stringify({ error: { param: 'reasoning_effort', message: "Invalid value 'none' for reasoning_effort. Supported values: 'low', 'medium', 'high'." } }));
+      return;
+    }
+    if (body.model === 'no-reasoning-control' && body.reasoning_effort !== undefined) {
+      response.statusCode = 422;
+      response.end(JSON.stringify({ error: { message: 'Unsupported parameter: reasoning_effort' } }));
+      return;
+    }
+    response.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: '{"records":[]}' }, finish_reason: 'stop' }] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const parent = path.resolve('local', 'connection-test-fixtures'); await mkdir(parent, { recursive: true });
+  const directory = await mkdtemp(path.join(parent, 'reasoning-fallback-'));
+  const options = { dataDir: directory, worker: async () => ({ engines: [] }) };
+  let service = await createService(options);
+  t.after(async () => { await service.close(); await rm(directory, { recursive: true, force: true }); });
+  const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+  const settings = await service.saveSettings({ ...defaultSettings(), connection: {
+    baseUrl: `${baseUrl}/chat/completions/`, model: 'mandatory-reasoning', reasoning: 'disabled',
+    presetId: 'vllm', protocol: 'openai-compatible', reasoningProtocol: 'reasoning-effort',
+  } });
+  assert.equal(settings.connection.baseUrl, baseUrl);
+  assert.match((await service.testConnection({ role: 'technical' })).note, /最低推理/);
+  await service.close(); service = await createService(options);
+  const restored = (await service.snapshot()).settings;
+  assert.deepEqual(restored.connection, settings.connection);
+  assert.equal(restored.connection.reasoningProtocol, 'reasoning-effort');
+  assert.equal(restored.connection.protocol, 'openai-compatible');
+  assert.equal(restored.connection.presetId, 'vllm');
+  const probe = await service.testConnection({ role: 'technical' });
+  assert.equal(probe.ok, true);
+  assert.match(probe.note, /最低推理/);
+  await service.saveSettings({ ...restored, connection: { ...restored.connection, model: 'other-model' } });
+  const other = await service.testConnection({ role: 'technical' });
+  assert.equal(other.ok, true);
+  assert.equal(other.note, undefined);
+  await service.saveSettings({ ...restored, connection: { ...restored.connection, model: 'no-reasoning-control', reasoning: 'enabled' } });
+  const defaultMode = await service.testConnection({ role: 'technical' });
+  assert.equal(defaultMode.ok, true);
+  assert.match(defaultMode.note, /模型默认/);
+  assert.deepEqual(requests, [
+    ['mandatory-reasoning', 'none', undefined], ['mandatory-reasoning', 'low', undefined],
+    ['mandatory-reasoning', 'low', undefined], ['other-model', 'none', undefined],
+    ['no-reasoning-control', 'medium', undefined], ['no-reasoning-control', undefined, undefined],
+  ]);
 });
 
 test('text connection probes exercise one real short-tag target and explicit review coverage without changing technical JSON', async t => {

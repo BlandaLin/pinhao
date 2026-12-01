@@ -54,7 +54,9 @@ import { buildNativeSourceContext, confirmedSourceFact } from '../exchange/sourc
 import { createRequestArtifact, recoverTextRequest, textReplayContext, textReplaySettlement, textRequestBindingHash, loadTextRequestLedger } from './request-artifacts.mjs';
 import { loadReferenceEstimate } from './reference-pricing.mjs';
 import { REVIEW_DIAGNOSTICS_VERSION, groupReviewDiagnostics, describeRemainingCoverage, markCoverageStale } from '../technical/review-diagnostics.mjs';
-import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
+import { applyModelReasoning, modelConnectionIdentityFields, reasoningPreference } from './model-reasoning.mjs';
+import { listModelsForConnection, sameModelOrigin } from './model-discovery.mjs';
+import { normalizeBaseUrl } from './model-presets.mjs';
 import { groupUnits, createRunScope, shrinkTextPage, textRetryPage, textTargetGroups, textPageCapacityFailure, retainTaskUnits } from './unit-grouping.mjs';
 import { createButtonEquivalence, sameButtonProof } from './button-equivalence.mjs';
 import { createServiceEditing } from './service-editing.mjs';
@@ -476,7 +478,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const selected = settings.roles.technical.useShared ? settings.connection : settings.roles.technical.connection;
     return sha256(['adaptation-flow-4', nativeRevision, project.sourceFingerprint, project.verificationCapabilityFingerprint,
       selected.baseUrl, selected.model, selected.keyCipher, selected.contextWindow, selected.maxOutputTokens,
-      ...Object.values(reasoningPreference(selected))]);
+      ...modelConnectionIdentityFields(selected)]);
   };
   const refreshVerificationCapabilities = async project => {
     if (!project.adaptationRequest) return project;
@@ -534,7 +536,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const selected = connection ?? (settings.roles[connectionRole]?.useShared ? settings.connection : settings.roles[connectionRole]?.connection);
     return sha256([role ?? '', unit.revision, unit.sourceHash, project.nameGlossary?.hash,
       project.status === 'running' ? project.runConfig?.targetLanguage : settings.targetLanguage,
-      selected?.baseUrl, selected?.model, selected?.keyCipher, ...Object.values(reasoningPreference(selected))]);
+      selected?.baseUrl, selected?.model, selected?.keyCipher, ...modelConnectionIdentityFields(selected)]);
   };
   const skipCycle = (projectId, unit, role) => {
     const key = skipKeyFor(projectId, unit, role);
@@ -702,6 +704,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const connectionFor = async (role, fixed) => {
     const selected = fixed ?? configuredConnection(role);
     const connection = { baseUrl: selected.baseUrl, model: selected.model, ...reasoningPreference(selected), ...connectionCapacity(selected),
+      ...(selected.protocol && { protocol: selected.protocol }), ...(selected.presetId && { presetId: selected.presetId }),
       verifiedBilling: normalizeVerifiedBilling(selected) };
     if (!connection.model.trim()) throw new Error(role === 'technical' ? '请在模型设置中填写技术模型名称，或为技术助手选择已配置的共享连接' : '请在设置中填写模型名称');
     const url = new URL(connection.baseUrl);
@@ -1831,7 +1834,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     const recoveryBinding = { taskId: task.id, projectId: task.projectId, role: task.role,
       targets: pending.map(({ id, sourceHash, revision }) => ({ id, sourceHash, revision })), wire: prompt.wire?.state,
       dependencyHash: task.dependencyHash, reviewScopeVersion: task.reviewRoundId ? reviewVoiceScopeVersion(task.reviewScopeVersion, voiceBinding) : task.reviewScopeVersion,
-      targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model, reasoning: connection.reasoning },
+      targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model,
+        ...reasoningPreference(connection), protocol: connection.protocol },
       system: sha256(prompt.system), prompt: sha256(prompt.prompt),
       replayContext: textReplayContext(prompt.wire, voiceBinding, staged?.receipts ?? task.evidenceReadReceipts ?? [], semanticReceipts) };
     const logicalStepId = task.logicalStepId ?? task.id;
@@ -1887,7 +1891,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       return store.transaction(task.projectId, () => {
         const current = store.one('tasks', task.id);
         if (!current || current.textRecoveryWindowId !== task.textRecoveryWindowId) return { ok: false, reason: 'text-request-binding-mismatch' };
-        const recovery = textRecoveryFailure(current, pending, `compatibility:${compatibilityField}`, 1);
+        const recovery = textRecoveryFailure(current, pending, `compatibility:${compatibilityField}`, compatibilityField === 'reasoning' ? 2 : 1);
         if (!recovery.allowed) return { ok: false, reason: 'text-compatibility-limit' };
         const admitted = reserve();
         if (admitted.ok) { task = recovery.task; store.putTask(task.projectId, task); onTask(task); }
@@ -4083,7 +4087,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         lowRiskMenuReviewPercent: percent,
         textRequestBudget: normalizeTextRequestBudget(input.textRequestBudget ?? settings.textRequestBudget, { auto: true }) };
       const persistConnection = async (incoming, previous) => {
-        const result = { baseUrl: String(incoming?.baseUrl ?? '').trim(), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
+        const result = { baseUrl: normalizeBaseUrl(incoming?.baseUrl), model: String(incoming?.model ?? '').trim(), ...reasoningPreference(incoming), ...connectionCapacity(incoming) };
+        if (incoming?.protocol !== undefined && incoming.protocol !== 'openai-compatible') throw new Error('模型 API 协议不受支持');
+        if (incoming?.protocol) result.protocol = incoming.protocol;
+        if (typeof incoming?.presetId === 'string' && incoming.presetId.trim()) result.presetId = incoming.presetId.trim();
         const url = new URL(result.baseUrl);
         if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('API 地址格式无效');
         applyModelReasoning({}, result);
@@ -4094,7 +4101,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           if (!secrets?.encrypt) throw new Error('请通过桌面主机保存密钥');
           secretValues.add(incoming.apiKey);
           result.keyCipher = await secrets.encrypt(incoming.apiKey);
-        } else if (previous?.keyCipher) result.keyCipher = previous.keyCipher;
+        } else if (previous?.keyCipher && sameModelOrigin(result.baseUrl, previous.baseUrl)) result.keyCipher = previous.keyCipher;
         return result;
       };
       next.connection = await persistConnection(input.connection, settings.connection);
@@ -4106,6 +4113,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       next.targetLanguage = input.targetLanguage?.trim() || defaultTargetLanguage;
       next.fontPath = typeof input.fontPath === 'string' ? input.fontPath : '';
       settings = next; configureRequestSlots(settings.concurrency); store.put('settings', settings); emit(); wake(); return publicSettings(settings);
+    },
+    async listModels({ role = 'shared', ...input } = {}) {
+      if (role !== 'shared' && !roles.includes(role)) return { ok: false, message: '模型连接角色无效' };
+      return listModelsForConnection(input, role === 'shared' ? settings.connection : configuredConnection(role), secrets);
     },
     async testConnection({ role = 'translation' } = {}) {
       if (active.size >= settings.concurrency) return { ok: false, message: '任务池正在处理模型请求，请稍后测试连接。' };
@@ -4126,7 +4137,9 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           : result?.records?.length === 1 && result.records[0].id === 'connection-probe' && typeof result.records[0].translation === 'string' && Boolean(result.records[0].translation.trim());
         if (!valid || result.responseRepair || result.evidenceRequests?.length) throw Object.assign(
           new Error('接口已响应，但短文字交稿未通过，请检查模型返回格式后重试'), { code: 'INVALID_RESPONSE', category: 'response_structure' });
-        return { ok: true, message: wire ? '接口连接与短文字交稿测试通过' : '接口连接与基础返回测试通过' };
+        const note = result.reasoningFallback === 'low' ? '已自动切换为最低推理模式'
+          : result.reasoningFallback === 'omit' ? '接口拒绝了推理参数，已改用模型默认设置' : undefined;
+        return { ok: true, message: wire ? '接口连接与短文字交稿测试通过' : '接口连接与基础返回测试通过', ...(note && { note }) };
       } catch (error) {
         const statusCode = Number(error?.statusCode);
         const retryAfterMs = Number(error?.retryAfterMs);
@@ -4358,8 +4371,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           if (resuming && mode !== 'repair' && !languageChanged && task.status === 'skipped') {
             const connectionRole = task.role === 'proofreading' ? 'translation' : task.role;
             const selected = settings.roles[connectionRole]?.useShared ? settings.connection : settings.roles[connectionRole]?.connection;
-            const sameConnection = sha256([task.connection?.baseUrl, task.connection?.model, task.connection?.keyCipher, ...Object.values(reasoningPreference(task.connection))])
-              === sha256([selected?.baseUrl, selected?.model, selected?.keyCipher, ...Object.values(reasoningPreference(selected))]);
+            const sameConnection = sha256([task.connection?.baseUrl, task.connection?.model, task.connection?.keyCipher, ...modelConnectionIdentityFields(task.connection)])
+              === sha256([selected?.baseUrl, selected?.model, selected?.keyCipher, ...modelConnectionIdentityFields(selected)]);
             if (sameConnection && (task.reviewRoundId || task.unitIds.every(id => store.unit(projectId, id)?.status !== 'pending'))) continue;
           }
           store.putTask(projectId, { ...clearTextRecovery(task), textRecoveryWindowId: windowId,

@@ -43,7 +43,8 @@ function lowerOutputLimit(error, field, current) {
 // Preserve the original bytes when the caller already supplies a supported request.
 function withOutputCeiling(input, body, host, connection, defaultOutputTokens) {
   if (!Array.isArray(body?.messages)) return { input, body };
-  const next = applyModelReasoning({ ...body }, connection);
+  const reasoned = applyModelReasoning(body, connection);
+  const next = { ...reasoned };
   let ceiling = false;
   if (next.max_tokens === undefined && next.max_completion_tokens === undefined && !fieldRejected(host, 'ceiling')) {
     next.max_tokens = defaultOutputTokens; ceiling = true;
@@ -51,7 +52,7 @@ function withOutputCeiling(input, body, host, connection, defaultOutputTokens) {
   const field = next.max_tokens != null ? 'max_tokens' : 'max_completion_tokens';
   const limit = confirmedOutputLimits.get(host);
   if (Number.isSafeInteger(next[field]) && next[field] > limit) next[field] = limit;
-  const changed = next[field] !== body[field] || next.reasoning !== body.reasoning || next.thinking !== body.thinking;
+  const changed = reasoned !== body || next[field] !== body[field];
   return { input: changed ? { ...input, body: JSON.stringify(next) } : input, body: next, ceiling, field };
 }
 

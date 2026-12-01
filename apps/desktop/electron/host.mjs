@@ -14,7 +14,7 @@ export { seedDefaultFont } from './fonts.mjs';
 
 export const serviceMethods = new Set([
   'snapshot', 'createProject', 'beginProject', 'reconnectProject', 'getProject', 'listProjectIssues', 'listText', 'saveSettings',
-  'testConnection', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision',
+  'testConnection', 'listModels', 'startProject', 'continueAvailableText', 'retryAdaptation', 'pauseProject', 'cancelProject', 'deleteProject', 'saveText', 'setWolfExportDecision',
   'exportPackage', 'importPackage', 'buildProject', 'completionReport', 'exportRelease', 'cleanupProject',
   'readVoiceMemory', 'readVoiceSource', 'readVoiceEvidence', 'changeVoiceMemory',
   'bindVersionCarryover', 'previewVersionCarryover', 'applyVersionCarryover', 'rejectVersionCarryover', 'versionCarryoverDetails',

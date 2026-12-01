@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { applyModelReasoning, reasoningPreference } from './model-reasoning.mjs';
+import { applyModelReasoning, modelConnectionIdentityFields, reasoningPreference, rejectsReasoningParam, resolveReasoningProtocol } from './model-reasoning.mjs';
+import { inferPresetByBaseUrl, isLocalBaseUrl, MODEL_PROVIDER_PRESETS } from './model-presets.mjs';
 import { sdkProvider } from './provider.mjs';
 import { createTechnicalTransport } from '../technical/model-transport.mjs';
 
@@ -34,6 +35,123 @@ test('default reasoning leaves request bodies and retry identities untouched; un
     assert.throws(() => applyModelReasoning(body, { baseUrl, reasoning: 'disabled' }), { code: 'MODEL_REASONING_UNSUPPORTED' });
   }
   assert.throws(() => reasoningPreference({ reasoning: 'hide' }), /模型推理请选择/);
+});
+
+test('all 19 OpenAI-compatible presets infer their dialect from exact hostnames and local ports', () => {
+  const presets = [
+    ['deepseek', 'https://api.deepseek.com', 'thinking-object'],
+    ['dashscope-cn', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'enable-thinking'],
+    ['volcengine-ark', 'https://ark.cn-beijing.volces.com/api/v3', 'thinking-object'],
+    ['bigmodel-cn', 'https://open.bigmodel.cn/api/paas/v4', 'thinking-object'],
+    ['siliconflow-cn', 'https://api.siliconflow.cn/v1', 'enable-thinking'],
+    ['moonshot-cn', 'https://api.moonshot.cn/v1', 'thinking-object'],
+    ['minimax-cn', 'https://api.minimaxi.com/v1', 'reasoning-effort'],
+    ['openrouter', 'https://openrouter.ai/api/v1', 'openrouter'],
+    ['openai', 'https://api.openai.com/v1', 'reasoning-effort'],
+    ['gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', 'reasoning-effort'],
+    ['xai', 'https://api.x.ai/v1', 'reasoning-effort'],
+    ['dashscope-intl', 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1', 'enable-thinking'],
+    ['z-ai', 'https://api.z.ai/api/paas/v4', 'thinking-object'],
+    ['siliconflow-intl', 'https://api.siliconflow.com/v1', 'enable-thinking'],
+    ['moonshot-intl', 'https://api.moonshot.ai/v1', 'thinking-object'],
+    ['minimax-intl', 'https://api.minimax.io/v1', 'reasoning-effort'],
+    ['ollama', 'http://localhost:11434/v1', 'reasoning-effort'],
+    ['lmstudio', 'http://localhost:1234/v1', 'chat-template-kwargs'],
+    ['vllm', 'http://localhost:8000/v1', 'chat-template-kwargs'],
+  ];
+  assert.ok(Object.isFrozen(MODEL_PROVIDER_PRESETS));
+  assert.equal(MODEL_PROVIDER_PRESETS.length, presets.length);
+  for (const [index, [id, url, reasoningProtocol]] of presets.entries()) {
+    const group = index < 7 ? 'china' : index < 16 ? 'global' : 'local';
+    const preset = inferPresetByBaseUrl(`${url}/chat/completions`);
+    assert.equal(preset, MODEL_PROVIDER_PRESETS[index]);
+    assert.equal(preset.id, id);
+    assert.equal(preset.baseUrl, url);
+    assert.equal(preset.group, group);
+    assert.equal(preset.protocol, 'openai-compatible');
+    assert.equal(preset.supportsModelList, true);
+    assert.equal(preset.requiresKey, group !== 'local');
+    assert.ok(preset.placeholderModel && preset.hostnames.includes(new URL(url).hostname));
+    assert.equal(resolveReasoningProtocol({ baseUrl: url, reasoningProtocol: 'auto' }), reasoningProtocol);
+  }
+  assert.equal(inferPresetByBaseUrl('http://127.19.0.5:11434/v1')?.id, 'ollama');
+  assert.equal(inferPresetByBaseUrl('http://[::1]:1234/v1')?.id, 'lmstudio');
+  assert.equal(inferPresetByBaseUrl('http://localhost:8001/v1'), undefined);
+  assert.equal(inferPresetByBaseUrl('http://localhost.example.com:8000/v1'), undefined);
+  assert.equal(inferPresetByBaseUrl('https://api.deepseek.com.evil.test/chat/completions'), undefined);
+  assert.equal(inferPresetByBaseUrl('ftp://openrouter.ai'), undefined);
+  for (const url of ['http://localhost:8888', 'http://127.200.0.3', 'http://[::1]/gateway']) assert.equal(isLocalBaseUrl(url), true);
+  for (const url of ['http://localhost.evil.test', 'http://127.0.0.1.evil.test', 'http://192.168.0.10', 'http://local@localhost', 'bad url']) assert.equal(isLocalBaseUrl(url), false);
+});
+
+test('the five dialects use explicit per-connection mappings, including low and omit', () => {
+  const body = { model: 'unit-test', chat_template_kwargs: { language: 'en' } };
+  const cases = [
+    ['openrouter', { reasoning: { enabled: false } }, { reasoning: { effort: 'minimal' } }, { reasoning: { enabled: true } }, { reasoning: { effort: 'low' } }],
+    ['thinking-object', { thinking: { type: 'disabled' } }, { thinking: { type: 'enabled' }, reasoning_effort: 'low' }, { thinking: { type: 'enabled' } }, { thinking: { type: 'enabled' }, reasoning_effort: 'low' }],
+    ['enable-thinking', { enable_thinking: false }, { enable_thinking: true, thinking_budget: 1024 }, { enable_thinking: true }, { enable_thinking: true, thinking_budget: 1024 }],
+    ['reasoning-effort', { reasoning_effort: 'none' }, { reasoning_effort: 'minimal' }, { reasoning_effort: 'medium' }, { reasoning_effort: 'low' }],
+    ['chat-template-kwargs', { chat_template_kwargs: { language: 'en', enable_thinking: false } }, { chat_template_kwargs: { language: 'en', enable_thinking: false } }, { chat_template_kwargs: { language: 'en', enable_thinking: true } }, {}],
+  ];
+  for (const [reasoningProtocol, disabled, minimal, enabled, low] of cases) {
+    const connection = { baseUrl: 'https://custom.example.test/proxy', reasoningProtocol };
+    assert.equal(resolveReasoningProtocol(connection), reasoningProtocol);
+    assert.deepEqual(reasoningPreference(connection), { reasoningProtocol });
+    assert.equal(applyModelReasoning(body, connection), body);
+    for (const [reasoning, expected] of Object.entries({ disabled, minimal, enabled })) {
+      assert.deepEqual(applyModelReasoning(body, { ...connection, reasoning }), { ...body, ...expected });
+      assert.equal(applyModelReasoning(body, { ...connection, reasoning }, { fallback: 'omit' }), body);
+    }
+    assert.deepEqual(applyModelReasoning(body, { ...connection, reasoning: 'disabled' }, { fallback: 'low' }), { ...body, ...low });
+  }
+  assert.deepEqual(applyModelReasoning(body, { baseUrl: 'https://api.deepseek.com', reasoning: 'enabled', reasoningProtocol: 'enable-thinking' }),
+    { ...body, enable_thinking: true });
+  assert.throws(() => reasoningPreference({ reasoningProtocol: 'other' }), /推理接口格式无效/);
+  assert.equal(resolveReasoningProtocol({ baseUrl: 'https://custom.example.test' }), undefined);
+  assert.deepEqual(modelConnectionIdentityFields({ reasoning: 'auto', reasoningProtocol: 'auto' }), []);
+  assert.deepEqual(modelConnectionIdentityFields({ reasoning: 'enabled' }), ['enabled']);
+  assert.deepEqual(modelConnectionIdentityFields({ reasoningProtocol: 'openrouter', protocol: 'openai-compatible' }),
+    [['reasoningProtocol', 'openrouter'], ['protocol', 'openai-compatible']]);
+});
+
+test('MiniMax always splits returned thinking and mandatory reasoning presets start disabled at low', () => {
+  const body = { model: 'unit-test' };
+  for (const baseUrl of ['https://api.minimaxi.com/v1', 'https://api.minimax.io/v1']) {
+    assert.deepEqual(applyModelReasoning(body, { baseUrl }), { ...body, reasoning_split: true });
+    assert.deepEqual(applyModelReasoning(body, { baseUrl, reasoning: 'disabled' }), { ...body, reasoning_split: true, reasoning_effort: 'low' });
+    assert.deepEqual(applyModelReasoning(body, { baseUrl, reasoning: 'disabled' }, { fallback: 'omit' }), { ...body, reasoning_split: true });
+    const explicitSplit = { ...body, reasoning_split: false };
+    assert.equal(applyModelReasoning(explicitSplit, { baseUrl }), explicitSplit);
+  }
+  const baseUrl = 'https://api.x.ai/v1';
+  assert.equal(applyModelReasoning(body, { baseUrl }), body);
+  assert.deepEqual(applyModelReasoning(body, { baseUrl, reasoning: 'disabled' }), { ...body, reasoning_effort: 'low' });
+  assert.equal(applyModelReasoning(body, { baseUrl, reasoning: 'disabled' }, { fallback: 'omit' }), body);
+});
+
+test('reasoning rejections require a parameter or enumerated value diagnosis', () => {
+  for (const message of [
+    'Unknown parameter: `reasoning_effort`', 'Unsupported field "thinking".', 'Unexpected keyword argument: enable_thinking',
+    'Unknown reasoning_effort', "Unsupported value 'none' for reasoning_effort",
+    'Invalid value for parameter "reasoning": "none".', 'reasoning.effort must be one of low, medium, high.',
+    'The model cannot disable thinking.', 'The "chat_template_kwargs" field is not permitted.', 'Unknown parameter: thinking_budget',
+    'Unsupported value: "none".', 'Invalid parameter value: "disabled".', '"minimal" is not supported for this model.',
+    JSON.stringify({ error: { param: 'reasoning_effort', code: 'unsupported_value', message: 'Use a valid option.' } }),
+    JSON.stringify({ detail: [{ loc: ['body', 'chat_template_kwargs', 'enable_thinking'], msg: 'Extra inputs are not permitted', type: 'extra_forbidden' }] }),
+    JSON.stringify({ error: { message: 'Provider returned error', metadata: { raw: '{"error":{"message":"Unknown parameter: reasoning"}}' } } }),
+  ]) assert.equal(rejectsReasoningParam(message), true, message);
+
+  for (const message of [
+    'The reasoning setting is unsupported by this model.', 'Unsupported reasoning model ID.', 'Unknown parameter: max_tokens',
+    'Invalid value for temperature: "none".', "Unsupported value 'none' for temperature", 'The "disabled" account is invalid.', 'Invalid API key for reasoning_effort.',
+    'Rate limit exceeded for a reasoning request.', 'Context length exceeded for reasoning effort.',
+    'Unknown parameter: reasoning_content', 'The assistant message must have reasoning_content when thinking is enabled.',
+    JSON.stringify({ error: { param: 'reasoning_effort', code: 'context_length_exceeded', message: 'Invalid value for reasoning_effort.' } }),
+    JSON.stringify({ error: { param: 'reasoning', code: 'rate_limit_exceeded', message: 'Unsupported value: "none".' } }),
+    JSON.stringify({ error: { type: 'authentication_error', metadata: { raw: 'Unknown parameter: reasoning' } } }),
+    JSON.stringify({ detail: [{ loc: ['body', 'max_tokens'], msg: 'Extra inputs are not permitted', input: { reasoning_effort: 'minimal' } }] }),
+    JSON.stringify({ error: { param: { toString: null }, message: { toString: null } } }),
+  ]) assert.equal(rejectsReasoningParam(message), false, message);
 });
 
 for (const [baseUrl, field] of [['https://openrouter.ai/api/v1', 'reasoning'], ['https://api.deepseek.com/v1', 'thinking']]) {

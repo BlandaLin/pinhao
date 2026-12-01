@@ -2,6 +2,7 @@ import { createServer } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isLocalBaseUrl } from '../core/model-presets.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
 import { dshModelCapacity } from './dsh-capacity.mjs';
 
@@ -12,7 +13,10 @@ const contextOverflow = text => /context[_ -]?(?:length[_ -]?)?(?:exceed|overflo
 export async function createDshModelRelay({ connection, capacity, requestContext, directory, contentDirectory, signal,
   onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl, requestTimeoutMs,
   requestTotalTimeoutMs, maxRequestBytes = 32 * 1024 * 1024 } = {}) {
-  if (!connection?.baseUrl || !connection?.model || !connection?.apiKey) throw fault('TECHNICAL_CONNECTION_REQUIRED', 'DSH needs a configured technical model connection');
+  if (!connection?.baseUrl || !connection?.model || (!connection.apiKey && !isLocalBaseUrl(connection.baseUrl))) {
+    throw fault('TECHNICAL_CONNECTION_REQUIRED', 'DSH needs a configured technical model connection');
+  }
+  const { apiKey } = connection;
   const { maxTokens } = dshModelCapacity(connection, capacity);
   const upstream = new URL(`${connection.baseUrl.replace(/\/+$/, '')}/chat/completions`);
   if (!['http:', 'https:'].includes(upstream.protocol) || upstream.username || upstream.password) throw fault('TECHNICAL_CONFIGURATION_ERROR', 'Invalid model endpoint');
@@ -22,9 +26,12 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   let lastFailure, closed = false;
   const presentationContext = new AsyncLocalStorage();
   const transport = createTechnicalTransport({ connection, requestContext, directory, contentDirectory,
-    secrets: [connection.apiKey, token], diagnostics, signal: lifetime, fetchImpl, defaultOutputTokens: maxTokens,
+    secrets: [apiKey, token], diagnostics, signal: lifetime, fetchImpl, defaultOutputTokens: maxTokens,
     onWait, onModelPresented: details => { presentationContext.getStore()?.push(details); }, requestTimeoutMs, requestTotalTimeoutMs });
-  const safeError = error => String(error?.message ?? error).split(connection.apiKey).join('[redacted]').split(token).join('[redacted]');
+  const safeError = error => {
+    const message = String(error?.message ?? error).replaceAll(token, '[redacted]');
+    return apiKey ? message.replaceAll(apiKey, '[redacted]') : message;
+  };
   const respondError = (output, error, status = 502) => {
     if (output.destroyed) return;
     if (output.headersSent) { output.destroy(error); return; }
@@ -67,7 +74,7 @@ export async function createDshModelRelay({ connection, capacity, requestContext
       requests.push(event);
       const presentations = [];
       response = await presentationContext.run(presentations, () => transport.fetch(upstream, { method: 'POST', headers: {
-        'content-type': 'application/json', authorization: `Bearer ${connection.apiKey}`,
+        'content-type': 'application/json', ...(apiKey && { authorization: `Bearer ${apiKey}` }),
       }, body: JSON.stringify(body), signal: AbortSignal.any([lifetime, call.signal]) }));
       event.responseAt = new Date().toISOString(); event.statusCode = response.status;
       const overflow = [400, 413, 422].includes(response.status) && contextOverflow(await response.clone().text());
