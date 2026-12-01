@@ -16,9 +16,11 @@ jobs:
     steps:
       - name: Use non-8.3 Windows temp directory
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
+          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
+          "TEMP=$ciTemp" >> $env:GITHUB_ENV
+          "TMP=$ciTemp" >> $env:GITHUB_ENV
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -47,9 +49,11 @@ jobs:
     steps:
       - name: Use non-8.3 Windows temp directory
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
+          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
+          "TEMP=$ciTemp" >> $env:GITHUB_ENV
+          "TMP=$ciTemp" >> $env:GITHUB_ENV
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -87,9 +91,11 @@ jobs:
     steps:
       - name: Use non-8.3 Windows temp directory
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
+          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
+          "TEMP=$ciTemp" >> $env:GITHUB_ENV
+          "TMP=$ciTemp" >> $env:GITHUB_ENV
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
@@ -130,9 +136,11 @@ jobs:
     steps:
       - name: Use non-8.3 Windows temp directory
         run: |
-          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP" | Out-Null
-          "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
-          "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
+          $ciTemp = Join-Path $env:RUNNER_TEMP 'pinhao-ci-temporary-workspace'
+          New-Item -ItemType Directory -Force "$ciTemp" | Out-Null
+          "TEMP=$ciTemp" >> $env:GITHUB_ENV
+          "TMP=$ciTemp" >> $env:GITHUB_ENV
+          Set-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem' -Name LongPathsEnabled -Value 1 -ErrorAction SilentlyContinue
       - uses: actions/checkout@v7
         with:
           persist-credentials: false

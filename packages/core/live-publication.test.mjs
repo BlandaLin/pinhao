@@ -34,7 +34,7 @@ async function fixture(t, { loseCallback = false, beforeDelivery, beforeFence, u
   await writeFile(path.join(gameDir, 'Game.exe'), 'neutral launcher');
   await writeFile(path.join(gameDir, 'data', 'native.json'), '{"text":"Native caption."}');
   await writeFile(path.join(gameDir, 'data', 'custom.json'), JSON.stringify({ lines: ['Hidden caption A.', 'Unresolved caption B.'], consumer: 'render(data.lines[index])', enabled: true }));
-  const calls = { sessions: 0, returned: false, deliveries: 0, translation: 0, timeline: [] }, records = []; let redeliver;
+  const calls = { sessions: 0, returned: false, deliveries: 0, translation: 0, timeline: [] }, records = [], deliveriesByRecord = new Map(); let redeliver;
   const worker = async (command, args) => {
     if (command === 'catalog') return { engines: [] };
     if (command === 'assistInfo') return { supported: false, modes: [] };
@@ -73,7 +73,7 @@ async function fixture(t, { loseCallback = false, beforeDelivery, beforeFence, u
       technicalProvider: async () => ({ decision: 'native-standard', selectedCandidateIds: [] }),
       adaptationProvider: args => { redeliver = args.onAcceptedBatch; return runAdaptation({ ...args,
         onAcceptedBatch: async record => {
-          calls.deliveries++; records.push(record); await beforeDelivery?.({ record, gameDir });
+          calls.deliveries++; records.push(record); deliveriesByRecord.set(record.id, args.onAcceptedBatch); await beforeDelivery?.({ record, gameDir });
           if (loseCallback && calls.deliveries === 1) throw Object.assign(new Error('Lost host notification after durable producer receipt'), { code: 'ACCEPTANCE_STORAGE_FAILED', hostFailure: true });
           return args.onAcceptedBatch(record);
         }, generate: async ({ tools }) => {
@@ -93,7 +93,7 @@ async function fixture(t, { loseCallback = false, beforeDelivery, beforeFence, u
   const settings = defaultSettings(); settings.connection.model = 'fixture'; settings.connection.apiKey = 'neutral-fixture'; settings.concurrency = concurrency; settings.pauseOnLocalFailure = false;
   await service.saveSettings(settings);
   t.after(async () => { hold.resolve(); await service.close(); await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 }); });
-  return { gameDir, dataDir, calls, records, hold, submitted, redeliver: record => redeliver(record), get service() { return service; }, reopen: async () => { hold.resolve(); await service.close(); service = await create(); } };
+  return { gameDir, dataDir, calls, records, hold, submitted, redeliver: record => (deliveriesByRecord.get(record?.id) ?? redeliver)(record), get service() { return service; }, reopen: async () => { hold.resolve(); await service.close(); service = await create(); } };
 }
 
 test('same technical run commits accepted text to real SQLite before returning, without closing uncovered neighbours', { timeout: 25000 }, async t => {

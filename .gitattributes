@@ -1,0 +1,2 @@
+# Preserve exact upstream bytes for hash-verified vendored sources on Windows checkouts.
+adapters/python/vendor/unrpyc/** -text

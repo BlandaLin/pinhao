@@ -6,6 +6,8 @@ import rpgmaker as native
 # This Windows build uses codecvt_utf8<wchar_t> with a 16-bit wchar_t in
 # its JSON reader. It rejects supplementary scalars even in Unicode Data.
 PINNED_BMP_CODEC = '9075f9d199800b9ea306196513b273a4925c17b471edb0e5e6db7883fb589b6f'
+OFFICIAL_WOLFTL_062_CODEC = 'a66ffcdb8efa6340b6003cb0afe0cb2bcf3aba5c14499d0b67f8fb868bcfc276'
+PINNED_BMP_CODECS = frozenset({PINNED_BMP_CODEC, OFFICIAL_WOLFTL_062_CODEC})
 
 LEGACY_GAME_DAT = 'Data/BasicData/Game.dat'
 GAME_DAT_MAGIC = b'\0W\0\0OL\0FM\0'
@@ -87,9 +89,9 @@ def _legacy_game_layout(payload):
     return projection, protected
 
 
-def _legacy_game_record():
+def _legacy_game_record(codec_sha=PINNED_BMP_CODEC):
     return {'headerHex': LEGACY_GAME_HEADER.hex(), 'markerOffset': 9, 'encoding': 'cp932',
-            'sha256': LEGACY_GAME_SOURCE_SHA, 'codecSha256': PINNED_BMP_CODEC, 'legacyGameDat': True}
+            'sha256': LEGACY_GAME_SOURCE_SHA, 'codecSha256': codec_sha, 'legacyGameDat': True}
 
 
 def _legacy_game_source(path):
@@ -102,7 +104,8 @@ def _legacy_game_source(path):
 
 
 def _verify_legacy_game_candidate(payload, record, game_document, source_path):
-    if record != _legacy_game_record():
+    codec_sha = record.get('codecSha256') if isinstance(record, dict) else None
+    if codec_sha not in PINNED_BMP_CODECS or record != _legacy_game_record(codec_sha):
         raise ValueError('WOLF legacy Game.dat evidence does not match the verified original or WolfTL codec')
     _, original_protected = _legacy_game_source(source_path)
     projection, protected = _legacy_game_layout(payload)
@@ -159,11 +162,11 @@ def registry(root, hashes, codec_sha, files, game_document=None):
         raise ValueError('Ambiguous WOLF resource paths')
     game = records.get(LEGACY_GAME_DAT)
     if game and game['headerHex'] == LEGACY_GAME_HEADER.hex() and (
-            game['sha256'], codec_sha) == (LEGACY_GAME_SOURCE_SHA, PINNED_BMP_CODEC):
+            game['sha256'] == LEGACY_GAME_SOURCE_SHA and codec_sha in PINNED_BMP_CODECS):
         projection, _ = _legacy_game_source(root / LEGACY_GAME_DAT)
         if 'Game.json' not in files or projection != game_document:
             raise ValueError('WOLF legacy Game.dat does not match the WolfTL projection')
-        records[LEGACY_GAME_DAT] = _legacy_game_record()
+        records[LEGACY_GAME_DAT] = _legacy_game_record(codec_sha)
     for rel, record in records.items():
         path = PurePosixPath(rel)
         if path.suffix.lower() != '.project':
@@ -229,7 +232,7 @@ def location(doc, target, unit):
 
 
 def losses(value, encoding, codec_sha):
-    limited_unicode = encoding == 'utf-8' and codec_sha == PINNED_BMP_CODEC
+    limited_unicode = encoding == 'utf-8' and codec_sha in PINNED_BMP_CODECS
     try:
         if value.encode(encoding).decode(encoding) == value and not (limited_unicode and any(ord(c) > 0xffff for c in value)):
             return []
