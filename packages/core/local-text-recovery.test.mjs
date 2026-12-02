@@ -17,7 +17,7 @@ async function until(read) {
   throw new Error('Local text recovery timed out');
 }
 
-async function fixture(t, { proofreading = false, pauseOnLocalFailure = false, provider, count = 80, observe, linked = false, rawUnits, frozenReview = false } = {}) {
+async function fixture(t, { proofreading = false, pauseOnLocalFailure = false, provider, count = 80, observe, linked = false, rawUnits, contextWindow = 32768, frozenReview = false } = {}) {
   const base = path.resolve('local/local-text-recovery-tests'); await mkdir(base, { recursive: true });
   const root = await mkdtemp(path.join(base, 'project-')), dataDir = path.join(root, 'data');
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, 'work');
@@ -67,7 +67,7 @@ async function fixture(t, { proofreading = false, pauseOnLocalFailure = false, p
   } });
   service = await open();
   await service.saveSettings({ ...defaultSettings(), concurrency: 3, proofreading, pauseOnLocalFailure,
-    connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-local-model', contextWindow: 32768, maxOutputTokens: 2048 } });
+    connection: { baseUrl: 'http://localhost:1/v1', model: 'neutral-local-model', contextWindow, maxOutputTokens: 2048 } });
   const inspect = fn => { const db = createStore(dataDir); try { return fn(db); } finally { db.close(); } };
   t.after(async () => { await service.close(); assert.ok(root.startsWith(base + path.sep)); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
   return { calls, commands, inspect, get service() { return service; },
@@ -82,12 +82,51 @@ async function fixture(t, { proofreading = false, pauseOnLocalFailure = false, p
       assert.notEqual(project.status, 'completed', 'The local-skip callback did not run before completion');
       return false;
     }),
-    async reopen() { await service.close(); service = await open(); } };
+    async reopen(edit) { await service.close(); if (edit) inspect(edit); service = await open(); } };
 }
 
 const normal = args => ({ records: args.wire.payload.units.map(unit => ({ id: unit.id, translation: `中性译文 ${unit.id} {{CTRL1}}` })) });
 const bad = args => ({ records: args.wire.payload.units.map(unit => ({ id: unit.id,
   translation: unit.id === 'line-5' ? '缺少保护标记' : `中性译文 ${unit.id} {{CTRL1}}` })) });
+
+for (const editedId of ['trimmed', 'sent']) {
+  test(`reopen after editing the ${editedId} reference checks the saved translation against sent rows`, async t => {
+    const row = (id, source) => ({ id, legacyId: id, source, translation: id === 'target' ? source : '已有译文',
+      kind: 'message', revision: 0, sourceHash: sha256(source), status: id === 'target' ? 'pending' : 'translated',
+      manualLock: id !== 'target', notes: '', tokens: [], context: { file: 'scene.json', scene: 'Neutral scene' } });
+    const rawUnits = [row('target', 'Open the door.'), row('sent', 'Earlier dialogue.'), row('trimmed', 'Optional dialogue. '.repeat(350))];
+    let captured = false;
+    const f = await fixture(t, { rawUnits, contextWindow: 8192, provider: async ({ material, wire, signal, onTransport }, calls) => {
+      if (calls.length > 1) return { records: [{ id: 'target', translation: '重新翻译。' }] };
+      assert.deepEqual(material.referenceIds, ['sent']);
+      const marker = wire.state.entries.find(([, id]) => id === 'target')[0];
+      await onTransport({ type: 'text-delta', text: `[${marker}]
+保存的译文。
+[完成]` });
+      await onTransport({ type: 'parsed', index: 1, finishReason: 'stop' });
+      captured = true;
+      await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      signal.throwIfAborted();
+    } });
+    await f.start();
+    await until(() => captured);
+    await f.service.pauseProject({ projectId: 'neutral-local' });
+    await f.settled();
+    await f.reopen(store => {
+      const previous = store.unit('neutral-local', editedId);
+      const edited = { ...previous, translation: '人工修订。', revision: 1 };
+      store.putUnit('neutral-local', edited);
+      store.addRevision('neutral-local', edited);
+    });
+    await f.start();
+    const replay = editedId === 'trimmed';
+    if (replay) await f.complete();
+    else assert.equal((await f.settled()).stage, '等待核对已发文字请求');
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.inspect(db => db.unit('neutral-local', 'target').translation), replay ? '保存的译文。' : rawUnits[0].source);
+    assert.equal(f.inspect(db => db.unit('neutral-local', editedId).translation), '人工修订。');
+  });
+}
 
 test('a local incomplete translation parks only its missing target and lets independent work finish', async t => {
   const f = await fixture(t, { provider: bad });

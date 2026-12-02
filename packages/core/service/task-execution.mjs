@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { taskPrompt, PROMPT_VERSION, normalizeFragmentTranslation } from '../provider.mjs';
+import { normalizeFragmentTranslation } from '../provider.mjs';
 import { createPendingReferenceSelector } from '../text-references.mjs';
 import { sha256 } from '../../exchange/index.mjs';
 import { bindWolfRejections } from '../wolf-export.mjs';
@@ -10,8 +10,8 @@ import { reconcileCandidates } from '../result-acceptance.mjs';
 import { isTransientRequestFailure } from '../request-recovery.mjs';
 import { translationTaskCredit } from '../progress.mjs';
 import {
-  createDependencySnapshot, dependencyHash, createSemanticState, freshSemanticPreparation,
-  publishSemanticDecisions, createReadReceipt, buttonReuseInput, buttonReuseInputMatches,
+  dependencyHash, createSemanticState, freshSemanticPreparation,
+  publishSemanticDecisions, buttonReuseInput, buttonReuseInputMatches,
 } from '../semantic-state.mjs';
 import { isAutomationProtected } from '../review-contract.mjs';
 import { textRequestLimits } from '../text-capacity.mjs';
@@ -29,7 +29,6 @@ import {
   asError, failureDetails,
 } from './failures.mjs';
 import { validateTextTranslation, verifiedCandidates, acceptedTextIds, modelNotes } from './text-material.mjs';
-import { promptVoiceBinding } from './voice.mjs';
 
 export function createTaskExecution({
   projectState, connections, issues, nativeRuntime, buttons, voice, textMaterial, textRequests, reviewPlanning,
@@ -438,29 +437,14 @@ export function createTaskExecution({
           targetLanguage: task.targetLanguage ?? getSettings().targetLanguage, allUnits: textSnapshot(projectId).units,
           maxUnits: task.retryMaxUnits ?? limits.maxUnits, maxBatches: 1,
           referenceSelector: referencesForPending, glossaryForUnits: () => sharedGlossary, promptOptions: optionsForUnits })[0] : [];
-        const prepared = preparedRequestBatch(pending);
-        const context = prepared?.references ?? referencesForPending([pending]);
-        const semanticReceipts = [...pending.map(unit => createReadReceipt(unit, { translation: unit.translation !== unit.source, notes: Boolean(unit.notes) })),
-          ...context.map(unit => {
-            const candidate = candidates.get(unit.id), original = units.find(original => original.id === unit.id);
-            const changed = candidate && original && (unit.translation !== original.translation || unit.notes !== original.notes);
-            return createReadReceipt(changed ? { ...unit, revision: original.revision + 1 } : unit,
-              { translation: unit.translation !== unit.source, notes: Boolean(unit.notes) });
-          }), ...(task.dependencies?.receipts ?? []).filter(receipt => receipt.kind === 'query')];
-        const promptOptions = prepared?.promptOptions ?? optionsForUnits(pending);
-        const promptRole = task.role;
-        const prompt = prepared?.prompt ?? taskPrompt(promptRole, pending, task.targetLanguage ?? getSettings().targetLanguage, context, sharedGlossary, promptOptions);
-        const dependencies = task.requestHistory?.at(-1)?.status === 'receiving' && taskDependenciesFresh(task) ? task.dependencies
-          : createDependencySnapshot({ units, referenceUnits: context, candidateRecords: [...candidates.values()], glossary: requiredProject(projectId).nameGlossary,
-          receipts: task.pendingEvidencePage?.receipts ?? task.evidenceReadReceipts ?? [],
-          preparation: promptOptions.preparation, modelMaterial: prompt.material, voiceBinding: promptVoiceBinding(prompt, pending),
-          promptVersion: PROMPT_VERSION, targetLanguage: task.targetLanguage });
-        task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) }; store.putTask(projectId, task);
         requestedUnits = pending;
-        const invalid = pending.length ? await requestRecords({ task, pending, candidates, validate: validateRecord, connection,
-          prompt, signal, allUnits: textSnapshot(projectId).units, semanticReceipts,
-          requestContext: { role: promptRole, references: context, glossary: sharedGlossary, promptOptions }, onTask: next => { task = next; } }) : [];
-        if (signal.aborted || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
+        let invalid = [];
+        if (pending.length) {
+          const { prompt, references, glossary, promptOptions } = preparedRequestBatch(pending);
+          invalid = await requestRecords({ task, pending, candidates, validate: validateRecord, connection,
+            prompt, signal, allUnits: textSnapshot(projectId).units,
+            requestContext: { role: task.role, references, glossary, promptOptions, dependencyUnits: units }, onTask: next => { task = next; } });
+        }
         refreshUnits(); invalid.push(...refreshCandidates().errors);
         task = { ...task, candidateRecords: [...candidates.values()] };
         store.putTask(projectId, task);

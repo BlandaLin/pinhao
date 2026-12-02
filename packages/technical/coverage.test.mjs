@@ -31,6 +31,22 @@ async function fixture(t) {
   return { root, known: { id: 'known', source: 'Known scene.', context: { file: 'known.json' }, locator: { file: 'known.json', pointer: '/text' } } };
 }
 
+test('whole-file review blocks only children in its own origin, or legacy children with no origin', async t => {
+  const { root } = await fixture(t), first = path.join(root, 'first'), second = path.join(root, 'second');
+  const file = 'side.txt';
+  for (const dir of [first, second]) {
+    await mkdir(dir);
+    await writeFile(path.join(dir, file), 'DESCRIPTION en "Material parameter documentation."');
+  }
+  const scan = async inventory => (await scanCoverage({ rootDir: first, sourceRoots: [second], inventory })).resources
+    .filter(resource => resource.file === file).map(resource => [resource.sourceIndex, resource.unresolvedCandidates, resource.nonDisplayAllowed]);
+  const child = { file, kind: 'native_record_roundtrip_failed' };
+  assert.deepEqual(await scan({ reviewItems: [{ ...child, sourceIndex: 1 }] }), [[0, 0, true], [1, 0, false]]);
+  assert.deepEqual(await scan({ reviewItems: [child] }), [[0, 0, false], [1, 0, false]]);
+  assert.deepEqual(await scan({ dynamicCandidates: [{ file, sourceIndex: 1, source: 'Material parameter documentation.' }] }),
+    [[0, 0, true], [1, 1, false]]);
+});
+
 test('Godot Canvas hands the technical task exact expression bytes in the recovered script', async t => {
   const { root } = await fixture(t);
   const work = path.join(root, 'work'), original = path.join(root, 'original'), recovered = path.join(root, 'recovered');

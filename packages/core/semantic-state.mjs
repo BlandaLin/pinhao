@@ -223,7 +223,8 @@ export function retainDependencySnapshot(snapshot, eligibleIds, initialTargetIds
   next.targetIds = snapshot.targetIds.filter(id => eligible.has(id));
   if (next.voice) next.voice.cards = voiceCardsForTargets(next.voice.cards, next.targetIds);
   const ids = new Set(next.receipts.filter(receipt => receipt.kind === 'unit' || receipt.kind === 'candidate').map(receipt => receipt.id));
-  next.decisions = next.decisions.filter(stamp => !stamp.unitIds || stamp.unitIds.some(id => ids.has(id)));
+  next.decisions = next.decisions.filter(stamp => !stamp.unitIds || stamp.unitIds.some(id => ids.has(id))
+    || !stamp.unitIds.some(id => initial.has(id)));
   return next;
 }
 
@@ -246,9 +247,12 @@ export function dependenciesFresh(snapshot, { units = [], context, glossary, pre
       && current.receiptFresh(receipt.source) && digest(candidateValue(candidate, receipt.notes)) === receipt.hash);
   };
   if (snapshot.glossaryHash !== glossaryHash || !snapshot.receipts.every(receiptFresh)) return false;
-  const ids = new Set(snapshot.receipts.filter(receipt => receipt.kind === 'unit' || receipt.kind === 'candidate').map(receipt => receipt.id));
-  const currentDecisions = (preparation?.decisions ?? []).filter(decision => applies(decision, ids)).map(decision =>
-    decisionStamp(decision, snapshot.decisions.find(stamp => stamp.id === decision.id)?.projection));
+  const ids = new Set(snapshot.receipts.filter(receipt => (receipt.kind === 'unit' || receipt.kind === 'candidate')
+    && (!snapshot.glossarySelection || receipt.purpose !== 'evidence')).map(receipt => receipt.id));
+  // A decision can be printed for a preview row even when its plain text was fitted out.
+  const selected = new Map(snapshot.decisions.map(stamp => [stamp.id, stamp]));
+  const currentDecisions = (preparation?.decisions ?? []).filter(decision => selected.has(decision.id) || applies(decision, ids))
+    .map(decision => decisionStamp(decision, selected.get(decision.id)?.projection));
   if (digest(currentDecisions) !== digest(snapshot.decisions)) return false;
   for (const stamp of snapshot.decisions) {
     const decision = (preparation?.decisions ?? []).find(decision => decision.id === stamp.id);

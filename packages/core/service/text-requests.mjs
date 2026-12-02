@@ -9,7 +9,7 @@ import { requestPromptCharacters } from '../request-batches.mjs';
 import { createRecordCheckpoint } from '../request-checkpoint.mjs';
 import { reconcileCandidates } from '../result-acceptance.mjs';
 import { providerFailure, isTransientRequestFailure } from '../request-recovery.mjs';
-import { createDependencySnapshot, dependencyHash, createSemanticContext, voiceBindingFresh } from '../semantic-state.mjs';
+import { createReadReceipt, createDependencySnapshot, dependencyHash, createSemanticContext, voiceBindingFresh } from '../semantic-state.mjs';
 import { isAutomationProtected, materializePartialReviewResponse } from '../review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from '../text-capacity.mjs';
 import { prepareEvidencePages, projectEvidenceReplies } from '../semantic-tools.mjs';
@@ -27,7 +27,7 @@ import {
   textStructureFailure, isTextRepairFailure, textStopError, durableTextStop, requiresBudgetReconfiguration,
   textCapacityFailure, asError, failureDetails,
 } from './failures.mjs';
-import { acceptedTextIds, evidenceReceipt, staleReading, combineReceipts, modelNotes } from './text-material.mjs';
+import { acceptedTextIds, evidenceReceipt, staleReading, combineReceipts, modelNotes, sentReferences, sentTextDependencies } from './text-material.mjs';
 import { promptVoiceBinding } from './voice.mjs';
 
 export function createTextRequests({
@@ -73,7 +73,7 @@ export function createTextRequests({
     });
   }
 
-  async function requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits = pending, semanticReceipts = [], requestContext }) {
+  async function requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits = pending, requestContext }) {
     const lockedNameChecks = requestContext?.promptOptions?.reviewScope?.lockedNameChecks ?? [];
     const readOnlyUnitIds = requestContext?.readOnlyUnitIds;
     let voiceBinding;
@@ -108,19 +108,19 @@ export function createTextRequests({
       .map(unit => candidates.get(unit.id)?.translation ?? unit.translation).filter(Boolean));
     let readingNotes = task.readingNotes && ![...previousTranslations].some(value => task.readingNotes.includes(value))
       ? task.readingNotes : undefined;
-    const evidenceIsFresh = createSemanticContext(currentUnits).receiptFresh;
+    const snapshot = textSnapshot(task.projectId);
+    const evidenceContext = currentUnits === snapshot.units ? snapshot.context : createSemanticContext(currentUnits);
+    const evidenceIsFresh = evidenceContext.receiptFresh;
     const outdatedHistory = (task.evidenceReadReceipts ?? []).some(receipt => !evidenceIsFresh(receipt));
     if (outdatedHistory || staged?.receipts?.some(receipt => !evidenceIsFresh(receipt))) {
       const requests = staged?.requests;
       readingNotes = undefined;
-      semanticReceipts = semanticReceipts.filter(receipt => receipt.kind !== 'query' || evidenceIsFresh(receipt));
       task = { ...task, ...(outdatedHistory ? staleReading : {}), pendingEvidencePage: undefined, readingNotes };
       if (requests?.length) {
         const resolved = evidencePage(requests, task, pending, currentUnits, requestContext, connection, accepted, readingNotes);
         const { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, localReceipts } = resolved;
         staged = answers.length ? { answers, units, storyReceipts, checkpoint, readMaterialHashes, receipts, requests, localReceipts } : undefined;
         task.pendingEvidencePage = staged;
-        if (staged) semanticReceipts = combineReceipts(semanticReceipts, staged.receipts);
       } else staged = undefined;
       if (task.dependencies) {
         const dependencies = { ...task.dependencies, receipts: combineReceipts(
@@ -134,9 +134,10 @@ export function createTextRequests({
           evidenceResults: [], evidenceHistory: [], readingNotes: undefined });
     }
     const previousReplies = task.evidenceReplies ?? [];
+    let references = requestContext.references;
     if (staged) {
       const alreadyRead = new Set(previousReplies.flatMap(answer => answer.returnedIds ?? []));
-      const references = [...new Map([...staged.units, ...requestContext.references.filter(unit => !alreadyRead.has(unit.id))].filter(unit => !accepted.has(unit.id)
+      references = [...new Map([...staged.units, ...requestContext.references.filter(unit => !alreadyRead.has(unit.id))].filter(unit => !accepted.has(unit.id)
         && !pending.some(target => target.id === unit.id)).map(unit => [unit.id, unit])).values()];
       const visible = [...staged.answers, ...(staged.localReceipts ?? []).slice(0, Math.max(0, 2 - staged.answers.length))];
       const promptOptions = { ...requestContext.promptOptions, ...voicePromptOptions(requiredProject(task.projectId), pending, task.targetLanguage),
@@ -152,10 +153,20 @@ export function createTextRequests({
     prompt = applyTextRepair(rebindTextPrompt(prompt, task.textWireState), task, pending);
     if (prompt.wire?.voiceLockedOverflow) throw Object.assign(voiceCardCapacityError(pending.map(unit => unit.id)), { voicePageCapacity: true });
     voiceBinding = promptVoiceBinding(prompt, pending);
-    if (!task.reviewRoundId && task.dependencies && voiceBinding) {
-      const dependencies = { ...task.dependencies, voice: voiceBinding };
+    const evidence = staged?.receipts ?? task.evidenceReadReceipts ?? [];
+    let semanticReceipts = evidence;
+    const previousTask = task;
+    if (!task.reviewRoundId) {
+      const { dependencyUnits } = requestContext;
+      const dependencies = sentTextDependencies({ prompt, units: dependencyUnits, pending, references, receipts: evidence,
+        candidateRecords: [...candidates.values()], unitById: (allUnits === snapshot.units ? snapshot.context : createSemanticContext(allUnits)).unitById, targetLanguage: task.targetLanguage });
       task = { ...task, dependencies, dependencyHash: dependencyHash(dependencies) };
-      onTask(task);
+      semanticReceipts = combineReceipts([...pending, ...sentReferences(prompt, references)].map(unit => {
+        const original = candidates.has(unit.id) && dependencyUnits.find(row => row.id === unit.id);
+        const changed = original && (unit.translation !== original.translation || unit.notes !== original.notes);
+        return createReadReceipt(changed ? { ...unit, revision: original.revision + 1 } : unit,
+          { translation: unit.translation !== unit.source, notes: Boolean(unit.notes) });
+      }), evidence);
     }
     const recoveryBinding = { taskId: task.id, projectId: task.projectId, role: task.role,
       targets: pending.map(({ id, sourceHash, revision }) => ({ id, sourceHash, revision })), wire: prompt.wire?.state,
@@ -163,16 +174,17 @@ export function createTextRequests({
       targetLanguage: task.targetLanguage, promptVersion: PROMPT_VERSION, connection: { baseUrl: connection.baseUrl, model: connection.model,
         ...reasoningPreference(connection), protocol: connection.protocol },
       system: sha256(prompt.system), prompt: sha256(prompt.prompt),
-      replayContext: textReplayContext(prompt.wire, voiceBinding, staged?.receipts ?? task.evidenceReadReceipts ?? [], semanticReceipts) };
+      replayContext: textReplayContext(prompt.wire, voiceBinding, evidence, semanticReceipts) };
     const logicalStepId = task.logicalStepId ?? task.id;
     const stage = task.reviewStage ?? task.role;
     const requestMaterial = { system: prompt.system, prompt: prompt.prompt, role: task.role, model: connection.model, baseUrl: connection.baseUrl,
       recoveryBinding, projectId: task.projectId, taskId: task.id, logicalStepId, stage, evidenceContinuation: Boolean(staged), targetUnitIds: pending.map(unit => unit.id),
       requestContext: { projectId: task.projectId, taskId: task.id, purpose: task.role } };
     const bindingHash = textRequestBindingHash(requestMaterial);
-    const replay = await recoverTextRequest({ last, requestsDirectory, current: requestMaterial,
-      dependenciesFresh: () => taskDependenciesFresh(task), evidenceFresh: evidenceIsFresh });
-    if (replay) { voiceBinding = replay.voiceBinding; semanticReceipts = replay.semanticReceipts; }
+    const replay = await recoverTextRequest({ last, requestsDirectory, current: { ...requestMaterial,
+      recoveryBinding: { ...recoveryBinding, dependencyHash: previousTask.dependencyHash } },
+      dependenciesFresh: () => taskDependenciesFresh(previousTask), evidenceFresh: evidenceIsFresh });
+    if (replay) { task = previousTask; voiceBinding = replay.voiceBinding; semanticReceipts = replay.semanticReceipts; }
     const readReceipts = replay?.evidence ?? recoveryBinding.replayContext.evidence;
     const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId).filter(record => !record.targetUnitIds?.length
       || pending.some(unit => record.targetUnitIds.includes(unit.id)));
@@ -388,7 +400,6 @@ export function createTextRequests({
         // An evidence round is only usable while every read stays valid: a query answer can change when
         // new project material appears, so this check stays project-wide.
         if (!task.reviewRoundId && !taskMaterialFresh(task)) throw Object.assign(new Error('补查期间文字资料已有更新，正在按最新资料重新安排'), { code: 'REVISION_CONFLICT' });
-        semanticReceipts = [...semanticReceipts, ...resolved.receipts];
       } else {
         let review;
         if (response?.review) {
@@ -489,7 +500,7 @@ export function createTextRequests({
       throw staleReview ?? error;
     }
     if (localStop) throw localStop;
-    return requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits, semanticReceipts, requestContext });
+    return requestRecords({ task, pending, candidates, validate, connection, prompt, signal, onTask, allUnits, requestContext });
   }
 
   return { currentEvidenceUnits, requestRecords };

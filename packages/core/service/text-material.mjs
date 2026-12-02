@@ -4,7 +4,7 @@ import { relevantGlossary } from '../glossary.mjs';
 import { collectRequestReferences } from '../request-batches.mjs';
 import { translationTaskCredit } from '../progress.mjs';
 import {
-  createDependencySnapshot, dependenciesFresh, retainDependencySnapshot, createSemanticContext,
+  createReadReceipt, createDependencySnapshot, dependenciesFresh, retainDependencySnapshot, createSemanticContext,
   freshSemanticPreparation, createVoiceBinding, voiceBindingFresh,
 } from '../semantic-state.mjs';
 import { isAutomationProtected } from '../review-contract.mjs';
@@ -46,6 +46,21 @@ export const modelNotes = (unit, notes) => typeof notes === 'string'
   && (['human', 'external'].includes(unit?.notesOrigin) || notes === '' && unit?.notes)
   ? unit.notes : notes;
 
+// Optional rows can be fitted again after evidence, alias and repair instructions are added.
+export function sentReferences(prompt, references) {
+  const ids = new Set(prompt.material.referenceIds);
+  return references.filter(unit => ids.has(unit.id));
+}
+
+export function sentTextDependencies({ prompt, units, pending, references, receipts = [], candidateRecords, unitById, targetLanguage }) {
+  const termIds = new Set((prompt.wire.payload.terminologyCandidates ?? []).flatMap(entry =>
+    entry.variants.flatMap(variant => variant.evidenceIds ?? [])));
+  const termReceipts = [...termIds].map(id => createReadReceipt(unitById(id), { notes: false }));
+  return createDependencySnapshot({ units, referenceUnits: sentReferences(prompt, references), candidateRecords,
+    receipts: [...receipts, ...termReceipts], modelMaterial: prompt.material, voiceBinding: promptVoiceBinding(prompt, pending),
+    promptVersion: PROMPT_VERSION, targetLanguage });
+}
+
 export function createTextMaterial({ projectState, connections, voice }) {
   const { store, textSnapshot, requiredProject } = projectState;
   const { getSettings } = connections;
@@ -57,9 +72,7 @@ export function createTextMaterial({ projectState, connections, voice }) {
     const preparation = freshSemanticPreparation(project.semanticPreparation, { units: allUnits, context: snapshot.context });
     const prompt = taskPrompt(kind ?? 'translation', units, voiceLanguage(project),
       references, relevantGlossary(project.nameGlossary, units), { preparation, ...voicePromptOptions(project, units) });
-    return createDependencySnapshot({ units, referenceUnits: references, glossary: project.nameGlossary,
-      preparation, modelMaterial: prompt.material, promptVersion: PROMPT_VERSION,
-      voiceBinding: promptVoiceBinding(prompt, units), targetLanguage: voiceLanguage(project) });
+    return sentTextDependencies({ prompt, units, pending: units, references, unitById: snapshot.context.unitById, targetLanguage: voiceLanguage(project) });
   }
   function taskDependenciesFresh(task) {
     if (task.reviewRoundId) return !['stale', 'cancelled'].includes(store.one('tasks', task.id)?.status);

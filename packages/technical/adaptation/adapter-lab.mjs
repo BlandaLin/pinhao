@@ -9,21 +9,20 @@ import { runSandbox, DEFAULT_LIMITS } from './sandbox.mjs';
 import { adaptationBudgetError } from './budget-stop.mjs';
 import { checkedPath, ensureRoot, independentRoot, inspectReadSources, listFiles, readJson, readSourceSlice, relativeFile } from './paths.mjs';
 import { validateTranslation } from '../../exchange/index.mjs';
-import { structureFailure, verifyTextStructure } from './literal-structure.mjs';
 import { parse } from 'acorn';
 import { isPrivateGamePath } from '../../core/private-paths.mjs';
 import { DISPLAY_DISPOSITION_PROTOCOL, hasCoverageDecisionProof } from '../coverage-decisions.mjs';
 import { createWorkspaceExecution } from './workspace-execution.mjs';
-import { assertJsonFieldWritable, JSON_FIELD_POLICY_VERSION } from '../json-field-policy.mjs';
-import { embeddedText, replaceEmbeddedText } from '../embedded-text.mjs';
+import { JSON_FIELD_POLICY_VERSION } from '../json-field-policy.mjs';
+import { verifyFileStructure, jsonTarget, jsonWritebackPair } from './file-structure.mjs';
 import { EMBEDDED_CONTRACT_PROTOCOL, qualifyEmbeddedContracts, assertEmbeddedContractsFresh, encodeEmbeddedTarget } from '../embedded-command-contract.mjs';
 import { createFormatCapabilities, formatFailure, needsGodotLineSource, verifyCheckedUtf8Spans } from './format-capabilities.mjs';
-import { godotLineSources, verifyGodotLines } from './godot-line-source.mjs';
+import { godotLineSources } from './godot-line-source.mjs';
 import { normalizedEngine } from '../engine-operations.mjs';
 import { verifyFormatGroups } from './format-verification.mjs';
 import { composeTable } from './table-format.mjs';
 import { decodeGameJson } from '../game-json.mjs';
-import { assertScriptFieldsWritable, SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
+import { SCRIPT_FIELD_POLICY_VERSION } from '../script-field-policy.mjs';
 import { launchManagedProcess, processEnvironment } from '../../core/managed-process.mjs';
 import { PYTHON_ADAPTER_DRIVER, PYTHON_ADAPTER_PROTOCOL } from './python-adapter-driver.mjs';
 
@@ -159,32 +158,11 @@ function protectUnits(result, scope) {
   });
 }
 
-function jsonTarget(root, pointer) {
-  if (typeof pointer !== 'string' || !pointer.startsWith('/') || /~(?![01])/.test(pointer)) throw new Error('JSON 文字定位须为明确的字段指针');
-  const parts = pointer.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'));
-  let parent = root;
-  for (const part of parts.slice(0, -1)) {
-    if (!parent || typeof parent !== 'object' || !Object.hasOwn(parent, part)) throw new Error('JSON 文字指针超出原版结构');
-    parent = parent[part];
-  }
-  const key = parts.at(-1);
-  if (!parent || typeof parent !== 'object' || !Object.hasOwn(parent, key)) throw new Error('JSON 文字字段已经变化');
-  return { parent, key };
-}
-
 function unitsFromValidation(validation) {
   const { units } = validation.extraction;
   if (!validation.sourceView) return units;
   const { container, archiveHash } = validation.sourceView;
   return units.map(unit => ({ ...unit, context: { ...unit.context, carrier: container.file, carrierHash: archiveHash } }));
-}
-
-function jsonWritebackPair(before, after, file) {
-  let source, output;
-  try { source = decodeGameJson(before); output = decodeGameJson(after); }
-  catch (cause) { throw Object.assign(new Error(`JSON 定位的资源须为 UTF-8 或带字节顺序标记的 UTF-16：${file}`, { cause }), { code: 'FORMAT_STRUCTURE_INVALID' }); }
-  if (source.encoding !== output.encoding) throw formatFailure('FORMAT_PRESERVATION_FAILED', `回写改变了原版 JSON 的编码：${file}`);
-  return [source.value, output.value];
 }
 
 async function verifyResourceStructure({ candidate, gameDir, outputDir, units, translations, structuralVerifier, representationContracts = {}, formatCatalog, verificationPlan, purpose = 'build', signal }) {
@@ -202,68 +180,23 @@ async function verifyResourceStructure({ candidate, gameDir, outputDir, units, t
     const before = await readFile(await checkedPath(gameDir, file));
     const after = await readFile(await checkedPath(outputDir, file));
     const located = byFile.get(file) ?? [];
-    if (!located.length) {
-      if (!before.equals(after)) throw formatFailure('FORMAT_NON_TARGET_BYTES_CHANGED', `非文字资源发生变化：${file}`, { field: 'after', file });
-      continue;
+    const kind = !located.length ? 'unchanged' : checkedFiles.has(file) ? 'checked-utf8'
+      : located.every(unit => typeof unit.locator.pointer === 'string') ? 'json-pointer'
+      : located.every(unit => Number.isSafeInteger(unit.locator.byteStart) && Number.isSafeInteger(unit.locator.byteEnd)) ? 'utf8-span' : 'custom';
+    const lineSource = verificationPlan?.godotLineSources?.[file];
+    if (kind !== 'custom' || !structuralVerifier) {
+      const result = verifyFileStructure(before, after, located, translations, {
+        file, kind, representationContracts, lineSource, builtinSyntax: !structuralVerifier,
+      });
+      if (result.firstMismatch) throw result.firstMismatch;
+      if (kind === 'checked-utf8') for (const [id, span] of result.spans) outputSpans.set(id, span);
     }
-    if (checkedFiles.has(file)) {
-      const checked = verifyCheckedUtf8Spans({ file, before, after, units: located, translations });
-      for (const [id, span] of checked.outputSpans) outputSpans.set(id, span);
-      if (structuralVerifier) {
-        const result = await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal });
-        if (result?.valid !== true) throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `宿主结构检查拒收自定义文本：${file}`, { field: 'output', file });
-      }
-    } else if (located.every(unit => typeof unit.locator.pointer === 'string')) {
-      const [original, actual] = jsonWritebackPair(before, after, file);
-      for (const unit of located) {
-        const { parent, key } = jsonTarget(original, unit.locator.pointer);
-        if (unit.locator.segment) {
-          replaceEmbeddedText({ file, document: original, locator: unit.locator, source: unit.rawSource,
-            translation: Object.hasOwn(translations, unit.id) ? translations[unit.id] : unit.rawSource, contract: representationContracts[unit.id] });
-        } else {
-          assertJsonFieldWritable({ file, document: original, pointer: unit.locator.pointer });
-          if (parent[key] !== unit.rawSource) throw new Error(`JSON 定位的原文不一致：${unit.id}`);
-          if (Object.hasOwn(translations, unit.id)) Object.defineProperty(parent, key, { value: translations[unit.id], writable: true, configurable: true, enumerable: true });
-        }
-        const target = jsonTarget(actual, unit.locator.pointer);
-        if (target.parent[target.key] !== parent[key]) throw Object.assign(new Error(`改文回读不一致：${unit.id} (${file}${unit.locator.pointer})`), { code: 'ADAPTER_TEXT_READBACK', evidence: { file, unitId: unit.id, locator: unit.locator, expected: parent[key], actual: target.parent[target.key] } });
-      }
-      if (!isDeepStrictEqual(original, actual)) throw new Error(`回写改变了文字定位之外的逻辑或资源引用：${file}`);
-    } else if (located.every(unit => Number.isSafeInteger(unit.locator.byteStart) && Number.isSafeInteger(unit.locator.byteEnd))) {
-      assertScriptFieldsWritable({ file, before, units: located });
-      const spans = [...located].sort((left, right) => left.locator.byteStart - right.locator.byteStart);
-      const chunks = []; let cursor = 0;
-      for (const unit of spans) {
-        const { byteStart, byteEnd } = unit.locator;
-        if (byteStart < cursor || byteEnd < byteStart || byteEnd > before.length || !before.subarray(byteStart, byteEnd).equals(Buffer.from(unit.rawSource, 'utf8'))) {
-          throw structureFailure(file, { reason: byteStart < cursor
-            ? `文字字节定位与前一文字重叠：${unit.id}`
-            : `文字字节定位越界，或 rawSource 与定位处的原文不一致：${unit.id}`,
-            byteOffset: byteStart, text: before.toString('utf8'), unitId: unit.id });
-        }
-        chunks.push(before.subarray(cursor, byteStart), Buffer.from(Object.hasOwn(translations, unit.id) ? translations[unit.id] : unit.rawSource, 'utf8'));
-        cursor = byteEnd;
-      }
-      chunks.push(before.subarray(cursor));
-      const expected = Buffer.concat(chunks);
-      if (!expected.equals(after)) {
-        let mismatch = 0;
-        const limit = Math.min(expected.length, after.length);
-        while (mismatch < limit && expected[mismatch] === after[mismatch]) mismatch++;
-        throw structureFailure(file, { reason: '回写改变了文字定位之外的字节，或写出的译文字节与预期不一致',
-          byteOffset: mismatch, text: after.toString('utf8') });
-      }
-      const lineSource = verificationPlan?.godotLineSources?.[file];
-      const result = lineSource
-        ? { valid: verifyGodotLines({ file, source: lineSource, before, units: located, translations }) }
-        : structuralVerifier
-        ? await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal })
-        : verifyTextStructure({ file, before, after, units: located, translations });
-      if (result?.valid !== true) throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `可信格式结构校验未通过：${file}`, { field: 'locator', file });
-    } else {
-      if (!structuralVerifier) throw formatFailure('FORMAT_LOCATOR_UNSUPPORTED', `资源定位需要可信格式校验器：${file}；可保留候选并补充格式能力后重验`);
+    if (structuralVerifier && (kind === 'custom' || kind === 'checked-utf8' || (kind === 'utf8-span' && !lineSource))) {
       const result = await structuralVerifier({ candidate: { candidateId: candidate.candidateId, manifest: candidate.manifest }, file, before, after, units: located, translations, signal });
-      if (result?.valid !== true) throw new Error(result?.message || `可信格式结构校验未通过：${file}`);
+      if (result?.valid === true) continue;
+      if (kind === 'custom') throw new Error(result?.message || `可信格式结构校验未通过：${file}`);
+      if (kind === 'checked-utf8') throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `宿主结构检查拒收自定义文本：${file}`, { field: 'output', file });
+      throw formatFailure('FORMAT_STRUCTURE_INVALID', result?.message || `可信格式结构校验未通过：${file}`, { field: 'locator', file });
     }
   }
   return { groupReceipts, outputSpans };

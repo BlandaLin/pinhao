@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { PROMPT_VERSION } from '../provider.mjs';
 import { sha256 } from '../../exchange/index.mjs';
@@ -35,6 +36,11 @@ export function createTaskPlanning({
     planReview,
   } = reviewPlanning;
 
+  const hasReplayableRequest = task => {
+    const last = task?.requestHistory?.at(-1);
+    return last?.artifact && !last.replayConsumed && ['receiving', 'cancelled'].includes(last.status);
+  };
+
   function queue(project, index, role, units, kind, allUnits, predecessor, buttonReservations) {
     const projectId = project.id;
     const selected = project.runConfig?.connections[role] ?? (getSettings().roles[role].useShared ? getSettings().connection : getSettings().roles[role].connection);
@@ -43,7 +49,11 @@ export function createTaskPlanning({
     const depsHash = dependencies ? dependencyHash(dependencies) : undefined;
     const fingerprint = sha256({ role, kind, adaptation: kind === 'adaptation' ? project.adaptationRequest?.id : undefined, prompt: PROMPT_VERSION, source: project.sourceFingerprint, targetLanguage, endpoint: selected.baseUrl, model: selected.model, dependencyHash: depsHash, units: units.map((u) => [u.id, u.revision, u.sourceHash, u.translation, u.notes]) });
     const input = units.map(u => ({ id: u.id, revision: u.revision, sourceHash: u.sourceHash }));
-    const match = index.find({ fingerprint, role, kind, targetLanguage, input, dependencyHash: depsHash, promptVersion: PROMPT_VERSION }) ?? index.byFingerprint(fingerprint);
+    // A planning preview can be wider than the paid page. Keep the artifact on its
+    // original task when the same targets resume; recovery verifies its sent dependencies.
+    const resumeCapture = hasReplayableRequest(predecessor) && predecessor.promptVersion === PROMPT_VERSION
+      && predecessor.targetLanguage === targetLanguage && isDeepStrictEqual(predecessor.input, input);
+    const match = resumeCapture ? predecessor : index.find({ fingerprint, role, kind, targetLanguage, input, dependencyHash: depsHash, promptVersion: PROMPT_VERSION }) ?? index.byFingerprint(fingerprint);
     const splitFingerprint = predecessor && match && match.id !== predecessor.id
       && (match.logicalStepId ?? match.id) !== (predecessor.logicalStepId ?? predecessor.id)
       ? sha256([fingerprint, predecessor.logicalStepId ?? predecessor.id]) : undefined;
@@ -58,7 +68,7 @@ export function createTaskPlanning({
       if (['paused', 'stale', 'queued', 'succeeded'].includes(existing.status) && existing.status !== 'queued') {
         const hasEvidence = Boolean(existing.evidenceReplies?.length || existing.readingCheckpoint || existing.pendingEvidencePage);
         const preserveEvidence = hasEvidence && existing.targetLanguage === targetLanguage && existing.promptVersion === PROMPT_VERSION;
-        const replaying = existing.requestHistory?.at(-1)?.status === 'receiving';
+        const replaying = hasReplayableRequest(existing) || existing.requestHistory?.at(-1)?.status === 'receiving';
         const nextDependencies = replaying ? existing.dependencies
           : preserveEvidence ? retainDependencySnapshot(existing.dependencies, units.map(unit => unit.id)) : dependencies;
         const next = { ...existing, buttonReuse, dependencies: nextDependencies, dependencyHash: nextDependencies ? dependencyHash(nextDependencies) : depsHash,

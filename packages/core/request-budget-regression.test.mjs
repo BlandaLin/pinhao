@@ -9,6 +9,8 @@ import { createService, defaultSettings } from './service.mjs';
 import { taskPrompt, parseModelResponse, compactEvidenceHistory, REVIEW_PROTOCOL } from './provider.mjs';
 import { packRequestBatches, requestPromptCharacters } from './request-batches.mjs';
 import { buildStoryContext, storyMaterialEntrypoints } from '../exchange/story.mjs';
+import { createSemanticContext, createQueryReceipt, dependenciesFresh, retainDependencySnapshot } from './semantic-state.mjs';
+import { sentTextDependencies } from './service/text-material.mjs';
 import { TEXT_WIRE_VERSION } from './text-wire.mjs';
 
 const unit = (index, extra = {}) => ({ id: `u${index}`, kind: 'dialogue', source: `Complete neutral sentence ${index}.`,
@@ -93,6 +95,26 @@ test('newly requested evidence and its linked display survive optional preview t
   assert.deepEqual(prompt.material.referenceIds, ['u2', 'u3']);
   assert.equal(payload.referenceOnly.some(row => row.source === references[0].source), false);
   assert.equal(prompt.budget.overLimit, false);
+});
+
+test('fitted-out rows still bind separate terminology votes, selected decisions and query evidence', () => {
+  const pending = [unit(0)], vote = unit(1, { notes: 'Long optional notes. '.repeat(400) });
+  const context = unit(2, { source: 'Long optional context. '.repeat(400) });
+  const references = [vote, context], all = [...pending, ...references];
+  const decision = { id: 'choice', status: 'active', revision: 1, entity: 'Star', sense: 'name', translation: '星',
+    scope: { unitIds: [context.id] }, evidenceIds: [pending[0].id], receipts: [] };
+  const preparation = { decisions: [decision] };
+  const prompt = taskPrompt('translation', pending, 'zh-Hans', references, [], { maxCharacters: 3500, preparation,
+    terminologyCandidates: [{ source: 'Star', unitIds: [pending[0].id], variants: [{ translation: vote.translation, count: 1, evidenceIds: [vote.id] }] }] });
+  assert.deepEqual(prompt.material.referenceIds, []);
+  const snapshot = sentTextDependencies({ prompt, units: pending, pending, references, receipts: [createQueryReceipt(all, { text: 'New name' })],
+    unitById: createSemanticContext(all).unitById, targetLanguage: 'zh-Hans' });
+  const restored = retainDependencySnapshot(JSON.parse(JSON.stringify(snapshot)), [pending[0].id]);
+  assert.deepEqual(restored.receipts.filter(row => row.purpose === 'reference'), []);
+  assert.equal(dependenciesFresh(restored, { units: all, preparation }), true);
+  assert.equal(dependenciesFresh(restored, { units: [...pending, { ...vote, translation: '新译名' }, context], preparation }), false);
+  assert.equal(dependenciesFresh(restored, { units: all, preparation: { decisions: [{ ...decision, translation: '改名' }] } }), false);
+  assert.equal(dependenciesFresh(restored, { units: [...all, unit(3, { source: 'New name' })], preparation }), false);
 });
 
 test('long same-scope reading keeps full current pages without growing a list of historic IDs', () => {

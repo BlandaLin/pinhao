@@ -771,8 +771,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
   });
   const nativeResources = Array.isArray(inventory.coverage?.resources) ? inventory.coverage.resources : Array.isArray(inventory.coverage) ? inventory.coverage : [];
   const nativeByFile = new Map(nativeResources.map(item => [resourcePath(item.file ?? item.path), item]));
-  const candidateCounts = new Map();
-  for (const item of dynamicCandidates) { const file = resourcePath(item.file ?? item.context?.file ?? item.locator?.file); candidateCounts.set(file, (candidateCounts.get(file) ?? 0) + 1); }
+  const candidatesByPath = Map.groupBy(dynamicCandidates, item => resourcePath(item.file ?? item.context?.file ?? item.locator?.file));
+  const originMatches = (item, sourceIndex) => item.sourceIndex == null || item.sourceIndex === sourceIndex;
+  const candidateCountFor = (file, sourceIndex) => candidatesByPath.get(file)?.filter(item => originMatches(item, sourceIndex)).length ?? 0;
   for (const unit of units) {
     const file = resourcePath(unit.context?.carrier ?? unit.context?.file ?? unit.locator?.file);
     if (file) processed.add(file);
@@ -842,7 +843,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
         const bindings = [...(supplementalByFile.get(file)?.values() ?? [])].sort((a, b) => String(a[0]).localeCompare(String(b[0])));
         let kind = extracted ? 'extracted' : route === 'image' ? 'image-candidate' : route === 'script' ? 'script-resource' : 'unclassified';
         let evidence, metadata, resourceReview, completeJsonScan = false;
-        let candidateCount = candidateCounts.get(file) ?? parts.map((_, index) => candidateCounts.get(parts.slice(index).join('/'))).find(Boolean) ?? 0;
+        let candidateCount = parts.map((_, index) => candidateCountFor(parts.slice(index).join('/'), context.sourceIndex)).find(Boolean) ?? 0;
         const unrepresentedNativeCandidate = native?.status === 'display_candidates' && !parts.some((_, index) => representedCandidateFiles.has(parts.slice(index).join('/')));
         if (candidateCount || unrepresentedNativeCandidate) { kind = 'display-text-candidate'; evidence = '原生提取器记录了待定位的显示文字候选'; }
         const registeredView = generatedViews.get(target);
@@ -894,8 +895,9 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
             const sourceDocument = { target, root: seenRoots.size - 1, profile: json.profile, hash: context.hash, document };
             if (!metadata) for (const cluster of json.unknownClusters ?? []) {
               if (cluster.examples.every(example => contextualIdentity({ source: example.source, path: example.pointer.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~')) }, document, '.json'))) continue;
-              unknownClusters.push(cluster);
-              clusterDocuments.set(cluster, sourceDocument);
+              const located = { ...cluster, sourceIndex: context.sourceIndex };
+              unknownClusters.push(located);
+              clusterDocuments.set(located, sourceDocument);
             }
           }
           if (json.truncated) truncated = true;
@@ -989,7 +991,7 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     if (!file || listed.has(file)) continue;
     if (resources.length >= maxFiles) { truncated = true; break; }
     const hasExtractedText = native.units > 0 || ['text_extracted', 'extracted'].includes(native.status);
-    const unresolvedCandidates = candidateCounts.get(file) ?? 0;
+    const unresolvedCandidates = candidatesByPath.get(file)?.length ?? 0;
     const reason = prefilter(file);
     const kind = !reason && (unresolvedCandidates || native.status === 'display_candidates' && !representedCandidateFiles.has(file)) ? 'display-text-candidate'
       : hasExtractedText ? 'extracted' : reason ? 'technical-metadata' : native.status === 'image_candidate' ? 'image-candidate' : 'unclassified';
@@ -1109,7 +1111,8 @@ export async function scanCoverage({ rootDir, sourceRoots = [], projectId, inven
     }
   }
   for (const resource of resourceCandidates) {
-    const sameFile = item => resourcePath(item.file ?? item.context?.file) === resource.file;
+    const sameFile = item => originMatches(item, resource.sourceIndex)
+      && resourcePath(item.file ?? item.context?.file ?? item.locator?.file) === resource.file;
     // A whole-file opinion cannot erase a native failure or a more precise display/source task.
     const childWork = resource.unresolvedCandidates
       || [...dynamicCandidates, ...jsonCandidates, ...callCandidates, ...expressionCandidates.filter(item => item.status !== 'resolved')].some(sameFile)

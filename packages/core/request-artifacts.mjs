@@ -129,7 +129,15 @@ export function textReplayContext(wire, voiceBinding, evidence, semanticReceipts
   const { readingNotes, evidenceHistory, evidenceResults, ...material } = wire.payload;
   const { version, state, targetIds, review, voiceEntries } = wire;
   const { units, lockedNameChecks, preparation } = material;
+  // Story entrypoints advertise how to query a scope. Their hidden versions also change
+  // for unread rows. Actual query answers have their own independently checked receipts.
+  let sentMaterial = material;
+  if (Array.isArray(material.story?.scopes)) {
+    const { version, scopes, ...story } = material.story;
+    sentMaterial = { ...material, story: { ...story, scopes: scopes.map(({ version, ...scope }) => scope) } };
+  }
   return { ...context, materialHash: textRequestBindingHash(material),
+    ...(sentMaterial !== material && { sentMaterialHash: textRequestBindingHash(sentMaterial) }),
     wire: { version, state, targetIds, review, voiceEntries, payload: { units: units.map(({ id, source }) => ({ id, source })), lockedNameChecks, preparation } } };
 }
 
@@ -158,7 +166,8 @@ export async function recoverTextRequest({ last, requestsDirectory, current, dep
     const nextMaterial = sentEvidence ? current.prompt : withoutRenderedEvidence(current.prompt);
     if (sent.prompt !== next.prompt && withoutReadingNotes(original.prompt) !== withoutReadingNotes(nextMaterial)) return;
     context = sentEvidence ? next.replayContext : { ...next.replayContext, evidence: [] };
-  } else if (context.materialHash !== next.replayContext.materialHash) {
+  } else if (context.sentMaterialHash ? context.sentMaterialHash !== next.replayContext.sentMaterialHash
+    : context.materialHash !== next.replayContext.materialHash) {
     return;
   }
   if (capture.tailMayBeMissing && sent.prompt !== next.prompt) return;
