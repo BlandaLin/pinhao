@@ -10,7 +10,8 @@ import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { languageContext, legacyPromptContext } from './text-context.mjs';
 import { fetchModel, validateModelTarget } from './model-network.mjs';
-import { fixedTranslationTokens, templateTokenPattern } from '../exchange/index.mjs';
+import { fixedTranslationTokens, isFormatTemplate } from '../exchange/native-text.mjs';
+export { normalizeFragmentTranslation, assertFormatSlotsPreserved } from '../exchange/native-text.mjs';
 
 // This versions translation meaning/dependencies, not the replaceable reply framing.
 export const PROMPT_VERSION = 'pinhao-text-1';
@@ -248,67 +249,6 @@ export async function acquireModelRequestSlot({ key, signal, onWait } = {}) {
   }
 }
 
-const fragmentSource = unit => typeof unit?.source === 'string' && unit.source
-  ? unit.source : typeof unit?.rawSource === 'string' ? unit.rawSource : '';
-
-const normalizeFormatNumber = digits => digits.replace(/^(-?)0+(?=[0-9])/, '$1').replace(/^-0$/, '0');
-
-function formatSlots(text, unitId) {
-  const syntax = /[^{}]+|\{\{|\}\}|\{([0-9]+) *(?:, *(-?[0-9]+) *)?(?::([^{}]*))?\}/gy;
-  const slots = new Map();
-  while (syntax.lastIndex < text.length) {
-    const match = syntax.exec(text);
-    if (!match) throw new Error(`格式模板语法无效：${unitId}`);
-    const [slot, index, width, specifier] = match;
-    if (index === undefined) continue;
-    const normalizedIndex = normalizeFormatNumber(index), alignment = width === undefined ? null : normalizeFormatNumber(width);
-    if (normalizedIndex.length > 7 || (alignment?.replace(/^-/, '').length ?? 0) > 7) throw new Error(`格式模板语法无效：${unitId}`);
-    // Framework consumes adjacent escaped closing braces into the format specifier.
-    let end = syntax.lastIndex;
-    if (specifier !== undefined) while (text[end] === '}') end++;
-    const key = JSON.stringify([normalizedIndex, alignment, specifier ?? null, end - syntax.lastIndex]);
-    const entry = slots.get(key) ?? { slot, count: 0 };
-    entry.count++;
-    slots.set(key, entry);
-  }
-  return slots;
-}
-
-/**
- * Managed display fragments are concatenated or formatted by the game, so the invisible
- * separators around the controlled literal are part of the contract. A model naturally trims
- * them; restore the exact source boundaries before the candidate is validated or built.
- * Only bare outer whitespace is touched, so surrounding {{CTRL...}} tokens stay intact.
- */
-export function normalizeFragmentTranslation(unit, translation) {
-  if (unit?.context?.fragment !== true || typeof translation !== 'string' || !translation.trim()) return translation;
-  const source = fragmentSource(unit);
-  if (!source.trim()) return translation;
-  const raw = typeof unit?.rawSource === 'string' ? unit.rawSource : '';
-  let leading = /^\s+/.exec(source)?.[0] ?? '', trailing = /\s+$/.exec(source)?.[0] ?? '';
-  // A kept raw literal can still carry the bare edge that a tokenized source view lost. Never
-  // take an edge that belongs to a {{CTRL...}} token, because that separator is the token itself.
-  if (!leading && !source.startsWith('{{') && raw) leading = /^\s+/.exec(raw)?.[0] ?? '';
-  if (!trailing && !source.endsWith('}}') && raw) trailing = /\s+$/.exec(raw)?.[0] ?? '';
-  const currentLeading = /^\s+/.exec(translation)?.[0] ?? '', currentTrailing = /\s+$/.exec(translation)?.[0] ?? '';
-  if (currentLeading === leading && currentTrailing === trailing) return translation;
-  return `${leading}${translation.trim()}${trailing}`;
-}
-
-/** The proven call site binds the source indices and their formatting. */
-export function assertFormatSlotsPreserved(unit, translation) {
-  if (unit?.context?.siteKind !== 'format-template' || typeof unit.source !== 'string' || typeof translation !== 'string') return;
-  if (translation === unit.source) return;
-  const controls = unit.context.controlBindings ?? {};
-  const restore = text => text.replace(templateTokenPattern, token => controls[token] ?? token);
-  const expected = formatSlots(restore(unit.source), unit.id);
-  const actual = formatSlots(restore(translation), unit.id);
-  const extra = [...actual].filter(([key]) => !expected.has(key)).map(([, { slot }]) => slot);
-  if (extra.length) throw new Error(`格式占位符新增或格式改变：${extra.join('、')}：${unit.id}`);
-  const missing = [...expected].filter(([key, { count }]) => (actual.get(key)?.count ?? 0) < count).map(([, { slot }]) => slot);
-  if (missing.length) throw new Error(`格式占位符缺失：${missing.join('、')}：${unit.id}`);
-}
-
 const contextFields = new Set(['file', 'field', 'record', 'recordId', 'map', 'mapId', 'mapName', 'event', 'eventId', 'eventName', 'page', 'scene', 'sceneId', 'blockId', 'storyBlockRef', 'storyLinksHash', 'characterId', 'characterIds',
   'speaker', 'speakerId', 'actorId', 'speakerBasis', 'speakerState', 'semanticScope', 'branch', 'branch_path', 'branchPath', 'choice', 'choices', 'condition',
   'command', 'code', 'indent', 'line_count', 'face', 'name', 'label', 'title', 'summary', 'description', 'meaning', 'constraints', 'syncGroup', 'scope',
@@ -457,7 +397,7 @@ const promptRow = (role, u) => {
   let roles = promptRows.get(u);
   if (!roles) promptRows.set(u, roles = new Map());
   if (roles.has(role)) return roles.get(role);
-  const template = u.context?.siteKind === 'format-template';
+  const template = isFormatTemplate(u);
   const context = promptContext(u.context, { unitId: u.id });
   const row = { id: u.id, kind: u.kind, source: u.source,
   ...(!(role === 'translation' && u.translation === u.source) ? { currentTranslation: u.translation } : {}),

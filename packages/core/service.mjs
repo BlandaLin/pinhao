@@ -25,6 +25,7 @@ import { storageFailure, storageFailureMessage, createServiceIssues } from './se
 import { assistanceProjection, createProjectViews } from './service/project-views.mjs';
 import { publicSettings, defaultSettings, createServiceSettings } from './service/settings.mjs';
 import { issueUnitIds, reviewConcernIds, createReviewPlanning } from './service/review-planning.mjs';
+import { backfillNativeSyntax } from './service/source-evidence.mjs';
 import { createProjectPreparation } from './service/project-preparation.mjs';
 import { createProjectVoice } from './service/voice.mjs';
 import { createTaskPlanning } from './service/task-planning.mjs';
@@ -137,6 +138,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   }
   async function backfillTextEvidence(project) {
     if (project.unavailable || !project.workspaceDir) return;
+    await backfillNativeSyntax(project, store);
     const history = await loadTextRequestLedger(path.join(project.workspaceDir, 'requests'), { projectId: project.id });
     store.backfillTextRequests(project.id, history);
   }

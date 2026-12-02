@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { syntaxVersionFor } from '../../exchange/native-text.mjs';
 import { sha256 } from '../../exchange/index.mjs';
 import { checkedPath as checkedAdapterPath } from '../../technical/adaptation/paths.mjs';
 import { supplementalUnitContext } from '../adaptation-results.mjs';
@@ -54,15 +55,61 @@ function nativeVoiceSourceContext(row, manifest, actors) {
   manifest.files?.[file]?.sha256);
 }
 
+// Pre-versioned RPG Maker manifests use the base restore() grammar and have no syntax field.
+const rpgEngines = new Set(['MV', 'MZ', 'XP', 'VX', 'VX Ace']);
+const bindingsHash = bindings => sha256(Object.fromEntries(Object.entries(bindings).sort(([a], [b]) => a.localeCompare(b))));
+
+function syntaxContext(row, syntax = row.syntax ?? row.context?.syntax, manifestVersion = 1) {
+  const syntaxVersion = row.syntaxVersion ?? row.context?.syntaxVersion ?? manifestVersion;
+  const site = row.contexts?.find(context => context.siteKind) ?? row.context;
+  const siteKind = row.siteKind ?? site?.siteKind;
+  return { ...(syntax ? { syntax, syntaxVersion, protectedControlSyntax: syntaxVersionFor({ syntax, syntaxVersion }) } : {}),
+    ...(siteKind ? { siteKind } : {}), ...(row.fragment === true || site?.fragment === true ? { fragment: true } : {}) };
+}
+
+function manifestSyntax(unit, manifest, engine) {
+  const row = manifest?.units?.[unit.legacyId];
+  if (!row || row.id !== unit.legacyId || row.source !== unit.source || row.file !== unit.context?.file
+    || row.kind !== unit.kind || JSON.stringify(row.tokens) !== JSON.stringify(unit.tokens)
+    || manifest.engine && manifest.engine !== engine) return;
+  const syntax = row.syntax ?? (rpgEngines.has(engine) ? 'rpgmaker' : undefined);
+  const controls = row.controls ?? row.controlBindings;
+  if (!syntax || !controls || typeof controls !== 'object' || Array.isArray(controls)) return;
+  return { ...syntaxContext(row, syntax, manifest.syntaxVersion), controlBindings: controls, controlFingerprint: bindingsHash(controls) };
+}
+
+// Recover only syntactic metadata. Accepted revisions and historical confirmation receipts stay intact.
+export async function backfillNativeSyntax(project, store) {
+  if (!project.workbenchDir || project.inventory?.textSyntaxProjection === 1) return;
+  let manifest;
+  try { manifest = JSON.parse(await readFile(path.join(project.workbenchDir, 'manifest.json'), 'utf8')); }
+  catch { return; } // Missing legacy evidence leaves the native sample/build as the final check.
+  if (!manifest?.units) return;
+  store.transaction(project.id, () => {
+    let updated = false;
+    for (const unit of store.units(project.id)) {
+      if (unit.context?.syntaxVersion != null) continue;
+      const evidence = manifestSyntax(unit, manifest, project.engine);
+      if (!evidence || unit.context?.controlFingerprint && unit.context.controlFingerprint !== evidence.controlFingerprint
+        || unit.context?.controlBindings && bindingsHash(unit.context.controlBindings) !== evidence.controlFingerprint) continue;
+      store.putUnit(project.id, { ...unit, context: { ...unit.context, ...evidence } });
+      updated = true;
+    }
+    if (updated && project.inventory) store.patchProject(project.id, { inventory: { ...project.inventory, textSyntaxProjection: 1 } });
+  });
+}
+
 export function extractedUnit(projectId, raw, recordContexts) {
   const legacyId = raw.legacyId ?? raw.id;
   if (typeof legacyId !== 'string' || typeof raw.source !== 'string') throw new Error('适配器需要稳定 ID 与有效源文');
+  const controls = raw.controlBindings ?? raw.controls;
   return { id: `u-${sha256(`${projectId}:${legacyId}`).slice(0, 24)}`, legacyId, kind: raw.kind ?? 'text', source: raw.source,
     translation: typeof raw.translation === 'string' ? raw.translation : raw.source, notes: typeof raw.notes === 'string' ? raw.notes : '', tokens: raw.tokens ?? [],
     context: { ...(raw.file ? { file: raw.file } : {}), ...(recordContexts
       ? supplementalUnitContext(raw, recordContexts.get(raw.id)) : withoutSourceContext(raw.context)),
       ...(raw.locator ? { adaptationLocator: raw.locator, adaptationSourceHash: sha256(raw.rawSource ?? raw.source) } : {}),
-      ...(raw.controls ? { controlFingerprint: sha256(raw.controls) } : {}), protectedControlSyntax: 'rpgmaker-v1' },
+      protectedControlSyntax: raw.context?.protectedControlSyntax ?? 'controls-v1', ...syntaxContext(raw),
+      ...(controls ? { controlBindings: controls, controlFingerprint: bindingsHash(controls) } : {}) },
     sourceHash: sha256(raw.source), revision: 0, status: 'pending' };
 }
 
@@ -103,9 +150,13 @@ export async function withControlEvidence(units, workbenchDir, scriptBinding, en
   }
   const scriptControls = new Map((scriptBinding?.files ?? []).flatMap((file) => file.candidates.map((candidate) => [candidate.id, candidate.controls])));
   return units.map((unit) => {
-    const nativeUnit = nativeUnits[unit.legacyId ?? unit.id];
-    const controls = scriptControls.get(unit.legacyId ?? unit.id) ?? nativeUnit?.controls;
-    const fingerprint = controls && typeof controls === 'object' ? sha256(Object.fromEntries(Object.entries(controls).sort(([a], [b]) => a.localeCompare(b)))) : unit.context?.controlFingerprint ?? ((unit.tokens?.length ?? 0) ? undefined : sha256({}));
+    const id = unit.legacyId ?? unit.id;
+    const nativeUnit = nativeUnits[id];
+    const syntax = manifestSyntax(unit, manifest, engine);
+    // Older extractor fixtures and adapters can supply just a bindings dictionary keyed by ID.
+    const controls = syntax?.controlBindings ?? scriptControls.get(id) ?? nativeUnit?.controls;
+    const fingerprint = syntax?.controlFingerprint ?? (controls ? bindingsHash(controls) : unit.context?.controlFingerprint)
+      ?? (unit.tokens?.length ? undefined : sha256({}));
     const proof = engine === 'Godot' ? nativeUnit?.button_equivalence_proof : undefined;
     const target = proof && nativeUnit.targets?.[0];
     const verifiedButton = proof?.locator && nativeUnit.source === unit.source && nativeUnit.kind === unit.kind
@@ -126,7 +177,7 @@ export async function withControlEvidence(units, workbenchDir, scriptBinding, en
     const reading = unit.context?.reading;
     return { ...unit, ...(verifiedButton ? { nativeButtonProof: proof } : {}), ...(voiceSourceContext ? { voiceSourceContext } : {}),
       context: { ...unit.context, ...(fingerprint ? { controlFingerprint: fingerprint } : {}), ...(controls ? { controlBindings: controls } : {}),
-        ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}), ...(sourceContext ? { sourceContext,
+        ...syntax, ...(nativeUnit?.sync_group ? { syncGroup: nativeUnit.sync_group } : {}), ...(sourceContext ? { sourceContext,
           reading: [...(reading == null ? [] : Array.isArray(reading) ? reading : [reading]), { sourceContext }] } : {}) } };
   });
 }

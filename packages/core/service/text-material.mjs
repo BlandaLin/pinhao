@@ -1,4 +1,4 @@
-import { taskPrompt, PROMPT_VERSION, normalizeFragmentTranslation, assertFormatSlotsPreserved } from '../provider.mjs';
+import { taskPrompt, PROMPT_VERSION } from '../provider.mjs';
 import { sha256, validateTranslation } from '../../exchange/index.mjs';
 import { relevantGlossary } from '../glossary.mjs';
 import { collectRequestReferences } from '../request-batches.mjs';
@@ -15,13 +15,7 @@ import { promptVoiceBinding } from './voice.mjs';
 // Local validation asks for one vocabulary edit; three failures mean the text, not the request, must change.
 export const skipRetryLimit = 3;
 
-// Fragment boundaries and runtime format slots are part of the native display contract.
-export const validateTextTranslation = (unit, translation, options) => {
-  const normalized = normalizeFragmentTranslation(unit, translation);
-  validateTranslation(unit, normalized, options);
-  assertFormatSlotsPreserved(unit, normalized);
-  return normalized;
-};
+export { validateTranslation as validateTextTranslation };
 // Legacy receiving/failed checkpoints predate terminal admission and are not replay evidence.
 export const verifiedCandidates = task => (task.candidateRecords ?? []).filter(record => record.terminalValidated
   || task.requestHistory?.some(request => request.id === record.requestId && request.status === 'received'));

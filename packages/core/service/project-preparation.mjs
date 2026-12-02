@@ -90,7 +90,7 @@ export function createProjectPreparation({
     const previousUnits = store.units(id);
     const incomingIndex = new Map(units.map(unit => [unit.id, unit]));
     if (previousUnits.length && ((!allowAdditional && previousUnits.length !== units.length) || previousUnits.some(unit => incomingIndex.get(unit.id)?.sourceHash !== unit.sourceHash))) throw new Error('原版源文已改变，请建立新项目以保留现有文字成果');
-    const inventory = { nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'),
+    const inventory = { textSyntaxProjection: 1, nativeManifestPath: path.join(extractedWorkbench, 'manifest.json'),
       reviewItems: compactReviewItems(extraction.reviewItems ?? []).map(item => ({ ...item, id: item.id ?? `candidate-${sha256(item).slice(0, 24)}` })),
       images: extraction.images ?? [], dynamicCandidates: extraction.dynamicCandidates ?? [], nativeCoverage: extraction.coverage,
       processedResources: extraction.processedResources ?? [], unitCount: units.length, kinds: [...new Set(units.map(unit => unit.kind))],

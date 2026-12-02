@@ -3,7 +3,6 @@ import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { sha256, writePackage, readPackage, threeWay } from '../exchange/index.mjs';
 import { scanTerminology, trackTerminology } from './glossary.mjs';
-import { assertFormatSlotsPreserved } from './provider.mjs';
 import { provenButtonEquivalence } from './semantic-state.mjs';
 import { createRunScope } from './unit-grouping.mjs';
 import { createVersionCarryover } from './version-carryover.mjs';
@@ -151,7 +150,6 @@ export function createServiceEditing({
       for (const row of prepared) {
         const known = store.revision(projectId, row.unit.id, row.baseline.revision);
         if (!known || known.translation !== row.baseline.translation || known.notes !== row.baseline.notes || known.sourceHash !== row.unit.sourceHash) throw new Error(`导出基础版本校验失败，请重新导出工作包：${row.unit.id}`);
-        if (row.returned !== row.baseline.translation) assertFormatSlotsPreserved(row.unit, row.returned);
       }
       const patches = [], conflicts = [];
       const intentKey = row => sha256([manifest.packageId, row.unit.id, row.baseline.revision, taskStage, row.intent, row.returned, row.notes]);

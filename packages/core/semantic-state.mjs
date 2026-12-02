@@ -1,3 +1,4 @@
+import { proofControlSyntaxV1 } from '../exchange/native-text.mjs';
 import { sha256 } from '../exchange/index.mjs';
 import { relevantGlossary, containsTerm } from './glossary.mjs';
 import { promptContext, glossaryPromptProjection, preparationPromptProjection } from './provider.mjs';
@@ -154,7 +155,7 @@ export function provenButtonEquivalence(unit, { projectId, sourceLanguage, targe
     targetLanguage: targetLocale, controlClass: proof.controlClass, action: proof.action, semanticScope: proof.semanticScope,
     controls: controls.map(token => [token, bindings[token]]), template, terms, lockedDecisions,
     constraints: { native: proof.constraints, semanticScope: context.semanticScope, scope: context.scope, meaning: context.meaning,
-      constraints: context.constraints, fragment: context.fragment, protectedControlSyntax: context.protectedControlSyntax },
+      constraints: context.constraints, fragment: context.fragment, protectedControlSyntax: proofControlSyntaxV1(context) },
   });
   return { groupKey, ruleVersion: BUTTON_EQUIVALENCE_VERSION, evidenceVersion: proof.version,
     locator: clone(proof.locator), sourceHash: unit.sourceHash, sourceLanguage: sourceLocale, targetLanguage: targetLocale };
