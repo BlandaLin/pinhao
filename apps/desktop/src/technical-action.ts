@@ -1,5 +1,10 @@
 import type { DesktopApi, ProjectDetail, TechnicalBlockedNeed } from '../../../packages/contracts/index';
 
+export function canCheckOmissions(project: ProjectDetail) {
+  return Boolean(project.engine === "Unity" && project.canContinueAvailableText &&
+    project.extractedTotal !== undefined && !project.adaptationAvailable);
+}
+
 export function technicalNeeds(project: ProjectDetail) {
   const adaptation = project.adaptation;
   const rows: { jobId?: string; resource?: string; candidateId?: string; validationId?: string; need: TechnicalBlockedNeed }[] = [];

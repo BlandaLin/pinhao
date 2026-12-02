@@ -1,0 +1,125 @@
+.heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 14px 18px;
+  margin-bottom: 24px;
+}
+.heading > div {
+  min-width: 0;
+}
+.heading p {
+  margin-top: 6px;
+  line-height: 1.7;
+  color: var(--muted);
+  font-size: 12px;
+}
+.heading-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+.banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 12px 14px;
+  margin-bottom: 18px;
+  line-height: 1.7;
+  font-size: 12px;
+}
+.banner > svg {
+  margin-top: 2px;
+}
+.banner > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.banner .icon-button {
+  margin: -3px -5px -3px 0;
+}
+.banner.error {
+  border-color: var(--error-line);
+  background: var(--error-surface);
+  color: var(--error-ink);
+}
+.banner.success,
+.banner.technical-ready,
+.banner.technical-deferred {
+  border-color: var(--gold-line);
+  background: var(--gold-soft);
+  color: var(--gold-ink);
+}
+.empty {
+  min-height: 360px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 25px;
+}
+.empty-emblem {
+  color: var(--accent);
+  font-family: "STKaiti", "KaiTi", serif;
+  border: 1px solid var(--accent-line);
+  border-radius: 6px;
+  width: 58px;
+  height: 58px;
+  display: grid;
+  place-items: center;
+  font-size: 30px;
+  background: var(--accent-soft);
+  transform: rotate(-4deg);
+  margin-bottom: 8px;
+}
+.empty h2 {
+  font-size: 20px;
+}
+.empty p {
+  max-width: 420px;
+  color: var(--muted);
+  line-height: 1.9;
+  font-size: 12px;
+}
+.empty .button {
+  margin-top: 6px;
+}
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.status i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--status-idle);
+}
+.status.running i,
+.status.preparing i {
+  background: var(--gold);
+  box-shadow: 0 0 0 3px var(--gold-soft);
+}
+.status.completed i,
+.status.ready i {
+  background: var(--success);
+}
+.status.failed {
+  color: var(--accent);
+}
+.status.failed i {
+  background: var(--accent);
+}

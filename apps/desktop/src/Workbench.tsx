@@ -1,5 +1,5 @@
 import { tr, uiLocale, uiLanguage } from "../shared/ui-language.js";
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -13,8 +13,6 @@ import {
 } from "lucide-react";
 import type {
   ImportResult,
-  Issue,
-  IssuePage,
   IssueQuery,
   ProjectDetail,
   ProjectSummary,
@@ -26,8 +24,13 @@ import type {
 import { api, errorMessage } from "./api";
 import { Button, Empty, Heading, LoadingState, Modal, PathField } from "./components";
 import { ProgressPanel, ReviewCoverageStatus, readProgress, reviewCoverageLabel } from "./status";
-import WolfEncodingIssues, { type WolfLocation } from "./WolfEncodingIssues";
+import type { WolfLocation } from "./WolfEncodingIssues";
 import VoiceMemoryPanel from "./VoiceMemoryPanel";
+import { CarryoverItemText, carryoverReason } from "./app/CarryoverItemText";
+import { ProjectWolfEncodingIssues } from "./app/ProjectIssues";
+
+export { CarryoverItemText, carryoverReason, carryoverSourceLabel } from "./app/CarryoverItemText";
+export { IssuePages, ProjectWolfEncodingIssues } from "./app/ProjectIssues";
 
 type WorkbenchLocation = WolfLocation & { focus?: "source" };
 
@@ -73,61 +76,6 @@ function unitListDetail(unit: TextUnit) {
     return unit.translation && unit.translation !== unit.source ? `${unit.source} · ${location}` : location;
   }
   return unit.translation ? unit.source : unit.id;
-}
-
-export function IssuePages({ project, filter, children }: {
-  project: ProjectDetail;
-  filter: NonNullable<IssueQuery["filter"]>;
-  children: (issues: Issue[]) => ReactNode;
-}) {
-  const [requestedPage, setPage] = useState(0);
-  const [retry, setRetry] = useState(0);
-  const [result, setResult] = useState<{ key: string; data?: IssuePage; error?: string }>();
-  const { id: projectId, issueVersion } = project;
-  const count = project.issueSummary[filter === "wolf-encoding" ? "wolfEncoding" : filter];
-  const limit = filter === "wolf-encoding" ? 6 : pageSize;
-  const page = Math.min(requestedPage, Math.max(0, Math.ceil(count / limit) - 1));
-  const offset = page * limit;
-  const key = JSON.stringify([projectId, filter, issueVersion, offset, retry]);
-  const current = result?.key === key ? result : undefined;
-  const pages = Math.ceil((current?.data?.total ?? count) / limit);
-
-  useEffect(() => {
-    if (!count) return;
-    let active = true;
-    void api.listProjectIssues({ projectId, filter, offset, limit }).then(data => {
-      if (!active) return;
-      setPage(current => Math.min(current, Math.max(0, Math.ceil(data.total / limit) - 1)));
-      setResult({ key, data });
-    }, failure => {
-      if (active) setResult({ key, error: errorMessage(failure) });
-    });
-    return () => { active = false; };
-  }, [key, count, projectId, filter, offset, limit]);
-
-  if (!count) return null;
-  return <>
-    {current?.data ? children(current.data.issues) : current?.error !== undefined ? (
-      <div className="button-row">
-        <p role="alert">{current.error}</p>
-        <Button onClick={() => setRetry(value => value + 1)}>{tr("重新读取问题记录")}</Button>
-      </div>
-    ) : <p className="muted" role="status">{tr("正在读取问题记录…")}</p>}
-    {pages > 1 && <nav className="button-row" aria-label={tr("问题记录分页")}>
-      <Button disabled={!page} onClick={() => setPage(page - 1)}>{tr("上一页")}</Button>
-      <span aria-live="polite">{page + 1} / {pages}</span>
-      <Button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>{tr("下一页")}</Button>
-    </nav>}
-  </>;
-}
-
-export function ProjectWolfEncodingIssues({ project, onLocate }: {
-  project: ProjectDetail;
-  onLocate: (location: WolfLocation) => void;
-}) {
-  return <IssuePages key={project.id} project={project} filter="wolf-encoding">
-    {issues => <WolfEncodingIssues issues={issues} onLocate={onLocate} />}
-  </IssuePages>;
 }
 
 async function hasEncodingIssue(query: IssueQuery) {
@@ -912,51 +860,6 @@ function CarryoverPicker({ projectId, registeredProjects, onClose, onBound }: {
       {binding && <Button disabled={busy} onClick={() => void bind(null)}>{tr("取消旧版绑定")}</Button>}
     </div>
   </Modal>;
-}
-
-const carryoverReasons: Record<string, string> = {
-  unbound: tr("请先指定同一款游戏的旧版工程。"),
-  'source-unavailable': tr("暂时无法读取旧版工程。"),
-  'source-stale': tr("旧版定稿或来源证据已变化，请重新核对。"),
-  'no-source': tr("没有找到证据完整的旧版人工定稿。"),
-  'source-missing': tr("没有找到证据完整的旧版人工定稿。"),
-  'semantic-mismatch': tr("两版的文字用途、角色、分支或上下文不同，或缺少对应证据。"),
-  'binding-mismatch': tr("两版的控制符或格式参数无法逐项对应。"),
-  'target-ineligible': tr("本版文字已有编辑、锁定或定稿记录。"),
-  'target-edited': tr("本版文字已有编辑、锁定或定稿记录。"),
-  'target-busy': tr("本版文字正在处理或等待补充证据。"),
-  'terminology-conflict': tr("旧版译文与本版适用术语或锁定名称冲突。"),
-  ambiguous: tr("找到多条旧版候选，需要人工核对。"),
-  'sync-group': tr("关联位置中有文字无法沿用，需一起核对。"),
-  'target-changed': tr("本版文字已变化，请重新对照。"),
-  'target-unavailable': tr("暂时无法写入本版工程。"),
-};
-
-export function carryoverReason(reason?: string) {
-  return (reason && carryoverReasons[reason]) || tr("当前证据不足，无法沿用。");
-}
-
-export function carryoverSourceLabel(name?: string, _fingerprint?: string) {
-  return name || tr("旧版本");
-}
-
-export function CarryoverItemText({ item }: { item: VersionCarryoverItem }) {
-  const status = {
-    pending: tr("待审"),
-    adopted: tr("已采纳"),
-    rejected: tr("已拒绝"),
-    invalid: tr("来源已失效"),
-    blocked: tr("无法沿用"),
-  }[item.status];
-  const metaTitle = [item.sourceFingerprint, item.sourceRevision !== undefined ? tr`旧版修订 ${item.sourceRevision}` : ""].filter(Boolean).join(" · ");
-  return <>
-    <p title={metaTitle || undefined}><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName, item.sourceFingerprint)}</>}</p>
-    {item.sourceTranslation !== undefined && <div className="source-block">
-      <h2>{tr("旧版译文")}</h2><p>{item.sourceTranslation}</p>
-    </div>}
-    {item.status === "invalid" && <p>{tr("本版已沿用的译文仍然保留。")}</p>}
-    {(item.reason || item.status === "blocked") && <p>{carryoverReason(item.reason)}</p>}
-  </>;
 }
 
 function CarryoverComparison({ projectId, unitId, targetVersion, check, registeredProjects, disabled, onDecided }: {

@@ -1,0 +1,217 @@
+.app {
+  display: grid;
+  grid-template-columns: 222px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+  font-size: 13px;
+}
+.sidebar {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--sidebar);
+  border-right: 1px solid var(--line);
+  padding: 18px 15px 12px;
+  overflow-y: auto;
+}
+.brand {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  background: transparent;
+  text-align: center;
+  width: 100%;
+}
+.brand-mark {
+  width: 144px;
+  height: 144px;
+  display: block;
+  flex-shrink: 0;
+  object-fit: cover;
+  border-radius: 50%;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.brand-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.brand-copy strong {
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: 1px;
+}
+.brand-copy small {
+  font-size: 10px;
+  color: var(--muted);
+  letter-spacing: 1.8px;
+}
+.project-switch {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  margin: 20px 0 12px;
+  padding: 10px 9px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  width: 100%;
+  min-height: 57px;
+}
+.project-switch > span {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.project-switch strong {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-switch small {
+  color: var(--muted);
+  font-size: 10px;
+}
+.sidebar nav {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.nav-item {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  padding: 11px 12px;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  text-align: left;
+  min-height: 42px;
+}
+.nav-item:hover {
+  background: var(--nav-hover);
+  color: var(--ink);
+}
+.nav-item.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+.nav-item small {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 1px 5px;
+  background: var(--nav-badge);
+  border-radius: 3px;
+}
+.sidebar-bottom {
+  margin-top: auto;
+  padding: 22px 9px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.tutorial-link {
+  margin-top: 14px;
+  flex-shrink: 0;
+}
+.seal-line {
+  font-size: 11px;
+  color: var(--accent);
+}
+.sidebar-bottom small {
+  color: var(--muted);
+  font-size: 10px;
+}
+.theme-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 9px 12px;
+  min-height: 36px;
+  border: 1px solid var(--gold-line);
+  border-radius: 6px;
+  color: var(--gold-ink);
+  background: var(--gold-soft);
+  font-size: 12px;
+  margin-bottom: 3px;
+}
+.theme-toggle:hover { border-color: var(--gold); }
+.workspace {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+.topbar {
+  flex-shrink: 0;
+  min-height: 57px;
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 29px;
+  background: var(--surface);
+}
+.topbar > div {
+  display: flex;
+  gap: 11px;
+  align-items: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+.topbar strong {
+  font-weight: 500;
+  color: var(--ink);
+}
+main {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+  padding: 27px 30px 35px;
+}
+main > * {
+  max-width: 1330px;
+  margin-left: auto;
+  margin-right: auto;
+}
+.app-footer {
+  flex-shrink: 0;
+  min-height: 29px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 15px;
+  padding: 0 20px;
+  color: var(--muted);
+  font-size: 10px;
+}
+.app-footer span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.app-footer i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--status-idle);
+}
+.app-footer i.connected {
+  background: var(--gold);
+}

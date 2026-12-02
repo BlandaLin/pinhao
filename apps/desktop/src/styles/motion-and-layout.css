@@ -1,0 +1,264 @@
+.spin {
+  animation: spin 1s linear infinite;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .spin { animation: none !important; }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+@media (min-width: 1001px) and (max-height: 760px) {
+  .sidebar {
+    padding-top: 13px;
+  }
+  .brand {
+    gap: 7px;
+  }
+  .brand-copy small {
+    display: none;
+  }
+  .project-switch {
+    margin: 13px 0 10px;
+    min-height: 50px;
+  }
+  .nav-item {
+    min-height: 38px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+  .sidebar-bottom {
+    padding-top: 15px;
+  }
+}
+@media (max-width: 1170px) {
+  .app {
+    grid-template-columns: 195px minmax(0, 1fr);
+  }
+  .sidebar {
+    padding-left: 11px;
+    padding-right: 11px;
+  }
+  main {
+    padding: 25px 23px 30px;
+  }
+  .overview-hero {
+    padding: 27px;
+  }
+  .paper-stack {
+    margin-right: 0;
+    width: 170px;
+  }
+  .stat {
+    padding: 0 17px;
+  }
+  .role-grid {
+    gap: 11px;
+  }
+  .role-card {
+    padding: 14px;
+  }
+}
+@media (max-width: 1000px) {
+  .app {
+    grid-template-columns: 74px minmax(0, 1fr);
+  }
+  .sidebar {
+    padding: 15px 10px;
+    overflow-x: hidden;
+  }
+  .brand-mark {
+    width: 52px;
+    height: 52px;
+  }
+  .brand-copy,
+  .project-switch,
+  .sidebar-bottom .seal-line,
+  .sidebar-bottom small,
+  .theme-toggle span {
+    display: none;
+  }
+  .sidebar-bottom {
+    padding: 12px 0 0;
+    align-items: center;
+  }
+  .theme-toggle {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+  }
+  .sidebar nav {
+    margin-top: 26px;
+    gap: 10px;
+  }
+  .nav-item {
+    justify-content: center;
+    padding: 12px;
+    height: 44px;
+    position: relative;
+  }
+  .nav-item span,
+  .nav-item small {
+    display: none;
+  }
+  .role-grid {
+    grid-template-columns: 1fr;
+  }
+  .role-card > p {
+    min-height: 0;
+  }
+  .role-card .connection.compact {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 15px;
+  }
+  .overview-columns {
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .paper-stack {
+    width: 145px;
+    transform: scale(0.9);
+    margin-left: 5px;
+  }
+  .hero-content > p {
+    max-width: 360px;
+  }
+}
+@media (max-width: 780px) {
+  .assist-top {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .heading {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+  .heading-actions {
+    justify-content: flex-start;
+  }
+  h1 {
+    font-size: 23px;
+  }
+  main {
+    padding: 22px 19px 27px;
+  }
+  .topbar {
+    padding: 0 19px;
+  }
+  .paper-stack {
+    display: none;
+  }
+  .overview-hero {
+    padding: 23px;
+    min-height: 220px;
+  }
+  .summary-grid {
+    grid-template-columns: 1fr 1fr;
+    padding: 0;
+  }
+  .stat {
+    padding: 18px;
+  }
+  .stat:nth-child(2) {
+    border: 0;
+  }
+  .stat:nth-child(-n + 2) {
+    border-bottom: 1px solid var(--line);
+  }
+  .stat small {
+    font-size: 9px;
+  }
+  .overview-columns {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .panel {
+    padding: 19px;
+  }
+  .workbench-grid {
+    grid-template-columns: minmax(190px, 0.7fr) minmax(0, 1.2fr);
+  }
+  .unit-editor {
+    padding: 18px;
+  }
+  .editor-topline {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 620px) {
+  .workbench-grid {
+    display: block;
+    min-height: 430px;
+  }
+  .unit-list {
+    border-right: 0;
+    height: 100%;
+  }
+  .unit-editor {
+    display: none;
+  }
+  .workbench-grid.show-editor .unit-list {
+    display: none;
+  }
+  .workbench-grid.show-editor .unit-editor {
+    display: block;
+    height: 100%;
+  }
+  .mobile-back {
+    display: inline-flex;
+    padding: 6px 0;
+  }
+  .editor-topline > div {
+    margin-right: auto;
+  }
+  .editor-topline > div small {
+    display: none;
+  }
+  .connection,
+  .role-card .connection.compact,
+  .settings-grid {
+    display: block;
+  }
+  .capability-list > div {
+    flex-direction: column;
+    gap: 9px;
+  }
+  .build-summary .button-row {
+    gap: 7px;
+  }
+  .build-summary .button {
+    padding: 8px 10px;
+  }
+  .workbench-toolbar {
+    gap: 9px;
+  }
+  .workbench-toolbar .search-field {
+    flex-basis: 100%;
+  }
+  .workbench-toolbar select {
+    flex: 1;
+  }
+  .app-footer > span:last-child {
+    display: none;
+  }
+  .dialog-content {
+    padding: 20px;
+  }
+  .project-grid {
+    grid-template-columns: 1fr;
+  }
+  .heading-actions {
+    width: 100%;
+  }
+  .heading-actions .button {
+    flex: 1;
+  }
+}

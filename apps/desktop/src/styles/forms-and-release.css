@@ -1,0 +1,192 @@
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 18px;
+  min-width: 0;
+}
+.field > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 500;
+  font-size: 12px;
+}
+.field small {
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.7;
+  font-weight: 400;
+}
+.field input,
+.field select,
+.field textarea {
+  width: 100%;
+}
+.path-input {
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.path-input input {
+  width: 100%;
+  padding-right: 40px;
+}
+.path-input .icon-button {
+  position: absolute;
+  right: 5px;
+}
+.build-summary {
+  border-top: 1px solid var(--line);
+  padding-top: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 20px;
+  align-items: center;
+}
+.build-summary strong {
+  font-size: 20px;
+  font-weight: 550;
+}
+.build-summary .path-text {
+  margin: 9px 0 5px;
+}
+.build-summary small {
+  color: var(--muted);
+  font-size: 10px;
+}
+.checks {
+  margin-top: 22px;
+  border-top: 1px solid var(--line);
+}
+.checks summary {
+  padding: 16px 0;
+  font-weight: 550;
+  font-size: 12px;
+}
+.checks summary span {
+  float: right;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 400;
+}
+.check-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 13px 0;
+  border-top: 1px solid var(--line);
+}
+.check-state {
+  color: var(--gold-ink);
+}
+.check-state.passed,
+.check-state.pass,
+.check-state.ok {
+  color: var(--success);
+}
+.check-row > div {
+  flex: 1;
+  min-width: 0;
+}
+.check-row strong {
+  font-size: 12px;
+  font-weight: 500;
+}
+.check-row p {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.8;
+  margin-top: 5px;
+  overflow-wrap: anywhere;
+}
+.check-row > small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.issue {
+  display: flex;
+  gap: 11px;
+  align-items: flex-start;
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
+}
+.issue > svg {
+  color: var(--gold);
+  margin-top: 1px;
+}
+.issue.error > svg {
+  color: var(--accent);
+}
+.issue strong {
+  font-size: 12px;
+  font-weight: 500;
+}
+.issue p {
+  color: var(--muted);
+  line-height: 1.8;
+  margin-top: 5px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.issue code {
+  display: block;
+  color: var(--muted);
+  margin-top: 7px;
+  overflow-wrap: anywhere;
+}
+.wolf-encoding-issues ol {
+  margin: 12px 0;
+  padding-inline-start: 2em;
+}
+.wolf-encoding-issues li {
+  padding: 8px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+.wolf-encoding-issues li p,
+.wolf-export-decision p {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0;
+}
+.wolf-encoding-issues li .button {
+  margin-top: 4px;
+}
+.wolf-export-decision {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border-inline-start: 2px solid var(--gold);
+}
+.wolf-export-decision .source-block {
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+}
+.wolf-export-decision .source-block h2 {
+  margin-bottom: 4px;
+}
+.wolf-export-decision .source-block p {
+  line-height: 1.6;
+}
+.wolf-export-decision label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.history-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 15px;
+  padding: 15px 0;
+  border-top: 1px solid var(--line);
+}
+.history-row strong {
+  font-size: 12px;
+  font-weight: 500;
+}
+.history-row .path-text {
+  margin-top: 7px;
+}
