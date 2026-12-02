@@ -12,6 +12,7 @@ import { inheritAdaptationStates } from './adaptation/transfer-state.mjs';
 import { engineOperations, renderEngineOperations } from './engine-operations.mjs';
 import { createDshToolBridge, isDshReadOnlyTool } from './dsh-tool-bridge.mjs';
 import { createDshRuntimeBridgeServer } from './dsh-runtime-bridge-server.mjs';
+import { createModelPathProjection } from './adaptation/model-paths.mjs';
 import { createDshModelRelay } from './dsh-model-relay.mjs';
 import { dshModelCapacity, dshCompactionConfig } from './dsh-capacity.mjs';
 import { reasoningPreference } from '../core/model-reasoning.mjs';
@@ -224,6 +225,7 @@ export async function runDshAdaptation(options) {
   if (activeJobs.has(jobKey)) throw fault('DSH_RUNTIME_OCCUPIED', 'This job already has an active runner');
   activeJobs.add(jobKey);
   const controller = new AbortController(), signal = AbortSignal.any([controller.signal, userSignal].filter(Boolean));
+  const projectForModel = createModelPathProjection({ gameDir, workspaceDir, readDir, readRoots, project, statePath });
   const clean = value => sanitizeTechnicalData(value, [connection.apiKey]);
   const writeState = createAdaptationStateWriter(statePath), persist = state => writeState(clean(state));
   let state, bridge, relay, server, harness, session, releaseLock, runtimeFailure, ownsState = false;
@@ -329,7 +331,7 @@ export async function runDshAdaptation(options) {
       if (reused) restored = accumulateVerifiedExtractions(restored, [reused]);
     }
     if (restored.length && verifyCoverage) coverage = await verifyCoverage({ units: restored.flatMap(item => item.units), coverageDecisions: state.coverageDecisions });
-    const businessOptions = { ...options, connection: { ...connection, contextWindow, maxOutputTokens: maxTokens }, project, inventory, coverage, lab: boundLab, gameDir, readDir, readRoots,
+    const businessOptions = { ...options, projectForModel, connection: { ...connection, contextWindow, maxOutputTokens: maxTokens }, project, inventory, coverage, lab: boundLab, gameDir, readDir, readRoots,
       copySourceFiles, workspaceDir, state, signal, persist, onProgress, onLessons, onAcceptedBatch,
       verifyCoverage, assignment, requestScopeChange, getExistingUnits, research, requestContext,
       initialExtractions: restored, secrets: [connection.apiKey], binding,
@@ -366,7 +368,7 @@ export async function runDshAdaptation(options) {
     }
     server = await createDshRuntimeBridgeServer({ bridge, state, signal, persist, lab: boundLab, project, getLessons, onFatal: stopRuntime,
       gameDir, workspaceDir, initialWaitMs: dsh.initialWaitMs ?? 1000 });
-    relay = await (dsh.relayFactory ?? createDshModelRelay)({ connection, requestContext, capacity: { contextWindow, maxTokens },
+    relay = await (dsh.relayFactory ?? createDshModelRelay)({ connection, requestContext, projectForModel, capacity: { contextWindow, maxTokens },
       directory: path.join(workspaceDir, 'requests'), contentDirectory: path.join(workspaceDir, 'request-content'),
       signal, diagnostics, requestTimeoutMs, onFailure: stopRuntime,
       onWait: details => onProgress({ status: 'running', phase: details.phase, ...details }),
@@ -423,7 +425,7 @@ export async function runDshAdaptation(options) {
       : JSON.stringify(clean({ task: '自主修复游戏提取与原生回写适配', ...recheck, project: { name: project.name, engine: project.engine }, assignment,
         failure: failure ? { ...failure, ...(failure.repairBundle ? { repairBundle: {
           available: true, phase: failure.repairBundle.phase, error: failure.repairBundle.error, nextAction: 'read_failure',
-        } } : {}) } : null, sourceContext: { sourceDir: gameDir, workDir: workspaceDir },
+        } } : {}) } : null, sourceContext: { sourceDir: '<source>', workDir: '<work>' },
         objective: 'Find the real display text source, deliver a safe adapter or evidence-based coverage disposition, and use the host validation and acceptance tools.' }));
     if (previous && recheck) prompt += `\n${JSON.stringify(clean(recheck))}`;
     if (state.backend.pendingPrompt && !state.backend.pendingPrompt.settled) {
@@ -440,6 +442,7 @@ export async function runDshAdaptation(options) {
       signal.throwIfAborted();
       const completed = await server.completedRuns();
       if (completed.length) prompt += `\n\nCompleted original processes (do not restart):\n${JSON.stringify(completed)}`;
+      prompt = projectForModel(prompt);
       state.backend.pendingPrompt = { at: stamp(), digest: hash(prompt), settled: false };
       await persist(state);
       const interval = await session.run(prompt, { onNotification: record });

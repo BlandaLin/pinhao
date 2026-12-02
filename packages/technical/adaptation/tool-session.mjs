@@ -18,7 +18,7 @@ import { coverageReceiptKey } from '../coverage-decisions.mjs';
 import { engineManualId } from '../engine-operations.mjs';
 import { lessonsForSource, distillLessons, mergeLessons } from '../lessons.mjs';
 
-export function adaptationTools({ project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir = gameDir, readRoots = [], copySourceFiles, workspaceDir, state, signal, persist = async () => {}, onProgress = () => {}, onLessons = async () => {}, onAcceptedBatch, research = {}, maxAttempts = 6, secrets = [], verifyCoverage, assignment, initialExtractions = [], requestScopeChange, trustedToolNames, trustedToolCatalog, requestContext, controlLimits, connection, getSharedEvidence = () => [], runtimePolicy = 'legacy' }) {
+export function adaptationTools({ projectForModel, project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir = gameDir, readRoots = [], copySourceFiles, workspaceDir, state, signal, persist = async () => {}, onProgress = () => {}, onLessons = async () => {}, onAcceptedBatch, research = {}, maxAttempts = 6, secrets = [], verifyCoverage, assignment, initialExtractions = [], requestScopeChange, trustedToolNames, trustedToolCatalog, requestContext, controlLimits, connection, getSharedEvidence = () => [], runtimePolicy = 'legacy' }) {
   if (!['legacy', 'external'].includes(runtimePolicy)) throw new Error('Unknown adaptation runtime policy');
   const legacyControl = runtimePolicy === 'legacy';
   // Tool calls and recovered batches publish into the same live session outcome.
@@ -102,10 +102,10 @@ export function adaptationTools({ project, inventory, getExistingUnits, coverage
     return delivery.output;
   };
 
-  const execution = createToolExecution({ host, native, outcome, control, onProgress, legacyControl, clean,
+  const execution = createToolExecution({ host, native, outcome, control, onProgress, legacyControl, clean, projectForModel,
     evidence, learn, maxAttempts, connection, rememberRead });
   const { define, event, checkpoint, recordModelToolError, close, flush } = execution;
-  const toolContext = { define, host, outcome, clean, progress, control, recheck };
+  const toolContext = { define, projectForModel, host, outcome, clean, progress, control, recheck };
   const resources = createResourceAccess({ host, candidates, native, outcome, rememberRead });
   const adapters = createAdapterWorkspace({ host, candidates, readableNamespaces, evidence, progress });
 

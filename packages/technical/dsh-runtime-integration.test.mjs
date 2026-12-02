@@ -39,6 +39,17 @@ test('runtime integration runs with a packaged runtime, SDK checkout or explicit
     await unlink(entry);
   }
 });
+const sentinel = 'PINHAO_SECRET_HOST_ROOT_SENTINEL';
+const privateRootPrefix = `测试 路径 ${sentinel}-`;
+function assertPrivateRequests(rawBodies, root) {
+  assert.ok(rawBodies.length && root.includes(sentinel));
+  const forward = root.replaceAll('\\', '/');
+  const privateForms = [sentinel, root, forward, JSON.stringify(root).slice(1, -1), encodeURI(forward), encodeURIComponent(root)];
+  for (const [index, body] of rawBodies.entries()) {
+    for (const form of privateForms) assert.equal(body.includes(form), false, `private host path in HTTP request ${index + 1}`);
+  }
+}
+
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function completion(message, index, body) {
   const { _finishReason, ...content } = message;
@@ -61,11 +72,13 @@ function receiptFrom(messages) {
   return found;
 }
 async function provider(t, action) {
-  const requests = [];
+  const requests = [], rawBodies = [];
   const server = createServer(async (input, output) => {
     try {
       const chunks = []; for await (const part of input) chunks.push(part);
-      const body = JSON.parse(Buffer.concat(chunks)); requests.push(body);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      rawBodies.push(raw);
+      const body = JSON.parse(raw); requests.push(body);
       const message = await action(body, requests.length, input.headers);
       if (message._httpError) {
         output.writeHead(message._httpError.status, { 'content-type': 'application/json' });
@@ -87,10 +100,10 @@ async function provider(t, action) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  return { requests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
+  return { requests, rawBodies, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
 }
-async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSegments = [] } = {}) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-dsh-runtime-'));
+async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSegments = [], rootPrefix = 'pinhao-dsh-runtime-' } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), rootPrefix));
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, ...workspaceSegments, 'work');
   await mkdir(gameDir); await mkdir(workspaceDir, { recursive: true });
   await writeFile(path.join(gameDir, 'story.json'), '{"text":"A complete neutral story."}');
@@ -116,6 +129,61 @@ async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSeg
     onProgress: value => { progress.push(value); }, dsh: { ...(selectedRuntime ? { sourceRoot: selectedRuntime } : {}), initialWaitMs: 1000, initializeTimeoutMs: 30000 },
   } };
 }
+
+test('technical HTTP requests expose logical roots while accepted evidence still resolves locally', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const resultFor = (body, id) => JSON.parse(body.messages.find(row => row.tool_call_id === id).content);
+  const local = await provider(t, (body, index) => {
+    switch (index) {
+      case 1:
+        assert.match(JSON.stringify(body.messages), /<source>/);
+        return tool('inspect_context', {}, 'context');
+      case 2: {
+        const { executionContext } = resultFor(body, 'context');
+        assert.equal(executionContext.sourceDir, '<source>');
+        assert.equal(executionContext.workDir, '<work>');
+        return tool('read_resource', { root: 'source', file: '<source>/missing.json' }, 'missing');
+      }
+      case 3: {
+        const missing = resultFor(body, 'missing');
+        assert.equal(missing.error.code, 'ENOENT');
+        assert.match(missing.error.message, /<source>.*missing.json/);
+        return tool('read_evidence', { evidenceId: missing.evidenceId, pointer: '/error/message' }, 'saved-error');
+      }
+      case 4:
+        assert.match(resultFor(body, 'saved-error').content, /<source>.*missing.json/);
+        return tool('read_failure', {}, 'failure');
+      case 5:
+        assert.match(resultFor(body, 'failure').failure.message, /<work>/);
+        return tool('inspect_coverage', {}, 'coverage');
+      case 6:
+        return tool('write_text_adapter', { id: 'logical-root-story', candidateIds: [resultFor(body, 'coverage').dynamicCandidates[0].id] }, 'write');
+      case 7:
+        return tool('validate_adapter', { candidateId: resultFor(body, 'write').candidateId }, 'validate');
+      case 8: {
+        const validation = resultFor(body, 'validate');
+        assert.equal(validation.passed, true);
+        return tool(validation.nextCall.tool, validation.nextCall.input, 'submit');
+      }
+      default: return { content: 'The host has accepted the recipe.' };
+    }
+  });
+  const f = await fixture(t, local.baseUrl, { rootPrefix: privateRootPrefix, maxHttp: 9 });
+  const raw = await readFile(path.join(f.gameDir, 'story.json'));
+  const failure = { code: 'SYNTHETIC', message: [f.workspaceDir, f.gameDir.replaceAll('\\', '/'),
+    JSON.stringify(f.gameDir), encodeURIComponent(f.workspaceDir)].join(' | ') };
+  const result = await runDshAdaptation({ ...f.options, failure, coverage: { needsAdaptation: true,
+    dynamicCandidates: [{ file: 'story.json', source: JSON.parse(raw).text, classification: 'display_unresolved', locator: { file: 'story.json', pointer: '/text' } }] } });
+  assertPrivateRequests(local.rawBodies, f.root);
+  assert.ok(local.requests.length >= 8);
+  assert.equal(result.status, 'verified', JSON.stringify(result.error));
+  const saved = await readAdaptationState(f.options.statePath);
+  assert.equal(saved.backend.workspace, f.workspaceDir);
+  const [receipt] = saved.acceptedReceiptRefs;
+  assert.ok(receipt.receiptFile.startsWith(f.project.workspaceDir + path.sep));
+  const extraction = await readAcceptedBatch({ directory: path.dirname(receipt.receiptFile), record: receipt });
+  assert.equal(extraction.units[0].source, JSON.parse(raw).text);
+  assert.deepEqual(await readFile(path.join(f.gameDir, 'story.json')), raw);
+});
 
 test('T01/T07: actual pinned runtime and tool bridge return quick script output without fake verification', { ...runtimeCheck, timeout: 120000 }, async t => {
   const local = await provider(t, async (_body, index) => index === 1
@@ -429,12 +497,12 @@ for (const scenario of [{ name: 'before-idle', sleep: 0.6, responseDelay: 950 },
 }
 
 test('T04: budget-blocked completion stays not-sent, resumes same session without rerunning script', { ...runtimeCheck, timeout: 180000 }, async t => {
-  const code = "from pathlib import Path\nimport time\np=Path('run-count.txt')\np.write_text(str(int(p.read_text())+1) if p.exists() else '1')\ntime.sleep(1.4)\nprint('budget-boundary-result',flush=True)";
+  const code = "from pathlib import Path\nimport time\np=Path('run-count.txt')\np.write_text(str(int(p.read_text())+1) if p.exists() else '1')\ntime.sleep(1.4)\nprint('budget-boundary-result',Path.cwd(),flush=True)";
   const reasoning = ' Start the script once and keep its result.\n';
   const local = await provider(t, async (_body, index) => index === 1
     ? { ...tool('run_workspace', { program: 'python', args: ['-c', code] }, 'one-original-run'), reasoning_content: reasoning }
     : { content: 'The original process should be used, not run again.' });
-  const f = await fixture(t, local.baseUrl, { maxHttp: 2, name: 'completion-resume' });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 2, name: 'completion-resume', rootPrefix: privateRootPrefix });
   delete f.options.connection.apiKey;
   const options = { ...f.options, dsh: { ...f.options.dsh, initialWaitMs: 10 } };
   const first = await runDshAdaptation(options);
@@ -449,6 +517,8 @@ test('T04: budget-blocked completion stays not-sent, resumes same session withou
   const resumed = await runDshAdaptation(options);
   assert.equal(resumed.state.backend.sessionId, prior.backend.sessionId);
   assert.equal(local.requests.length, 3, JSON.stringify(resumed.error));
+  assertPrivateRequests(local.rawBodies, f.root);
+  assert.match(JSON.stringify(local.requests[2].messages), /<work>/);
   assert.match(JSON.stringify(local.requests[2].messages), /budget-boundary-result/);
   const originalCall = local.requests[2].messages.find(message => message.tool_calls?.some(call => call.id === 'one-original-run'));
   assert.equal(originalCall?.reasoning_content, reasoning);
@@ -590,12 +660,13 @@ async function verifyAdapterCapacity(t, smallWindow) {
     if (!validationId) return tool('validate_adapter', { candidateId }, 'capacity-validate');
     return tool('submit_recipe', { candidateId, validationId, metadata: {} }, 'capacity-submit');
   });
-  const f = await fixture(t, local.baseUrl, { maxHttp: 12, name: 'default-capacity' });
-  await writeFile(path.join(f.gameDir, 'capacity.txt'), 'SOURCE_FACT\n' + 'large neutral evidence row\n'.repeat(10000));
+  const f = await fixture(t, local.baseUrl, { maxHttp: 12, name: 'default-capacity', rootPrefix: privateRootPrefix });
+  await writeFile(path.join(f.gameDir, 'capacity.txt'), `SOURCE_FACT ${f.gameDir}\n` + 'large neutral evidence row\n'.repeat(10000));
   const { contextWindow, maxOutputTokens, ...connection } = f.options.connection;
   if (smallWindow) Object.assign(connection, { contextWindow: 32768, maxOutputTokens: 4096 });
   const result = await runDshAdaptation({ ...f.options, connection });
   const state = await readAdaptationState(f.options.statePath);
+  assertPrivateRequests(local.rawBodies, f.root);
   assert.equal(state.backend.capacity.contextWindow, smallWindow ? 32768 : 131072);
   assert.ok(state.control.logicalSteps > 0);
   assert.equal(summaries > 0, smallWindow, JSON.stringify({ stopReason: result.stopReason, reads, requests: local.requests.length }));

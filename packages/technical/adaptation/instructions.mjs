@@ -29,7 +29,7 @@ export function adaptationInstructions(tools, context) {
 - 工具返回的 evidenceId 指向主机保存的完整工件，用 read_evidence（空 pointer 看字段，再按 pointer/offset/select 分页读取）补读；可用 preview_adapter 局部预览、run_probe 独立验改文小样、patch_adapter（expectedCodeHash + 唯一 before/after）局部修代码。`,
 
     `## 3. 目录、脚本与安全约束
-- inspect_context.executionContext 提供真实 sourceDir / workDir；run_workspace 通过 PINHAO_SOURCE_DIR 读独立输入、PINHAO_WORK_DIR 读写脚本与输出，默认 cwd 为 workDir（cwd 只填相对路径）。不得猜测 source 子目录或向上搜父目录。
+- inspect_context.executionContext 提供逻辑根 <source> / <work>；文件工具填写 root 和根内相对路径；run_workspace 通过 PINHAO_SOURCE_DIR 读独立输入、PINHAO_WORK_DIR 读写脚本与输出，默认 cwd 为 workDir（cwd 只填相对路径）。不得猜测 source 子目录或向上搜父目录。
 - 文件工具 root:'source' / root:'work' 为虚拟根名（非 cwd 内文件夹）；__unity_text__ 等工作台 locator 非物理文件，须走原生工具定位。需额外源文件供脚本/配方使用时先调用 copy_source_files（同名冲突用 purpose:'dependency' 取 workRef/scriptRelative），不因副本暂未复制就断言原游戏缺失。
 - write_workspace_file 写脚本，run_workspace({program:'python',args:[...]}) 运行，read_run/wait_run 跟进同一 runId；摸清结构后立刻写适配器并验证，避免反复跑临时探测脚本。
 - 严禁修改原版游戏或存档，一切解包、修改与重建仅在 workDir/outputDir 副本中进行，不为只读调查复制整款游戏。联网仅用于公开文档与依赖下载；提权、全局安装、外部程序及上传游戏资料须另行授权。`,

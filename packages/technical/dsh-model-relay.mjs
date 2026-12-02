@@ -10,7 +10,7 @@ const fault = (code, message) => Object.assign(new Error(message), { code });
 const contextOverflow = text => /context[_ -]?(?:length[_ -]?)?(?:exceed|overflow|limit)|maximum context|too many (?:input )?tokens|prompt (?:is )?too long|input (?:is )?too long|exceeds? (?:the )?(?:model['’]s? )?(?:context|token)|上下文.{0,16}(?:超|限制)/i.test(text);
 
 /** A job-local model endpoint. Provider credentials never enter the runtime process. */
-export async function createDshModelRelay({ connection, capacity, requestContext, directory, contentDirectory, signal,
+export async function createDshModelRelay({ connection, capacity, requestContext, projectForModel, directory, contentDirectory, signal,
   onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl, requestTimeoutMs,
   requestTotalTimeoutMs, maxRequestBytes = 32 * 1024 * 1024 } = {}) {
   if (!connection?.baseUrl || !connection?.model || (!connection.apiKey && !isLocalBaseUrl(connection.baseUrl))) {
@@ -26,7 +26,7 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   const active = new Set(), requests = [], sockets = new Set();
   let lastFailure, closed = false;
   const presentationContext = new AsyncLocalStorage();
-  const transport = createTechnicalTransport({ connection, requestContext, directory, contentDirectory,
+  const transport = createTechnicalTransport({ connection, requestContext, projectForModel, directory, contentDirectory,
     secrets: [apiKey, token], diagnostics, signal: lifetime, fetchImpl, defaultOutputTokens: maxTokens,
     onWait, onModelPresented: details => { presentationContext.getStore()?.push(details); }, requestTimeoutMs, requestTotalTimeoutMs });
   const safeError = error => {

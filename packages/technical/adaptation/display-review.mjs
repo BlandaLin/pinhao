@@ -3,6 +3,7 @@ import { mkdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { ToolLoopAgent, jsonSchema, tool } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
+import { createModelPathProjection } from './model-paths.mjs';
 import { createTechnicalTransport } from '../model-transport.mjs';
 import { isPrivateGamePath } from '../../core/private-paths.mjs';
 import { checkedPath, inspectReadSources, readSourceSlice } from './paths.mjs';
@@ -197,6 +198,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
     const { candidate, units, gameDir, workspaceDir, signal } = input;
     if (!workspaceDir || !Array.isArray(units) || !units.length || new Set(units.map(unit => unit.id)).size !== units.length) throw new Error('显示复核需要独立工作目录和完整唯一的提取单位');
     const current = await context(input), { connection, project, roots, origins, modelIdentity } = current;
+    const projectForModel = createModelPathProjection({ gameDir, workspaceDir, readRoots: roots, project });
     if (!generate && (!connection?.baseUrl || !connection?.model)) throw Object.assign(new Error('显示用途复核需要当前技术模型配置'), { code: 'DISPLAY_REVIEW_CONNECTION_REQUIRED' });
     const directory = path.join(workspaceDir, 'display-review'); await mkdir(directory, { recursive: true });
     const evidence = createEvidenceStore(directory), completed = [], readRequestRecords = createRequestRecordReader();
@@ -329,7 +331,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       for (const value of resumed?.dependencies ?? (savedFresh ? saved.dependencies : [])) depend(value);
       const reads = new Map(resumed?.reads ?? []); let decisions = resumed?.decisions, transport, durable = resumed;
       const requestRecords = async () => readRequestRecords(await transport?.flush() ?? []);
-      const save = async (value, metadata) => ({ ...value, ...await evidence.save(value, metadata) });
+      const save = async (value, metadata) => ({ ...projectForModel(value), ...await evidence.save(value, metadata) });
       const readSnapshot = async ({ file, sourceIndex, offset = 0, length = 16384, encoding }) => {
         signal?.throwIfAborted();
         if (isPrivateGamePath(file)) throw new Error('存档与私人配置不属于显示用途证据');
@@ -425,7 +427,7 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
             return { ...navigation, resultRepeated: true, readResult: { tool: 'read_evidence', input: { evidenceId: result.evidenceId } },
               notice: `相同参数和扫描结果已保存，可复用证据；当前${value.content ? '正文' : '路径'}模式。${value.content ? '' : '路径检索未查正文；需要查正文时显式content:true。'}` };
           } }),
-        read_evidence: tool({ description: '补读本复核保存的工具完整结果。', inputSchema: schema({ evidenceId: string, pointer: string, offset: integer, limit: { type: 'integer', minimum: 1, maximum: 12 } }, ['evidenceId']), execute: value => evidence.read(value) }),
+        read_evidence: tool({ description: '补读本复核保存的工具完整结果。', inputSchema: schema({ evidenceId: string, pointer: string, offset: integer, limit: { type: 'integer', minimum: 1, maximum: 12 } }, ['evidenceId']), execute: value => evidence.read(value, projectForModel) }),
         finish_review: tool({ description: '逐条提交全部ref唯一裁决；显示需实际source和consumer读取证据。证据可填read_resource返回的receiptId（优先，准确对应一次读取）或无歧义的evidenceId。', inputSchema: schema({ decisions: { type: 'array', items: { type: 'object', additionalProperties: false, required: ['ref', 'status', 'reason', 'evidenceIds', 'consumerEvidenceIds'], properties: {
           ref: string, status: { type: 'string', enum: ['display-supported', 'non-display', 'unresolved'] }, reason: { type: 'string', minLength: 1, maxLength: 1600 }, evidenceIds: { type: 'array', items: string }, consumerEvidenceIds: { type: 'array', items: string } } } } }), execute: async value => {
             if (decisions) throw new Error('本批已裁决');
@@ -473,10 +475,10 @@ export function createDisplayVerifier({ connectionFor, projectFor = () => ({}), 
       };
       try {
         if (decisions) { /* A complete finish_review step was already checkpointed before interruption. */ }
-        else if (generate) await generate({ tools, instructions, prompt, messages, signal, onStepEnd });
+        else if (generate) await generate({ tools, instructions, prompt: projectForModel(prompt), messages: projectForModel(messages), signal, onStepEnd });
         else {
           const requestContext = await requestContextFor(input);
-          transport = createTechnicalTransport({ directory: path.join(directory, 'request-artifacts'),
+          transport = createTechnicalTransport({ projectForModel, directory: path.join(directory, 'request-artifacts'),
             contentDirectory: project.workspaceDir ? path.join(project.workspaceDir, 'request-content') : undefined,
             connection, requestContext: requestContext ? { ...requestContext, purpose: 'display-review' } : undefined,
             secrets: [connection.apiKey], signal, role: 'technical', model: connection.model });

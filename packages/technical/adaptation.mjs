@@ -17,6 +17,7 @@ import { accumulateVerifiedExtractions } from './adaptation/verified-batches.mjs
 import { hasOpenFindings } from './adaptation/work-items.mjs';
 import { engineOperations, renderEngineOperations } from './engine-operations.mjs';
 import { renderLessons } from './lessons.mjs';
+import { createModelPathProjection } from './adaptation/model-paths.mjs';
 import { createTechnicalTransport } from './model-transport.mjs';
 
 export { ADAPTATION_PROMPT_VERSION, adaptationInstructions, adaptationTools, createAdaptationStateWriter,
@@ -87,6 +88,7 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
     ? (input = {}, ...args) => value.call(target, { ...input, requestContext }, ...args) : value; } });
   if (!Number.isSafeInteger(requestTimeoutMs) || requestTimeoutMs < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   if (!Number.isSafeInteger(maxNoProgressSteps) || maxNoProgressSteps < 1 || !Number.isSafeInteger(maxOutputContinuations) || maxOutputContinuations < 0) throw new Error('技术续接需要有效的步骤与输出次数');
+  const projectForModel = createModelPathProjection({ gameDir, workspaceDir, readDir, readRoots, project, statePath });
   const clean = value => sanitizeTechnicalData(value, [connection?.apiKey]);
   // Adapter-required candidates sit outside needsAdaptation by design, so a settled ledger can still hide an
   // unresolved expression in the same files. Reuse shortcuts must not report those files as verified.
@@ -199,7 +201,7 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
     if (restored.length) state.acceptedBatches = restored.map(item => ({ recipeId: item.binding?.recipeId ?? item.recipeId, workspaceDir: item.workspaceDir, unitCount: item.units.length }));
     await persist(state);
     const trustedCatalog = typeof lab.listTools === 'function' ? await lab.listTools() : null;
-    session = adaptationTools({ project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir, readRoots, copySourceFiles, workspaceDir, state, signal, persist, onProgress, onLessons, onAcceptedBatch, research, maxAttempts, connection, secrets: [connection?.apiKey], verifyCoverage, assignment, initialExtractions: restored, requestScopeChange,
+    session = adaptationTools({ projectForModel, project, inventory, getExistingUnits, coverage, failure, lab, gameDir, readDir, readRoots, copySourceFiles, workspaceDir, state, signal, persist, onProgress, onLessons, onAcceptedBatch, research, maxAttempts, connection, secrets: [connection?.apiKey], verifyCoverage, assignment, initialExtractions: restored, requestScopeChange,
       requestContext, getSharedEvidence, controlLimits: { materialReviewSteps: maxNoProgressSteps, ...controlLimits },
       trustedToolNames: trustedCatalog?.map(tool => tool.name), trustedToolCatalog: trustedCatalog });
     const recovered = await session.control.restore();
@@ -282,16 +284,16 @@ export async function runAdaptation({ connection, project, inventory = {}, getEx
       }
       const messages = [...prefix, ...recent];
       if (JSON.stringify(messages).length + windowInstructions.length > 200000) throw Object.assign(new Error('最终模型消息组超过容量，完整证据已保留'), { code: 'CONTEXT_CAPACITY_BLOCKED' });
-      return { instructions: windowInstructions, messages };
+      return { instructions: projectForModel(windowInstructions), messages: projectForModel(messages) };
     };
     let generated, generateRound;
     if (generate) generateRound = currentMessages => abortable(() => {
       const prepared = prepareStep({ messages: currentMessages });
-      return generate({ tools: session.tools, ...prepared, prepareStep, prompt, signal, maxSteps: maxSteps - completedSteps, onStepStart, onStepEnd });
+      return generate({ tools: session.tools, ...prepared, prepareStep, prompt: projectForModel(prompt), signal, maxSteps: maxSteps - completedSteps, onStepStart, onStepEnd });
     }, signal);
     else {
       if (!connection?.baseUrl || !connection?.model) throw Object.assign(new Error('请配置技术模型后继续适配'), { code: 'TECHNICAL_CONNECTION_REQUIRED' });
-      transport = createTechnicalTransport({ directory: path.join(workspaceDir, 'request-artifacts'), contentDirectory: project.workspaceDir ? path.join(project.workspaceDir, 'request-content') : undefined, connection, secrets: [connection.apiKey], signal, requestTimeoutMs, diagnostics,
+      transport = createTechnicalTransport({ projectForModel, directory: path.join(workspaceDir, 'request-artifacts'), contentDirectory: project.workspaceDir ? path.join(project.workspaceDir, 'request-content') : undefined, connection, secrets: [connection.apiKey], signal, requestTimeoutMs, diagnostics,
         requestContext,
         onModelPresented: value => session.control.modelPresented(value),
         onWait: ({ phase, retryAfterMs, until }) => onProgress({ status: state.status, phase,

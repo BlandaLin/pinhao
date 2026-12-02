@@ -26,7 +26,7 @@ const strategySwitchMessage = detail => `必须换策略：${detail}。请更换
 export function createToolExecution({
   host: { assignment, state, signal, lab, readDir, readRoots },
   native: { nativeReferences },
-  control, onProgress, outcome, legacyControl, clean, evidence, learn, maxAttempts, connection, rememberRead,
+  control, onProgress, outcome, legacyControl, clean, projectForModel = value => value, evidence, learn, maxAttempts, connection, rememberRead,
 }) {
   let mutation = Promise.resolve(), journal = Promise.resolve(), closed = false;
   const pending = new Set(), readers = new Set(), cache = new Map();
@@ -58,8 +58,8 @@ export function createToolExecution({
       await barrier;
       signal?.throwIfAborted();
       if (closed) return { paused: true, reason: '任务进度已保存' };
-      if (outcome.result) return outcome.result.error ? { paused: true, error: outcome.result.error } : { completed: true, recipeId: outcome.result.recipe?.recipeId };
-      if (legacyControl && state.windowStop) return { paused: true, reason: state.windowStop.message };
+      if (outcome.result) return outcome.result.error ? { paused: true, error: projectForModel(outcome.result.error) } : { completed: true, recipeId: outcome.result.recipe?.recipeId };
+      if (legacyControl && state.windowStop) return { paused: true, reason: projectForModel(state.windowStop.message) };
       const started = Date.now(), inputHash = hash([name, input]);
       const operation = await control.begin(name, clean(input), options);
       const executionContext = { operation, toolCallId: options?.toolCallId };
@@ -135,10 +135,13 @@ export function createToolExecution({
           } else await event(name, { ok: false, cached, elapsedMs: Date.now() - started });
         } else await event(name, { ok: true, cached, elapsedMs: Date.now() - started });
         const maxCharacters = technicalToolCharacters(connection, state.backend?.capacity);
-        const projected = name === 'inspect_context' ? contextMap(modelOutput, receipt.evidenceId, maxCharacters)
-          : name === 'run_tool' && ['native_review', 'native_review_decide'].includes(input.tool) ? nativeReferences.view(modelOutput) : modelOutput;
+        const nativeReview = name === 'run_tool' && ['native_review', 'native_review_decide'].includes(input.tool);
+        const visible = projectForModel(nativeReview ? nativeReferences.view(modelOutput) : modelOutput);
+        if (visible?.schema === 'pinhao-process-log-page-2' && visible.view) visible.view = {
+          ...visible.view, returnedCharacters: visible.content.length, totalCharacters: visible.content.length };
+        const projected = name === 'inspect_context' ? contextMap(visible, receipt.evidenceId, maxCharacters) : visible;
         const presented = projected && typeof projected === 'object' && !Array.isArray(projected) ? projected : { value: projected };
-        return boundedToolOutput({ ...receipt, receiptId: occurrence.receiptId, ...presented, ...(cached ? { cached: true } : {}), ...(directive ? { mustChangeStrategy: directive } : {}) }, { input, maxCharacters });
+        return boundedToolOutput({ ...receipt, receiptId: occurrence.receiptId, ...presented, ...(cached ? { cached: true } : {}), ...(directive ? { mustChangeStrategy: projectForModel(directive) } : {}) }, { input, maxCharacters });
       } catch (error) {
         if (['ENOSPC', 'EDQUOT', 'EROFS', 'LOG_WRITE_FAILED'].includes(error.code)) error.hostFailure = true;
         if (error.hostFailure) {
@@ -204,7 +207,7 @@ export function createToolExecution({
         (state.observations ??= []).push({ tool: name, input: clean(compact(input, 500)), output: clean(compact(fullError, 1000)),
           evidenceId: errorReceipt.evidenceId, inputEvidenceId: operation.inputEvidenceId, evidenceSource: 'tool-output' });
         if (state.observations.length > 12) state.observations.shift();
-        return boundedToolOutput({ ...errorReceipt, receiptId: occurrence.receiptId, ...fullError }, { input });
+        return boundedToolOutput(projectForModel({ ...errorReceipt, receiptId: occurrence.receiptId, ...fullError }), { input });
       }
     };
     let work;

@@ -10,7 +10,7 @@ import { workItemPath } from './work-items.mjs';
 import { engineOperationsReference, engineOperations } from '../engine-operations.mjs';
 
 export function inspectionTools({
-  define,
+  define, projectForModel,
   host: { project, assignment, state, lab, gameDir, readDir, workspaceDir },
   candidates: { inScope, displayCandidates, expressionCandidates, scopedUnknownClusters, scopedNativeIssues },
   native: { typedNames, nativeReferences, typedHint, getCatalog },
@@ -30,11 +30,11 @@ export function inspectionTools({
       if (input.namespaceId && namespaces[input.namespaceId]) store = createEvidenceStore(namespaces[input.namespaceId].workspaceDir);
       else if (input.namespaceId && input.namespaceId !== (await evidence.readReceipts({ limit: 1 })).namespaceId) throw new Error('证据namespace不属于当前任务或已转交来源');
       if (input.action === 'search') return { ...await store.search(input), relatedNamespaces };
-      try { return await store.read(input); }
+      try { return await store.read(input, projectForModel); }
       catch (error) {
         if (input.namespaceId || error.code !== 'ENOENT') throw error;
         for (const item of Object.values(namespaces)) {
-          try { return await createEvidenceStore(item.workspaceDir).read(input); } catch (failure) { if (failure.code !== 'ENOENT') throw failure; }
+          try { return await createEvidenceStore(item.workspaceDir).read(input, projectForModel); } catch (failure) { if (failure.code !== 'ENOENT') throw failure; }
         }
         throw error;
       }

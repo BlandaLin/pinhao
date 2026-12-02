@@ -17,16 +17,16 @@ const fixture = directory => ({ project: { id: 'neutral-context', name: 'Neutral
     groups: [{ text: `complete-neutral-output-${'evidence '.repeat(7000)}` }] }) } });
 const input = { tool: 'fixture', args: [JSON.stringify({ groupId: 'neutral-group', path: 'neutral-folder/'.repeat(700) })] };
 
-test('local execution context maps virtual file roots to the actual current job directories', () => temporary(async directory => {
+test('model execution context names logical roots and managed environment variables', () => temporary(async directory => {
   const args = fixture(directory);
   let context, system;
   await runAdaptation({ ...args, coverage: { resources: [], summary: {} }, generate: async ({ tools, instructions }) => {
     context = await tools.inspect_context.execute({}); system = instructions;
   } });
-  assert.equal(context.executionContext.sourceDir, path.resolve(args.gameDir));
-  assert.equal(context.executionContext.workDir, path.resolve(args.workspaceDir));
+  assert.equal(context.executionContext.sourceDir, '<source>');
+  assert.equal(context.executionContext.workDir, '<work>');
   assert.deepEqual(context.executionContext.environment, {
-    PINHAO_SOURCE_DIR: path.resolve(args.gameDir), PINHAO_WORK_DIR: path.resolve(args.workspaceDir),
+    PINHAO_SOURCE_DIR: '<source>', PINHAO_WORK_DIR: '<work>',
   });
   assert.match(system, /PINHAO_SOURCE_DIR/);
   assert.match(system, /PINHAO_WORK_DIR/);
@@ -279,6 +279,8 @@ test('old full context guides are projected out of SDK requests without rewritin
   const args = fixture(directory), guide = engineOperations('Godot', []);
   const first = await runAdaptation({ ...args, generate: async ({ tools, onStepEnd }) => {
     const output = { ...await tools.inspect_context.execute({}), operationGuide: guide,
+      executionContext: { sourceDir: args.gameDir, workDir: args.workspaceDir,
+        environment: { PINHAO_SOURCE_DIR: args.gameDir, PINHAO_WORK_DIR: args.workspaceDir } },
       tools: { trusted: [{ name: 'native_unpack', description: 'Use the native archive codec.', argsHint: '[file, format?]', argContract: 'Exactly two positional parameters.',
         capabilities: { protocol: 1, operation: 'unpack', formats: ['zip', 'pck'] }, limits: { timeoutMs: 900000, maxOutputBytes: 1048576 } }] } };
     await onStepEnd({ finishReason: 'tool-calls', response: { messages: [
@@ -302,9 +304,9 @@ test('old full context guides are projected out of SDK requests without rewritin
     assert.ok(context.operationGuide.sections.every(section => !section.text));
     assert.equal(context.operationGuide.source, 'system-instructions');
     assert.ok(messages.find(message => message.role === 'system').content.includes(guide.sections[0].text));
-    assert.equal(context.executionContext.sourceDir, path.resolve(args.gameDir));
-    assert.equal(context.executionContext.workDir, path.resolve(args.workspaceDir));
-    assert.equal(context.executionContext.environment, undefined, 'the exact paths already appear under their promised fields');
+    assert.equal(context.executionContext.sourceDir, '<source>');
+    assert.equal(context.executionContext.workDir, '<work>');
+    assert.equal(context.executionContext.environment, undefined, 'the logical roots already appear under their promised fields');
     assert.deepEqual(context.tools, first.state.conversation[0][1].content[0].output.value.tools, 'all unique native contracts and capabilities remain available');
     assert.equal(JSON.stringify(second.state.conversation[0]), originalPair);
     assert.ok(originalPair.includes(guide.sections[0].text), 'the original full tool response remains archived');

@@ -80,7 +80,7 @@ async function abortable(operation, signal) {
 /** Capture HTTP evidence without charging local persistence time to the network deadline. */
 // Observed technical requests need ~130s of silence-tolerant waiting; a 120s idle window killed them
 // just before they answered. The idle window is the deadlock guard, the total caps one stream.
-export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetchModel,
+export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, projectForModel, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetchModel,
   role = 'technical', model, onWait, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
@@ -276,7 +276,12 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
   };
   const request = async (url, input = {}) => {
     validateModelTarget(url, connection?.baseUrl);
-    let material; try { material = JSON.parse(input.body); } catch {}
+    let material;
+    if (projectForModel) {
+      // Every retry and protocol adapter below starts with the same model-visible material.
+      material = projectForModel(JSON.parse(input.body));
+      input = { ...input, body: JSON.stringify(material) };
+    } else { try { material = JSON.parse(input.body); } catch {} }
     const host = modelCompatibilityKey({ url, protocol: connection ? protocol : undefined,
       ...(anthropic && { baseUrl: connection.baseUrl }), model: material?.model ?? connection?.model ?? model });
     const key = modelConnectionKey({ url, model: material?.model ?? model, apiKey });

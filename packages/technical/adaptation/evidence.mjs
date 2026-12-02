@@ -135,7 +135,7 @@ export function createEvidenceStore(directory) {
       catch (error) { if (error.code !== 'EEXIST') throw error; }
       return { evidenceId, evidenceCharacters: content.length };
     },
-    async read({ evidenceId, occurrenceId, receiptId, pointer = '', offset = 0, limit = 12, length = 2000, select }) {
+    async read({ evidenceId, occurrenceId, receiptId, pointer = '', offset = 0, limit = 12, length = 2000, select }, projectForModel) {
       if (select !== undefined && (!Array.isArray(select) || select.length < 1 || select.length > 20
           || select.some(key => typeof key !== 'string' || !key.trim()) || new Set(select).size !== select.length)) throw new Error('证据编号与分页参数无效');
       if (!/^evidence-[a-f0-9]{64}$/.test(evidenceId ?? '') || !Number.isSafeInteger(offset) || offset < 0
@@ -147,7 +147,8 @@ export function createEvidenceStore(directory) {
         const saved = registry.byId.get(occurrence);
         if (!saved || saved.outputEvidenceId !== evidenceId || saved.phase === 'started') throw fault('EVIDENCE_OCCURRENCE_MISMATCH', '该次操作与证据正文不匹配');
       }
-      let value = record.value;
+      // Page the projected document so a cursor cannot expose pieces of a private path.
+      let value = projectForModel ? projectForModel(record.value) : record.value;
       if (pointer) for (const part of pointer.slice(1).split('/').map(part => part.replace(/~1/g, '/').replace(/~0/g, '~'))) {
         if (!value || typeof value !== 'object' || !Object.hasOwn(value, part)) throw new Error('证据字段不存在，请先查看上一层字段');
         value = value[part];
