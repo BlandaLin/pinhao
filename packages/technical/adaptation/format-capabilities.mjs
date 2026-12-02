@@ -128,7 +128,9 @@ function checkedSpanLocator(unit) {
     '自定义 UTF-8 字节定位与声明的结构定位或编码不一致', { unitId: unit.id });
 }
 
-export const FORMAT_KERNEL_FILES = ['literal-structure.mjs', 'file-structure.mjs', 'godot-line-source.mjs', 'adapter-lab.mjs', '../resource-routing.mjs', '../embedded-command-contract.mjs',
+export const FORMAT_KERNEL_FILES = ['literal-structure.mjs', 'file-structure.mjs', 'godot-line-source.mjs', 'adapter-lab.mjs',
+  'adapter-container-build.mjs', 'adapter-execution.mjs', 'adapter-proofs.mjs', 'adapter-publication.mjs',
+  'adapter-recipes.mjs', 'adapter-records.mjs', 'adapter-units.mjs', 'adapter-validation.mjs', '../resource-routing.mjs', '../embedded-command-contract.mjs',
   '../embedded-consumer-chain.mjs', 'format-capabilities.mjs', 'format-verification.mjs', 'xp3-format.mjs', 'table-format.mjs',
   'table-adapter.mjs', '../native-embedded.mjs', '../embedded-text.mjs', '../game-json.mjs', '../../runtime/rpgmaker-plugins.mjs'];
 
