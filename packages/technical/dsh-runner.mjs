@@ -666,7 +666,8 @@ export async function runDshAdaptation(options) {
     if (!state || !ownsState) throw error;
     coverage = bridge?.session.coverage() ?? coverage;
     const cancelled = Boolean(userSignal?.aborted);
-    state.error = cancelled ? undefined : clean({ code: error.code ?? 'DSH_RUNTIME_FAILED', message: String(error.message) });
+    state.error = cancelled ? undefined : clean({ code: error.code ?? 'DSH_RUNTIME_FAILED', message: String(error.message),
+      ...(error.category && { category: error.category }) });
     const stopped = await finish({ status: cancelled ? 'cancelled' : 'needs-review',
       stopReason: cancelled ? 'cancelled' : error.code ?? 'DSH_RUNTIME_FAILED',
       reason: cancelled ? '技术任务已取消，进度已保存' : String(error.message), ...(state.error ? { error: state.error } : {}), coverage });

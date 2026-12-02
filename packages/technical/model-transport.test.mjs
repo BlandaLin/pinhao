@@ -373,7 +373,8 @@ test('technical streaming compatibility reuses successful JSON and retries only 
   assert.equal(response.headers.get('content-type'), 'text/event-stream');
   assert.equal(response.headers.get('content-length'), null);
   assert.match(await response.text(), /"delta":\{"content":"ready"\}/);
-  assert.equal(requests.length, 1);
+  await (await json.fetch('https://neutral.invalid', { body: '{"stream":true}' })).text();
+  assert.deepEqual(requests.map(body => body.stream), [true, true], 'successful JSON alone does not disable streaming');
   const fallbacks = [];
   const unsupported = createTechnicalTransport({ fetchImpl: async (_url, input) => {
     const body = JSON.parse(input.body); fallbacks.push(body);
@@ -394,4 +395,52 @@ test('technical streaming compatibility reuses successful JSON and retries only 
   const invalid = createTechnicalTransport({ fetchImpl: async () => { badCalls++; return new Response('{"error":{"message":"Invalid tool schema"}}', { status: 400 }); } });
   assert.equal((await invalid.fetch('https://neutral.invalid', { body: '{"stream":true}' })).status, 400);
   assert.equal(badCalls, 1);
+});
+
+test('confirmed non-streaming capability is scoped to the endpoint, model and transport instance', async () => {
+  const attempts = [];
+  const options = { fetchImpl: async (url, input) => {
+    const body = JSON.parse(input.body);
+    attempts.push(body.stream);
+    if (body.stream) return new Response('streaming is unsupported', { status: 400 });
+    assert.equal(body.stream_options, undefined);
+    if (new URL(url).pathname.endsWith('/messages')) {
+      return Response.json({ content: [{ type: 'text', text: 'ready' }], stop_reason: 'end_turn' });
+    }
+    return Response.json({ choices: [{ message: { content: 'ready' }, finish_reason: 'stop' }] });
+  } };
+  const transport = createTechnicalTransport(options);
+  const send = async (client, endpoint, model) => {
+    const body = { model, stream: true, stream_options: { include_usage: true }, messages: [] };
+    const response = await client.fetch(`https://cache-fixture.invalid/${endpoint}/chat/completions`, { body: JSON.stringify(body) });
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    assert.match(await response.text(), /ready/);
+  };
+  for (let turn = 0; turn < 3; turn++) await send(transport, 'a', 'first');
+  assert.deepEqual(attempts.splice(0), [true, false, false, false]);
+  await send(transport, 'b', 'first');
+  await send(transport, 'a', 'second');
+  await send(transport, 'a', 'first');
+  assert.deepEqual(attempts.splice(0), [true, false, true, false, false]);
+  await send(createTechnicalTransport(options), 'a', 'first');
+  assert.deepEqual(attempts.splice(0), [true, false]);
+  const native = createTechnicalTransport({ ...options, connection: { baseUrl: 'https://cache-fixture.invalid/a', protocol: 'anthropic' } });
+  await send(native, 'a', 'first');
+  await send(native, 'a', 'first');
+  assert.deepEqual(attempts, [true, false, false]);
+});
+
+test('a failed non-streaming fallback leaves the next turn free to probe', async () => {
+  const attempts = [];
+  const transport = createTechnicalTransport({ fetchImpl: async (_url, input) => {
+    attempts.push(JSON.parse(input.body).stream);
+    if (attempts.at(-1)) return new Response('streaming is unsupported', { status: 422 });
+    if (attempts.length === 2) return new Response('invalid model', { status: 400 });
+    return new Response('incomplete JSON', { headers: { 'content-type': 'application/json' } });
+  } });
+  const send = () => transport.fetch('https://fallback-failure.invalid', { body: '{"stream":true}' });
+  assert.equal(await (await send()).text(), 'invalid model');
+  await assert.rejects(send(), SyntaxError);
+  await assert.rejects(send(), SyntaxError);
+  assert.deepEqual(attempts, [true, false, true, false, true, false]);
 });

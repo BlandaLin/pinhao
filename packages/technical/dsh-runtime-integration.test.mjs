@@ -213,6 +213,42 @@ test('T01/T07: actual pinned runtime and tool bridge return quick script output 
   assert.deepEqual(await readFile(f.options.statePath), frozen, 'foreign caller cannot rewrite the owner checkpoint');
 });
 
+test('DSH uses four upstream sends for three JSON-only turns and stops only on structured refusal', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const local = await provider(t, (body, index) => {
+    if (body.stream) return { _httpError: { status: 422, body: { error: { message: 'Streaming is not supported' } } } };
+    if (index === 4) return { content: null, refusal: 'Declined', _finishReason: 'stop' };
+    return { content: 'I cannot complete this task.' };
+  });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 5 });
+  const result = await runDshAdaptation(f.options);
+  assert.deepEqual(local.requests.map(body => body.stream), [true, false, false, false]);
+  assert.equal(f.owner.snapshot().httpSentKnown, 4);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.stopReason, 'MODEL_REFUSAL');
+  assert.equal((await readAdaptationState(f.options.statePath)).error.category, 'model_refusal');
+});
+
+test('DSH persists a native Anthropic SSE refusal in its checkpoint and request diagnostics', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const f = await fixture(t, 'https://native-refusal-fixture.invalid/v1');
+  f.options.connection.protocol = 'anthropic';
+  const events = [{ type: 'message_start', message: { id: 'refused', model, usage: { input_tokens: 3 } } },
+    { type: 'message_delta', delta: { stop_reason: 'refusal' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }];
+  f.options.dsh.relayFactory = options => createDshModelRelay({ ...options, fetchImpl: async () =>
+    new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } }) });
+  const result = await runDshAdaptation(f.options);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.stopReason, 'MODEL_REFUSAL');
+  assert.equal(f.owner.snapshot().httpSentKnown, 1);
+  const state = await readAdaptationState(f.options.statePath);
+  assert.equal(state.stopReasonCode, 'MODEL_REFUSAL');
+  assert.equal(state.continuation.reasonCode, 'MODEL_REFUSAL');
+  assert.equal(state.error.category, 'model_refusal');
+  const receipt = JSON.parse(await readFile(path.join(f.workspaceDir, 'requests', state.backend.pendingPrompt.httpAttemptId, 'result.json'), 'utf8'));
+  assert.equal(receipt.error.code, 'MODEL_REFUSAL');
+  assert.equal(receipt.summary.finishReason, 'content_filter');
+  assert.equal(receipt.summary.usage.totalTokens, 4);
+});
+
 test('T01: keyless loopback SDK completes SSE tool calls before EOF and replays their exact reasoning', { ...runtimeCheck, timeout: 120000 }, async t => {
   const reasoning = ' Inspect the execution context.\nCheck the coverage. ';
   const upstreamAuthorization = [];

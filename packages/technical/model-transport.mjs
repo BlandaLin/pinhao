@@ -25,6 +25,11 @@ function providerError(raw) {
   try { const parsed = JSON.parse(raw); return parsed?.error ?? parsed; } catch { return raw; }
 }
 
+function withoutStreaming(body) {
+  const { stream_options, ...rest } = body;
+  return { ...rest, stream: false };
+}
+
 function lowerOutputLimit(error, field, current) {
   if (!Number.isSafeInteger(current) || current < 2) return;
   const message = typeof error === 'string' ? error : String(error?.message ?? '');
@@ -81,8 +86,11 @@ async function abortable(operation, signal) {
 // Observed technical requests need ~130s of silence-tolerant waiting; a 120s idle window killed them
 // just before they answered. The idle window is the deadlock guard, the total caps one stream.
 export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, projectForModel, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetchModel,
-  role = 'technical', model, onWait, onSendIntent, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
+  role = 'technical', model, onWait, onSendIntent, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000,
+  maxResponseBytes = 32 * 1024 * 1024, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
+  if (!Number.isSafeInteger(maxResponseBytes) || maxResponseBytes < 1) throw new Error('Invalid response byte bound');
+  const nonStreamingEndpoints = new Set();
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
   const protocol = resolveConnectionProtocol(connection), anthropic = protocol === 'anthropic';
   const reasoning = anthropic ? reasoningPreference(connection).reasoning : undefined;
@@ -136,9 +144,10 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       }
     };
     const onAbort = () => {
-      if (controller.signal.aborted) lastFailure = upstreamFailure ?? controller.signal.reason;
+      const error = controller.signal.reason ?? upstreamFailure ?? signal.reason;
+      if (controller.signal.aborted) lastFailure = error;
       reader?.cancel(signal.reason).catch(() => {});
-      void complete(signal.reason);
+      void complete(error);
     };
     const expire = phase => {
       const error = Object.assign(new Error(phase === 'total' ? '技术模型单次请求达到总时限，已保存进度' : '技术模型响应等待超时，已保存进度'),
@@ -154,11 +163,23 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       if (!length) return;
       if (!receivedBytes) observe({ type: 'body-start' });
       receivedBytes += length;
+      if (receivedBytes > maxResponseBytes) {
+        const error = Object.assign(new Error('技术模型响应超过本机接收大小限制，已停止接收'), { code: 'RESPONSE_SIZE_LIMIT' });
+        controller.abort(error);
+        throw error;
+      }
       refreshIdle();
     };
     const observeFinish = (choice, response) => {
       finishReason = choice?.finish_reason ?? finishReason;
-      if (choice?.finish_reason !== 'error' || upstreamFailure) return;
+      if (upstreamFailure) return;
+      if (choice?.finish_reason === 'content_filter' || choice?.delta?.refusal || choice?.message?.refusal) {
+        upstreamFailure = Object.assign(new Error('技术模型明确拒绝了本轮请求，已保存进度'),
+          { code: 'MODEL_REFUSAL', category: 'model_refusal', statusCode });
+        lastFailure = upstreamFailure;
+        return;
+      }
+      if (choice?.finish_reason !== 'error') return;
       const detail = response.error ?? choice.error;
       const errorStatus = anthropic ? anthropicStreamErrorStatus(detail?.type) : undefined;
       upstreamFailure = Object.assign(new Error(`技术模型接口返回错误，未完成本次响应，已保存进度${detail?.message ? `：${detail.message}` : ''}`),
@@ -298,8 +319,13 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
         thinkingByToolCallId }) : undefined;
       return send(url, sdkInput, key, retryOf, nativeRequest);
     };
-    let body = prepared.body, sent = await dispatch(prepared.input, body), response = sent.response;
-    let negotiated, reductions = 0;
+    let body = prepared.body, firstInput = prepared.input;
+    if (body?.stream && nonStreamingEndpoints.has(host)) {
+      body = withoutStreaming(body);
+      firstInput = { ...firstInput, body: JSON.stringify(body) };
+    }
+    let sent = await dispatch(firstInput, body), response = sent.response;
+    let negotiated, reductions = 0, streamRejected = false;
     while ([400, 422].includes(response.status)) {
       const raw = await response.clone().text();
       const error = providerError(raw);
@@ -315,7 +341,8 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
         markFieldRejected(host, 'ceiling');
         body = { ...body }; delete body.max_tokens; negotiated = undefined;
       } else if (body?.stream && rejectsStream(raw)) {
-        body = { ...body, stream: false }; delete body.stream_options;
+        body = withoutStreaming(body);
+        streamRejected = true;
       } else if (anthropic && reasoning && rejectsReasoningParam(raw)) {
         const fallback = nextReasoningFallback(reasoning, reasoningFallback, protocol, { allowLegacy: allowsLegacy(body) });
         if (!fallback || fallback === reasoningFallback) break;
@@ -342,6 +369,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       const headers = new Headers(response.headers);
       headers.set('content-type', 'text/event-stream'); headers.delete('content-length'); headers.delete('content-encoding');
       response = new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { status: response.status, headers });
+      if (streamRejected && completion.choices?.[0]?.message) nonStreamingEndpoints.add(host);
     }
     responseCompletions.set(response, sent.responseCompletion);
     return response;
