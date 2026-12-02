@@ -4,7 +4,7 @@ import path from 'node:path';
 import { PROMPT_VERSION, normalizeFragmentTranslation } from '../provider.mjs';
 import { sha256 } from '../../exchange/index.mjs';
 import {
-  scanTerminology, terminologyUpdates, terminologyReviewStamp, lockedNameMismatches, lockedNameReviewStamp,
+  scanTerminology, terminologyUpdates, terminologyReviewStamp, createNameContext, stampedNameChecks, lockedNameReviewStamp,
   samplingTerminologyRiskIds,
 } from '../glossary.mjs';
 import { reconcileCandidates } from '../result-acceptance.mjs';
@@ -106,16 +106,19 @@ export function createReviewPlanning({
     return { units, glossary };
   }
 
-  function currentNameChecks(project, units, glossary) {
+  function currentNameChecks(project, units, glossary, targets = units) {
     const version = store.unitVersion(project.id);
     const language = project.runConfig?.targetLanguage ?? project.targetLanguage ?? getSettings().targetLanguage;
     const { sourceLanguage } = project;
-    const previous = lockedNameScans.get(project.id);
-    if (previous?.version === version && previous.glossary === glossary?.hash && previous.language === language
-        && previous.sourceLanguage === sourceLanguage) return previous.checks;
-    const checks = lockedNameMismatches(units, glossary, language, { sourceLanguage });
-    lockedNameScans.set(project.id, { version, glossary: glossary?.hash, language, sourceLanguage, checks });
-    return checks;
+    let scan = lockedNameScans.get(project.id);
+    if (!scan || scan.version !== version || scan.glossary !== glossary?.hash || scan.language !== language
+        || scan.sourceLanguage !== sourceLanguage) {
+      scan = { version, glossary: glossary?.hash, language, sourceLanguage,
+        context: createNameContext(units, glossary, { targetLanguage: language, sourceLanguage }) };
+      lockedNameScans.set(project.id, scan);
+    }
+    if (targets !== units) return stampedNameChecks(targets, scan.context);
+    return scan.checks ??= stampedNameChecks(units, scan.context);
   }
 
   function discloseProtectedNames(projectId, units, checks) {

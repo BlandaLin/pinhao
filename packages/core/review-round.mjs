@@ -1,8 +1,9 @@
+import { attemptBudget, decideTextRetry, recoveryCategory, remainingTextTargets, usesRecoveryWindow } from './text-retry-policy.mjs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { sha256, validateTranslation } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
-import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, lockedNameMismatches, samplingTerminologyRiskIds, isNameField, terminologyHints } from './glossary.mjs';
+import { containsTerm, relevantGlossary, glossaryHash, scanTerminology, terminologyUpdates, glossaryConflicts, createNameContext, stampedNameChecks, lockedNameMismatches, samplingTerminologyRiskIds, isNameField, terminologyHints } from './glossary.mjs';
 import { promptContext, glossaryPromptProjection, glossaryPromptRows, PROMPT_VERSION, REQUEST_BATCH_LIMITS, countPlannedTextPages } from './provider.mjs';
 import { isAutomationProtected } from './review-contract.mjs';
 import { createSemanticContext, provenButtonEquivalence, voiceBindingFresh } from './semantic-state.mjs';
@@ -171,18 +172,34 @@ function mergeTextRecovery(entries, incoming) {
 }
 
 /** Page/task identifiers are scheduling details. Failure allowances follow the frozen inputs. */
-export function textRecoveryFailure(task, requestedUnits, category, limit = 3) {
-  const targets = recoveryTargets(requestedUnits.length ? requestedUnits : task.input ?? []);
-  if (!targets.size) return { task, retry: false, allowed: false };
+function advanceTextRecovery(task, requestedUnits, category, limit) {
+  const targets = recoveryTargets(requestedUnits);
+  if (!targets.size) return { task, used: limit };
   const legacy = { format: task.windowAttempts ?? 0, network: task.transportWindowAttempts ?? 0 };
   const prior = task.textRecovery ?? [{ targets: [...targets.values()], attempts: legacy }];
   const textRecovery = mergeTextRecovery(prior, { targets: [...targets.values()], attempts: {} });
   const { attempts } = textRecovery.at(-1);
   const count = attempts[category] ?? 0;
-  if (count >= limit) return { task, retry: false, allowed: false };
+  if (!attemptBudget(count, limit).allowed) return { task, used: count };
   attempts[category] = count + 1;
   return { task: { ...task, textRecovery, windowAttempts: attempts.format ?? 0, transportWindowAttempts: attempts.network ?? 0 },
-    retry: attempts[category] < limit, allowed: true };
+    used: count };
+}
+
+export function textRecoveryFailure(task, requestedUnits, category, limit = 3) {
+  const next = advanceTextRecovery(task, requestedUnits.length ? requestedUnits : task.input ?? [], category, limit);
+  return { task: next.task, ...attemptBudget(next.used, limit) };
+}
+
+export function planTaskRecovery(task, facts, phase, frozenTargets, acceptedIds, now) {
+  const category = recoveryCategory(facts, phase);
+  const remaining = remainingTextTargets(frozenTargets.length ? frozenTargets : task.input ?? [], acceptedIds);
+  // An already complete page can still need a local commit after a transport failure.
+  // Consult its existing allowance without charging its accepted targets again.
+  const next = advanceTextRecovery(task, remaining.length ? remaining : frozenTargets, category, 3);
+  const decision = decideTextRetry(facts, phase, frozenTargets, acceptedIds, undefined, { used: next.used }, now);
+  const charge = remaining.length > 0 && decision.action !== 'save-progress' && usesRecoveryWindow(facts, phase);
+  return { ...decision, task: charge ? next.task : task, exhausted: !attemptBudget(next.used).retry };
 }
 
 export function textRecoveryExhausted(task, requestedUnits, limit = 3) {
@@ -449,8 +466,8 @@ export function createReviewRound({ projectId, units, targetIds, story, glossary
   const percent = !['proofreading', 'review-issues'].includes(mode) && Number.isInteger(lowRiskMenuReviewPercent)
     && lowRiskMenuReviewPercent >= 1 && lowRiskMenuReviewPercent <= 100 ? lowRiskMenuReviewPercent : 0;
   const sourceLanguage = buttonOptions?.sourceLanguage, targetLanguage = glossary?.targetLanguage ?? buttonOptions?.targetLanguage;
-  const lockedNameChecks = lockedNameMismatches(units, glossary, targetLanguage, { sourceLanguage });
-  const menuReview = percent ? planMenuReview(units, targets, { projectId, glossary, buttonOptions, reviewIssueUnitIds, percent, lockedNameChecks }) : undefined;
+  const menuReview = percent ? planMenuReview(units, targets, { projectId, glossary, buttonOptions, reviewIssueUnitIds, percent,
+    lockedNameChecks: lockedNameMismatches(units, glossary, targetLanguage, { sourceLanguage }) }) : undefined;
   return { format: REVIEW_ROUND_VERSION, id, projectId, revision: 0, createdAt: new Date().toISOString(),
     targetIds: units.filter(unit => targets.has(unit.id) && !isAutomationProtected(unit)).map(unit => unit.id),
     units: structuredClone(units), story: structuredClone(story), glossary: structuredClone(glossary), stage: 'scene', scopeTransport: scopeTransport(),
@@ -658,6 +675,20 @@ function menuCoverage(round, units, tasks, glossary, termRiskIds) {
   return { coverage, fallback };
 }
 
+// Scene proposals change wording and notes only on unprotected units. Anchors, source
+// spellings and human lock witnesses therefore belong to the frozen round.
+const overlayNameContexts = new WeakMap();
+function overlayNameChecks(round, glossary, targets) {
+  const key = JSON.stringify([round.targetLanguage, round.sourceLanguage, glossary.targetLanguage, glossary.hash,
+    glossary.entries.map(entry => Boolean(entry.identityProven))]);
+  let cached = overlayNameContexts.get(round.units);
+  if (cached?.key !== key) {
+    cached = { key, context: createNameContext(round.units, glossary, round) };
+    overlayNameContexts.set(round.units, cached);
+  }
+  return stampedNameChecks(targets, cached.context);
+}
+
 export function reviewScopes(round, stage = round.stage, tasks = []) {
   if (stage === 'scene') {
     const protectedIds = new Set(round.units.filter(isAutomationProtected).map(unit => unit.id));
@@ -683,7 +714,7 @@ export function reviewScopes(round, stage = round.stage, tasks = []) {
   const paid = new Set(paidConsistencyTasks(round, tasks).flatMap(task => savedReviewIds(task, new Set(task.unitIds))
     .filter(id => !(task.reviewCandidate?.issues ?? []).some(issue => issue.unitId === id && issue.resolution === 'open'))));
   const add = (id, kind, unitIds, readIds, reason, extra) => scopes.push({ id: `targeted-${id}`, kind, unitIds, readIds, reason, ...extra });
-  const lockedNameChecks = lockedNameMismatches(view.units, glossary, round.targetLanguage, round);
+  const lockedNameChecks = overlayNameChecks(round, glossary, view.units);
   const scenes = currentReviewTasks(round, tasks, 'scene');
   const sceneReads = new Map((round.story?.scenes ?? []).flatMap(scene => {
     const ids = sceneMemberIds(round.story, scene);
@@ -1294,7 +1325,7 @@ export function reviewOutcome(round, tasks) {
     const sceneView = reviewView(round, tasks, 'consistency').units;
     const glossary = scanTerminology(sceneView, round.glossary ?? { entries: [] }, round.targetLanguage);
     const risks = samplingTerminologyRiskIds(sceneView, glossary);
-    for (const check of lockedNameMismatches(sceneView, glossary, round.targetLanguage, round)) risks.add(check.unitId);
+    for (const check of overlayNameChecks(round, glossary, sceneView)) risks.add(check.unitId);
     Object.assign(coverage, menuCoverage(round, sceneView, scenes, glossary, risks).coverage);
   }
   for (const id of new Set([...reviewed, ...skipped])) {

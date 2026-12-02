@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseRetryAfter } from './text-retry-policy.mjs';
 import { createRequestCooldown, providerCapacityFailure } from './request-recovery.mjs';
 import { recordUsage, TEXT_SEND_BUDGET_VERSION } from './usage.mjs';
 import { applyModelReasoning, rejectsReasoningParam } from './model-reasoning.mjs';
@@ -553,11 +554,7 @@ export function applyTextRepair(prompt, task, pending) {
 }
 
 export function retryAfterMilliseconds(value, now = Date.now()) {
-  if (typeof value !== 'string' || !value.trim()) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value.trim())) { const milliseconds = Number(value) * 1000; return Number.isFinite(milliseconds) ? milliseconds : undefined; }
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) return undefined;
-  const date = Date.parse(value);
-  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+  return parseRetryAfter(value, now);
 }
 
 export async function sdkProvider({ connection, role = 'unknown', system, prompt, wire, responseProtocol, signal, queueSignal = signal, onProgress, onTransport,

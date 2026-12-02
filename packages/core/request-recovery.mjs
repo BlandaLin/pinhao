@@ -1,3 +1,5 @@
+import { providerFailureFacts, retryDeadline } from './text-retry-policy.mjs';
+export { isTransientRequestFailure } from './text-retry-policy.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 /** A temporary provider reservation limit is not an ordinary exhausted-credit response. */
@@ -19,56 +21,21 @@ export function providerCapacityFailure({ statusCode, body, responseHeaders } = 
 }
 
 export function providerFailure(error, time = Date.now()) {
-  const chain = [];
-  for (let value = error; value && !chain.includes(value); value = value.cause) chain.push(value);
-  const get = name => chain.find(value => value[name] !== undefined)?.[name];
-  const headers = get('responseHeaders') ?? get('headers');
-  const retry = headers?.get?.('retry-after') ?? Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === 'retry-after')?.[1];
-  const numeric = retry !== undefined && /^\s*\d+(?:\.\d+)?\s*$/.test(String(retry)) ? Number(retry) * 1000 : NaN;
-  const retryAfterMs = get('retryAfterMs') ?? (Number.isFinite(numeric) ? numeric : Math.max(0, Date.parse(retry) - time));
-  return {
-    ...(get('code') ? { code: get('code') } : {}),
-    ...(get('category') ? { category: get('category') } : {}),
-    ...(get('providerReason') ? { providerReason: get('providerReason') } : {}),
-    ...(get('finishReason') ? { finishReason: get('finishReason') } : {}),
-    ...(get('usage') ? { usage: get('usage') } : {}),
-    ...(get('rawUsage') ? { rawUsage: get('rawUsage') } : {}),
-    ...(get('requestId') ? { requestId: String(get('requestId')).slice(0, 200) } : {}),
-    ...(Number.isFinite(get('transportRequests')) ? { transportRequests: get('transportRequests') } : {}),
-    ...(typeof get('fetchStarted') === 'boolean' ? { fetchStarted: get('fetchStarted') } : {}),
-    ...(Number.isFinite(get('textCharacters')) ? { textCharacters: get('textCharacters') } : {}),
-    ...(Number.isFinite(get('reasoningCharacters')) ? { reasoningCharacters: get('reasoningCharacters') } : {}),
-    ...(Number.isFinite(retryAfterMs) ? { retryAfterMs } : {}),
-  };
-}
-
-/** Temporary delivery failures are not authentication, credit or local safety failures. */
-export function isTransientRequestFailure(error) {
-  const chain = [];
-  for (let value = error; value && !chain.includes(value); value = value.cause) chain.push(value);
-  const code = chain.find(value => value.code)?.code;
-  const status = chain.find(value => value.statusCode ?? value.status);
-  const statusCode = status?.statusCode ?? status?.status;
-  if (code === 'PROVIDER_CAPACITY') return true;
-  if (statusCode !== undefined) return statusCode === 408 || statusCode === 429 || statusCode >= 500 && statusCode < 600;
-  if (['EACCES', 'EPERM', 'ENOSPC', 'EDQUOT', 'EROFS', 'ABORT_ERR', 'ERR_MODULE_NOT_FOUND',
-    'INVALID_RESPONSE', 'INVALID_REVIEW', 'REVISION_CONFLICT', 'PRESEND_STALE', 'READ_NO_PROGRESS'].includes(code)
-    || code?.startsWith?.('MODEL_')) return false;
-  return ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', 'EPIPE',
-    'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code)
-    || chain.some(value => value.name === 'TimeoutError'
-      || /fetch failed|network|timed? ?out|timeout|terminated|response stream ended without a finish reason|cannot connect to API/i.test(value.message ?? ''));
+  return providerFailureFacts(error, time);
 }
 
 export function createRequestCooldown({ clock = Date.now, sleep = delay } = {}) {
   const deadlines = new Map();
+  const deferUntil = (key, deadline) => { deadlines.set(key, Math.max(deadlines.get(key) ?? 0, deadline)); };
   return {
+    deferUntil,
     remaining: key => Math.max(0, (deadlines.get(key) ?? 0) - clock()),
     defer(key, error, attempt = 0) {
-      const { retryAfterMs } = providerFailure(error, clock());
-      const milliseconds = Math.max(retryAfterMs ?? 0, Math.min(30_000, 500 * 2 ** Math.min(attempt, 6)));
-      deadlines.set(key, Math.max(deadlines.get(key) ?? 0, clock() + milliseconds));
-      return milliseconds;
+      const now = clock();
+      const { retryAfterMs } = providerFailure(error, now);
+      const deadline = retryDeadline(retryAfterMs, attempt, now);
+      deferUntil(key, deadline);
+      return deadline - now;
     },
     async wait(key, signal) {
       while ((deadlines.get(key) ?? 0) > clock()) {

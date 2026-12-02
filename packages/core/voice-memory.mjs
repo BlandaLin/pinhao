@@ -111,7 +111,12 @@ function makeContext(project, language, options, roleMaps) {
     materials.set(unit, value);
     return value;
   };
-  return { project, language, byId, materialFor, verifyEvidence: options.verifyEvidence, sameEvidenceRevision: options.sameEvidenceRevision };
+  const sameEvidenceRevision = (unit, revision) => {
+    const span = options.unchangedRevisionSpans?.get(unit.id);
+    if (span?.last === unit.revision) return Number.isSafeInteger(revision) && revision >= span.first && revision < span.last;
+    return options.sameEvidenceRevision?.(unit, revision);
+  };
+  return { project, language, byId, materialFor, verifyEvidence: options.verifyEvidence, sameEvidenceRevision };
 }
 
 const identityKey = ({ namespace, key, scope, scopeKey }) => [namespace, key, scope, scopeKey ?? null];

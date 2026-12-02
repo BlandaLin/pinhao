@@ -437,13 +437,13 @@ function addLowercaseWordEvidence(units, entries, ordinaryWords) {
   }
 }
 
-/** Deterministic per-position review evidence. No translation patch is inferred from a missing name. */
-export function lockedNameMismatches(units, glossary, targetLanguage = glossary?.targetLanguage, { sourceLanguage } = {}) {
-  if (!targetLanguage || glossary?.targetLanguage !== targetLanguage) return [];
+/** Evidence shared by checks against one frozen source and its protected name fields. */
+export function createNameContext(units, glossary, { targetLanguage = glossary?.targetLanguage, sourceLanguage } = {}) {
+  if (!targetLanguage || glossary?.targetLanguage !== targetLanguage) return {};
   const lockedEntries = (glossary.entries ?? []).filter(entry => entry.category === 'name' && entry.status === 'confirmed'
     && entry.identityProven && entry.scope?.identity && validTerm(entry.translation) && locked(entry));
-  if (!lockedEntries.length) return [];
-  const { root, sources } = terminologyIndex(glossary), anchors = anchorIndex(units), matches = [];
+  if (!lockedEntries.length) return {};
+  const { root, sources } = terminologyIndex(glossary), anchors = anchorIndex(units);
   const byId = new Map(units.map(unit => [unit.id, unit]));
   const ordinaryWords = new Set((glossary.entries ?? []).filter(entry => entry.category === 'term').map(entry => plain(entry.source).toLowerCase()));
   for (const [source, identities] of anchors) if ([...identities.values()].some(anchor => anchor.category !== 'name')) ordinaryWords.add(source.toLowerCase());
@@ -457,9 +457,15 @@ export function lockedNameMismatches(units, glossary, targetLanguage = glossary?
         && plain(unit.translation) === plain(entry.translation);
     });
   }));
-  if (!names.size) return matches;
+  if (!names.size) return {};
   addLowercaseWordEvidence(units, names, ordinaryWords);
-  for (const unit of units) {
+  return { root, names, ordinaryWords, sourceLanguage, targetLanguage };
+}
+
+export function stampedNameChecks(targets, { root, names, ordinaryWords, sourceLanguage, targetLanguage }) {
+  if (!names?.size) return [];
+  const matches = [];
+  for (const unit of targets) {
     if (!accepted(unit) || !inLanguage(unit, targetLanguage) || typeof unit.translation !== 'string' || !unit.translation.trim()) continue;
     const context = unit.context ?? {}, value = nameText(unit.source), checked = new Set();
     const annotations = nameAnnotations(unit.source, context.nameMentions);
@@ -490,6 +496,10 @@ export function lockedNameMismatches(units, glossary, targetLanguage = glossary?
     }
   }
   return matches;
+}
+
+export function lockedNameMismatches(units, glossary, targetLanguage, { sourceLanguage } = {}) {
+  return stampedNameChecks(units, createNameContext(units, glossary, { targetLanguage, sourceLanguage }));
 }
 
 /** Advisory observations only; never publish these as canonical rules or normalization patches. */

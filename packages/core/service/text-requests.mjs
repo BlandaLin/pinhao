@@ -8,7 +8,8 @@ import { sha256 } from '../../exchange/index.mjs';
 import { requestPromptCharacters } from '../request-batches.mjs';
 import { createRecordCheckpoint } from '../request-checkpoint.mjs';
 import { reconcileCandidates } from '../result-acceptance.mjs';
-import { providerFailure, isTransientRequestFailure } from '../request-recovery.mjs';
+import { decideTextRetry, textFailureFacts } from '../text-retry-policy.mjs';
+import { providerFailure } from '../request-recovery.mjs';
 import { createReadReceipt, createDependencySnapshot, dependencyHash, createSemanticContext, voiceBindingFresh } from '../semantic-state.mjs';
 import { isAutomationProtected, materializePartialReviewResponse } from '../review-contract.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from '../text-capacity.mjs';
@@ -25,7 +26,7 @@ import { reasoningPreference } from '../model-reasoning.mjs';
 import { now, clone } from './project-state.mjs';
 import {
   textStructureFailure, isTextRepairFailure, textStopError, durableTextStop, requiresBudgetReconfiguration,
-  textCapacityFailure, asError, failureDetails,
+  textCapacityFailure, failureDetails,
 } from './failures.mjs';
 import { acceptedTextIds, evidenceReceipt, staleReading, combineReceipts, modelNotes, sentReferences, sentTextDependencies } from './text-material.mjs';
 import { promptVoiceBinding } from './voice.mjs';
@@ -186,10 +187,10 @@ export function createTextRequests({
       dependenciesFresh: () => taskDependenciesFresh(previousTask), evidenceFresh: evidenceIsFresh });
     if (replay) { task = previousTask; voiceBinding = replay.voiceBinding; semanticReceipts = replay.semanticReceipts; }
     const readReceipts = replay?.evidence ?? recoveryBinding.replayContext.evidence;
-    const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId).filter(record => !record.targetUnitIds?.length
-      || pending.some(unit => record.targetUnitIds.includes(unit.id)));
-    if (awaiting.some(record => !replay || record.requestId !== last.id)) {
-      throw textStopError('TEXT_REQUEST_AWAITING', '上一条请求未能确认是否扣费，为防重复扣费已暂停并保留进度。核对服务商账单后点击「继续制作」。', 'unconfirmed-send');
+    const awaiting = store.textRequestAwaiting(task.projectId, task.parentLogicalStepId ?? logicalStepId);
+    const admission = decideTextRetry({}, 'admission', pending, candidates, { awaiting, replayId: replay && last.id }, {}, Date.now());
+    if (admission.action === 'reconcile') {
+      throw textStopError('TEXT_REQUEST_AWAITING', '上一条请求未能确认是否扣费，为防重复扣费已暂停并保留进度。核对服务商账单后点击「继续制作」。', admission.reason);
     }
     if (!replay && requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
       throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
@@ -450,7 +451,7 @@ export function createTextRequests({
       }
       discardStaleVoice();
       if (task.reviewRoundId && error.code === 'PRESEND_STALE') for (const unit of pending) candidates.delete(unit.id);
-      const info = asError(error);
+      const failedAt = Date.now(), info = textFailureFacts(error, failedAt);
       const capacityFailure = textCapacityFailure(error);
       const invalidated = new Set((error.invalidatedIds ?? []).filter(id => pending.some(unit => unit.id === id)));
       for (const id of invalidated) if (!rejectedEntries.has(id)) rejectedEntries.set(id, { unitId: id, message: errorMessage(error) });
@@ -485,8 +486,9 @@ export function createTextRequests({
       }
       Object.assign(request, { status: signal.aborted || textPausePending(task.projectId) ? 'cancelled' : 'failed', elapsedMs: Date.now() - started,
         finishedAt: now(), error: errorMessage(error), ...(info.code ? { code: info.code } : {}), ...(info.status ? { httpStatus: info.status } : {}),
-        ...providerFailure(error), ...(capacityFailure ? { capacityFailure } : {}) });
-      if (isTransientRequestFailure(error)) cooldown.defer(connectionKey(connection), error, task.transportWindowAttempts ?? 0);
+        ...providerFailure(error, failedAt), ...(capacityFailure ? { capacityFailure } : {}) });
+      const transport = decideTextRetry(info, 'transport', pending, candidates, undefined, { used: task.transportWindowAttempts ?? 0 }, failedAt);
+      if (transport.action === 'defer') cooldown.deferUntil(connectionKey(connection), transport.deadline);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
       save({ ...(textStructureFailure(error) && !durableTextStop(error) ? deliverStaged() : {}),
         ...settleTextRepair(task, pending, candidates, request, request.status === 'failed' && isTextRepairFailure(error) ? error : undefined),

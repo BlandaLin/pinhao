@@ -30,21 +30,20 @@ export function createProjectVoice({
   const voiceResourceReads = new Map();
   const unchangedVoiceRevisions = new WeakMap();
   function voiceUnitOptions(projectId, targetLanguage, unitById = textSnapshot(projectId).context.unitById) {
-    return { unitById, targetLanguage, sameEvidenceRevision: (unit, revision) => {
-      if (!Number.isSafeInteger(revision) || revision < 0 || revision >= unit.revision) return false;
-      let unchanged = unchangedVoiceRevisions.get(unit);
-      if (unchanged === undefined) {
-        // Notes and finalizing identical wording can advance the public unit revision independently of the card's evidence.
-        unchanged = unit.revision;
-        while (unchanged > 0) {
-          const prior = store.revision(projectId, unit.id, unchanged - 1);
-          if (!prior || prior.sourceHash !== unit.sourceHash || prior.translation !== unit.translation) break;
-          unchanged--;
-        }
-        unchangedVoiceRevisions.set(unit, unchanged);
-      }
-      return revision >= unchanged;
-    } };
+    const { cards } = readVoiceMemory(requiredProject(projectId), targetLanguage);
+    const unchangedRevisionSpans = new Map(), missing = new Map();
+    for (const card of cards) for (const evidence of card.evidence ?? []) {
+      const unit = unitById(evidence.unitId);
+      if (!unit || !Number.isSafeInteger(evidence.revision) || evidence.revision < 0 || evidence.revision >= unit.revision) continue;
+      const known = unchangedVoiceRevisions.get(unit);
+      if (known) unchangedRevisionSpans.set(unit.id, known);
+      else missing.set(unit.id, unit);
+    }
+    if (missing.size) for (const [id, span] of store.unchangedRevisionSpans(projectId, [...missing.values()])) {
+      unchangedVoiceRevisions.set(missing.get(id), span);
+      unchangedRevisionSpans.set(id, span);
+    }
+    return { unitById, targetLanguage, unchangedRevisionSpans };
   }
   async function voiceFileMatches(root, resource, expected) {
     try {

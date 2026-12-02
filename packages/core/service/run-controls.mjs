@@ -223,9 +223,11 @@ export function createRunControls({
         && ['translated', 'proofread'].includes(unit.status) && !unit.translationLanguage ? { ...unit, translationLanguage: previousLanguage } : unit);
       const glossary = resuming && project.nameGlossary ? project.nameGlossary : scanTerminology(allText, project.nameGlossary, getSettings().targetLanguage);
       const questionIds = new Set(store.all('issues', projectId).filter(isReviewIssue).map(issue => issue.unitId));
-      if (reviewOnly && !resuming) for (const check of currentNameChecks(project, allText, glossary)) questionIds.add(check.unitId);
       const eligibleReview = unit => !isAutomationProtected(unit)
         && (['translated', 'proofread'].includes(unit.status) || unit.status === 'skipped' && unit.skipRole === 'proofreading');
+      if (reviewOnly && !resuming) {
+        for (const check of currentNameChecks(project, allText, glossary, allText.filter(eligibleReview))) questionIds.add(check.unitId);
+      }
       const questionTargets = allText.filter(unit => eligibleReview(unit) && (unit.review?.status === 'needs_evidence' || questionIds.has(unit.id)));
       const scopeUnitIds = resuming ? project.runConfig?.scopeUnitIds : mode === 'review-issues'
         ? questionTargets.map(unit => unit.id)

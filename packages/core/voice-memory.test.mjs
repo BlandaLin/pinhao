@@ -235,3 +235,16 @@ test('eligible synchronized targets keep lock and signed physical scope priority
     ['tone', ['first', 'second']], ['perspective', ['first']], ['register', ['first', 'second']],
   ]);
 });
+
+test('prefetched wording spans preserve notes-only revisions, locks and stale evidence', () => {
+  const cited = dialogue('voice');
+  const locked = transition(save(project, [cited], wording(cited)), [cited], 'lock');
+  const latest = { ...cited, revision: 4, notes: 'new note' };
+  const select = options => selection(locked, [latest], [latest], options);
+  const legacy = select({ sameEvidenceRevision: (_unit, revision) => revision >= 1 });
+  assert.equal(legacy[0].locked, true);
+  const spans = new Map([[cited.id, { first: 1, last: 4 }]]);
+  assert.deepEqual(select({ unchangedRevisionSpans: spans, sameEvidenceRevision: () => assert.fail('unexpected revision lookup') }), legacy);
+  assert.deepEqual(select({ unchangedRevisionSpans: new Map([[cited.id, { first: 3, last: 4 }]]) }), []);
+  assert.deepEqual(select({ unchangedRevisionSpans: new Map([[cited.id, { first: 1, last: 3 }]]) }), []);
+});

@@ -1,26 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { sha256 } from '../../exchange/index.mjs';
-import { isTransientRequestFailure } from '../request-recovery.mjs';
 import { groupReviewDiagnostics } from '../../technical/review-diagnostics.mjs';
 import { modelConnectionIdentityFields } from '../model-reasoning.mjs';
 import { now } from './project-state.mjs';
+import { asError, durableTextStop, hostFailure, isTransientRequestFailure, storageFailure, textStructureFailure } from '../text-retry-policy.mjs';
+export { asError, durableTextStop, hostFailure, storageFailure, textStructureFailure, stopsTextWindow, isTextRepairFailure } from '../text-retry-policy.mjs';
 
-export const textStructureFailure = error => error?.category === 'response_structure' || ['INVALID_RESPONSE', 'INVALID_REVIEW'].includes(error?.code);
-
-export const storageFailure = error => error?.storageFailure || ['ACCEPTANCE_STORAGE_FAILED', 'LOG_WRITE_FAILED', 'DISK_SPACE', 'ENOSPC', 'EDQUOT', 'EROFS', 'EACCES', 'EPERM', 'EBUSY'].includes(error?.code)
-  || /no space left|not enough (?:disk )?space|disk (?:is )?full|WinError 112/i.test(error?.message ?? '');
-export const hostFailure = error => Boolean(error?.hostFailure || storageFailure(error)
-  || ['INTEGRATION_PENDING', 'ACCEPTANCE_RECEIPT_CONFLICT'].includes(error?.code));
 export const storageFailureMessage = '无法写入工作文件。请检查文件占用、工作磁盘空间和写入权限后继续。';
-// 这几类错误重试没有收益：超时要真等满超时，截断要真花掉输出预算。它们的重试上限是 1 次；
-// 只有「模型返回了但不合协议」这类很快的失败才值得用完整个窗口。
-const fastFailCodes = Object.freeze(['MODEL_OUTPUT_TRUNCATED', 'READ_NO_PROGRESS', 'ETIMEDOUT', 'TECHNICAL_REQUEST_TIMEOUT', 'MODEL_REASONING_ONLY']);
-export const stopsTextWindow = error => fastFailCodes.includes(asError(error).code)
-  || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
-export const isTextRepairFailure = error => textStructureFailure(error) && !asError(error).global && !stopsTextWindow(error);
-
 export const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });
-export const durableTextStop = error => ['TEXT_REQUEST_BUDGET_STOP', 'TEXT_REQUEST_AWAITING', 'TEXT_SEND_NOT_WRITTEN', 'TEXT_READING_STOP', 'TEXT_RECOVERY_STOP'].includes(error?.code);
 export const requiresBudgetReconfiguration = reason => ['unbounded-output', 'unverified-input-bound', 'unverified-pricing', 'unverified-transport'].includes(reason);
 export const textCapacityFailure = error => {
   if (!['TEXT_GROUP_CAPACITY_EXCEEDED', 'TEXT_REQUEST_CAPACITY_EXCEEDED'].includes(error?.code)) return;
@@ -39,14 +26,6 @@ export const textCapacityFailure = error => {
     unitIds: Array.isArray(error.unitIds) ? error.unitIds.filter(id => typeof id === 'string') : [],
     fetchStarted: error.fetchStarted === true,
     transportRequests: Number.isSafeInteger(error.transportRequests) && error.transportRequests >= 0 ? error.transportRequests : 0 };
-};
-
-export const asError = (error) => {
-  let code = error?.code ?? '';
-  let status = error?.statusCode ?? error?.status;
-  for (let cause = error?.cause; cause; cause = cause.cause) { status ||= cause.statusCode ?? cause.status; code ||= cause.code ?? ''; }
-  const unavailable = ['ECONNREFUSED', 'ENOTFOUND', 'ETIMEDOUT', 'ECONNRESET', 'EACCES', 'ABORT_ERR', 'ERR_MODULE_NOT_FOUND'].includes(code) || /fetch failed|network|timed? ?out|terminated|response stream ended without a finish reason|cannot connect to API|API key is missing|model.*not found/i.test(error?.message ?? '');
-  return { status, code, global: isTransientRequestFailure(error) || [401, 402, 403].includes(status) || status >= 500 || unavailable };
 };
 
 // Structured evidence lives next to the human string so the UI keeps reading lastError/error unchanged.

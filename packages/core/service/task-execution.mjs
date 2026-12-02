@@ -7,7 +7,7 @@ import { bindWolfRejections } from '../wolf-export.mjs';
 import { terminologyHints, relevantGlossary, incrementalTerminologyCandidates } from '../glossary.mjs';
 import { packRequestBatches, preparedRequestBatch, createRequestReferenceSelector, createReviewQuestionReader } from '../request-batches.mjs';
 import { reconcileCandidates } from '../result-acceptance.mjs';
-import { isTransientRequestFailure } from '../request-recovery.mjs';
+import { remainingTextTargets, textFailureFacts } from '../text-retry-policy.mjs';
 import { translationTaskCredit } from '../progress.mjs';
 import {
   dependencyHash, createSemanticState, freshSemanticPreparation,
@@ -19,15 +19,12 @@ import { projectEvidenceReplies } from '../semantic-tools.mjs';
 import {
   reviewScopes, reviewView, reviewScopeVersion, reviewGlossary, reviewResolutionScopes, changedReviewIds,
   reviewPageTask, savedReviewIds, reviewStoryForReading, partitionReviewScene, reviewPageFreshness,
-  inheritSceneReading, textRecoveryFailure, parkedReviewPage, remainingNativeRepair,
+  inheritSceneReading, planTaskRecovery, textRecoveryFailure, parkedReviewPage, remainingNativeRepair,
 } from '../review-round.mjs';
 import { storyMaterialEntrypoints } from '../../exchange/story.mjs';
 import { shrinkTextPage, textRetryPage, textTargetGroups, textPageCapacityFailure, retainTaskUnits } from '../unit-grouping.mjs';
 import { now } from './project-state.mjs';
-import {
-  textStructureFailure, hostFailure, stopsTextWindow, textStopError, durableTextStop, textCapacityFailure,
-  asError, failureDetails,
-} from './failures.mjs';
+import { textStopError, failureDetails } from './failures.mjs';
 import { validateTextTranslation, verifiedCandidates, acceptedTextIds, modelNotes } from './text-material.mjs';
 
 export function createTaskExecution({
@@ -104,7 +101,7 @@ export function createTaskExecution({
       task = { ...task, attempts: (task.attempts ?? 0) + 1, startedAt: now() }; store.putTask(projectId, task);
       let requestedUnits = [];
       try {
-        const remaining = scopeUnits.filter(unit => !candidates.has(unit.id));
+        const remaining = remainingTextTargets(scopeUnits, candidates);
         // Estimate and send with the identical options. Estimating with a thin option set let the
         // real request carry reviewer scope, story material and notes on top — 90,948 characters
         // against a 14,000 budget, which timed out the first wave and stalled the whole round.
@@ -180,30 +177,28 @@ export function createTaskExecution({
         const smaller = (error.voicePageCapacity || error.code === 'MODEL_OUTPUT_TRUNCATED') && shrinkTextPage(task, requestedUnits, candidates);
         if (smaller) { task = { ...task, ...smaller }; store.putTask(projectId, task); continue; }
         error = textPageCapacityFailure(error, requestedUnits, candidates);
-        const info = asError(error);
-        if (durableTextStop(error)) {
-          task = { ...task, status: 'paused', textStop: task.textStop?.code === error.code ? task.textStop
-            : { code: error.code, message: errorMessage(error), reason: error.stopReason } };
+        const time = Date.now(), facts = textFailureFacts(error, time);
+        if (facts.durable) {
+          task = { ...task, status: 'paused', textStop: task.textStop?.code === facts.code ? task.textStop
+            : { code: facts.code, message: errorMessage(error), reason: error.stopReason } };
           store.putTask(projectId, task);
           pauseAfterTextResponses(task, error); saveReviewProgress(projectId, round); return;
         }
-        const network = isTransientRequestFailure(error), capacity = Boolean(textCapacityFailure(error));
-        if (!info.global && !stopsTextWindow(error) && textStructureFailure(error)
-            && requestedUnits.some(unit => candidates.has(unit.id))) { saveReviewPage(false); return; }
-        if (!hostFailure(error) && (network || !info.global && !stopsTextWindow(error) && !capacity)) {
-          const recovery = textRecoveryFailure(task, requestedUnits, network ? 'network' : 'format');
-          task = recovery.task; if (recovery.retry) { store.putTask(projectId, task); continue; }
-        }
-        if (textStructureFailure(error) && error.code !== 'READ_NO_PROGRESS' && !getSettings().pauseOnLocalFailure
-            && [...reviewedUnitIds].some(id => candidates.has(id))) {
+        const plan = planTaskRecovery(task, { ...facts, pauseOnLocalFailure: getSettings().pauseOnLocalFailure,
+          hasSaved: [...reviewedUnitIds].some(id => candidates.has(id)) },
+          'review', requestedUnits, candidates, time);
+        task = plan.task;
+        if (plan.action === 'save-progress') { saveReviewPage(false); return; }
+        if (plan.action === 'retry') { store.putTask(projectId, task); continue; }
+        if (plan.action === 'commit-partial') {
           store.putTask(projectId, { ...parkedReviewPage(task, scopeUnits, reviewedUnitIds, candidates), status: 'skipped', finishedAt: now(),
             candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds], lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
           for (const unit of scopeUnits) if (!reviewedUnitIds.has(unit.id) || !candidates.has(unit.id))
             addIssue(projectId, 'local-skip', '此条校对未完成，已保留当前译文，可在问题文字中重试。', unit.id, 'warning', failureDetails(error));
           saveReviewProgress(projectId, round); emit(); return;
         }
-        if (network || capacity || hostFailure(error) || textStructureFailure(error) || info.global || getSettings().pauseOnLocalFailure || stopsTextWindow(error)) {
-          store.putTask(projectId, { ...task, status: 'paused', ...(capacity && error.stopReason
+        if (plan.action === 'pause' || plan.action === 'pause-local') {
+          store.putTask(projectId, { ...task, status: 'paused', ...(facts.capacity && error.stopReason
             ? { textStop: { code: error.code, message: errorMessage(error), reason: error.stopReason } } : {}) });
           pauseAfterTextResponses(task, error);
         } else {
@@ -419,7 +414,7 @@ export function createTaskExecution({
         if (!units.length) { store.putTask(projectId, { ...task, status: 'stale' }); return; }
         retainFreshCandidates(task, textSnapshot(projectId).units, candidates, { changedScope: !taskDependenciesFresh(task) });
         refreshCandidates();
-        const remainingUnits = units.filter((unit) => !candidates.has(unit.id));
+        const remainingUnits = remainingTextTargets(units, candidates);
         const accepted = acceptedTextIds(task, candidates);
         const limits = textRequestLimits(connection);
         const remainingGroups = textTargetGroups(textRetryPage(task, remainingUnits));
@@ -478,11 +473,11 @@ export function createTaskExecution({
           pauseSample(error);
           return;
         }
-        const info = asError(error);
+        const time = Date.now(), facts = textFailureFacts(error, time);
         const message = errorMessage(error);
         task = { ...task, error: message }; store.putTask(projectId, task);
-        if (durableTextStop(error)) {
-          task = { ...task, textStop: task.textStop?.code === error.code ? task.textStop : { code: error.code, message, reason: error.stopReason } };
+        if (facts.durable) {
+          task = { ...task, textStop: task.textStop?.code === facts.code ? task.textStop : { code: facts.code, message, reason: error.stopReason } };
           if (candidates.size) {
             try { await commitCandidates(message, true); }
             catch (failure) { if (failure.stage === 'native-sample') { pauseSample(failure); return; } throw failure; }
@@ -491,7 +486,7 @@ export function createTaskExecution({
           store.putTask(projectId, { ...task, status: 'paused' });
           pauseAfterTextResponses(task, error); return;
         }
-        if (hostFailure(error)) {
+        if (facts.host) {
           store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [...candidates.values()] });
           pauseAfterTextResponses(task, error); return;
         }
@@ -507,28 +502,28 @@ export function createTaskExecution({
             ...(capacity.stopReason ? { textStop: { code: capacity.code, message: errorMessage(capacity), reason: capacity.stopReason } } : {}) });
           pauseAfterTextResponses(task, capacity); return;
         }
-        const network = isTransientRequestFailure(error), refused = info.code === 'MODEL_REFUSAL';
-        if (textStructureFailure(error) && error.code !== 'READ_NO_PROGRESS') {
+        if (facts.structure && error.code !== 'READ_NO_PROGRESS') {
           retainFreshCandidates(task, textSnapshot(projectId).units, candidates);
           refreshCandidates();
-          if (units.some(unit => !candidates.has(unit.id)) && requestedUnits.some(unit => candidates.has(unit.id))) continue;
         }
-        const recovery = textRecoveryFailure(task, requestedUnits.filter(unit => !candidates.has(unit.id)), network ? 'network' : refused ? 'refusal' : 'format');
-        task = recovery.task;
-        if (network) {
-          if (recovery.retry) { store.putTask(projectId, task); continue; }
+        const refused = facts.code === 'MODEL_REFUSAL';
+        const refusalCount = refused ? (refusals.get(projectId) ?? 0) + 1 : 0;
+        const lastEligibleTask = refused && !store.units(projectId).some(unit => !task.unitIds.includes(unit.id)
+          && (unit.status === 'pending' || task.role === 'proofreading' && unit.status === 'translated'));
+        const plan = planTaskRecovery(task, { ...facts, refusalCount, lastEligibleTask,
+          pauseOnLocalFailure: getSettings().pauseOnLocalFailure, hasUnfinished: units.some(unit => !candidates.has(unit.id)),
+          hasCandidates: candidates.size > 0, hasSaved: candidates.size > 0 || translationTaskCredit(task).unitIds.length > 0 },
+          'translation', requestedUnits, candidates, time);
+        task = plan.task;
+        if (plan.action === 'save-progress') continue;
+        if (plan.action === 'complete') { await commitCandidates(); return; }
+        if (plan.action === 'retry') { store.putTask(projectId, task); continue; }
+        if (refused && plan.exhausted) refusals.set(projectId, refusalCount);
+        if (plan.action === 'pause' && facts.transient) {
           store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [...candidates.values()] });
           pauseAfterTextResponses(task, error); return;
         }
-        if (textStructureFailure(error)) {
-          if (units.every(unit => candidates.has(unit.id))) { await commitCandidates(); return; }
-          if (error.code !== 'READ_NO_PROGRESS' && recovery.retry) { store.putTask(projectId, task); continue; }
-          if (error.code !== 'READ_NO_PROGRESS' && !getSettings().pauseOnLocalFailure
-              && (candidates.size || translationTaskCredit(task).unitIds.length)) {
-            try { await commitCandidates(message); }
-            catch (failure) { if (failure.stage === 'native-sample') { pauseSample(failure); return; } throw failure; }
-            return;
-          }
+        if (plan.action === 'pause' && facts.structure) {
           if (candidates.size) {
             try { await commitCandidates(message, true); }
             catch (failure) { if (failure.stage === 'native-sample') { pauseSample(failure); return; } throw failure; }
@@ -536,26 +531,22 @@ export function createTaskExecution({
           } else store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [] });
           pauseAfterTextResponses(task, error); return;
         }
-        const refusalCount = refused && !recovery.retry ? (refusals.get(projectId) ?? 0) + 1 : 0;
-        if (refusalCount) refusals.set(projectId, refusalCount);
-        const allTasksRefused = refused && !store.units(projectId).some((unit) => !task.unitIds.includes(unit.id) && (unit.status === 'pending' || (task.role === 'proofreading' && unit.status === 'translated')));
-        if (info.global || textCapacityFailure(error) || (stopsTextWindow(error) && info.code !== 'READ_NO_PROGRESS') || (refused && !recovery.retry && (refusalCount >= 3 || allTasksRefused))) {
+        if (plan.action === 'pause') {
           const failure = { taskId: task.id, ...failureDetails(error, task.requestHistory?.at(-1)) };
           // Provider and refusal pauses are environmental, not textual: the next continue may retry them.
           store.putTask(projectId, { ...task, status: 'paused', error: message, lastFailure: failure });
-          addIssue(projectId, info.code === 'MODEL_REFUSAL' ? 'model-refusal' : 'provider', message, undefined, 'error', failure);
+          addIssue(projectId, plan.reason === 'MODEL_REFUSAL' ? 'model-refusal' : 'provider', message, undefined, 'error', failure);
           pauseAfterTextResponses(task, error);
           return;
         }
         task = { ...task, error: message };
         store.putTask(projectId, task);
-        if (recovery.retry && info.code !== 'READ_NO_PROGRESS') continue;
-        if (candidates.size) {
+        if (plan.action === 'commit-partial') {
           try { await commitCandidates(message); }
           catch (failure) { if (failure.stage === 'native-sample') pauseSample(failure); else throw failure; }
           return;
         }
-        if (getSettings().pauseOnLocalFailure) {
+        if (plan.action === 'pause-local') {
           // The unit stays pending for retry, but the failed cycle is counted so that repeated
           // continuations cannot bill the same unchanged text without bound.
           store.transaction(projectId, () => {

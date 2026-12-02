@@ -159,7 +159,18 @@ function verifyJavascript(before, after, spans, extension, file) {
   }
 }
 
+// Literal scanners report body boundaries in source order.
+function forwardByteOffset(text) {
+  let previous = 0, byte = 0;
+  return position => {
+    byte += Buffer.byteLength(text.slice(previous, position));
+    previous = position;
+    return byte;
+  };
+}
+
 function quotedLiterals(text, file) {
+  const byteAt = forwardByteOffset(text);
   const ruby = path.extname(file).toLowerCase() === '.rb';
   const result = []; let cursor = 0;
   while (cursor < text.length) {
@@ -208,7 +219,9 @@ function quotedLiterals(text, file) {
     if (!['"', "'"].includes(text[cursor])) { cursor++; continue; }
     const start = cursor, character = text[cursor];
     const quote = !ruby && text.startsWith(character.repeat(3), cursor) ? character.repeat(3) : character;
-    const prefix = ruby ? '' : /([A-Za-z]+)$/.exec(text.slice(0, cursor))?.[1] ?? '';
+    let prefixStart = cursor;
+    while (!ruby && prefixStart > 0 && /[A-Za-z]/.test(text[prefixStart - 1])) prefixStart--;
+    const prefix = text.slice(prefixStart, cursor);
     const unsupportedPrefix = /^[rubft]+$/i.test(prefix) && /[bft]/i.test(prefix);
     // Interpolated Python literals have nested code/quotes and need a real Python parser.
     if (/^[rubft]+$/i.test(prefix) && /[ft]/i.test(prefix)) {
@@ -225,15 +238,20 @@ function quotedLiterals(text, file) {
       }
     }
     if (cursor >= text.length) throw failure(file, { reason: '字符串引号没有闭合', byteOffset: offset(text, start), text });
-    result.push({ start, bodyStart: offset(text, bodyStart), bodyEnd: offset(text, cursor), body: text.slice(bodyStart, cursor), quote, unsupportedPrefix,
+    result.push({ start, bodyStart: byteAt(bodyStart), bodyEnd: byteAt(cursor), body: text.slice(bodyStart, cursor), quote, unsupportedPrefix,
       raw: /^[rubf]+$/i.test(prefix) && /r/i.test(prefix) });
     cursor += quote.length;
   }
   return result;
 }
 
+export function parseScriptLiterals(file, text) {
+  const extension = path.extname(file).toLowerCase();
+  if (javascript.has(extension)) return javascriptAst(text, extension, file);
+}
+
 /** Reuse the same syntax boundaries for host-selected ordinary source text. */
-export function ordinaryScriptLiterals({ file, text }) {
+export function ordinaryScriptLiterals({ file, text }, tree) {
   const extension = path.extname(file).toLowerCase();
   if (javascript.has(extension)) {
     const result = [];
@@ -248,7 +266,7 @@ export function ordinaryScriptLiterals({ file, text }) {
       }
       for (const [key, child] of Object.entries(value)) if (child && typeof child === 'object') visit(child, value, key);
     };
-    visit(javascriptAst(text, extension, file));
+    visit(tree ?? javascriptAst(text, extension, file));
     return result.sort((left, right) => left.start - right.start);
   }
   if (godotResource.has(extension)) return godotStrings(text, file).map(literal => ({
@@ -431,6 +449,7 @@ function verifyJson(before, after, units, translations, file) {
  * the host already proved all bytes outside the selected spans are unchanged.
  */
 function godotStrings(text, file) {
+  const byteAt = forwardByteOffset(text);
   const result = []; let cursor = 0;
   while (cursor < text.length) {
     if (text[cursor] === ';') {
@@ -458,7 +477,7 @@ function godotStrings(text, file) {
       cursor++;
     }
     if (cursor >= text.length) throw failure(file, { reason: '双引号字符串没有闭合', byteOffset: offset(text, start), text });
-    result.push({ start, bodyStart: offset(text, bodyStart), bodyEnd: offset(text, cursor), body: text.slice(bodyStart, cursor), quote: '"' });
+    result.push({ start, bodyStart: byteAt(bodyStart), bodyEnd: byteAt(cursor), body: text.slice(bodyStart, cursor), quote: '"' });
     cursor++;
   }
   return result;

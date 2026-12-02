@@ -7,7 +7,7 @@ import { PROJECT_LAYOUT, readProjectWorkspace } from './project-layout.mjs';
 import { emptyTextEvidenceQuality, summarizeTextRequests } from './usage.mjs';
 
 const projectMethods = ['counts', 'hasUnits', 'unitVersion', 'unitChangesSince', 'taskByFingerprint', 'taskStats', 'diagnosticStats',
-  'taskSummaries', 'buildSummaries', 'latestBuild', 'units', 'unitsInSyncGroup', 'unitIndex', 'unitProgress', 'page', 'unit', 'revision',
+  'taskSummaries', 'buildSummaries', 'latestBuild', 'units', 'unitsInSyncGroup', 'unitIndex', 'unitProgress', 'page', 'unit', 'revision', 'unchangedRevisionSpans',
   'findIssue', 'issuePage', 'issueSummary', 'issueVersion', 'openIssuesByCategory'];
 const emptyCounts = () => ({ total: 0, proofread: 0, translated: 0, skipped: 0, needsEvidence: 0 });
 const catalogProject = value => Object.fromEntries(['id', 'name', 'gameDir', 'workspaceDir', 'engine', 'createdAt'].filter(key => value[key] !== undefined).map(key => [key, value[key]]));
@@ -305,6 +305,7 @@ export function createStore(dataDir) {
   for (const method of projectMethods) api[method] = (id, ...args) => {
     const local = get(id);
     if (local) return local[method](id, ...args);
+    if (method === 'unchangedRevisionSpans') return new Map();
     if (method === 'counts') return emptyCounts();
     if (method === 'unitVersion') return 0;
     if (method === 'hasUnits') return false;
