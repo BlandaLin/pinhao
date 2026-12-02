@@ -11,7 +11,7 @@ const contextOverflow = text => /context[_ -]?(?:length[_ -]?)?(?:exceed|overflo
 
 /** A job-local model endpoint. Provider credentials never enter the runtime process. */
 export async function createDshModelRelay({ connection, capacity, requestContext, projectForModel, directory, contentDirectory, signal,
-  onWait, onModelPresented, onFailure, diagnostics = false, fetchImpl, requestTimeoutMs,
+  onWait, onSendIntent, onModelPresented, onFailure, diagnostics = false, fetchImpl, requestTimeoutMs,
   requestTotalTimeoutMs, maxRequestBytes = 32 * 1024 * 1024 } = {}) {
   if (!connection?.baseUrl || !connection?.model || (!connection.apiKey && !isLocalBaseUrl(connection.baseUrl))) {
     throw fault('TECHNICAL_CONNECTION_REQUIRED', 'DSH needs a configured technical model connection');
@@ -28,7 +28,7 @@ export async function createDshModelRelay({ connection, capacity, requestContext
   const presentationContext = new AsyncLocalStorage();
   const transport = createTechnicalTransport({ connection, requestContext, projectForModel, directory, contentDirectory,
     secrets: [apiKey, token], diagnostics, signal: lifetime, fetchImpl, defaultOutputTokens: maxTokens,
-    onWait, onModelPresented: details => { presentationContext.getStore()?.push(details); }, requestTimeoutMs, requestTotalTimeoutMs });
+    onWait, onSendIntent, onModelPresented: details => { presentationContext.getStore()?.push(details); }, requestTimeoutMs, requestTotalTimeoutMs });
   const safeError = error => {
     const message = String(error?.message ?? error).replaceAll(token, '[redacted]');
     return apiKey ? message.replaceAll(apiKey, '[redacted]') : message;

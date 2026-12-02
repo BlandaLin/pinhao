@@ -81,7 +81,7 @@ async function abortable(operation, signal) {
 // Observed technical requests need ~130s of silence-tolerant waiting; a 120s idle window killed them
 // just before they answered. The idle window is the deadlock guard, the total caps one stream.
 export function createTechnicalTransport({ directory, contentDirectory, connection, requestContext, projectForModel, secrets = [], diagnostics = false, signal: signalForCall, fetchImpl = fetchModel,
-  role = 'technical', model, onWait, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
+  role = 'technical', model, onWait, onSendIntent, onModelPresented, defaultOutputTokens = OUTPUT_TOKEN_LIMIT, requestTimeoutMs = 300000, requestTotalTimeoutMs = 900000, artifactFactory = createRequestArtifact } = {}) {
   for (const value of [requestTimeoutMs, requestTotalTimeoutMs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('技术模型请求超时需要有效的毫秒数');
   const pending = new Set(), records = [], responseCompletions = new WeakMap();
   const protocol = resolveConnectionProtocol(connection), anthropic = protocol === 'anthropic';
@@ -226,6 +226,7 @@ export function createTechnicalTransport({ directory, contentDirectory, connecti
       }
       artifact = directory ? await artifactFactory({ directory, contentDirectory, requestId: httpAttemptId, requestContext: reservation,
         request: { preparationStartedAt, url: String(url), body: sentBody }, secrets, diagnostics }) : null;
+      await onSendIntent?.(httpAttemptId);
       signal.throwIfAborted();
       observe({ type: 'prepared' });
       signal.addEventListener('abort', onAbort, { once: true });

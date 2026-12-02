@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { access, appendFile, mkdir, open, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
+import { access, appendFile, mkdir, readdir, readFile, realpath, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { closedWorkItem, hasOpenFindings } from './adaptation/work-items.mjs';
 import { createRequire } from 'node:module';
@@ -30,7 +30,7 @@ const hash = value => createHash('sha256').update(typeof value === 'string' || B
 const hashFile = async file => { const digest = createHash('sha256'); for await (const chunk of createReadStream(file)) digest.update(chunk); return digest.digest('hex'); };
 const fault = (code, message) => Object.assign(new Error(message), { code });
 const adapterPending = coverage => (coverage?.summary?.adapterCandidates ?? 0) > 0;
-const activeJobs = new Set();
+const activeJobs = new Map();
 const runtimeInspections = new Map();
 const exists = async file => { try { await access(file); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } };
 const runtimeRoot = async sourceRoot => {
@@ -166,7 +166,7 @@ export async function createFixedDshHarness(launch, config = {}) {
     env: { ...launch.env, PINHAO_DSH_SOURCE_ROOT: sourceRoot } });
 }
 
-function runtimeEnvironment({ relay, server, sessionId, instructions, contextWindow, maxTokens, pendingPromptDigest }) {
+function runtimeEnvironment({ relay, server, sessionId, instructions, contextWindow, maxTokens, pendingPrompt }) {
   // No provider credential or unrelated application secret enters the child.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/key|secret|token|password|credential/i.test(key)
     && !/^(?:DSH_|PINHAO_DSH_)/.test(key)));
@@ -176,30 +176,105 @@ function runtimeEnvironment({ relay, server, sessionId, instructions, contextWin
     PINHAO_DSH_CONTEXT_WINDOW: String(contextWindow), PINHAO_DSH_MAX_TOKENS: String(maxTokens),
     PINHAO_DSH_TOOL_URL: server.url, PINHAO_DSH_TOOL_TOKEN: server.token,
     PINHAO_DSH_SESSION_ID: sessionId, PINHAO_DSH_PLUGIN: pluginFile,
-    PINHAO_DSH_PENDING_PROMPT_HASH: pendingPromptDigest ?? '' };
+    PINHAO_DSH_PENDING_PROMPT_HASH: pendingPrompt?.digest ?? '',
+    PINHAO_DSH_PENDING_AFTER_SEQ: String(pendingPrompt?.afterSeq ?? -1) };
+}
+
+const promptConflict = () => fault('DSH_PROMPT_RECONCILIATION', 'The previous prompt has conflicting or incomplete receipts; reconcile it before sending another request');
+
+// A send intent precedes the upstream fetch. Only the corresponding terminal host
+// artifact can distinguish an interrupted paid dispatch from a proven non-send.
+async function dispatchedRequest(directory, id) {
+  if (!/^technical-[a-f0-9-]{36}$/.test(id)) throw promptConflict();
+  let receipt;
+  try { receipt = JSON.parse(await readFile(path.join(directory, id, 'result.json'), 'utf8')); }
+  catch { throw promptConflict(); }
+  if (receipt.id !== id || !receipt.finishedAt) throw promptConflict();
+  if (receipt.summary?.fetchStarted === false) return false;
+  if (receipt.status === 'received' || receipt.status === 'failed' && receipt.summary?.statusCode >= 400) return true;
+  throw promptConflict();
+}
+
+async function checkPromptDispatch(pending, workspaceDir) {
+  if (!pending) return false;
+  const directory = path.join(workspaceDir, 'requests');
+  if (pending.httpAttemptId) return dispatchedRequest(directory, pending.httpAttemptId);
+  if (pending.afterSeq !== undefined || !await exists(directory)) return false;
+  // WO-21 intents predate the direct HTTP receipt pointer. Only for those
+  // checkpoints, consult this job's request artifacts since the intent.
+  let dispatched = false;
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !/^technical-[a-f0-9-]{36}$/.test(entry.name)) continue;
+    let request;
+    try { request = JSON.parse(await readFile(path.join(directory, entry.name, 'request.json'), 'utf8')); }
+    catch { throw promptConflict(); }
+    if (request.preparationStartedAt >= pending.at) {
+      if (await dispatchedRequest(directory, entry.name)) dispatched = true;
+    }
+  }
+  return dispatched;
+}
+
+function reconcilePrompt({ pending, restored, restoredSession, dispatched, operations }) {
+  if (pending.text !== undefined && hash(pending.text) !== pending.digest) throw promptConflict();
+  if (restoredSession && (restored?.source !== 'resume' || restored.pendingPromptDigest !== pending.digest)) throw promptConflict();
+  const receipts = restored?.receipts ?? [];
+  const receipt = pending.inboxReceipt ? receipts.find(row => row.messageId === pending.inboxReceipt.messageId
+    && row.seq === pending.inboxReceipt.seq) : receipts[0];
+  if (pending.inboxReceipt ? !receipt : receipts.length > 1) throw promptConflict();
+  // SDK disposal can dequeue an accepted message before it enters model history.
+  const retained = receipt?.delivered || receipt?.queued;
+  if (!retained && (dispatched || Object.values(operations).some(row => row.createdAt >= pending.at))) throw promptConflict();
+  if (retained) {
+    pending.inboxReceipt = receipt;
+    pending.settled = true;
+    delete pending.text;
+  }
+  return { digest: pending.digest, at: stamp(), outcome: receipt ? 'accepted' : 'not-enqueued', receipt };
 }
 
 async function lockRuntime(directory) {
   const file = path.join(directory, 'runner.lock');
+  const occupied = message => fault('DSH_RUNTIME_OCCUPIED', message);
+  const assertExited = pid => {
+    if (!Number.isSafeInteger(pid) || pid < 1) throw occupied('Runtime lock has an invalid process identity');
+    try { process.kill(pid, 0); }
+    catch (error) {
+      if (error.code === 'ESRCH') return;
+      throw occupied('Cannot confirm the previous runtime process exited');
+    }
+    throw occupied('This job already has an active runtime');
+  };
   const claim = async () => {
-    const handle = await open(file, 'wx');
-    await handle.writeFile(JSON.stringify({ pid: process.pid, at: stamp() }));
-    return async () => { await handle.close(); await unlink(file); };
+    const owner = { pid: process.pid, at: stamp() };
+    await writeFile(file, JSON.stringify(owner), { flag: 'wx', flush: true });
+    return {
+      async record(details) { Object.assign(owner, details); await writeFile(file, JSON.stringify(owner), { flush: true }); },
+      release: () => unlink(file),
+    };
   };
   try { return await claim(); }
   catch (error) {
     if (error.code !== 'EEXIST') throw error;
     let saved;
     try { saved = JSON.parse(await readFile(file, 'utf8')); }
-    catch { throw fault('DSH_RUNTIME_OCCUPIED', 'Runtime lock is unreadable; reconcile the previous process first'); }
-    if (!Number.isSafeInteger(saved.pid) || saved.pid < 1) throw fault('DSH_RUNTIME_OCCUPIED', 'Runtime has an invalid saved owner');
-    try { process.kill(saved.pid, 0); }
-    catch (probe) {
-      if (probe.code !== 'ESRCH') throw fault('DSH_RUNTIME_OCCUPIED', 'Cannot confirm that the previous runtime owner exited');
-      await unlink(file);
-      return claim();
+    catch { throw occupied('Runtime lock is unreadable; reconcile the previous process first'); }
+    assertExited(saved.pid);
+    if (saved.childPid !== undefined) assertExited(saved.childPid);
+    else if (saved.exitUnconfirmed) throw occupied('Reconcile the previous runtime child before reclaiming this job');
+    // Two restarting hosts may have read the same stale owner. Only its elected
+    // reclaimer may unlink it, and only while that record is still current.
+    const reclaim = path.join(directory, `reclaim-${hash(saved)}.lock`);
+    try { await writeFile(reclaim, String(process.pid), { flag: 'wx' }); }
+    catch (claimError) {
+      if (claimError.code === 'EEXIST') throw occupied('Another host is reconciling the previous runtime owner');
+      throw claimError;
     }
-    throw fault('DSH_RUNTIME_OCCUPIED', 'This job already has an active runtime');
+    try {
+      if (hash(JSON.parse(await readFile(file, 'utf8'))) !== hash(saved)) throw occupied('Runtime ownership changed during recovery');
+      await unlink(file);
+      return await claim();
+    } finally { await unlink(reclaim); }
   }
 }
 
@@ -222,35 +297,41 @@ export async function runDshAdaptation(options) {
   const jobId = assignment?.id ?? requestContext?.jobId ?? 'coordinator', requestId = requestContext?.adaptationRequestId ?? 'local';
   const jobKey = hash([project.id, requestId, jobId]);
   const recheck = incrementalRecheckContext(project.adaptationRequest);
+  const releasing = activeJobs.get(jobKey);
+  if (releasing) await releasing;
   if (activeJobs.has(jobKey)) throw fault('DSH_RUNTIME_OCCUPIED', 'This job already has an active runner');
-  activeJobs.add(jobKey);
+  activeJobs.set(jobKey, null);
   const controller = new AbortController(), signal = AbortSignal.any([controller.signal, userSignal].filter(Boolean));
   const projectForModel = createModelPathProjection({ gameDir, workspaceDir, readDir, readRoots, project, statePath });
   const clean = value => sanitizeTechnicalData(value, [connection.apiKey]);
   const writeState = createAdaptationStateWriter(statePath), persist = state => writeState(clean(state));
-  let state, bridge, relay, server, harness, session, releaseLock, runtimeFailure, ownsState = false;
+  let state, bridge, relay, server, harness, session, lock, child, runtimeFailure, ownsState = false;
   let coverage = initialCoverage, result, events = Promise.resolve(), windowMaterial = 0;
   const hostLab = lab;
   const boundLab = new Proxy(hostLab, { get(target, key) { const value = target[key]; return typeof value === 'function'
     ? (input = {}, ...rest) => value.call(target, { ...input, requestContext }, ...rest) : value; } });
-  let quiescence;
+  let quiescence, closingHarness, exitUnconfirmed = false;
+  const failures = [];
+  const closeHarness = () => closingHarness ??= Promise.resolve().then(() => harness?.close()).catch(error => {
+    exitUnconfirmed = true;
+    throw error;
+  });
+  const drain = async tasks => {
+    const results = await Promise.allSettled(tasks.map(task => Promise.resolve().then(task)));
+    for (const result of results) if (result.status === 'rejected') failures.push(result.reason);
+  };
   const quiesce = () => quiescence ??= (async () => {
     if (!ownsState) return;
     // Stop admission before taking the final business snapshot. Accepted
     // receipts and their already-started commit callbacks are then drained.
-    const closingServer = server?.close();
     if (!controller.signal.aborted) controller.abort(fault('DSH_RUNTIME_STOPPED', 'Runtime execution ended'));
-    await harness?.close();
-    await closingServer;
-    await boundLab.settleWorkspaceRuns?.({ workDir: workspaceDir, cancelled: true });
-    await bridge?.flush();
-    await events;
-    await relay?.close();
+    await drain([() => server?.close(), closeHarness, () => relay?.close()]);
+    await drain([() => boundLab.settleWorkspaceRuns?.({ workDir: workspaceDir, cancelled: true }),
+      () => bridge?.flush(), () => events]);
   })();
   const stopRuntime = error => {
     runtimeFailure ??= error;
     if (!signal.aborted) controller.abort(error);
-    void harness?.close().catch(() => {});
   };
   const finish = async result => {
     await quiesce();
@@ -273,7 +354,15 @@ export async function runDshAdaptation(options) {
     if (!sourceIdentity) throw fault('DSH_SOURCE_IDENTITY_REQUIRED', 'The host must bind a real source fingerprint before a runtime can start');
     const sourceFingerprint = hash(sourceIdentity);
     const assignmentRevision = hash(assignment ?? { files: [] });
+    const hint = resume ? await readAdaptationState(statePath) : null;
+    const runtimeHome = hint?.backend?.runtimeHome ?? path.join(workspaceDir, 'dsh-runtime');
+    await mkdir(runtimeHome, { recursive: true });
+    lock = await lockRuntime(runtimeHome);
+    // A previous owner can finish between discovery and exclusive acquisition.
     const previous = resume ? await readAdaptationState(statePath) : null;
+    if (previous?.backend?.runtimeHome && previous.backend.runtimeHome !== runtimeHome) {
+      throw fault('DSH_RUNTIME_OCCUPIED', 'Runtime ownership changed during acquisition');
+    }
     const priorCheckpoint = previous ? structuredClone(previous) : null;
     const legacy = previous && previous.backend?.name !== 'dsh';
     const legacyIdentities = [hash([project.id ?? project.name, requestId === 'local' ? project.adaptationRequest?.id ?? null : requestId, gameDir, assignment?.id ?? null]),
@@ -289,13 +378,11 @@ export async function runDshAdaptation(options) {
     const backend = () => ({ name: 'dsh', backendVersion: DSH_BACKEND_VERSION, profileDigest,
       projectId: project.id, adaptationRequestId: requestId, jobId, jobExecutionId: randomUUID(), sourceFingerprint,
       assignmentRevision, runtimeMode: runtime.mode, runtimeArtifactDigest: runtime.artifactDigest, sessionId: `pinhao-${randomUUID()}`,
-      runtimeHome: oldBackend?.runtimeHome ?? path.join(workspaceDir, 'dsh-runtime'), workspace: path.resolve(workspaceDir),
+      runtimeHome, workspace: path.resolve(workspaceDir),
       model: connection.model, capacity: { contextWindow, maxOutputTokens: maxTokens, source: capacitySource },
       startMaterial: state.control?.materialSerial ?? 0 });
     state.backend ??= backend();
     windowMaterial = state.control?.materialSerial ?? 0;
-    await mkdir(state.backend.runtimeHome, { recursive: true });
-    releaseLock = await lockRuntime(state.backend.runtimeHome);
     ownsState = true;
     let archiveRecord;
     if (rotation) {
@@ -349,6 +436,8 @@ export async function runDshAdaptation(options) {
       !isDshReadOnlyTool(operation.tool) && operation.tool !== 'host-control' && !state.dshToolBridge.operations[id]);
     if (unknownLegacy.length) throw Object.assign(fault('DSH_OPERATION_RECONCILIATION', '旧操作缺少终态证据，已保留历史；请先核对候选、进程和接受回执，不能重复执行未知写入'),
       { details: { operations: unknownLegacy.map(([operationId, operation]) => ({ operationId, tool: operation.tool, receiptId: operation.receiptId })) } });
+    const unfinished = oldBackend?.pendingPrompt?.settled === false ? oldBackend.pendingPrompt : undefined;
+    const dispatched = await checkPromptDispatch(unfinished, workspaceDir);
     if (rotation) {
       await bridge.close();
       state.backend = backend();
@@ -363,19 +452,37 @@ export async function runDshAdaptation(options) {
     coverage = bridge.session.coverage();
     if (coverage && coverage.needsAdaptation === false && !adapterPending(coverage) && !hasOpenFindings(state.workItems, assignment?.files) && extractionRepairSatisfied(failure, state, restored)
         && (!recheck || bridge.session.result() || restoredFinalRecheck(project, state, restored))) {
+      if (!rotation && unfinished) {
+        state.backend.lastPromptReconciliation = { digest: unfinished.digest, at: stamp(), outcome: 'host-verified',
+          acceptedBatchIds: (state.acceptedReceiptRefs ?? []).map(record => record.id) };
+        unfinished.settled = true;
+        delete unfinished.text;
+      }
       return await finish(bridge.session.result() ?? { status: 'verified', kind: 'coverage-review', reused: restored.length > 0,
         extractions: restored, units: restored.flatMap(item => item.units), coverage });
+    }
+    if (priorCheckpoint?.continuation?.action === 'pause') {
+      const decision = bridge.session.control.decision({ complete: bridge.session.done() });
+      if (decision.action === 'pause' && decision.reasonCode === priorCheckpoint.continuation.reasonCode) {
+        return await finish({ status: 'needs-review', stopReason: decision.reasonCode, continuation: decision });
+      }
     }
     server = await createDshRuntimeBridgeServer({ bridge, state, signal, persist, lab: boundLab, project, getLessons, onFatal: stopRuntime,
       gameDir, workspaceDir, initialWaitMs: dsh.initialWaitMs ?? 1000 });
     relay = await (dsh.relayFactory ?? createDshModelRelay)({ connection, requestContext, projectForModel, capacity: { contextWindow, maxTokens },
       directory: path.join(workspaceDir, 'requests'), contentDirectory: path.join(workspaceDir, 'request-content'),
       signal, diagnostics, requestTimeoutMs, onFailure: stopRuntime,
+      onSendIntent: async id => {
+        const pause = server.paused();
+        if (pause) throw fault(pause.reasonCode, 'The host has paused model dispatch');
+        state.backend.pendingPrompt.httpAttemptId = id;
+        await persist(state);
+      },
       onWait: details => onProgress({ status: 'running', phase: details.phase, ...details }),
       onModelPresented: async details => { await bridge.session.control.modelPresented(details); await server.modelPresented(details); } });
     const instructions = `${adaptationInstructions(bridge.session.tools, { coverage, failure })}\n\nOnly host acceptance receipts establish completion. Ordinary final text is not a verified result. You may investigate across files, write scripts and use all registered business tools.\n\n${renderEngineOperations(engineOperations(project.engine, trustedCatalog))}`;
     const env = runtimeEnvironment({ relay, server, sessionId: binding.sessionId, instructions, contextWindow, maxTokens,
-      pendingPromptDigest: state.backend.pendingPrompt?.settled === false ? state.backend.pendingPrompt.digest : undefined });
+      pendingPrompt: !rotation && unfinished });
     const pluginPatch = path.join(state.backend.runtimeHome, 'pinhao-plugin.patch.json');
     await writeFile(pluginPatch, JSON.stringify([{ id: 'compaction-basic', config: compactionConfig }, { insert: [
       { id: 'pinhao-llm-relay', name: runtime.modelProviderEntry ?? '@deepseek-ai/dsh-llm-pi-ai',
@@ -390,13 +497,27 @@ export async function runDshAdaptation(options) {
       ...dsh.launch };
     const factory = dsh.harnessFactory ?? (args => createFixedDshHarness(args, { runtime }));
     harness = await factory(launch);
-    const onAbort = () => { void harness.close().catch(error => { runtimeFailure ??= error; }); };
+    const onAbort = () => { void closeHarness().catch(() => {}); };
     signal.addEventListener('abort', onAbort, { once: true });
     const started = Date.now();
-    await harness.start();
+    const starting = harness.start();
+    // The pinned client installs the ChildProcess synchronously before its handshake.
+    child = harness.client?.child;
+    await Promise.all([starting, child?.pid && lock.record({ childPid: child.pid })]);
     signal.throwIfAborted();
     state.backend.readyMs = Date.now() - started;
-    session = state.backend.sessionStarted ? await harness.resumeSession(binding.sessionId) : harness.session(binding.sessionId);
+    const pending = rotation ? undefined : unfinished;
+    const requireSession = state.backend.sessionStarted || pending?.inboxReceipt || (pending && dispatched);
+    if (requireSession || pending || state.backend.restoredSession) {
+      try { session = await harness.resumeSession(binding.sessionId); }
+      catch (error) {
+        // This is the pinned JSON-RPC server's exact missing-session response.
+        if (error.code !== -32603 || error.message !== `session "${binding.sessionId}" not found`) throw error;
+        if (requireSession) throw pending ? promptConflict() : error;
+      }
+    }
+    const restoredSession = Boolean(session);
+    session ??= harness.session(binding.sessionId);
     await onProgress({ status: 'running', phase: 'runtime-ready', backend: 'dsh', sessionId: binding.sessionId, readyMs: state.backend.readyMs });
     const record = notification => {
       events = events.then(async () => {
@@ -406,50 +527,64 @@ export async function runDshAdaptation(options) {
           ...(event ? { event: { type: event.type, seq: event.seq, time: event.time } } : {}),
           payloadHash: hash(clean(notification)), sessionLogRoot: path.join(state.backend.runtimeHome, 'sessions') };
         await appendFile(path.join(state.backend.runtimeHome, 'events.jsonl'), `${JSON.stringify(indexed)}\n`);
-        if (notification.method === 'session.event') {
+        if (notification.method === 'session.event' && notification.params.sessionId === binding.sessionId) {
           const firstSessionEvent = !state.backend.sessionStarted;
           state.backend.sessionStarted = true;
+          state.backend.lastSessionSeq = event.seq;
+          const intent = state.backend.pendingPrompt;
+          // HarnessSession.run starts its notification interval at its own enqueue receipt.
+          const receipt = event.type === 'agent/inbox/spliced' && event.data.inserted.find(message => message.role === 'user'
+            && hash(message.content.filter(block => block.type === 'text').map(block => block.text).join('')) === intent.digest);
+          if (receipt) intent.inboxReceipt = { messageId: receipt.id, seq: event.seq };
+          const firstActivity = !receipt && !intent.eventsSeenAt;
+          if (firstActivity) intent.eventsSeenAt = stamp();
           if (event?.type === 'step/start') {
             state.backend.modelSteps = (state.backend.modelSteps ?? 0) + 1;
             await onProgress({ status: 'running', tool: 'model_step', phase: 'requesting', step: state.backend.modelSteps });
           }
-          if (firstSessionEvent) await persist(state);
+          if (firstSessionEvent || receipt || firstActivity) await persist(state);
         }
       });
       void events.catch(stopRuntime);
     };
     let prompt = rotation
       ? `A new runtime execution continues this same business task after ${rotation}. Existing evidence, candidate and acceptance receipts remain authoritative. Inspect the saved context before doing new work; do not rerun completed scripts or resubmit accepted text.\n${JSON.stringify({ candidateId: state.candidateId, validationId: state.validationId, previousSessionId: oldBackend?.sessionId })}`
-      : previous
+      : restoredSession || previous?.backend?.pendingPrompt?.settled
       ? 'Continue this same technical job from its durable session and business receipts. Reconcile pending operations first. Do not rerun completed scripts or resubmit accepted text.'
       : JSON.stringify(clean({ task: '自主修复游戏提取与原生回写适配', ...recheck, project: { name: project.name, engine: project.engine }, assignment,
         failure: failure ? { ...failure, ...(failure.repairBundle ? { repairBundle: {
           available: true, phase: failure.repairBundle.phase, error: failure.repairBundle.error, nextAction: 'read_failure',
         } } : {}) } : null, sourceContext: { sourceDir: '<source>', workDir: '<work>' },
         objective: 'Find the real display text source, deliver a safe adapter or evidence-based coverage disposition, and use the host validation and acceptance tools.' }));
-    if (previous && recheck) prompt += `\n${JSON.stringify(clean(recheck))}`;
-    if (state.backend.pendingPrompt && !state.backend.pendingPrompt.settled) {
-      const restored = state.backend.restoredSession;
-      if (restored?.source !== 'resume' || restored.pendingPromptDigest !== state.backend.pendingPrompt.digest) {
-        throw fault('DSH_PROMPT_RECONCILIATION', 'Saved session did not reconcile the previous prompt');
+    if (recheck && (rotation || restoredSession || previous?.backend?.pendingPrompt?.settled)) prompt += `\n${JSON.stringify(clean(recheck))}`;
+    let replayPrompt = false;
+    if (pending) {
+      const restored = server.restored();
+      state.backend.lastPromptReconciliation = reconcilePrompt({ pending, restored, restoredSession, dispatched,
+        operations: state.dshToolBridge.operations });
+      if (!pending.settled && pending.text) {
+        prompt = pending.text;
+        replayPrompt = true;
       }
-      state.backend.pendingPrompt.reconciledAt = stamp();
-      state.backend.pendingPrompt.presentInSession = restored.pendingPromptPresent;
-      state.backend.pendingPrompt.settled = true;
+      if (restored) state.backend.lastSessionSeq = restored.seq - 1;
       await persist(state);
     }
-    while (!bridge.session.done()) {
+    while (!bridge.session.done() && !server.paused()) {
       signal.throwIfAborted();
-      const completed = await server.completedRuns();
+      const completed = replayPrompt ? [] : await server.completedRuns();
+      replayPrompt = false;
       if (completed.length) prompt += `\n\nCompleted original processes (do not restart):\n${JSON.stringify(completed)}`;
       prompt = projectForModel(prompt);
-      state.backend.pendingPrompt = { at: stamp(), digest: hash(prompt), settled: false };
+      state.backend.pendingPrompt = { at: stamp(), digest: hash(prompt), text: prompt, afterSeq: state.backend.lastSessionSeq ?? -1, settled: false };
       await persist(state);
+      signal.throwIfAborted();
       const interval = await session.run(prompt, { onNotification: record });
       await events;
       state.backend.pendingPrompt.settled = true;
+      delete state.backend.pendingPrompt.text;
       state.backend.lastIdleAt = stamp();
       await persist(state);
+      if (server.paused()) break;
       signal.throwIfAborted();
       if (relay.failure()) throw relay.failure();
       const turnError = interval.events?.findLast(event => event.type === 'turn/end' && event.data?.reason?.kind === 'error')?.data.reason.error;
@@ -518,6 +653,11 @@ export async function runDshAdaptation(options) {
         : `${truncated ? 'The previous output was truncated, not a completed operation. Context recovery runs before the next step. Use smaller complete tool arguments or script patches; reconcile existing receipts rather than replaying side effects.' : 'The business task is not yet complete. Inspect the host strategy and ready work items; deliver an already-valid candidate before repeating investigation.'}\n${JSON.stringify({ candidateId: state.candidateId, validationId: state.validationId, strategy: state.strategyDirective, workItems: bridge.session.control.workingSet() })}`;
     }
     coverage = bridge.session.coverage();
+    const pause = server.paused();
+    if (pause) {
+      if (pause.reasonCode === 'BUDGET_EXHAUSTED') throw fault('ADAPTATION_BUDGET_EXHAUSTED', '技术适配累计请求预算已用完，已保存成果');
+      return await finish({ status: 'needs-review', stopReason: pause.reasonCode, continuation: pause });
+    }
     result = bridge.session.result() ?? { status: 'needs-review', stopReason: state.coordinationPending ? 'scope-change' : 'runtime-yield', coverage };
     if (state.coordinationPending) result.continuation = { action: 'replan', reasonCode: 'SCOPE_CHANGE' };
     return await finish(result);
@@ -533,11 +673,19 @@ export async function runDshAdaptation(options) {
     if (error.hostFailure && !cancelled) throw error;
     return stopped;
   } finally {
-    const failures = [];
-    for (const close of [quiesce, () => bridge?.close(), releaseLock]) {
-      try { await close?.(); } catch (error) { failures.push(error); }
-    }
-    activeJobs.delete(jobKey);
+    await quiesce();
+    await drain([() => bridge?.close()]);
+    const release = () => {
+      const releasing = Promise.resolve(lock?.release()).then(() => { activeJobs.delete(jobKey); });
+      activeJobs.set(jobKey, releasing);
+      return releasing;
+    };
+    if (exitUnconfirmed && child?.exitCode == null && child?.signalCode == null) {
+      await drain([() => lock.record({ exitUnconfirmed: true })]);
+      if (child && child.exitCode === null && child.signalCode === null) {
+        child.once('exit', () => { void release().catch(() => {}); });
+      } else if (child) await drain([release]);
+    } else await drain([release]);
     if (failures.length) throw new AggregateError(failures, 'DSH runtime cleanup failed');
   }
 }
