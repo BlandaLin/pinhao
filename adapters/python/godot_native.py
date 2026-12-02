@@ -23,6 +23,7 @@ import text_formats as formats
 from rgss_archive import destination, safe_relative
 import asset_overlay
 import adapter_overlay
+import release_notes
 import godot_canvas_lines
 import godot_canvas_text
 import godot_chapter_scene_build
@@ -2762,8 +2763,6 @@ def assemble_staged(args, helpers, game, work, built, output):
     inventory['godotAssemblyTiming'] = timing.report()
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
-        (output / '\u4f7f\u7528\u8bf4\u660e-\u62fc\u597d\u6c49\u5316.txt').write_text(
-            '\u672c\u6c49\u5316\u6210\u679c\u7531\u62fc\u597d\u6c49\u5316\u514d\u8d39\u5206\u4eab\u3002\n'
-            '\u5207\u52ff\u4ed8\u8d39\u8d2d\u4e70\uff1b\u5982\u5df2\u4ed8\u6b3e\uff0c\u8bf7\u8054\u7cfb\u4ea4\u6613\u5e73\u53f0\u7533\u8bf7\u9000\u6b3e\u3002\n'
-            '\u542f\u52a8 ' + launch.name + ' \u5373\u53ef\u6e38\u73a9\u3002\n', encoding='utf-8')
+        release_notes.write_instructions(output, '本汉化成果由拼好汉化免费分享。',
+                                         '切勿付费购买；如已付款，请联系交易平台申请退款。', f'启动 {launch.name} 即可游玩。')
     return {**inventory, 'carrierCacheReceipts': cache.receipts}

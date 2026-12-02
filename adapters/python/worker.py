@@ -27,6 +27,7 @@ import lcf_native
 import source_native
 import rgss_scripts
 import rgss_product
+import release_notes
 import godot_native
 import kirikiri_native
 import yukar_native
@@ -1042,14 +1043,12 @@ def assemble(args):
     json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
         usage = ('本目录包含回写后的 Godot 源码工程。\n'
-                 '请使用匹配版本的 Godot 打开 project.godot，验证汉化场景并导出游戏。\n'
-                 if manifest['engine'] == 'Godot' else '启动原游戏程序即可游玩，汉化文字已内嵌。\n')
+                 '请使用匹配版本的 Godot 打开 project.godot，验证汉化场景并导出游戏。'
+                 if manifest['engine'] == 'Godot' else release_notes.EMBEDDED_LAUNCH)
         if mixed_renpy:
-            usage = '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。\n'
-        (output / '使用说明-拼好汉化.txt').write_text(
-            '本汉化成果由拼好汉化免费分享。\n'
-            '切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n' + usage +
-            '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。\n', encoding='utf-8')
+            usage = '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。'
+        release_notes.write_instructions(output, release_notes.SHARING_NOTICE, usage,
+                                         '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。')
     if original_mode and not args.get('deferRgssFinalize'):
         inventory.update(rgss_product.finalize(args, sys.modules[__name__]))
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),

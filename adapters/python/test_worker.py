@@ -17,6 +17,7 @@ import worker
 import native_cleanup
 from ruby_marshal import RObject, Reader, long_bytes
 from test_rpgmaker import archive_v3, json_game, marshal
+from test_support import assert_release_notes
 
 
 def ruby_value(value):
@@ -160,6 +161,9 @@ class UnityReplacementTests(unittest.TestCase):
         self.assertEqual(writes, [15 * mib, 8 * mib])
         self.assertEqual(writes[0] - writes[1], sum((self.game / rel).stat().st_size for rel in expected))
         self.assertEqual(self.hashes(self.root / 'baseline'), self.hashes(self.root / 'optimized'))
+        assert_release_notes(self, self.root / 'optimized',
+                             '本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n'
+                             '启动原游戏程序即可游玩，汉化文字已回写 Unity 原生资源。\n感谢原作者与参与制作的同好，祝游玩愉快。')
         self.assertEqual(self.hashes(self.game), originals)
         for rel, file in worker.files_in(self.root / 'optimized'):
             self.assertEqual(file.stat().st_nlink, 1, rel)
@@ -352,7 +356,10 @@ class NativeWorkerTests(unittest.TestCase):
         return game, work, built, output
 
     def test_mv_native_pipeline(self):
-        self.pipeline('MV')
+        _, _, _, output = self.pipeline('MV')
+        assert_release_notes(self, output,
+                             '本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n'
+                             '启动原游戏程序即可游玩，汉化文字已内嵌。\n感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。')
 
     def test_validate_checks_proposed_text_without_materializing_temporary_sheets(self):
         game, work = self.root / 'game', self.root / 'work'

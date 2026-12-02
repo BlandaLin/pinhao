@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 
 import archive_tools
+import release_notes
 from native_attempt import filesystem_path
 from native_cleanup import temporary_directory
 from rgss_archive import archive_entries, destination
@@ -50,7 +51,7 @@ def verify_sources(game, metadata, host):
 
 
 def check_ownership(layout, metadata, host):
-    reserved = {layout['file'].casefold(), 'pinhao-build-report.json', '使用说明-拼好汉化.txt'}
+    reserved = {layout['file'].casefold(), 'pinhao-build-report.json', release_notes.FILENAME.casefold()}
     loose_files = {name.casefold() for name in metadata['sourceFiles']}
     loose_dirs = {parent.as_posix() for name in loose_files for parent in Path(name).parents}
     for row in layout['members']:
