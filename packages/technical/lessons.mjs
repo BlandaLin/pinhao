@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
  * 确定性、可复用、可直接执行，而不是 200K 的对话历史。
  *
  * 分工（不要混）：
- * - 对话记忆：adaptation.mjs 的 rememberStep / state.conversation，作用域是单个作业，负责「刚才做过什么」。
+ * - 对话记忆：adaptation/conversation.mjs 的 rememberStep / state.conversation，作用域是单个作业，负责「刚才做过什么」。
  * - 结论记忆：本模块的 Lesson，作用域是整个项目，负责「这个项目里什么是真的」。
  * 本模块不读写任何文件、不 import 适配流程的任何模块，读写与注入 prompt 都由调用方决定。
  *
