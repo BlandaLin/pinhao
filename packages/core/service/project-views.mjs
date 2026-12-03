@@ -1,7 +1,7 @@
 import path from 'node:path';
 import { scanTerminology } from '../glossary.mjs';
 import { lcfFamily, lcfFields, hasLcfSupplements } from '../lcf-version.mjs';
-import { estimateProgress, progressLine } from '../progress.mjs';
+import { estimateProgress, hasStalledTask, progressLine } from '../progress.mjs';
 import { buildCompletionReport, completionReportText } from '../completion-report.mjs';
 import { loadReferenceEstimate } from '../reference-pricing.mjs';
 import { languageReviewStage } from './project-preparation.mjs';
@@ -41,10 +41,10 @@ export function createProjectViews({
   const progressSnapshots = new Map();
   // 进度只接收 id 与有效显示状态；待核对不冒充已校对，调度仍使用原始终态。
   // 与 textSnapshot 同样按 unitVersion 做增量快照，只有真的动过的单元才用单行查询补齐。
-  const progressUnits = id => {
+  const progressSnapshot = id => {
     const version = store.unitVersion(id);
     const cached = progressSnapshots.get(id);
-    if (cached?.version === version) return cached.units;
+    if (cached?.version === version) return cached;
     let units, positions;
     const changed = cached ? store.unitChangesSince(id, cached.version) : null;
     if (changed) {
@@ -56,20 +56,31 @@ export function createProjectViews({
       }
     }
     if (!units) { units = store.unitProgress(id); positions = new Map(units.map((unit, position) => [unit.id, position])); }
-    progressSnapshots.set(id, { version, units, positions });
-    return units;
+    const snapshot = { version, units, positions };
+    progressSnapshots.set(id, snapshot);
+    return snapshot;
   };
   // skipped 在两个模块里口径相反（progress 算进 done，完整清单单列），模块本身不改，只在文本层补一句说明。
   const progressText = progress => {
     const line = progressLine(progress), skipped = progress?.phases?.skipped ?? 0;
     return skipped ? `${line} · 其中 ${skipped} 条已跳过` : line;
   };
-  const progressFor = (id, tasks) => {
-    const project = requiredProject(id);
-    const estimated = estimateProgress(progressUnits(id), tasks, { taskStats: store.taskStats(id),
-      phase: project.textRound?.phase, projectStatus: project.status, runMode: project.runConfig?.mode,
-      proofreadingEnabled: project.runConfig?.proofreading ?? getSettings().proofreading });
-    return { ...estimated, partial: false, line: progressText(estimated) };
+  const progressFor = (project, tasks, taskStats) => {
+    const snapshot = progressSnapshot(project.id);
+    const now = Date.now();
+    const phase = project.textRound?.phase, runMode = project.runConfig?.mode;
+    const proofreadingEnabled = project.runConfig?.proofreading ?? getSettings().proofreading;
+    // taskStats has stable identity until the store invalidates its task projection.
+    const inputs = [taskStats, phase, project.status, runMode, proofreadingEnabled, hasStalledTask(taskStats, now)];
+    if (!snapshot.inputs || inputs.some((value, index) => value !== snapshot.inputs[index])) {
+      const estimated = estimateProgress(snapshot.units, tasks, { now, taskStats, phase,
+        projectStatus: project.status, runMode, proofreadingEnabled });
+      snapshot.estimate = { ...estimated, partial: false, line: progressText(estimated) };
+      snapshot.inputs = inputs;
+    }
+    const result = structuredClone(snapshot.estimate);
+    if (result.etaAt !== null) result.etaAt = new Date(now + result.etaMs).toISOString();
+    return result;
   };
   // 运行态投影：技术适配作业与翻译/校对任务合并成同一个形状，界面只读这一份，不再各自拼装。
   const runtimeFor = (project, tasks, { summaryOnly = false } = {}) => {
@@ -98,8 +109,9 @@ export function createProjectViews({
     // 全量任务记录只读一次：进度的吞吐/ETA 与返回的 tasks 投影共用同一份，不再二次查库。
     const taskRecords = summaryOnly ? undefined : store.all('tasks', id);
     const taskView = summaryOnly ? store.taskSummaries(id) : undefined;
-    const laneCounts = store.taskStats(id).lanes;
-    const progress = progressFor(id, taskView?.tasks ?? taskRecords);
+    const taskStats = store.taskStats(id);
+    const laneCounts = taskStats.lanes;
+    const progress = progressFor(project, taskView?.tasks ?? taskRecords, taskStats);
     const assistance = assistanceProjection(project, builds.at(-1)?.assistance);
     const adaptation = project.adaptationProgress?.blocked && project.adaptationRequest?.retryContext !== adaptationRetryContext(project)
       ? { ...project.adaptationProgress, blocked: false, retryable: true, retryContextChanged: true } : project.adaptationProgress;

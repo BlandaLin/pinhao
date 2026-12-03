@@ -6,6 +6,7 @@ import type {
   Issue,
   ProjectDetail,
   Settings,
+  ServiceChange,
   Snapshot,
 } from "../../../../../packages/contracts/index";
 
@@ -46,7 +47,7 @@ let availableStarts = 0;
 let adaptationRetries = 0;
 let executionChanges: { projectId: string; granted: boolean }[] = [];
 let testedRoles: string[] = [];
-let workspaceChanged: (() => void) | undefined;
+let workspaceChanged: ((change?: ServiceChange) => void) | undefined;
 let snapshotReads = 0;
 let detailReads = 0;
 let selectedWorkspaceDir: string | null = null;
@@ -169,6 +170,7 @@ async function mount(options: {
   snapshotReads = 0;
   detailReads = 0;
   const snapshot: Snapshot = {
+    changeCursor: { streamId: "worker-1", revision: 0 },
     projects: currentProject ? [currentProject] : [],
     settings,
     engines: [],
@@ -265,6 +267,36 @@ export async function runOnboardingChecks() {
       assert(status.textContent.includes("已审阅 4 / 8 条") && status.textContent.includes("50.0%"), "Consistency must use its own unique text scope, not forty round targets or three tasks");
       assert(status.textContent.includes("场景已审 10 / 10 条 · 已定稿 4"), "Scene and finalized counts must remain distinct during consistency checks");
       assert(status.textContent.includes("定稿后的译文会更新到工作台") && status.textContent.includes("本阶段跳过 1 条"), "Saved candidates and skipped text must be explicit");
+    }],
+    ["background project progress skips selected detail while global and missed changes reload it", async () => {
+      localStorage.setItem(welcomeKey, "seen");
+      const selected = project("running"), background = { ...selected, id: "background" };
+      await mount({ project: selected });
+      await wait(550);
+      const baseline = detailReads;
+      assert(baseline > 0, "Opening the selected project must read its detail");
+      async function push(change: ServiceChange, streamId = "worker-1") {
+        background.updatedAt = String(change.revision);
+        workspace = Promise.resolve({ projects: [selected, background], settings, engines: [],
+          changeCursor: { streamId, revision: change.revision } });
+        const before = snapshotReads;
+        workspaceChanged!(change);
+        await until(() => snapshotReads > before);
+      }
+      await push({ scope: "project", projectId: background.id, revision: 1 });
+      assert(detailReads === baseline, "Background progress must make zero selected-project detail reads");
+      for (const [index, change] of ([
+        { scope: "slots", revision: 2 },
+        { scope: "settings", revision: 3 },
+        { scope: "catalog", revision: 4 },
+        { scope: "project", projectId: background.id, revision: 6 },
+        { scope: "project", projectId: selected.id, revision: 7 },
+      ] satisfies ServiceChange[]).entries()) {
+        await push(change);
+        assert(detailReads === baseline + index + 1, "The selected detail missed " + JSON.stringify(change));
+      }
+      await push({ scope: "project", projectId: background.id, revision: 8 }, "worker-2");
+      assert(detailReads === baseline + 6, "A replacement worker must resync even with contiguous revisions");
     }],
     ["bursty task updates refresh the completed state with bounded workspace reads", async () => {
       localStorage.setItem(welcomeKey, "seen");

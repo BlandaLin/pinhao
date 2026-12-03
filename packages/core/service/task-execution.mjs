@@ -94,7 +94,7 @@ export function createTaskExecution({
     const validate = (unit, translation) => validateTextTranslation(unit, translation, { submitted: translation !== unit.translation, targetLanguage: task.targetLanguage });
     function saveReviewPage(complete) {
       store.putTask(projectId, reviewPageTask(task, candidates, reviewedUnitIds, scopeUnits, complete, now()));
-      saveReviewProgress(projectId, reviewPlanning.cachedRound(projectId)?.round ?? round); emit();
+      saveReviewProgress(projectId, reviewPlanning.cachedRound(projectId)?.round ?? round); emit('project', projectId);
     }
     for (;;) {
       if (signal.aborted || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
@@ -199,7 +199,7 @@ export function createTaskExecution({
             candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds], lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
           for (const unit of scopeUnits) if (!reviewedUnitIds.has(unit.id) || !candidates.has(unit.id))
             addIssue(projectId, 'local-skip', '此条校对未完成，已保留当前译文，可在问题文字中重试。', unit.id, 'warning', failureDetails(error));
-          saveReviewProgress(projectId, round); emit(); return;
+          saveReviewProgress(projectId, round); emit('project', projectId); return;
         }
         if (plan.action === 'pause' || plan.action === 'pause-local') {
           store.putTask(projectId, { ...task, status: 'paused', ...(facts.capacity && error.stopReason
@@ -220,7 +220,7 @@ export function createTaskExecution({
     let task = { ...initial, status: 'running', productionInput: initial.productionInput ?? {
       generation: material.publication?.generation ?? 0, workbenchDir: material.workbenchDir,
       compositeManifestRef: material.publication?.compositeManifestRef } };
-    store.putTask(projectId, task); emit();
+    store.putTask(projectId, task); emit('project', projectId);
     if (task.kind === 'image-ocr') return executeImages(task, signal);
     if (task.role === 'technical') return executeTechnical(task, signal);
     if (task.reviewRoundId) return executeReviewTask(task, signal);
@@ -411,7 +411,7 @@ export function createTaskExecution({
     for (;;) {
       if (signal.aborted || lifecycle.closed || textPausePending(projectId) || requiredProject(projectId).status !== 'running') { store.putTask(projectId, { ...task, status: 'paused' }); return; }
       task = { ...task, attempts: (task.attempts ?? 0) + 1, startedAt: now() };
-      store.putTask(projectId, task); emit();
+      store.putTask(projectId, task); emit('project', projectId);
       let requestedUnits = [];
       try {
         refreshUnits();

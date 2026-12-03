@@ -108,7 +108,7 @@ export function createServiceSettings({
       next.translationStyle = normalizeTranslationStyle(input.translationStyle ?? settings.translationStyle) ?? '';
       next.targetLanguage = input.targetLanguage?.trim() || defaultTargetLanguage;
       next.fontPath = typeof input.fontPath === 'string' ? input.fontPath : '';
-      settings = next; configureRequestSlots(settings.concurrency); store.put('settings', settings); emit(); wake(); return publicSettings(settings);
+      settings = next; configureRequestSlots(settings.concurrency); store.put('settings', settings); emit('settings'); wake(); return publicSettings(settings);
     },
     async listModels({ role = 'shared', ...input } = {}) {
       if (role !== 'shared' && !roles.includes(role)) return { ok: false, message: '模型连接角色无效' };

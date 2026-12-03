@@ -52,8 +52,9 @@ async function seedProjects(projectIds, textUnits = 1, reviewUnits = 1) {
 test('one released slot alternates between continuously queued translation and review projects', async t => {
   // The catalog reads newest first. Give the translation project that position and the first slot.
   const { dataDir, directory } = await seedProjects(['review', 'text'], 128, 128);
-  const requests = [];
+  const requests = [], changes = [];
   const service = await createService({ dataDir, worker: async () => ({ engines: [] }), scriptTools: null, imageTools: null,
+    onChanged: change => changes.push(change),
     provider: async ({ role, wire, signal }) => {
       const gate = Promise.withResolvers();
       requests.push({ role, gate });
@@ -66,8 +67,12 @@ test('one released slot alternates between continuously queued translation and r
   const settings = defaultSettings();
   Object.assign(settings.connection, { model: 'neutral-rotation', contextWindow: 32768, maxOutputTokens: 800 });
   await service.saveSettings({ ...settings, concurrency: 1 });
+  changes.length = 0;
   await service.startProject({ projectId: 'text', mode: 'translation' });
   await until(() => requests.length === 1, 'First translation did not start');
+  assert.ok(changes.some(change => change.scope === 'slots'));
+  assert.ok(changes.some(change => change.scope === 'project'));
+  assert.ok(changes.every(change => change.scope === 'slots' || (change.scope === 'project' && change.projectId === 'text')));
   await service.startProject({ projectId: 'review', mode: 'proofreading' });
   for (const [index, expected] of ['translation', 'proofreading', 'translation', 'proofreading'].entries()) {
     await until(() => requests.length > index, `No admission after ${index} completions`);
@@ -247,7 +252,9 @@ test('translation, review, OCR and technical workers contend for the same five s
 
 test('a stale or repeated release cannot free a replacement slot or its review page', async () => {
   let wakes = 0;
-  const slots = createSlotManager({ getLimit: () => 2, isClosing: () => false, wake: () => wakes++ });
+  const counts = [];
+  const slots = createSlotManager({ getLimit: () => 2, isClosing: () => false, wake: () => wakes++,
+    onChanged: () => counts.push(slots.count) });
   const page = { id: 'review', projectId: 'book', kind: 'review-scene', reviewRoundId: 'round',
     reviewPage: { sceneId: 'scene', index: 0 }, unitIds: ['line'] };
   const context = { project: {}, queued: [], unitById: id => ({ id, source: 'Neutral line.' }) };
@@ -273,5 +280,6 @@ test('a stale or repeated release cannot free a replacement slot or its review p
   replacement.release();
   replacement.release();
   assert.equal(wakes, 3);
+  assert.deepEqual(counts, [1, 0, 1, 2, 1, 0], 'only successful acquisitions and releases change global slots');
   assert.equal(slots.count, 0);
 });

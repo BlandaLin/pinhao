@@ -222,7 +222,7 @@ export function createTextRequests({
           () => currentEvidenceUnits(task, allUnits), next.candidateReadBindings[request.id].evidence));
         restorePageCandidates(task, candidates); trackReviewWrite(task.projectId, task.reviewStage);
       } else { task = next; store.putTask(task.projectId, task); } onTask(task);
-      if (!quiet) emit();
+      if (!quiet) emit('project', task.projectId);
     };
     if (!replay) save({ requestCount: (task.requestCount ?? 0) + 1, ...(prompt.wire ? { textWireState: prompt.wire.state } : {}) });
     let simulatedReservation, managedTransport = false;
@@ -398,7 +398,7 @@ export function createTextRequests({
             candidateRecords: [...candidates.values()] }, true);
           if (localStop) addIssue(task.projectId, 'semantic-evidence', errorMessage(localStop), undefined, 'warning', { code: localStop.code });
         });
-        emit();
+        emit('project', task.projectId);
         await artifact.observe({ type: 'locally-resolved' });
         await artifact.observe({ type: 'evidence-processed', ...counts });
         request.artifact = await artifact.finish(response);
@@ -442,7 +442,7 @@ export function createTextRequests({
               ...review.reviewedIds.filter(id => candidates.has(id))])] } : {}),
             ...(semanticCandidate ? { semanticCandidates: [...(task.semanticCandidates ?? []), semanticCandidate] } : {}) }, true);
         });
-        emit();
+        emit('project', task.projectId);
         await artifact.observe({ type: 'locally-resolved' });
         request.artifact = await artifact.finish(response);
         save({});

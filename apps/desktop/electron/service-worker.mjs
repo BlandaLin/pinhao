@@ -52,7 +52,7 @@ try {
     } } : {}),
     worker: productWorker(workerData.workerOptions),
     secrets: { encrypt: (...args) => secretCall('encrypt', args), decrypt: (...args) => secretCall('decrypt', args) },
-    onChanged: () => parentPort.postMessage({ type: 'changed' }),
+    onChanged: change => parentPort.postMessage({ type: 'changed', change }),
   });
   parentPort.postMessage({ type: 'ready' });
 } catch (error) {

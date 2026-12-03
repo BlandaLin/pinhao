@@ -49,7 +49,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   await mkdir(dataDir, { recursive: true });
   const workspaceStore = createStore(dataDir);
   const lifecycle = { closing: false, closed: false };
-  const emit = () => { if (!lifecycle.closed) onChanged(); };
+  const streamId = randomUUID();
+  let revision = 0;
+  const emit = (scope = 'full', projectId) => {
+    if (!lifecycle.closed) onChanged({ scope, ...(projectId ? { projectId } : {}), revision: ++revision });
+  };
   const projectState = createProjectState({ workspaceStore, emit });
   const { store, textSnapshot, requiredProject, availableProject, projects, updateProject, commitUnit } = projectState;
 
@@ -59,7 +63,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   let scheduled = false;
   const slots = createSlotManager({ getLimit: () => getSettings().concurrency,
-    isClosing: () => lifecycle.closing || lifecycle.closed, wake });
+    isClosing: () => lifecycle.closing || lifecycle.closed, onChanged: () => emit('slots'), wake });
   const building = new Map();
   const preparing = new Map();
   const buildControllers = new Map();
@@ -71,7 +75,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   function revokeStarts(projectId) {
     const generation = startGenerations.get(projectId);
     startGenerations.delete(projectId);
-    generation?.abort();
+    generation?.controller.abort();
   }
   const refusals = new Map();
   const secretValues = new Set();
@@ -129,7 +133,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   });
   const { summary, projectContext, detail } = views;
 
-  const recollection = createRecollectionManager({ projectFor: projectContext, worker: workerCall, connectionFor: () => connectionFor('technical'), onChanged: emit, tools: recollectionTools, diagnostics });
+  const recollection = createRecollectionManager({ projectFor: projectContext, worker: workerCall, connectionFor: () => connectionFor('technical'), onChanged: id => emit('project', id), tools: recollectionTools, diagnostics });
   const buttons = createButtonEquivalence({
     store: { unit: store.unit, revision: store.revision, tasks: store.tasks, putUnit: store.putUnit, transaction: store.transaction },
     getSettings, requiredProject, textSnapshot, commitUnit, pendingTranslation, validateTextTranslation,
@@ -159,7 +163,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       applyNativeCatalog(catalog);
     } catch { /* Keep the host fallback when the worker cannot provide a catalog. */ }
     if (lifecycle.closing || lifecycle.closed) return;
-    if (deferCatalog) emit();
+    if (deferCatalog) emit('catalog');
   })();
   if (!deferCatalog) await catalogReady;
 
@@ -365,7 +369,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     projectState, connections, nativeRuntime, issues, views, reviewPlanning, taskPlanning, adaptation,
     preparation, planning, slots, building, preparing, buildControllers, operations, cleaning, refusals,
     textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake,
-    revokeStarts,
+    revokeStarts, emit,
   });
 
   const { discardArtifact, buildProject, cleanupProject, exportRelease, recordRuntimeObservation, fontCoverage } = createServiceBuild({
@@ -421,7 +425,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     async captureRecollection(input) { return recollection.capture(input); },
     async getRecollectionBackup(input) { return recollection.backup(input); },
     async updateRecollectionBackup(input) { return recollection.update(input); },
-    async snapshot() { return { projects: projects().map(summary), settings: publicSettings(getSettings()), engines: nativeRuntime.engines }; },
+    async snapshot() { return { changeCursor: { streamId, revision }, projects: projects().map(summary), settings: publicSettings(getSettings()), engines: nativeRuntime.engines }; },
     async getProjectContext({ projectId }) { return projectContext(projectId); },
     async getProject({ projectId, summaryOnly = false }) {
       const project = requiredProject(projectId);
@@ -483,11 +487,12 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const id = project.id;
       if (preparing.has(id) || building.has(id) || cleaning.has(id) || slots.hasProject(id) || [...operations.values()].some(job => job.projectId === id)) throw new Error('该工程正在处理中，请暂停后重新打开');
       projectState.invalidateSnapshots(id);
+      views.forgetProject(id);
       pauseInterruptedWork(id);
       await backfillTextEvidence(requiredProject(id));
       await readProjectLcfMode(requiredProject(id));
       await reopenWolfResources(requiredProject(id));
-      emit();
+      emit('catalog');
       return detail(id);
     },
     async beginProject(input) {
@@ -518,7 +523,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         } else retained.add(project.workspaceDir);
         projectState.forgetProject(projectId);
         reviewPlanning.forgetProject(projectId);
-        refusals.delete(projectId); emit();
+        refusals.delete(projectId); emit('catalog');
         return { deleted: true, retainedPaths: [...retained] };
       } finally { cleaning.delete(projectId); }
     },
@@ -581,9 +586,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const { projectId } = input;
       if (lifecycle.closing) throw new Error('工作台正在关闭');
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
-      availableProject(projectId);
-      if (!startGenerations.has(projectId)) startGenerations.set(projectId, new AbortController());
-      const { signal } = startGenerations.get(projectId);
+      // Register before the catalog wait so every overlapping start can be revoked.
+      let generation = startGenerations.get(projectId);
+      if (!generation) {
+        generation = { controller: new AbortController(), pending: 0 };
+        startGenerations.set(projectId, generation);
+      }
+      generation.pending++;
+      const { signal } = generation.controller;
       try {
         if (deferCatalog) await catalogReady;
         signal.throwIfAborted();
@@ -593,6 +603,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         // Pause/cancel can return current detail. Close/delete may have released SQLite.
         if (lifecycle.closing || cleaning.has(projectId) || !store.one('projects', projectId)) throw signal.reason;
         return detail(projectId);
+      } finally {
+        if (--generation.pending === 0 && startGenerations.get(projectId) === generation) startGenerations.delete(projectId);
       }
     };
   }

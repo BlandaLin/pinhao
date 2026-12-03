@@ -105,9 +105,9 @@ else {
     // Quitting races with in-flight work (a delete plus a running translation still emits
     // `changed`): the BrowserWindow can outlive its webContents, so both are checked and any
     // late notification is dropped instead of crashing the main process.
-    onChanged: () => {
+    onChanged: change => {
       try {
-        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('pinhao:changed');
+        if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('pinhao:changed', change);
       } catch { /* No receiver is left while the app closes. */ }
       summaryMonitor?.changed();
     },

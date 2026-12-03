@@ -237,7 +237,13 @@ export interface FontPreset {
   description: string; path: string; license: string;
   previewUrl: string; family: string;
 }
-export interface Snapshot { projects: ProjectSummary[]; settings: Settings; engines: EngineCapability[]; fonts?: FontPreset[]; }
+export interface ServiceChange {
+  scope: 'project' | 'slots' | 'settings' | 'catalog' | 'full';
+  projectId?: string;
+  revision: number;
+}
+export interface ChangeCursor { streamId: string; revision: number; }
+export interface Snapshot { changeCursor?: ChangeCursor; projects: ProjectSummary[]; settings: Settings; engines: EngineCapability[]; fonts?: FontPreset[]; }
 export interface ImportResult { accepted: number; unchanged: number; conflicts: { id: string; baseline: string; current: string; returned: string }[]; }
 export type VoiceScope = 'record' | 'block' | 'project';
 export type VoiceKind = 'role' | 'relationship' | 'voice';
@@ -424,5 +430,5 @@ export interface DesktopApi {
   getRecollection(input: { projectId: string }): Promise<{ scan: RecollectionScan | null; backups: RecollectionBackup[] }>;
   applyRecollection(input: { projectId: string; recipeIds: string[]; gameSessionId?: string }): Promise<{ state: AssistState; backup: RecollectionBackup }>;
   restoreRecollection(input: { projectId: string; backupId: string }): Promise<{ state: AssistState; backup: RecollectionBackup }>;
-  onChanged?(callback: () => void): () => void;
+  onChanged?(callback: (change?: ServiceChange) => void): () => void;
 }

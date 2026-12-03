@@ -34,7 +34,7 @@ function normalizeMissingClues(input) {
 export function createRunControls({
   projectState, connections, nativeRuntime, issues, views, reviewPlanning, taskPlanning, adaptation,
   preparation, planning, slots, building, preparing, buildControllers, operations, cleaning, refusals,
-  textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake, revokeStarts,
+  textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake, revokeStarts, emit,
 }) {
   const { store, textSnapshot, requiredProject, availableProject, updateProject } = projectState;
   const { getSettings, configuredConnection, connectionFor } = connections;
@@ -176,6 +176,8 @@ export function createRunControls({
         const catalog = await workerCall('catalog', {}, signal);
         signal.throwIfAborted();
         applyNativeCatalog(catalog);
+        emit('catalog');
+        signal.throwIfAborted();
       }
       if (project.nativeDependencyFailure) {
         if (project.nativeDependencyFailure.environmentFingerprint === nativeRuntime.revision) throw nativeWorkerError(project.nativeDependencyFailure);

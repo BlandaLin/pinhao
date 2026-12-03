@@ -52,12 +52,12 @@ export function createServiceIssues({ projectState, connections, recoveryFor, em
         && sha256(existing.capacityFailure ?? null) !== sha256(details.capacityFailure);
       if (existing.resolvedAt || refreshCapacity) {
         store.put('issues', { ...existing, ...(refreshCapacity ? { capacityFailure: details.capacityFailure } : {}),
-          resolvedAt: undefined, createdAt: now() }, projectId); emit();
+          resolvedAt: undefined, createdAt: now() }, projectId); emit('project', projectId);
       }
       return existing;
     }
     const issue = { id: randomUUID(), category, message, severity, createdAt: now(), ...(unitId ? { unitId } : {}), ...(details ?? {}) };
-    store.put('issues', issue, projectId); emit(); return issue;
+    store.put('issues', issue, projectId); emit('project', projectId); return issue;
   };
   const resolveIssues = (projectId, categories, unitIds) => {
     for (const issue of store.openIssuesByCategory(projectId, categories, unitIds)) store.put('issues', { ...issue, resolvedAt: now() }, projectId);

@@ -27,7 +27,7 @@ export function createImageTasks({
   async function executeImages(initial, signal) {
     const projectId = initial.projectId;
     const task = { ...initial, status: 'running', attempts: initial.attempts + 1 };
-    store.putTask(projectId, task); emit();
+    store.putTask(projectId, task); emit('project', projectId);
     try {
       const project = requiredProject(projectId);
       const imageAdapter = await loadImages();

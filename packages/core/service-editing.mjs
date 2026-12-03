@@ -88,7 +88,7 @@ export function createServiceEditing({
       });
       if (action === 'confirm') resolveIssues(projectId, ['review-evidence', 'text-question'], [unitId]);
       if (checkedIds) resolveIssues(projectId, ['wolf-encoding'], checkedIds);
-      emit(); wake(); return next;
+      emit('project', projectId); wake(); return next;
     },
     async setWolfExportDecision({ projectId, unitId, expectedRevision, useSource }) {
       const project = availableProject(projectId), unit = store.unit(projectId, unitId);
@@ -110,7 +110,7 @@ export function createServiceEditing({
           wolfDecisionHistory: [...(issue.wolfDecisionHistory ?? []), { action: useSource ? 'use-source' : 'revoke',
             revision: unit.revision, sourceHash: unit.sourceHash, decidedAt: now() }] }, projectId);
       });
-      emit(); return next;
+      emit('project', projectId); return next;
     },
     async exportPackage({ projectId, filePath, profile = 'json', taskStage }) {
       const project = availableProject(projectId);
@@ -208,7 +208,7 @@ export function createServiceEditing({
       retainedMaterials = supplementalFiles.length > 0;
       resolveIssues(projectId, ['merge-conflict']);
       resolveIssues(projectId, ['review-evidence', 'text-question'], patches.filter((patch) => patch.row.intent !== 'pending' && patch.state.confirmation?.stage === 'proofreading').map((patch) => patch.row.unit.id));
-      emit(); wake(); return { accepted: patches.length, unchanged, conflicts: [] };
+      emit('project', projectId); wake(); return { accepted: patches.length, unchanged, conflicts: [] };
       } finally { if (!retainedMaterials) await discardArtifact(projectId, directory, path.join(project.workspaceDir, 'exchange')); }
     },
   };

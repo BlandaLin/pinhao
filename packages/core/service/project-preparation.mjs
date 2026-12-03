@@ -178,7 +178,7 @@ export function createProjectPreparation({
       preparing.set(id, { controller, done: new Promise((resolve) => { settled = resolve; }) });
       try {
       if (keepWorkbench) updateProject(id, { status: project.status, stage: project.stage });
-      else { store.put('projects', project); emit(); }
+      else { store.put('projects', project); emit('catalog'); }
       onStarted?.(detail(id));
       let nativePartial;
       try {

@@ -83,7 +83,7 @@ export function createProjectState({ workspaceStore, emit }) {
     const p = { ...requiredProject(id), ...changes };
     store.patchProject(id, changes); projectSnapshots.set(id, { version: store.rowVersion('projects', id), project: p });
     if (['paused', 'completed', 'failed', 'cancelled'].includes(patch.status)) textSnapshots.delete(id);
-    emit(); return p;
+    emit('project', id); return p;
   };
 
   const commitUnit = (projectId, unit, patch, expectedRevision, { semanticIntent = false } = {}) => {

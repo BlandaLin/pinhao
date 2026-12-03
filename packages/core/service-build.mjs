@@ -472,7 +472,7 @@ export function createServiceBuild({
           const cleaned = await discardArtifact(projectId, path.join(project.workspaceDir, 'builds', build.id), path.join(project.workspaceDir, 'builds'));
           result.freedBytes += cleaned.bytes;
         }
-        emit();
+        emit('project', projectId);
         return result;
       } finally { cleaning.delete(projectId); }
     },
@@ -503,7 +503,7 @@ export function createServiceBuild({
       const runtimeObservations = [...(build.runtimeObservations ?? []).filter(value => value.kind !== kind), entry];
       store.put('builds', { ...build, runtimeObservations,
         checks: [...build.checks.filter(check => check.name !== '游戏启动观察'), { name: '游戏启动观察', status, detail: entry.detail }] }, projectId);
-      emit(); return { recorded: true };
+      emit('project', projectId); return { recorded: true };
     },
   };
 }

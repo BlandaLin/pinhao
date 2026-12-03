@@ -24,7 +24,7 @@ api.resolveDroppedGame = async file => {
   return response.result;
 };
 api.onChanged = callback => {
-  const listener = () => callback();
+  const listener = (_event, change) => callback(change);
   ipcRenderer.on('pinhao:changed', listener);
   return () => ipcRenderer.removeListener('pinhao:changed', listener);
 };

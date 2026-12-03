@@ -1,6 +1,6 @@
 import { createReviewPageLanes } from '../review-round.mjs';
 
-export function createSlotManager({ getLimit, isClosing, wake }) {
+export function createSlotManager({ getLimit, isClosing, wake, onChanged = () => {} }) {
   const active = new Map();
   const surplusWaiters = new Set();
   const reviewPages = createReviewPageLanes();
@@ -25,6 +25,7 @@ export function createSlotManager({ getLimit, isClosing, wake }) {
     if (task.reviewPage && !reviewPages.start(task, review.queued, review.project, review.unitById)) return;
     const job = { projectId: task.projectId, kind: task.kind ?? task.role, controller };
     active.set(task.id, job);
+    onChanged();
     return {
       signal: controller.signal,
       release() {
@@ -32,6 +33,7 @@ export function createSlotManager({ getLimit, isClosing, wake }) {
         if (active.get(task.id) !== job) return;
         active.delete(task.id);
         if (task.reviewPage) reviewPages.release(task);
+        onChanged();
         wake();
       },
     };

@@ -29,7 +29,7 @@ export async function createServiceClient({ dataDir, workerOptions, defaultFontP
   worker.on('message', async message => {
     if (message.type === 'ready') readyResolve();
     else if (message.type === 'startup-error') fail(restoreError(message.error));
-    else if (message.type === 'changed') onChanged();
+    else if (message.type === 'changed') onChanged(message.change);
     else if (message.type === 'result') {
       const request = pending.get(message.id);
       if (!request) return;

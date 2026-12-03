@@ -67,7 +67,7 @@ export function createRecollectionManager({ projectFor, worker, connectionFor, o
           scan = { ...scan, analysisNotice: scan.candidates.length ? '当前没有可交给 AI 分析的条件。可应用方案及扫描提示见下方。' : '未找到可分析的解锁条件，请查看扫描提示。' };
         }
         await saveJson(paths(project).scan, { ...binding, observation, scan, confirmation, history });
-        onChanged();
+        onChanged(projectId);
         if (analyze && pendingCandidates(scan).length) {
           const scanner = await loadTools();
           const connection = await connectionFor();
@@ -79,7 +79,7 @@ export function createRecollectionManager({ projectFor, worker, connectionFor, o
           if (confirmation && !reusable) history.push(confirmation);
           confirmation = { ...binding, observation, scan };
           await saveJson(paths(project).scan, { ...binding, observation, scan, confirmation, history });
-          onChanged();
+          onChanged(projectId);
         }
         controller.signal.throwIfAborted();
         return scan;
@@ -127,7 +127,7 @@ export function createRecollectionManager({ projectFor, worker, connectionFor, o
       const records = await readJson(paths(project).backups, []);
       records.unshift(backup);
       await saveJson(paths(project).backups, records);
-      onChanged();
+      onChanged(projectId);
       return backup;
     },
     async backup({ projectId, backupId, verify = false }) {
@@ -151,7 +151,7 @@ export function createRecollectionManager({ projectFor, worker, connectionFor, o
       else delete backup.error;
       if (status === 'restored') backup.restoredAt = new Date().toISOString();
       await saveJson(paths(project).backups, records);
-      onChanged();
+      onChanged(projectId);
       return backup;
     },
   };

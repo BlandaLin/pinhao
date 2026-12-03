@@ -286,7 +286,7 @@ test('a completed post-pause text run keeps its one window when a concurrent dup
   assert.deepEqual(f.calls, calls);
 });
 
-test('pause revokes starts, continuations and retries waiting for the desktop catalog', async t => {
+for (const control of ['pauseProject', 'cancelProject', 'close']) test(`${control} revokes starts, continuations and retries waiting for the desktop catalog`, async t => {
   const gate = holdPreflight();
   const f = await fixture(t, { preflight: gate.wait });
   const project = await f.service.createProject({ gameDir: f.gameDir });
@@ -297,7 +297,16 @@ test('pause revokes starts, continuations and retries waiting for the desktop ca
   const pending = Promise.all(['startProject', 'continueAvailableText', 'retryAdaptation'].map(method => f.service[method](input)));
   try {
     await gate.untilHeld(pending);
-    assert.equal((await f.service.pauseProject(input)).status, 'paused');
+    if (control === 'close') {
+      const revoked = assert.rejects(pending, { name: 'AbortError' });
+      const closing = f.service.close();
+      gate.release();
+      await Promise.all([closing, revoked]);
+      assert.deepEqual(savedRun(project), previousRun);
+      assert.equal(f.calls.translation + f.calls.proofreading + f.calls.adaptations.length, 0);
+      return;
+    }
+    assert.equal((await f.service[control](input)).status, 'paused');
   }
   finally { gate.release(); }
   assert.ok((await pending).every(result => result.status === 'paused'));

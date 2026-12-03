@@ -22,7 +22,7 @@ import type { WolfLocation } from "./WolfEncodingIssues";
 import WelcomeGuide, { hasSeenWelcome, rememberWelcome } from "./WelcomeGuide";
 import { useTheme } from "./theme";
 import EngineLabel from "./EngineLabel";
-import { createRefreshQueue } from "./refresh-queue";
+import { createChangeTracker, createRefreshQueue } from "./refresh-queue";
 import CreateProject from "./app/CreateProject";
 import ProjectLibrary from "./app/ProjectLibrary";
 import ProjectOverview from "./app/ProjectOverview";
@@ -93,9 +93,10 @@ export default function App() {
     return true;
   }
 
-  async function loadWorkspace(force: boolean) {
+  async function loadWorkspace(force: boolean, projects: ReadonlySet<string>, changes: ReturnType<typeof createChangeTracker>) {
     try {
-      const next = await api.snapshot();
+      const { changeCursor, ...next } = await api.snapshot();
+      const missed = changes.snapshot(changeCursor);
       const key = JSON.stringify(next);
       if (key !== snapshotKey.current) { snapshotKey.current = key; setSnapshot(next); }
       const selected = next.projects.some((item) => item.id === currentId.current)
@@ -109,7 +110,7 @@ export default function App() {
       }
       const summaryKey = JSON.stringify(next.projects.find((item) => item.id === selected));
       const needsDetail = !["library", "settings"].includes(currentPage.current);
-      if (selected && needsDetail && (force || detailKey.current !== summaryKey)) {
+      if (selected && needsDetail && (force || missed || projects.has(selected) || detailKey.current !== summaryKey)) {
         const detail = await api.getProject({ projectId: selected, summaryOnly: true });
         if (!currentId.current) setProjectId(selected);
         if (!currentId.current || currentId.current === selected) {
@@ -119,6 +120,7 @@ export default function App() {
         }
       } else if (!selected) setProject(null);
     } catch (failure) {
+      detailKey.current = "";
       setError(errorMessage(failure));
     }
   }
@@ -128,11 +130,12 @@ export default function App() {
   }
 
   useEffect(() => {
-    const queue = createRefreshQueue(loadWorkspace);
+    const changes = createChangeTracker();
+    const queue = createRefreshQueue((force, projects) => loadWorkspace(force, projects, changes));
     refreshQueue.current = queue;
+    const unsubscribe = api.onChanged?.(change => queue.notify(changes.notification(change)));
     void queue.request();
     const timer = window.setInterval(() => queue.notify(), 2000);
-    const unsubscribe = api.onChanged?.(() => queue.notify(true));
     return () => {
       window.clearInterval(timer);
       unsubscribe?.();
