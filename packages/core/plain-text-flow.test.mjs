@@ -79,7 +79,6 @@ async function nativeFixture(t, { respond, raw = rows().map(({ translation, revi
     finish(response);
   }));
   const open = () => createService({ dataDir, worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral plaintext native fixture' }),
     provider: async args => {
       materials.push(args.wire);
       try { return await sdkProvider(args); }

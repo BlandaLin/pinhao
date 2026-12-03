@@ -69,7 +69,7 @@ test('persistent translation disconnect drains 19 paid siblings and resumes from
   t.after(() => { initialWave.resolve(); recoveryExhausted.resolve(); });
   let outage = true, firstGroup, savedCandidateId, firstPartial = true, initialCalls = 0, failedAttempts = 0;
   const record = unit => ({ id: unit.id, translation: `人物${unit.source.match(/\d+/)[0]}`, notes: '' });
-  const f = await fixture(t, units, async ({ role, prompt, signal, wire }) => {
+  const f = await fixture(t, units, async ({ signal, wire }) => {
     const payload = wire.payload, ids = payload.units.map(unit => unit.id); calls.push({ role: payload.task, ids });
     assert.equal(payload.task, 'translation');
     if (!outage) {
@@ -115,7 +115,7 @@ test('persistent translation disconnect drains 19 paid siblings and resumes from
 test('old generated glossary entries do not block ordinary first translation', { timeout: 15000 }, async t => {
   const requests = [];
   const f = await fixture(t, [{ id: 'Actors:1:name', kind: 'character_name', source: 'Alden', context: { file: 'data/Actors.json' } },
-    { id: 'line-1', kind: 'message', source: 'Alden arrives.', context: { file: 'data/Map001.json', event: 1 } }], async ({ role, prompt, wire }) => {
+    { id: 'line-1', kind: 'message', source: 'Alden arrives.', context: { file: 'data/Map001.json', event: 1 } }], async ({ wire }) => {
     const payload = wire.payload; requests.push({ role: payload.task, payload });
     return { records: payload.units.map(unit => ({ id: unit.id, translation: unit.source === 'Alden' ? '奥登' : '奥登到了。' })) };
   }, { skipGlossary: true });
@@ -132,7 +132,7 @@ test('an untranslated name and body share ordinary work without breaking atomic 
     { id: 'dependent', kind: 'message', source: 'Alden arrives.', context: { file: 'data/Map001.json', event: 1, syncGroup: 'same-display' } },
     { id: 'linked', kind: 'message', source: 'He arrives.', context: { file: 'data/Map001.json', event: 1, syncGroup: 'same-display' } },
     { id: 'unrelated', kind: 'message', source: 'The door opens.', context: { file: 'data/Map001.json', event: 1 } }];
-  const f = await fixture(t, units, async ({ role, prompt, signal, wire }) => {
+  const f = await fixture(t, units, async ({ wire }) => {
     const payload = wire.payload;
     assert.equal(payload.task, 'translation');
     bodyCalls.push(payload);
@@ -151,7 +151,7 @@ test('legacy prerequisite tasks are cancelled with saved candidates retained whi
   const units = Array.from({ length: 18 }, (_, index) => ({ id: `Actors:${index + 1}:name`, kind: 'database_name',
     source: `Person${String(index).padStart(4, '0')}`, context: { file: 'data/Actors.json', record: index + 1, field: 'name' } }));
   const requests = [];
-  const f = await fixture(t, units, async ({ prompt, wire }) => {
+  const f = await fixture(t, units, async ({ wire }) => {
     const payload = wire.payload;
     assert.equal(payload.task, 'translation'); requests.push(payload);
     return { records: payload.units.map(unit => ({ id: unit.id, translation: `人物${unit.source.match(/\d+/)[0]}` })) };
@@ -180,7 +180,7 @@ test('whole-round proofreading disconnect drains three paid siblings and resumes
   const review = (payload, changed) => ({ review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id),
     issues: changed ? [{ unitId: changed.id, kind: 'correction', resolution: 'fixed', message: 'Neutral wording correction.' }] : [],
     edits: changed ? [{ id: changed.id, expectedRevision: changed.revision, translation: '校对后的中性文字。', notes: 'Saved scene candidate.' }] : [] } });
-  const f = await fixture(t, units, async ({ prompt, signal, wire }) => {
+  const f = await fixture(t, units, async ({ signal, wire }) => {
     const payload = wire.payload, stage = payload.reviewScope?.stage, ids = payload.units.map(unit => unit.id);
     calls.push({ stage, ids }); assert.ok(stage, 'this test operates only through the frozen review protocol');
     if (!outage || stage !== 'scene') return review(payload);

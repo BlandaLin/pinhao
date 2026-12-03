@@ -50,7 +50,7 @@ function CarryoverSourceDetails({ projectId, source, versions, onLocate }: {
   const { sourceProjectId, sourceFingerprint } = source;
   return <details className="checks" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary title={sourceFingerprint}>
-      {carryoverSourceLabel(source.sourceName, sourceFingerprint)}
+      {carryoverSourceLabel(source.sourceName)}
       <span>{tr`待审 ${source.pending} · 已采纳 ${source.adopted} · 已拒绝 ${source.rejected} · 失效 ${source.invalid}`}</span>
     </summary>
     {open && <CarryoverSourcePage projectId={projectId} sourceProjectId={sourceProjectId}

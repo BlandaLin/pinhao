@@ -37,7 +37,7 @@ function workerFor(units = [{ id: 'map:1', source: 'Hello {{P1}}', translation: 
     throw new Error(`Unknown command ${command}`);
   };
 }
-const provider = async ({ prompt, role, wire }) => {
+const provider = async ({ role, wire }) => {
   const payload = wire.payload;
   return { records: payload.units.map((u) => {
     let translation = role === 'translation' ? `译文 ${u.source}` : `${u.currentTranslation}。`;
@@ -46,13 +46,12 @@ const provider = async ({ prompt, role, wire }) => {
     return { id: u.id, translation, notes: '' };
   }) };
 };
-const technicalProvider = async () => ({ decision: 'native', summary: '中性配方检查通过', selectedCandidateIds: [] });
 async function fixture(t, opts = {}) {
   const root = await mkdtemp(path.join(testRoot, 'pinhao-core-'));
   const gameDir = path.join(root, 'original');
   await mkdir(gameDir);
   await writeFile(path.join(gameDir, 'original.txt'), 'original');
-  const service = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(opts.units), secrets, provider, technicalProvider, scriptTools: null, ...opts });
+  const service = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(opts.units), secrets, provider, scriptTools: null, ...opts });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
   const settings = defaultSettings(); settings.connection.model = 'neutral-test'; settings.connection.apiKey = 'private-unit-test-key';
   await service.saveSettings(settings);
@@ -402,7 +401,7 @@ test('accepted partial candidates persist through process close and resume witho
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id }); await eventually(() => entered);
   await service.close();
   const resumedRequests = [];
-  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(sameSceneUnits(3)), secrets, technicalProvider, scriptTools: null, provider: async (args) => { resumedRequests.push(args.wire.payload.units.length); return provider(args); } });
+  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(sameSceneUnits(3)), secrets, scriptTools: null, provider: async (args) => { resumedRequests.push(args.wire.payload.units.length); return provider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
     await waitForProjectCompletion(resumed, p.id);
@@ -617,7 +616,7 @@ test('name-bearing text candidates persist through process close and resume only
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id }); await eventually(() => blocked);
   await service.close();
   const resumedRequests = [];
-  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(units), secrets, technicalProvider, scriptTools: null, provider: async args => {
+  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(units), secrets, scriptTools: null, provider: async args => {
     const payload = args.wire.payload; assert.equal(payload.task, 'translation'); resumedRequests.push(payload.units.length); return namedProvider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
@@ -861,7 +860,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   const root = await mkdtemp(path.join(testRoot, 'pinhao-recovery-'));
   const gameDir = path.join(root, 'game'); await mkdir(gameDir);
   const dataDir = path.join(root, 'data');
-  const first = await createService({ dataDir, worker: workerFor(), provider, secrets, technicalProvider, scriptTools: null });
+  const first = await createService({ dataDir, worker: workerFor(), provider, secrets, scriptTools: null });
   let second;
   t.after(async () => { await first.close(); await second?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
   const settings = defaultSettings(); settings.connection.model = 'test'; await first.saveSettings(settings);
@@ -872,7 +871,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   store.put('projects', { ...store.one('projects', p.id), status: 'running' });
   const task = store.all('tasks', p.id).at(-1); store.putTask(p.id, { ...task, status: 'running' }); store.close();
   let newRequests = 0;
-  second = await createService({ dataDir, worker: workerFor(), provider: async () => { newRequests++; throw new Error('Should reuse accepted revisions'); }, secrets, technicalProvider, scriptTools: null });
+  second = await createService({ dataDir, worker: workerFor(), provider: async () => { newRequests++; throw new Error('Should reuse accepted revisions'); }, secrets, scriptTools: null });
   const recovered = await second.getProject({ projectId: p.id }); assert.equal(recovered.status, 'paused'); assert(recovered.tasks.some((task) => task.status === 'paused'));
   await second.startProject({ projectId: p.id });
   const done = await waitForProjectCompletion(second, p.id);
@@ -937,14 +936,14 @@ for (const first of [true, false]) test(`WOLF project capabilities stay isolated
 
 for (const failingRole of ['translation', 'proofreading']) test(`${failingRole} resumes a paused fingerprint with the newly saved API key`, async (t) => {
   const seen = [];
-  const respond = async (role, args) => {
-    if (role === failingRole) {
+  const respond = async args => {
+    if (args.role === failingRole) {
       seen.push(args.connection.apiKey);
       if (args.connection.apiKey === 'old-key') { const error = new Error('Invalid API key'); error.statusCode = 401; throw error; }
     }
-    return role === 'technical' ? technicalProvider(args) : provider(args);
+    return provider(args);
   };
-  const { service, gameDir } = await fixture(t, { provider: (args) => respond(args.role, args), technicalProvider: (args) => respond('technical', args) });
+  const { service, gameDir } = await fixture(t, { provider: respond });
   const initial = (await service.snapshot()).settings; initial.connection.apiKey = 'old-key'; await service.saveSettings(initial);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');

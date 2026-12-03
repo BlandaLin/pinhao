@@ -4,7 +4,7 @@ import { groupReviewDiagnostics } from '../../technical/review-diagnostics.mjs';
 import { modelConnectionIdentityFields } from '../model-reasoning.mjs';
 import { now } from './project-state.mjs';
 import { asError, durableTextStop, hostFailure, isTransientRequestFailure, storageFailure, textStructureFailure } from '../text-retry-policy.mjs';
-export { asError, durableTextStop, hostFailure, storageFailure, textStructureFailure, stopsTextWindow, isTextRepairFailure } from '../text-retry-policy.mjs';
+export { asError, durableTextStop, hostFailure, storageFailure, textStructureFailure, isTextRepairFailure } from '../text-retry-policy.mjs';
 
 export const storageFailureMessage = '无法写入工作文件。请检查文件占用、工作磁盘空间和写入权限后继续。';
 export const textStopError = (code, message, stopReason) => Object.assign(new Error(message), { code, stopReason });

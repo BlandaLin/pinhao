@@ -12,8 +12,8 @@ import { confirmedSourceFact } from '../exchange/source-context.mjs';
 import { readVoiceMemory, voiceSourceContext } from './voice-memory.mjs';
 import { readRequestArtifact, textRequestBindingHash } from './request-artifacts.mjs';
 
-export const REVIEW_ROUND_VERSION = 'pinhao-review-round-1';
-export const REVIEW_COVERAGE_VERSION = 'pinhao-menu-review-1';
+const REVIEW_ROUND_VERSION = 'pinhao-review-round-1';
+const REVIEW_COVERAGE_VERSION = 'pinhao-menu-review-1';
 const sampledKinds = new Set(['representative', 'exempt']);
 const coverageKinds = new Set(['reviewed', 'representative', 'exempt', 'needs_evidence', 'human']);
 const graphemes = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -889,7 +889,7 @@ function receiptContextVersion(units, pending, references, terms, hints) {
   }), glossaryPromptProjection(terms), decisionVersions(terms), hints]);
 }
 
-export function reviewReceiptContextFresh(round, binding, receipt) {
+function reviewReceiptContextFresh(round, binding, receipt) {
   if (!receipt.context || !binding) return false;
   const { byId } = receiptInputIndex(round.units);
   const pending = binding.targets.map(({ id }) => byId.get(id));

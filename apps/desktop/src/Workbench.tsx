@@ -29,9 +29,6 @@ import VoiceMemoryPanel from "./VoiceMemoryPanel";
 import { CarryoverItemText, carryoverReason } from "./app/CarryoverItemText";
 import { ProjectWolfEncodingIssues } from "./app/ProjectIssues";
 
-export { CarryoverItemText, carryoverReason, carryoverSourceLabel } from "./app/CarryoverItemText";
-export { IssuePages, ProjectWolfEncodingIssues } from "./app/ProjectIssues";
-
 type WorkbenchLocation = WolfLocation & { focus?: "source" };
 
 const pageSize = 40;

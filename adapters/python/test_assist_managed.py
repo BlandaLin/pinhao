@@ -1,7 +1,6 @@
 """Real CLR frame injection and file-protocol tests using a neutral managed game."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path

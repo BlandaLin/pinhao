@@ -5,78 +5,39 @@ assemblies and scripts are data sources; this adapter never loads or runs them.
 """
 from __future__ import annotations
 
-import copy
-import csv
-import hashlib
-import io
-import json
-import os
 from pathlib import Path
-import posixpath
-import re
 import shutil
-import struct
-import sys
 import tempfile
 
 import rpgmaker as core
-import text_formats as formats
 from rgss_archive import destination
-import asset_overlay
-import adapter_overlay
-import private_paths
-import release_notes
-import unity_semantics
-from unity_managed_tool import run_json
-import unity_localization
-import unity_textasset_policy
-import unity_textasset_review
-from unity_textasset_policy import valid_text, visible_text
-import unity_textasset_consumers
-import unity_textasset_delimited
-import unity_textasset_markup
-import unity_uitoolkit
-import unity_loose_chapters
 from carrier_cache import CarrierCache
 from native_attempt import NativeAttempt, filesystem_path
-
-from unity_parts.carriers import (
-    ENGINE, READY, UNITYPY_VERSION, available, behaviour_header, carrier_kind, load_carrier,
-    load_carrier_bytes, object_key, objects, opaque_members, probe, referenced_object,
-    resolve_script, save_checked, serialized_files, serialized_layout, unitypy, verify_carrier,
-)
-from unity_parts.schema import (
-    MissingMonoScript, TYPE_TREE_VERSION, _GENERATED_NODES, _SCHEMA_IDENTITIES, schema_executable,
-    schema_files,
-)
-from unity_parts.text_assets import (
-    CODE_LINE, CODE_NAME, DISPLAY_KEYS, LOCALIZATION_NAME, RESOURCE_KEYS, at, decoded_text_entries,
-    json_entries, put, readable, render_decoded_text, render_text_asset, text_asset_entries,
-)
-from unity_parts.fields import (
-    DROPDOWN_CLASSES, EVENT_CONTAINER_FIELDS, FRAMEWORK_ASSEMBLY, FRAMEWORK_SHELL_CLASSES,
-    INPUT_FIELD_CLASSES, INPUT_STATE_CLASSES, PREFILTERED_NO_TEXT, PREFILTER_IGNORED_FIELDS,
-    REVIEW_BASE_FIELDS, REVIEW_ENGINE_LOGIC_FIELDS, REVIEW_RECURSIVE_ENGINE_FIELDS, UI_ASSEMBLIES,
-    UI_CLASSES, automatic_display_entries, engine_metadata_field, framework_assembly,
-    framework_shell, metadata_path, mono_runtime_available, prefilter_no_text,
-    prefilter_string_leaves, review_expand, review_string_fields, standard_ui_script,
-)
-from unity_parts.review import (
-    REVIEW_KINDS, collect_code_display_entries, collect_display_entry, review_entries,
-    review_public, source_context,
-)
-from unity_parts.extraction import bundled_chapters
-from unity_parts.writeback import (
-    CARRIER_VERSION, build_display, build_streaming, encoder_dependencies, physical_encoder,
-    physical_proof, source_dependency, streaming_proof,
-)
-from unity_parts.assembly import (
-    RUNTIME_INITIALIZE_ENTRIES, RUNTIME_INITIALIZE_FILE, RUNTIME_INITIALIZE_IDENTITY, apply_font,
-    assemble, assemble_staged, assembly_replacements, copy_runtime_font, font_license_source,
-    inject_font_fallback, mono_assembly_targets, register_runtime_initialize_loads,
-)
 from unity_parts import extraction as _extraction, fields as _fields, review as _review
 from unity_parts import schema as _schema, writeback as _writeback
+from unity_parts.assembly import assemble
+from unity_parts.carriers import (
+    ENGINE, READY, UNITYPY_VERSION, available, behaviour_header, load_carrier, object_key, objects,
+    probe, resolve_script, save_checked,
+)
+from unity_parts.review import REVIEW_KINDS, collect_display_entry, review_entries, review_public
+from unity_parts.schema import TYPE_TREE_VERSION, schema_executable, schema_files
+from unity_parts.text_assets import readable, text_asset_entries
+from unity_parts.writeback import build_display, build_streaming
+
+# Compatibility imports used by the adapter tests.
+import hashlib
+import unity_localization
+import unity_loose_chapters
+import unity_semantics
+import unity_textasset_consumers
+from unity_textasset_policy import visible_text
+from unity_parts.assembly import apply_font, register_runtime_initialize_loads
+from unity_parts.carriers import load_carrier_bytes, opaque_members, unitypy, verify_carrier
+from unity_parts.fields import PREFILTERED_NO_TEXT, prefilter_no_text, prefilter_string_leaves, review_string_fields
+from unity_parts.review import source_context
+from unity_parts.schema import MissingMonoScript, _GENERATED_NODES, _SCHEMA_IDENTITIES
+from unity_parts.text_assets import decoded_text_entries, render_decoded_text, render_text_asset
 
 # Bind worker-overridable operations here so extraction, review and writeback use the same hooks.
 

@@ -21,7 +21,7 @@ import { MAX_MALFORMED_RESPONSE_RETRIES } from '../core/adaptation-budget.mjs';
 
 export { dshModelCapacity, dshCompactionConfig };
 export const DSH_BACKEND_VERSION = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
-export const DSH_PROFILE = 'sdk-minimal';
+const DSH_PROFILE = 'sdk-minimal';
 const patchFile = fileURLToPath(new URL('./dsh-profile.patch.yml', import.meta.url));
 const pluginFile = fileURLToPath(new URL('./dsh-tools-plugin/index.mjs', import.meta.url));
 const runtimeEntry = fileURLToPath(new URL('./dsh-runtime-entry.mjs', import.meta.url));

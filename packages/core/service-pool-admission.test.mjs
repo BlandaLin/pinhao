@@ -156,7 +156,6 @@ for (const stop of ['pause', 'close']) test(`actual service fills released text 
       signal.throwIfAborted();
       return { status: 'needs-review', retryable: false, continuationNeeded: false, reason: 'Controlled admission fixture finished' };
     },
-    technicalProvider: async () => ({ decision: 'native', selectedCandidateIds: [] }),
     worker: async (command, args) => {
       if (command === 'catalog') return { engines: [] };
       if (command === 'build' || command === 'assemble') { await mkdir(args.outputDir, { recursive: true }); await writeFile(path.join(args.outputDir, 'neutral.txt'), 'Neutral output'); return command === 'build' ? { buildDir: args.outputDir } : { outputDir: args.outputDir, runtimeVerified: false }; }

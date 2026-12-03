@@ -428,7 +428,7 @@ async function bindOlderProject() {
     throw new Error("Binding must use the explicitly chosen registered project ID");
 }
 
-export async function runEditorChecks() {
+async function runEditorChecks() {
   const cases = [
     [
       "workbench links an explicit older version and adopts one translation without approving it",

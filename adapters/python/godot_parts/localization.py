@@ -44,7 +44,7 @@ def message_catalog(source, collector, messages, current=None):
                       {'locations': locations, 'message_context': context, 'plural': field == 'plural'}, 'renpy')
 
 
-def translation_tables(source, messages, collector, native_messages=(), compiled_csv=(), *, excluded=None):
+def translation_tables(source, messages, native_messages=(), compiled_csv=(), *, excluded=None):
     values = {}
     for path in sorted(source.rglob('*.csv')):
         rel = path.relative_to(source).as_posix()

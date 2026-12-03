@@ -38,7 +38,7 @@ export function wolfRejectedTranslations(value) {
   return rows;
 }
 
-export function nativeErrorDetails(value = {}) {
+function nativeErrorDetails(value = {}) {
   value ??= {};
   const result = {};
   if (value.diagnostic && ['dependency', 'format', 'native'].includes(value.diagnostic.category)) {

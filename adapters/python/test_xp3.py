@@ -6,7 +6,6 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
-import zlib
 
 import worker
 import xp3_archive as xp3

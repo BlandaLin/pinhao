@@ -128,7 +128,6 @@ for (const concurrency of [3, 20]) test(`SDK HTTP sends fill ${concurrency} body
   await writeFile(path.join(dataDir, 'diagnostics.on'), '');
   const service = await createService({ dataDir, secrets, scriptTools: null, imageTools: null,
     provider: async args => { textMaterials.set(args.prompt, args.wire); return sdkProvider(args); },
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native route', selectedCandidateIds: [] }),
     worker: async (command, args) => {
       if (command === 'catalog') return { engines: [] };
       if (['validate', 'roundtrip'].includes(command)) return { ok: true };

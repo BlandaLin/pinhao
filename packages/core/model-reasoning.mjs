@@ -1,7 +1,7 @@
 import { inferPresetByBaseUrl, resolveConnectionProtocol } from './model-presets.mjs';
 
-export const REASONING_MODES = Object.freeze(['auto', 'enabled', 'disabled', 'minimal']);
-export const REASONING_PROTOCOLS = Object.freeze(['auto', 'thinking-object', 'enable-thinking', 'reasoning-effort', 'openrouter', 'chat-template-kwargs', 'anthropic']);
+const REASONING_MODES = Object.freeze(['auto', 'enabled', 'disabled', 'minimal']);
+const REASONING_PROTOCOLS = Object.freeze(['auto', 'thinking-object', 'enable-thinking', 'reasoning-effort', 'openrouter', 'chat-template-kwargs', 'anthropic']);
 
 export function reasoningPreference(connection = {}) {
   const reasoning = connection.reasoning ?? 'auto';

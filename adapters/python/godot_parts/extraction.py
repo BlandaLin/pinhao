@@ -190,7 +190,7 @@ def extract_project(game, work, info, helpers, args, attempt, *, exe, run, chapt
         else:
             native_messages = godot_gettext.collect(config_text, collector, helpers,
                                                     prepare_catalog=prepare_catalog, identities=identities)
-    current = translation_tables(source, messages, collector, native_messages, compiled_csv, excluded=helpers.excluded)
+    current = translation_tables(source, messages, native_messages, compiled_csv, excluded=helpers.excluded)
     # A generated Translation would mask the native resource's locale, context and plural selectors.
     messages = {k: locations for k, locations in messages.items() if k[:2] not in native_messages}
     message_catalog(source, collector, messages, current)

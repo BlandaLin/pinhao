@@ -20,7 +20,6 @@ import lcf_native
 
 ROOT = Path(__file__).resolve().parents[2]
 LCF_ENGINE = 'RPG Maker 2000/2003'
-WOLF_SHA256 = 'bf05866896bf7a41211842a20c56581f8707c7c1a08a538d28bcf271525cf020'
 MAX_SAVE = 64 * 1024 * 1024
 
 
@@ -299,7 +298,7 @@ class WolfSave:
             for row_name, row in fields.items():
                 if not row_name.startswith('SavePart6_1_1_#') or not isinstance(row, dict):
                     continue
-                for field_name, metadata in row.items():
+                for metadata in row.values():
                     if not isinstance(metadata, dict) or metadata.get('flags') or not isinstance(metadata.get('value'), list):
                         continue
                     for index, value in enumerate(metadata['value']):
@@ -314,7 +313,7 @@ class WolfSave:
 
     def state(self):
         rows = []
-        for ident, (values, index, names, original) in enumerate(self.targets, 1):
+        for ident, (values, index, names, _) in enumerate(self.targets, 1):
             value = values[index]
             if type(value) is int and value >= 0x80000000:
                 value -= 0x100000000

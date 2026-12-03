@@ -95,7 +95,7 @@ def add_group(collector, file, texts, paths, kind, context):
 
 
 def collect(collector, file, doc, teleport_destinations, active_events):
-    def walk(current, path, context, parent=''):
+    def walk(current, path, context):
         tag = current['tag']
         context = dict(context)
         if tag in ('Event', 'EventPage', 'CommonEvent', 'TroopPage'):
@@ -160,7 +160,7 @@ def collect(collector, file, doc, teleport_destinations, active_events):
                 if registration:
                     collector.add(file, target + ['text'], entry['text'], 'teleport_destination',
                                   {'map_id': map_id, 'registration': registration})
-            walk(entry, target, context, tag)
+            walk(entry, target, context)
     walk(doc, [], {})
 
 

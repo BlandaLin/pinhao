@@ -63,8 +63,7 @@ async function fixture(t, { raw = rows(), sample, translate, include } = {}) {
     await args.onTransport?.({ type: 'body-end' });
     return response;
   };
-  const open = () => createService({ dataDir, worker, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native fixture' }) });
+  const open = () => createService({ dataDir, worker, provider, scriptTools: null });
   let service = await open();
   t.after(async () => {
     await service.close();
@@ -296,7 +295,6 @@ test('RenPy intake repairs only the invalid line and a manual final survives leg
   };
   const dataDir = path.join(root, 'data');
   const open = () => createService({ dataDir, worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral real native fixture' }),
     provider: async args => {
       const units = args.wire.payload.units;
       requests.push(structuredClone(units));

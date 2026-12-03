@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const wolfSaveResource = {
+const wolfSaveResource = {
   version: '0.1.0',
   url: 'https://github.com/Sinflower/WolfSave/releases/download/v0.1.0/WolfSave.exe',
   sha256: 'bf05866896bf7a41211842a20c56581f8707c7c1a08a538d28bcf271525cf020',

@@ -331,7 +331,7 @@ export function samplingTerminologyRiskIds(units, glossary) {
   return ids;
 }
 
-export const LOCKED_NAME_POLICY = 'pinhao-locked-name-1';
+const LOCKED_NAME_POLICY = 'pinhao-locked-name-1';
 const nameControls = /\{\{[^}]*\}\}|[\p{Cc}\p{Cf}]/gu;
 const nameText = value => String(value ?? '').replace(nameControls, '\u0000').normalize('NFKC');
 const nameWord = /[\p{L}\p{M}\p{N}_]/u;

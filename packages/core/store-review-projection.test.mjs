@@ -105,7 +105,6 @@ test('pending package import and explicit confirmation change store display coun
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'neutral.txt'), 'Immutable neutral fixture.');
   const units = [row('neutral')]; let calls = 0;
   const service = await createService({ dataDir, scriptTools: null, provider: async () => { calls++; throw new Error('No model request permitted'); },
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native fixture', selectedCandidateIds: [] }),
     worker: async (command, args) => {
       if (command === 'probe') return { engine: 'MZ' };
       if (command === 'extract') { await mkdir(args.workspaceDir, { recursive: true }); return { units, workspaceDir: args.workspaceDir, sourceFingerprint: sha256(units) }; }

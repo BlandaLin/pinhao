@@ -70,7 +70,6 @@ async function fixture(t, { loseCallback = false, beforeDelivery, beforeFence, u
     const lab = await createAdapterLab({ dataDir: path.join(directory, 'recipes'), workspaceFor: ({ projectId }) => path.join(directory, 'project-labs', projectId), displayVerifier });
     return createService({ dataDir, secrets, worker, adapterLab: lab, scriptTools: null, imageTools: null,
       provider: async ({ wire, role }) => { if (role === 'translation') calls.translation++; calls.timeline.push(role); return { records: wire.payload.units.map(unit => ({ id: unit.id, translation: role === 'proofreading' ? unit.currentTranslation : `译文：${unit.source}`, notes: '' })) }; },
-      technicalProvider: async () => ({ decision: 'native-standard', selectedCandidateIds: [] }),
       adaptationProvider: args => { redeliver = args.onAcceptedBatch; return runAdaptation({ ...args,
         onAcceptedBatch: async record => {
           calls.deliveries++; records.push(record); deliveriesByRecord.set(record.id, args.onAcceptedBatch); await beforeDelivery?.({ record, gameDir });

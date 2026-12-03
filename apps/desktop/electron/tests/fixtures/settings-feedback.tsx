@@ -62,7 +62,7 @@ function button(text: string) {
   assert(value, 'Missing button: ' + text); return value;
 }
 
-export async function runSettingsFeedbackChecks() {
+async function runSettingsFeedbackChecks() {
   const cases: [string, () => Promise<void>][] = [
     ['settings describe post-translation review and the cost of testing a connection', async () => {
       await mount();

@@ -109,7 +109,6 @@ async function fixture(t, { carrierCount = 2, fontOnly = false, initialText = tr
   };
   const create = () => createService({ dataDir, worker, secrets, imageTools: null,
     scriptTools: initialText ? { extractDisplayText: async () => ({ units: [script], binding: { files: [{ file: 'js/neutral.js', candidates: [{ id: script.id, controls: {} }] }] } }) } : null,
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral resource check complete.', selectedCandidateIds: [] }),
     provider: async ({ signal }) => {
       calls.provider++;
       signal?.throwIfAborted();

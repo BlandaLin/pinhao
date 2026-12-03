@@ -17,7 +17,6 @@ import text_formats
 import xp3_archive
 
 TEMPLATES = Path(__file__).parent / 'templates'
-FAMILIES = ('TyranoScript', 'KiriKiri/KAG', 'Godot', pgmm_native.ENGINE)
 
 
 def available(engine):
@@ -118,7 +117,7 @@ def godot_info(game):
     return (info, major) if major in (2, 3, 4) else None
 
 
-def capabilities(game, helpers=None):
+def capabilities(game):
     game = Path(game)
     engine = ''
     detail = '当前资源需要对应引擎的运行桥适配。'
@@ -228,7 +227,7 @@ def install_godot(game, helpers, transaction):
 
 def install(args, helpers):
     game = helpers.clean_path(helpers.path_arg(args, 'outputDir'))
-    capability = capabilities(game, helpers)
+    capability = capabilities(game)
     if not capability['supported']:
         return {**capability, 'status': 'unsupported'}
     return InstallTransaction(game, helpers).run(lambda transaction: _install(game, capability, helpers, transaction))

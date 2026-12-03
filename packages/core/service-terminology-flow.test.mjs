@@ -34,8 +34,7 @@ async function fixture(t, { units, provider, proofreading = false, configure } =
     if (command === 'assemble') { await mkdir(args.outputDir, { recursive: true }); await writeFile(path.join(args.outputDir, 'Game.exe'), 'Neutral fixture executable placeholder.'); return { outputDir: args.outputDir, runtimeVerified: false }; }
     throw new Error(`Unexpected neutral worker command: ${command}`);
   };
-  const open = () => createService({ dataDir, worker, secrets, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native fixture route.', selectedCandidateIds: [] }) });
+  const open = () => createService({ dataDir, worker, secrets, provider, scriptTools: null });
   const f = { root, dataDir, gameDir, service: await open(),
     async reopen() { await f.service.close(); f.service = await open(); } };
   t.after(async () => { await f.service.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });

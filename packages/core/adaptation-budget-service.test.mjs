@@ -22,7 +22,6 @@ for (const exhausted of ['windows', 'http']) test(`contract: exhausted technical
   const service = await createService({ dataDir: path.join(root, 'profile'),
     adaptationLimits: { maxHttpAttempts: exhausted === 'http' ? 1 : 8, maxWindows: exhausted === 'windows' ? 1 : 4 },
     scriptTools: null, imageTools: null, adapterLab: { dispatch: async () => null }, coverageScanner: async () => coverage,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Contract native plan' }),
     provider: async () => { calls.text++; assert.fail('No translation or proofreading request may follow exhausted technical allowance'); },
     adaptationProvider: async args => {
       calls.adaptation++;

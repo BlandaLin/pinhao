@@ -34,11 +34,6 @@ def readable(text):
     return True
 
 
-def json_entries(value, localized=False, path=(), allowed=False):
-    entries, _ = unity_textasset_policy.json_entries(value, DISPLAY_KEYS, RESOURCE_KEYS, readable)
-    yield from entries
-
-
 def text_asset_entries(name, text, source_language=None, *, indexed=False):
     if not isinstance(text, str):
         return None, [], 'script_or_binary_textasset'
@@ -97,12 +92,6 @@ def decoded_text_entries(name, text, source_language=None, *, indexed=False):
             entries.append({'path': [match.start(), match.end()], 'source': match[0], 'kind': 'paragraph'})
     unity_textasset_markup.protect_paragraphs(text, entries)
     return {'format': 'txt'}, entries, None if entries else 'empty_textasset'
-
-
-def at(value, path):
-    for step in path:
-        value = value[step]
-    return value
 
 
 def put(value, path, text):

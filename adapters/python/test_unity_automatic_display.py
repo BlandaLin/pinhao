@@ -1,5 +1,4 @@
 """Use actual compiled consumer evidence during native import, not another paid approval."""
-import os
 from pathlib import Path
 import subprocess
 import tempfile

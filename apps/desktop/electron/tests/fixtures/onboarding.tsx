@@ -205,7 +205,7 @@ function accessibleName(element: Element) {
       .map((id) => document.getElementById(id)?.textContent || "").join(" ");
 }
 
-export async function runOnboardingChecks() {
+async function runOnboardingChecks() {
   const cases = [
     ["existing project opening selects the project without starting paid work", async () => {
       localStorage.setItem(welcomeKey, "seen");

@@ -64,7 +64,6 @@ async function fixture(t, mixed) {
   });
   service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
     secrets: { encrypt: value => `neutral:${value}`, decrypt: value => value.slice(8) },
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native route', selectedCandidateIds: [] }),
     provider: async args => {
       assert.equal(args.role, 'proofreading');
       const stage = args.wire.payload.reviewScope?.stage;

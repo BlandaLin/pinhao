@@ -5,7 +5,7 @@ import { promptContext, glossaryPromptProjection, preparationPromptProjection } 
 import { legacyPromptContext } from './text-context.mjs';
 import { SOURCE_CONTEXT_VERSION } from '../exchange/source-context.mjs';
 
-export const SEMANTIC_VERSION = 'pinhao-semantic-1';
+const SEMANTIC_VERSION = 'pinhao-semantic-1';
 const BUTTON_EQUIVALENCE_VERSION = 'button-equivalence-1';
 const GODOT_CANCEL_PROOF_VERSION = 'godot-confirmation-cancel-1';
 const clone = value => structuredClone(value);

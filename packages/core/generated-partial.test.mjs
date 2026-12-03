@@ -64,7 +64,6 @@ async function fixture(t, batches) {
         calls.provider.push({ role, ids: units.map(unit => unit.id) });
         return { records: units.map(unit => ({ id: unit.id, translation: role === 'proofreading' ? unit.currentTranslation : translations[source.lines.indexOf(unit.source)], notes: '' })) };
       },
-      technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral resource inspection', selectedCandidateIds: [] }),
       adaptationProvider: args => runAdaptation({ ...args, generate: async ({ tools }) => {
         if (++calls.sessions !== 1) return { finishReason: 'stop' };
         for (let index = 0; index < batches; index++) {

@@ -4,7 +4,6 @@
 
 import { modelPreWriteFailureStage } from './model-network.mjs';
 
-export const USAGE_ROLES = ['glossary', 'translation', 'proofreading', 'technical', 'recollection'];
 const MAX_ENTRIES = 5000;
 const TOKEN_KEYS = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 

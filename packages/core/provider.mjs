@@ -22,7 +22,7 @@ export const REQUEST_BATCH_LIMITS = Object.freeze({ maxCharacters: 14000, maxUni
 
 // Reasoning stays at the model default unless the user explicitly selects a supported override.
 const rejectedFields = { ceiling: new Set(), reasoningMode: new Map() };
-export const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
+const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
 export function modelCompatibilityKey({ baseUrl, url, model, protocol } = {}) {
   let endpoint = String(baseUrl ?? url ?? '');
   const native = resolveConnectionProtocol({ baseUrl: endpoint, protocol }) === 'anthropic';
@@ -136,7 +136,7 @@ export function normalizeVerifiedBilling(connection) {
     ...(outputPerMillion !== undefined ? { outputPerMillion } : {}) };
 }
 
-export function textBudgetStop(stopReason) {
+function textBudgetStop(stopReason) {
   const message = {
     'text-send-limit': '已达到单任务请求次数上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。',
     'text-evidence-limit': '本批查证上下文次数已达上限，进度已保存。可前往「设置 → 翻译与校对预算」调高上限后再点「继续制作」。',
@@ -292,21 +292,6 @@ function glossaryPromptRow(entry) {
 }
 export const glossaryPromptRows = entries => entries.map(glossaryPromptRow);
 
-// Serialised size of one prompt row, cached per object: packing asks the same question thousands of
-// times, and re-projecting a unit's context is the expensive half of measuring it.
-const rowSizes = new WeakMap(), glossarySizes = new WeakMap(), promptRows = new WeakMap();
-export function promptRowCharacters(role, unit) {
-  let per = rowSizes.get(unit);
-  if (!per) rowSizes.set(unit, per = new Map());
-  let size = per.get(role);
-  if (size === undefined) { size = JSON.stringify(promptRow(role, unit)).length; per.set(role, size); }
-  return size;
-}
-export function promptGlossaryCharacters(entry) {
-  let size = glossarySizes.get(entry);
-  if (size === undefined) { size = JSON.stringify(glossaryPromptRow(entry)).length; glossarySizes.set(entry, size); }
-  return size;
-}
 /**
  * Spend one request budget by priority: rules and units are fixed, then the glossary, then whatever
  * reference preview still fits. Shedding is incremental — every row is serialised once and the running
@@ -394,6 +379,7 @@ export function voiceCardCapacityError(unitIds) {
   });
 }
 
+const promptRows = new WeakMap();
 const promptRow = (role, u) => {
   let roles = promptRows.get(u);
   if (!roles) promptRows.set(u, roles = new Map());
@@ -407,7 +393,7 @@ const promptRow = (role, u) => {
   context: template ? { ...context, format: '.NET 复合格式。格式项保留原参数编号、对齐和格式说明，可调序或复用。对应标记可直接写成其原义。其他保护标记仍须按原顺序保留。' } : context };
   roles.set(role, row); return row;
 };
-export const TRANSLATION_STYLE_MAX_CHARS = 300;
+const TRANSLATION_STYLE_MAX_CHARS = 300;
 export function normalizeTranslationStyle(value) {
   if (value === undefined || value === null) return undefined;
   const text = String(value).replace(/\r\n?/g, '\n').replace(/\n{2,}/g, '\n').trim();
@@ -973,7 +959,7 @@ function rejectionText(raw) {
 }
 
 /** True only when the endpoint refused the output fuse itself, so the field can be dropped and retried. */
-export function rejectsCeiling(raw) {
+function rejectsCeiling(raw) {
   const text = rejectionText(raw);
   return /\bmax_(?:completion_)?tokens\b/i.test(text)
     && /\b(?:too\s+large|exceeds?|maximum|max\s+size|context\s+length|out\s+of\s+range|unsupported|not\s+supported|not\s+allowed|unknown|unrecognized|unexpected|invalid|not\s+permitted)\b/i.test(text);

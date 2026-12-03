@@ -68,7 +68,6 @@ export const hostFailure = error => Boolean(error?.hostFailure || storageFailure
 const fastFailCodes = Object.freeze(['MODEL_OUTPUT_TRUNCATED', 'READ_NO_PROGRESS', 'ETIMEDOUT', 'TECHNICAL_REQUEST_TIMEOUT', 'MODEL_REASONING_ONLY']);
 const stopsWindow = (error, code) => fastFailCodes.includes(code)
   || error?.name === 'TimeoutError' || /timed? ?out|timeout/i.test(error?.message ?? '');
-export const stopsTextWindow = error => stopsWindow(error, asError(error).code);
 export const isTextRepairFailure = error => {
   if (!textStructureFailure(error)) return false;
   const info = classify(error);

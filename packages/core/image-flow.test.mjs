@@ -47,8 +47,7 @@ async function setup(t, { enabled = true, imageCount = 1, overridePrepare, failA
     const source = i === 0 ? 'Start\nGame' : `Button ${i}`;
     return { units: [{ id, kind: 'image_text', source, tokens: [], context: { file, imageSourceHash: sha256('neutral-image-original'), region } }], binding: { format: 'pinhao-images-1', files: [{ relative: file, sourceHash: sha256('neutral-image-original'), regions: [{ id, source, box: region }] }] }, issues: [], nextOffset: i + 1, done: i + 1 >= imageCount };
   };
-  const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'Native fixture checked', selectedCandidateIds: [] }),
-    secrets: { encrypt: (text) => Buffer.from(text).toString('base64'), decrypt: (text) => Buffer.from(text, 'base64').toString() },
+  const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, secrets: { encrypt: (text) => Buffer.from(text).toString('base64'), decrypt: (text) => Buffer.from(text, 'base64').toString() },
     provider: async ({ wire, role }) => ({ records: wire.payload.units.map((unit) => ({ id: unit.id, translation: role === 'translation' ? `译${unit.source}` : unit.currentTranslation, notes: '' })) }),
     imageTools: { prepareImages: prepare, stageImageText: async args => {
       nativeStages.push('images');

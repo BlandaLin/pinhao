@@ -63,7 +63,7 @@ function regionLocation(region) {
  * 人类可读位置：`data/CommonEvents.json · 事件 9 · 第 3 行`。
  * 缺字段就跳过该段；整条 context 为空时降级为单元编号，绝不输出 JSON pointer 这类技术定位。
  */
-export function unitWhere(unit) {
+function unitWhere(unit) {
   const context = unit?.context && typeof unit.context === 'object' && !Array.isArray(unit.context) ? unit.context : {};
   const parts = [];
   const file = cleanPath(context.file ?? unit?.file);

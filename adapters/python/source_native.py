@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 import re
 import shutil
-import tempfile
 
 import rpgmaker as core
 import text_formats as formats
@@ -17,7 +16,6 @@ import renpy_native
 import pgmm_native
 import nwjs_native
 from native_attempt import NativeAttempt
-from rgss_archive import destination
 
 ENGINES = ('TyranoScript', 'KiriKiri/KAG', "Ren'Py", 'Godot', 'Pixel Game Maker MV')
 READY = 'native_source_roundtrip'

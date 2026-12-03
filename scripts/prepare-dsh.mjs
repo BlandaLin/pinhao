@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const run = promisify(execFile);
-export const DSH_COMMIT = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
+const DSH_COMMIT = '22ddee3792402c3e70ec5f86a63c3e3e895a2f60';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = path.join(root, 'local/upstream/deepseek-harness');
 const execute = async (program, args, cwd, env) => {
@@ -27,7 +27,7 @@ async function executePackageManager(packageManager, args) {
 }
 
 /** Prepare the exact upstream, not a registry package sharing its version label. */
-export async function prepareDsh({ build = false } = {}) {
+async function prepareDsh({ build = false } = {}) {
   try { await access(path.join(directory, '.git/HEAD')); }
   catch (error) {
     if (error.code !== 'ENOENT') throw error;

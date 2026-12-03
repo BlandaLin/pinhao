@@ -5,81 +5,33 @@ the extraction and assembly workflows so callers can substitute the tool.
 """
 from __future__ import annotations
 
-import ast
-from contextlib import contextmanager
-import csv
-import errno
-import hashlib
-import io
-import json
 import os
 from pathlib import Path
-import posixpath
-import re
 import shutil
-import struct
 import subprocess
 import tempfile
-from time import perf_counter_ns
 
+from native_attempt import NativeAttempt
+from godot_parts import assembly as _assembly, chapters as _chapters, extraction as _extraction
+from godot_parts.chapters import final_direct_scene
+from godot_parts.literals import value_at
+from godot_parts.localization import config_setting
+from godot_parts.pack import embed_pack, pack_index, packed_sha256, unpack, verify_staged_pack
+
+# Compatibility imports used by the adapter tests.
 import rpgmaker as core
 import text_formats as formats
-from rgss_archive import destination, safe_relative
-import asset_overlay
-import adapter_overlay
-import release_notes
 import godot_canvas_lines
 import godot_canvas_text
-import godot_chapter_scene_build
-import godot_csv_chapters
-import godot_direct_scene
-import godot_dialogue_context as source_context
-import godot_gettext
-import godot_spreadsheet
-from godot_scene_bindings import (ATTRIBUTES, CHAPTER_CALL, HEADER_FIELDS, QUOTED, SECTIONS,
-                                  _attributes, _resource_path, _scene_structure, nested_pack_name,
-                                  translation_scenes)
 import godot_source_trace
-import godot_csv_sources
-from carrier_cache import CarrierCache
-from assist_transaction import InstallTransaction
-from native_attempt import NativeAttempt
-
-from godot_parts import assembly as _assembly, chapters as _chapters, extraction as _extraction
-from godot_parts.assembly import AssemblyTiming, assist_readback, copy_bypass, pack_with_assist
-from godot_parts.carriers import (
-    carrier_codec, carrier_pack_layout, carrier_text_plan, copy_pack_edits, install_chapter_packs,
-    main_carrier_entry, pack_preserves_members,
-)
-from godot_parts.chapters import (
-    chapter_loads, chapter_scene_target, check_chapter_remap, final_direct_scene, take_chapter_edits,
-)
-from godot_parts.dialogue import (
-    DIALOGUE_LINE_TYPES, DIALOGUE_RESOURCE_SECTIONS, IMPORTED_DIALOGUE_RESOURCE,
-    _dialogue_lines_open, _dialogue_tag_strings, _dialogue_tag_target, _display_tag_value, _resource_dict_entries,
-    _resource_matching, _resource_scalar, _resource_section_header, _resource_string_end, _resource_tokens,
-    _resource_value_end, _tag_control_literals, dialogue_resource_candidate, dialogue_resource_entries,
-    dialogue_resource_header, dialogue_resource_reference, native_text_document,
-)
-from godot_parts.literals import (
-    DISPLAY, DISPLAY_CALLS, DISPLAY_FIELDS, call_arguments, display_value, prose_value, script_literals, value_at,
-)
-from godot_parts.localization import (
-    config_setting, message_catalog, runtime_script, stage_fallback_messages, translation_tables,
-)
-from godot_parts.pack import (
-    MAGIC, embed_pack, exact, integer, is_managed, legacy_remaps, pack_index, pack_start, packed_sha256, unpack,
-    unpack_entry, verify_staged_pack,
-)
-from godot_parts.scenes import (
-    CONFIRMATION_FLAGS, CONFIRMATION_NODE, CONFIRMATION_PROPERTIES, CONFIRMATION_TEXT,
-    GODOT3_ITEM_FIELDS, GODOT3_ITEM_SCALARS, PLAIN_TEXT_NODES, SCENE_ASSIGNMENT_END, SCENE_CONTROL_TEXT,
-    configuration_entries, confirmation_nodes, menu_captions, remove_instanced_button_proofs, scene_entries,
-    scene_field_key,
-)
-from godot_parts.scripts import (
-    display_wrappers, expression_end, json_display_entries, script_candidate_kind, script_entries,
-)
+from godot_scene_bindings import CHAPTER_CALL
+from godot_parts.chapters import chapter_loads, chapter_scene_target, take_chapter_edits
+from godot_parts.dialogue import dialogue_resource_candidate, dialogue_resource_entries, native_text_document
+from godot_parts.literals import DISPLAY, DISPLAY_CALLS, call_arguments, script_literals
+from godot_parts.localization import message_catalog, runtime_script, stage_fallback_messages, translation_tables
+from godot_parts.pack import unpack_entry
+from godot_parts.scenes import scene_entries
+from godot_parts.scripts import display_wrappers, json_display_entries, script_entries
 
 READY = 'native_godot_pack_roundtrip'
 ROOT = Path(__file__).resolve().parents[2]

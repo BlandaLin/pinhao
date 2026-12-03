@@ -23,7 +23,7 @@ export function carryoverReason(reason?: string) {
   return (reason && carryoverReasons[reason]) || tr("当前证据不足，无法沿用。");
 }
 
-export function carryoverSourceLabel(name?: string, _fingerprint?: string) {
+export function carryoverSourceLabel(name?: string) {
   return name || tr("旧版本");
 }
 
@@ -37,7 +37,7 @@ export function CarryoverItemText({ item }: { item: VersionCarryoverItem }) {
   }[item.status];
   const metaTitle = [item.sourceFingerprint, item.sourceRevision !== undefined ? tr`旧版修订 ${item.sourceRevision}` : ""].filter(Boolean).join(" · ");
   return <>
-    <p title={metaTitle || undefined}><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName, item.sourceFingerprint)}</>}</p>
+    <p title={metaTitle || undefined}><strong>{status}</strong>{(item.sourceName || item.sourceFingerprint) && <> · {carryoverSourceLabel(item.sourceName)}</>}</p>
     {item.sourceTranslation !== undefined && <div className="source-block">
       <h2>{tr("旧版译文")}</h2><p>{item.sourceTranslation}</p>
     </div>}

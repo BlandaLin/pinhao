@@ -3,7 +3,7 @@ import hashlib
 import posixpath
 import re
 
-from godot_scene_bindings import BUTTON_TYPES, CONFIG, _scene_structure
+from godot_scene_bindings import BUTTON_TYPES, CONFIG, _resource_path, _scene_structure
 from rgss_archive import destination
 
 
@@ -26,10 +26,7 @@ DIRECT_CHANGE = re.compile(r'get_tree\(\)\.(?:reload_current_scene\(\s*\)|change
 
 
 def _scene_callbacks(scene, original):
-    def resolve(file, path, uid):
-        return path[6:] if path.startswith('res://') else posixpath.normpath(posixpath.join(posixpath.dirname(file), path))
-
-    nodes, scripts, _, flags, connections = _scene_structure(original, scene, resolve)
+    nodes, scripts, _, flags, connections = _scene_structure(original, scene, _resource_path)
     callbacks = {script: set(STARTUP) for script in scripts.values() if script}
     buttons = set()
     for sender, kind in nodes.items():

@@ -142,7 +142,6 @@ async function fixture(t, unknownEngine, archiveEntries) {
   };
   const openService = () => createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
     recordRoleMapsFor: roleMap ? ({ projectId }) => [{ ...roleMap, projectId }] : undefined,
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native route', selectedCandidateIds: [] }),
     provider: async ({ wire }) => ({ records: wire.payload.units.map(unit => {
       const current = withStore(store => store.unit(project.id, unit.id));
       const carrier = current.context.carrier;

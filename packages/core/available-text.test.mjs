@@ -84,7 +84,6 @@ async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = fal
       return key;
     } } : secrets,
     adapterLab: { dispatch: async () => null }, coverageScanner: async () => coverage(),
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native resources verified', selectedCandidateIds: [] }),
     provider: async ({ role, wire }) => {
       calls[role]++;
       return { records: wire.payload.units.map(unit => ({ id: unit.id,

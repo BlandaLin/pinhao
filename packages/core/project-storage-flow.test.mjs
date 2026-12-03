@@ -61,7 +61,6 @@ async function fixture(t, { provider, beforeAssemble } = {}) {
   };
   const open = async (catalogDir = dataDir) => {
     const service = await createService({ dataDir: catalogDir, worker, scriptTools: null, provider,
-      technicalProvider: async () => ({ decision: 'native', summary: 'Isolated storage fixture uses the native adapter', selectedCandidateIds: [] }),
       secrets: { encrypt: text => `fixture:${text}`, decrypt: value => value.slice(8) } });
     services.push(service);
     return service;

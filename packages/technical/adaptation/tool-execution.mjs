@@ -19,8 +19,6 @@ const cachedTools = new Set(['list_files', 'search_files', 'read_resource', 'rea
 
 const sameErrorThreshold = 3;
 
-// Exploration reads are not code changes, so repeated identical reads never count toward a strategy switch.
-const countsTowardStrategy = () => true;
 const strategySwitchMessage = detail => `必须换策略：${detail}。请更换解析路径、改用其他工具或先补足证据，不要重复同一改法`;
 
 export function createToolExecution({
@@ -119,7 +117,7 @@ export function createToolExecution({
         }
         let directive;
         if (output?.passed === false || output?.error || (output?.exitCode !== undefined && output.exitCode !== 0)) {
-          if (legacyControl && countsTowardStrategy(name)) {
+          if (legacyControl) {
             const fingerprint = hash(['read_run', 'wait_run'].includes(name)
               ? ['workspace-command', output.program, output.args, output.codeHash, output.exitCode, output.errorCode]
               : [name, failureInput, output.error, output.checks, output.runtime, output.exitCode, output.stderr, output.remainingCoverage]);
@@ -176,7 +174,7 @@ export function createToolExecution({
           tool: name === 'run_tool' ? input.tool : name }, toolCalls: [{ tool: name === 'run_tool' ? input.tool : name,
           args: input.args, failed: true, error: { message } }] });
         let repetitions = 0, directive;
-        if (legacyControl && countsTowardStrategy(name)) {
+        if (legacyControl) {
           const fingerprint = hash([name, failureInput, error.code ?? '', message]);
           repetitions = (state.failures[fingerprint] ?? 0) + 1;
           state.failures[fingerprint] = repetitions;

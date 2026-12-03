@@ -10,7 +10,7 @@ import { Button, Modal } from "./components";
  * 并对缺失或类型不符的字段做降级处理：服务未返回时组件不渲染，
  * 单个字段异常时不抛错，避免刷新节奏被打断。
  */
-export type ProgressConfidence = "none" | "low" | "medium" | "high";
+type ProgressConfidence = "none" | "low" | "medium" | "high";
 /** 服务给出的运行态：并发上限、在飞数量与排队深度，界面不再自己数。 */
 export type RuntimeInfo = {
   active: number;
@@ -73,18 +73,18 @@ const reviewLabels: Record<string, string> = {
   committed: tr("本轮已定稿"),
 };
 
-export type CompletionVerdict =
+type CompletionVerdict =
   | "complete"
   | "mostly-complete"
   | "partial"
   | "unfinished";
-export type CompletionSample = { id: string; source: string; where: string };
-export type CompletionBlocker = {
+type CompletionSample = { id: string; source: string; where: string };
+type CompletionBlocker = {
   kind: string;
   count: number;
   samples: CompletionSample[];
 };
-export type CompletionSection = {
+type CompletionSection = {
   kind: string;
   total: number;
   untranslated: number;
@@ -256,7 +256,7 @@ export function readProgress(
 }
 
 /** runtime 直接来自 detail()：active/limit/queued/running 都是服务算好的数字。 */
-export function readRuntime(
+function readRuntime(
   project: ProjectDetail | null | undefined,
 ): RuntimeInfo | null {
   const source = record(record(project)?.runtime);
