@@ -24,13 +24,9 @@ export function createNativeRuntime({
   let nativeSourceRevision = nativeRevision, catalogAvailable = false;
   const applyNativeCatalog = catalog => {
     catalogAvailable = true;
-    if (Array.isArray(catalog?.engines) && catalog.engines.length) engines = catalog.engines;
+    if (Array.isArray(catalog?.engines)) engines = catalog.engines;
     if (typeof catalog?.nativeRevision === 'string' && catalog.nativeRevision) nativeSourceRevision = catalog.nativeRevision;
     nativeRevision = catalog?.dependencyHealth?.fingerprint ? sha256([nativeSourceRevision, catalog.dependencyHealth.fingerprint]) : nativeSourceRevision;
-  };
-  const updateCapability = (engine, capability, detail) => {
-    if (!capability) return;
-    engines = engines.map((item) => item.name === engine || item.name.endsWith(` ${engine}`) || (engine === 'WOLF' && item.id === 'wolf') ? { ...item, extract: Boolean(capability.extract), build: Boolean(capability.nativeBuild ?? capability.build), detail: detail ?? (capability.extract ? '原生提取、回写与独立成品输出' : '需要安装对应原生适配工具') } : item);
   };
   const nativeTools = createNativeTools({ worker, lcfProjectFor: id => id && requiredProject(id) });
   const reviewProject = ({ projectId, candidate }) => availableProject(projectId ?? candidate.executionContext?.projectId);
@@ -120,7 +116,7 @@ export function createNativeRuntime({
 
   const workerCall = async (command, args, signal) => {
     signal?.throwIfAborted();
-    if (args.projectId && args.workspaceDir && args.compositeManifestRef === undefined && ['roundtrip', 'build', 'assemble'].includes(command)) {
+    if (args.projectId && args.workspaceDir && args.compositeManifestRef === undefined && ['validate', 'roundtrip', 'build', 'assemble'].includes(command)) {
       const current = requiredProject(args.projectId);
       if (current.workbenchDir === args.workspaceDir && current.publication?.compositeManifestRef) args = { ...args, compositeManifestRef: current.publication.compositeManifestRef };
     }
@@ -129,17 +125,18 @@ export function createNativeRuntime({
     if (result?.ok === false) throw nativeWorkerError(result.error);
     const value = result?.ok === true && Object.hasOwn(result, 'result') ? result.result : result;
     if (command === 'roundtrip' && !passedNativeRoundtrip(value)
-        || command === 'validate' && (value?.valid === false || value?.passed === false || value?.byteIdentical === false)) throw new Error(value.error?.message ?? '文字结构与原样回写检查待通过');
+        || command === 'validate' && (value?.valid === false || value?.passed === false || value?.byteIdentical === false)) {
+      throw Object.assign(new Error(value.error?.message ?? '文字结构与原样回写检查待通过'), value.error);
+    }
     return value;
   };
 
   return {
     get engines() { return engines; },
-    setEngines(value) { engines = value; },
     get revision() { return nativeRevision; },
     get catalogAvailable() { return catalogAvailable; },
     get loadedLab() { return lab; },
-    applyNativeCatalog, updateCapability, nativeTools, technicalReadRoots, getLab, scanResources,
+    applyNativeCatalog, nativeTools, technicalReadRoots, getLab, scanResources,
     adaptResources, loadScripts, loadImages, adaptationRetryContext, refreshVerificationCapabilities, workerCall,
   };
 }

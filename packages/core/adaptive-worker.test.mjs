@@ -6,7 +6,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import os from 'node:os';
 import path from 'node:path';
-import { createAdaptationSource, createAdaptiveWorker, registerSupplement } from './adaptive-worker.mjs';
+import { createAdaptationSource, createAdaptiveWorker, prepareSupplement, registerSupplement } from './adaptive-worker.mjs';
 import { createAdapterLab } from '../technical/adaptation/adapter-lab.mjs';
 import { runAdaptation } from '../technical/adaptation.mjs';
 import { selectSupplementalUnits } from './adaptation-results.mjs';
@@ -26,6 +26,40 @@ async function fixture(t) {
   await writeFile(path.join(gameDir, 'data/dialogue.json'), 'fresh-copy');
   return { root, gameDir };
 }
+
+for (const legacy of [true, false]) test(`selected supplement binding failures are located (${legacy ? 'legacy' : 'published'} manifest)`, async t => {
+  const { root, gameDir } = await fixture(t);
+  const workspaceDir = path.join(root, 'native'), adapterWorkspaceDir = path.join(root, 'writer');
+  const options = { workspaceDir, adapterWorkspaceDir, unitIds: ['supplement'], files: ['data/dialogue.json'], sourceRoot: gameDir };
+  const registration = legacy ? await registerSupplement(options) : await prepareSupplement(options);
+  await mkdir(adapterWorkspaceDir);
+  const lab = await createAdapterLab({ dataDir: path.join(root, 'recipes') });
+  const translations = [{ id: 'native', translation: '原生' }, { id: 'supplement', translation: '补充' }];
+  const args = { workspaceDir, compositeManifestRef: registration?.manifestRef, translations, outputDir: path.join(root, 'output') };
+  const worker = createAdaptiveWorker({ getLab: async () => lab, nativeWorker: async (command, payload) => {
+    assert.deepEqual(payload.translations, translations.slice(0, 1));
+    if (command === 'build') return { buildDir: payload.outputDir };
+    return command === 'validate' ? { valid: true } : { byteIdentical: true, runtimeVerified: false };
+  } });
+  assert.equal(await lab.dispatch('validate', { workspaceDir: adapterWorkspaceDir }), null);
+  for (const corrupt of [false, true]) {
+    if (corrupt) await writeFile(path.join(adapterWorkspaceDir, 'pinhao-adapter-binding.json'), '{');
+    for (const command of ['validate', 'roundtrip']) {
+      const result = await worker(command, args);
+      if (command === 'validate') assert.equal(result.valid, false);
+      else { assert.equal(result.passed, false); assert.notEqual(result.byteIdentical, true); }
+      assert.notEqual(result.runtimeVerified, true);
+      assert.match(result.error.message, /补充/);
+      assert.equal(result.error.code, corrupt ? 'ADAPTER_SUPPLEMENT_FAILED' : 'ADAPTER_SUPPLEMENT_MISSING');
+      assert.equal(result.error.evidence.field, 'adapters[0]');
+    }
+    if (!corrupt) await assert.rejects(worker('build', args), { code: 'ADAPTER_SUPPLEMENT_MISSING' });
+  }
+  if (registration?.manifestRef) {
+    await unlink(path.join(workspaceDir, registration.manifestRef.file));
+    await assert.rejects(worker('validate', args), { code: 'ADAPTER_MANIFEST_MISSING' });
+  }
+});
 
 test('supplement registration reconciles an interrupted DB commit and retains earlier targets atomically', async t => {
   const { root, gameDir } = await fixture(t), file = 'data/dialogue.json';
@@ -415,6 +449,17 @@ async function supplementalFixture(t, { packed = false, span = false } = {}) {
   await registerSupplement({ workspaceDir, adapterWorkspaceDir, unitIds: extraction.units.map(unit => unit.id), units: extraction.binding.units, files: [file], baselineDir: f.gameDir, sourceRoot: f.gameDir, resourceRoot: '.' });
   return { ...f, file, original, sourceDir: f.gameDir, gameDir, workspaceDir, lab };
 }
+
+test('a verified recipe preserves the native roundtrip evidence level', async t => {
+  const f = await supplementalFixture(t);
+  for (const native of [
+    { byteIdentical: true, status: 'nochange_byte_identical', runtimeVerified: false },
+    { byteIdentical: false, nativeSemanticRoundtrip: true, status: 'native_roundtrip_structurally_equal', runtimeVerified: false },
+  ]) {
+    const worker = createAdaptiveWorker({ getLab: async () => f.lab, nativeWorker: async () => ({ ok: true, result: native }) });
+    assert.deepEqual(await worker('roundtrip', { workspaceDir: f.workspaceDir }), { ok: true, result: native });
+  }
+});
 
 test('managed native snapshots supply the real guest through read-only source capabilities without duplicating media', async t => {
   const f = await supplementalFixture(t);

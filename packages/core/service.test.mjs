@@ -903,6 +903,38 @@ test('factory catalog reflects installed adapters before a game is imported', as
   assert.deepEqual((await service.snapshot()).engines, expected);
 });
 
+for (const first of [true, false]) test(`WOLF project capabilities stay isolated across import and reopen (first probe ${first})`, async t => {
+  const engines = [{ id: 'wolf', name: 'WOLF RPG Editor', extract: true, build: true, detail: 'Host codec' }];
+  const base = workerFor(), capabilities = enabled => ({ extract: enabled, nativeBuild: enabled, assist: false });
+  const worker = (command, args) => {
+    if (command === 'catalog') return { engines };
+    const enabled = path.basename(args.gameDir ?? '') === 'enabled';
+    if (command === 'probe') return { engine: 'WOLF', capabilities: capabilities(enabled),
+      ...(enabled ? { engines: [{ id: 'project-only', name: 'Probe result' }] } : {}) };
+    if (command === 'extract' && !enabled) throw new Error('Unsupported fixture');
+    return base(command, args);
+  };
+  const { service, root } = await fixture(t, { worker });
+  const dataDir = path.join(root, 'data'), ids = [];
+  for (const enabled of [first, !first]) {
+    const gameDir = path.join(root, enabled ? 'enabled' : 'disabled');
+    await mkdir(gameDir);
+    const project = await service.beginProject({ gameDir });
+    await eventually(async () => (await service.getProject({ projectId: project.id })).status !== 'preparing');
+    ids.push(project.id);
+    assert.deepEqual((await service.snapshot()).engines, engines);
+  }
+  await service.close();
+  const reopened = await createService({ dataDir, worker, secrets });
+  try {
+    assert.deepEqual((await reopened.snapshot()).engines, engines);
+    const store = createStore(dataDir);
+    try {
+      assert.deepEqual(ids.map(id => store.one('projects', id).inventory.capabilities), [first, !first].map(capabilities));
+    } finally { store.close(); }
+  } finally { await reopened.close(); }
+});
+
 for (const failingRole of ['translation', 'proofreading']) test(`${failingRole} resumes a paused fingerprint with the newly saved API key`, async (t) => {
   const seen = [];
   const respond = async (role, args) => {

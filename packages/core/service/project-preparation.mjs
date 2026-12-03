@@ -44,7 +44,7 @@ export function createProjectPreparation({
 }) {
   const { store, requiredProject, availableProject, updateProject, projectStory } = projectState;
   const { getSettings } = connections;
-  const { updateCapability, technicalReadRoots, scanResources, loadScripts, workerCall } = nativeRuntime;
+  const { technicalReadRoots, scanResources, loadScripts, workerCall } = nativeRuntime;
   const { addIssue, resolveIssues, reportExtractionIssues } = issues;
   const { detail } = views;
   const { buttonOptions } = buttons;
@@ -185,11 +185,10 @@ export function createProjectPreparation({
         const probe = supplied?.probe && supplied.probe.engine !== lcfFamily ? supplied.probe
           : await workerCall('probe', { gameDir: project.gameDir, projectId: id }, signal);
         const engine = typeof probe.engine === 'string' ? probe.engine : probe.engine?.id ?? probe.id ?? 'unknown';
-        if (Array.isArray(probe.engines)) nativeRuntime.setEngines(probe.engines);
-        updateCapability(engine, probe.capabilities);
         const isLcf = engine === lcfFamily;
         if (keepWorkbench && !isLcf) throw new Error('当前目录的引擎与原 LCF 工作台不同，请另建工程核对');
         updateProject(id, { engine, stage: '提取文字',
+          ...(!keepWorkbench && probe.capabilities ? { inventory: { ...project.inventory, capabilities: probe.capabilities } } : {}),
           ...(isLcf && !keepWorkbench ? { ...lcfFields(probe), requestedLcfEngine: selected, lcfSelectionRequired: false } : {}) });
         const requestedMode = { engine, lcfEngine: probe.lcfEngine, requestedLcfEngine: selected };
         const reuse = supplied?.extraction && matchesLcfMode(requestedMode, supplied.extraction)

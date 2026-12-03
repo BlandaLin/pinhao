@@ -117,7 +117,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     formatCapabilities, coverageScanner, scriptTools, imageTools, runtimeVerifier, logStorage,
   });
   const {
-    applyNativeCatalog, updateCapability, nativeTools, getLab, loadScripts, loadImages,
+    applyNativeCatalog, nativeTools, getLab, loadScripts, loadImages,
     refreshVerificationCapabilities, workerCall,
   } = nativeRuntime;
 
@@ -157,9 +157,8 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const catalog = await workerCall('catalog', {}, catalogController.signal);
       if (lifecycle.closing || lifecycle.closed) return;
       applyNativeCatalog(catalog);
-    } catch { /* Older adapters declare their capability on probe. */ }
+    } catch { /* Keep the host fallback when the worker cannot provide a catalog. */ }
     if (lifecycle.closing || lifecycle.closed) return;
-    for (const project of projects()) updateCapability(project.engine, project.inventory?.capabilities);
     if (deferCatalog) emit();
   })();
   if (!deferCatalog) await catalogReady;

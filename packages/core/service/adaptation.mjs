@@ -34,7 +34,7 @@ export function createAdaptationTasks({
   const { store, textSnapshot, requiredProject, updateProject } = projectState;
   const { getSettings, connectionFor } = connections;
   const {
-    updateCapability, nativeTools, getLab, scanResources, adaptResources, adaptationRetryContext, workerCall,
+    nativeTools, getLab, scanResources, adaptResources, adaptationRetryContext, workerCall,
   } = nativeRuntime;
   const { addIssue, resolveIssues, updateReviewIssue, reportExtractionIssues } = issues;
   const { plan } = taskPlanning;
@@ -389,7 +389,6 @@ export function createAdaptationTasks({
                 integratedUnitIds: [...new Set([...(latest.adaptationRequest.integratedUnitIds ?? []), ...units.map(unit => unit.id)])] } });
             resolveIssues(projectId, ['adapter']);
           }, { addedUnits: additions.length, registryChanged: true, generation: baseGeneration + 1 });
-          updateCapability(probe.engine, probe.capabilities);
           reportExtractionIssues(projectId, item);
           roundAdded += additions.length;
           return additions.length;
