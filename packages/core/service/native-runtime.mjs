@@ -79,6 +79,7 @@ export function createNativeRuntime({
   const scanResources = coverageScanner ?? (async args => {
     const adapter = await getLab();
     const saved = await adapter.listCoverageDecisions?.({ projectId: args.projectId }) ?? [];
+    args.signal?.throwIfAborted();
     const { workspaceDir: workspace, engine } = availableProject(args.projectId);
     // Scans enrich candidates with coordinates in their own read view. Keep the extractor's inventory reusable.
     const inventory = { ...args.inventory, dynamicCandidates: args.inventory?.dynamicCandidates?.map(item => ({ ...item })) };
@@ -109,9 +110,10 @@ export function createNativeRuntime({
       selected.baseUrl, selected.model, selected.keyCipher, selected.contextWindow, selected.maxOutputTokens,
       ...modelConnectionIdentityFields(selected)]);
   };
-  const refreshVerificationCapabilities = async project => {
+  const refreshVerificationCapabilities = async (project, signal) => {
     if (!project.adaptationRequest) return project;
     const descriptor = await (await getLab()).describeVerificationCapabilities?.();
+    signal?.throwIfAborted();
     return descriptor?.fingerprint && descriptor.fingerprint !== project.verificationCapabilityFingerprint
       ? updateProject(project.id, { verificationCapabilityFingerprint: descriptor.fingerprint }) : project;
   };

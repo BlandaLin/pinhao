@@ -110,18 +110,21 @@ export function createProjectPreparation({
     return { layout, coverage, units, extractedScripts };
   }
 
-  async function readProjectLcfMode(project) {
+  async function readProjectLcfMode(project, signal) {
     if (project.engine !== lcfFamily || !project.workbenchDir) return project;
     try {
       const frozen = await frozenLcfMode(project.workbenchDir);
+      signal?.throwIfAborted();
       if (project.lcfEngine !== undefined && project.lcfEngine !== frozen.lcfEngine) throw new Error('工程记录与工作台冻结的 LCF 版本冲突');
       if (frozen.lcfEngineSource === 'legacy-unconfirmed') {
-        await workerCall('roundtrip', { projectId: project.id, workspaceDir: project.workbenchDir });
+        await workerCall('roundtrip', { projectId: project.id, workspaceDir: project.workbenchDir }, signal);
+        signal?.throwIfAborted();
       }
       if (!project.lcfWorkbenchError && Object.entries(frozen).every(([key, value]) => project[key] === value)) return project;
       return updateProject(project.id, { ...frozen, lcfWorkbenchError: undefined,
         ...(project.lcfWorkbenchError ? { lastError: undefined, stage: project.prepared ? '文字工作台就绪' : project.stage } : {}) });
     } catch (error) {
+      signal?.throwIfAborted();
       const message = `${errorMessage(error)}。请另建工程提取核对，现有工作台与人工定稿已保留。`;
       return updateProject(project.id, { lcfWorkbenchError: message, status: 'paused', stage: 'LCF 版本需要核对', lastError: message });
     }
@@ -146,9 +149,10 @@ export function createProjectPreparation({
     }
   }
 
-  async function prepareProject({ gameDir, name, outputDir, workspaceParent, lcfEngine, sourceLanguage }, retryId, onStarted, supplied) {
+  async function prepareProject({ gameDir, name, outputDir, workspaceParent, lcfEngine, sourceLanguage }, retryId, onStarted, supplied, startSignal) {
       if (lcfEngine !== undefined) checkLcfEngine(lcfEngine);
       if (!(await stat(gameDir)).isDirectory()) throw new Error('请选择游戏文件夹');
+      startSignal?.throwIfAborted();
       if (lifecycle.closing || lifecycle.closed) throw new Error('工作台正在关闭');
       const id = retryId ?? randomUUID();
       if (retryId && preparing.has(id)) return detail(id);
@@ -160,6 +164,7 @@ export function createProjectPreparation({
       const workspaceDir = previous?.workspaceDir ?? await createProjectWorkspace({ id, gameDir, workspaceParent });
       const attemptDir = previous ? path.join(workspaceDir, 'preparation', randomUUID()) : workspaceDir;
       await mkdir(attemptDir, { recursive: true });
+      startSignal?.throwIfAborted();
       if (lifecycle.closing || lifecycle.closed) throw new Error('工作台正在关闭');
       if (preparing.has(id)) throw new Error('工程正在提取，请稍后核对版本');
       if (keepWorkbench && building.has(id)) throw new Error('请等待成品生成后核对 LCF 版本');

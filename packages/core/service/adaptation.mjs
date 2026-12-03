@@ -48,6 +48,7 @@ export function createAdaptationTasks({
       if (!signal?.aborted) updateProject(projectId, { roundtripError: errorMessage(error) });
       throw error;
     }
+    signal?.throwIfAborted();
     updateProject(projectId, { prepared: true, adaptationDeferred: true, roundtripError: undefined,
       technicalPlan: project.technicalPlan ?? { decision: 'verified-partial', summary: '已验证文字继续制作，剩余资源保留原文', selectedCandidateIds: [] },
       stage: '使用已验证文字继续制作', lastError: undefined });

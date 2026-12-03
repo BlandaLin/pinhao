@@ -65,6 +65,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const buildControllers = new Map();
   const operations = new Map();
   const cleaning = new Set();
+  // Concurrent preflights share this generation until a control command revokes it.
+  // Paid text and adaptation windows have their own durable identities.
+  const startGenerations = new Map();
+  function revokeStarts(projectId) {
+    const generation = startGenerations.get(projectId);
+    startGenerations.delete(projectId);
+    generation?.abort();
+  }
   const refusals = new Map();
   const secretValues = new Set();
   const cooldown = createRequestCooldown();
@@ -319,7 +327,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     projectState, connections, nativeRuntime, issues, views, reviewPlanning, taskPlanning, adaptation,
     preparation, planning, active, building, preparing, buildControllers, operations, cleaning, refusals,
     textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake,
-    startProject: input => api.startProject(input), cancelProject: input => api.cancelProject(input),
+    revokeStarts,
   });
 
   const { discardArtifact, buildProject, cleanupProject, exportRelease, recordRuntimeObservation, fontCoverage } = createServiceBuild({
@@ -489,6 +497,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     async close() {
       if (lifecycle.closed) return;
       lifecycle.closing = true;
+      for (const projectId of startGenerations.keys()) revokeStarts(projectId);
       textRecovery.clear();
       clearAdaptationWakes();
       catalogController.abort();
@@ -528,7 +537,27 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     };
   }
   // The desktop can paint while capabilities load; actual production still uses the fresh native revision.
-  if (deferCatalog) for (const method of ['createProject', 'beginProject', 'startProject', 'continueAvailableText', 'retryAdaptation', 'buildProject']) {
+  for (const method of ['startProject', 'continueAvailableText', 'retryAdaptation']) {
+    api[method] = async input => {
+      const { projectId } = input;
+      if (lifecycle.closing) throw new Error('工作台正在关闭');
+      if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
+      availableProject(projectId);
+      if (!startGenerations.has(projectId)) startGenerations.set(projectId, new AbortController());
+      const { signal } = startGenerations.get(projectId);
+      try {
+        if (deferCatalog) await catalogReady;
+        signal.throwIfAborted();
+        return await runControls[method](input, signal);
+      } catch (error) {
+        if (!signal.aborted) throw error;
+        // Pause/cancel can return current detail. Close/delete may have released SQLite.
+        if (lifecycle.closing || cleaning.has(projectId) || !store.one('projects', projectId)) throw signal.reason;
+        return detail(projectId);
+      }
+    };
+  }
+  if (deferCatalog) for (const method of ['createProject', 'beginProject', 'buildProject']) {
     const execute = api[method];
     api[method] = async input => {
       await catalogReady;
