@@ -28,7 +28,7 @@ export function reviewConcernIds(units, glossary, issues) {
 
 export function createReviewPlanning({
   projectState, connections, issues, buttons, voice, textMaterial,
-  lifecycle, slots, textPausePending, errorMessage, wake, dispatchQueued,
+  lifecycle, slots, textPausePending, errorMessage, wake, dispatchReady,
 }) {
   const { reviewWrites, store, textSnapshot, requiredProject, updateProject, commitUnit } = projectState;
   const { getSettings } = connections;
@@ -263,7 +263,7 @@ export function createReviewPlanning({
         status: carried?.reviewedUnitIds.length === scope.unitIds.length ? 'succeeded' : 'queued', connection: clone(selected), targetLanguage,
         attempts: existing?.attempts ?? 0, createdAt: existing?.createdAt ?? now() }, failedPages), prior);
       store.putTask(projectId, task); tasks.push(task); capacity--; if (task.status === 'succeeded') { wake(); continue; }
-      dispatchQueued(projectId);
+      dispatchReady();
       await new Promise(resolve => setImmediate(resolve));
       if (!currentPlanning()) { wake(); return; }
     }

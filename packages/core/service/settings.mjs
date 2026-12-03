@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { configureRequestSlots, normalizeTextRequestBudget, normalizeVerifiedBilling, normalizeTranslationStyle } from '../provider.mjs';
+import { configureRequestSlots, modelConnectionKey, normalizeTextRequestBudget, normalizeVerifiedBilling, normalizeTranslationStyle } from '../provider.mjs';
 import { createTextWire } from '../text-wire.mjs';
 import { applyModelReasoning, reasoningPreference } from '../model-reasoning.mjs';
 import { listModelsForConnection, sameModelOrigin } from '../model-discovery.mjs';
@@ -45,6 +45,13 @@ export function createServiceSettings({
     const connectionRole = role === 'proofreading' ? 'translation' : role;
     return settings.roles[connectionRole].useShared ? settings.connection : settings.roles[connectionRole].connection;
   };
+  // Preflight resolves encrypted credentials once for synchronous queue eligibility.
+  const cooldownKeys = new Map();
+  const configKey = connection => JSON.stringify([connection.baseUrl, connection.model, connection.keyCipher]);
+  const cooldownKeyFor = (role, fixed) => {
+    const selected = fixed ?? configuredConnection(role);
+    return cooldownKeys.get(configKey(selected)) ?? modelConnectionKey(selected);
+  };
   const connectionFor = async (role, fixed) => {
     const selected = fixed ?? configuredConnection(role);
     const protocol = resolveConnectionProtocol(selected);
@@ -58,6 +65,7 @@ export function createServiceSettings({
       if (!secrets?.decrypt) throw new Error('请重启工作台，恢复密钥保护服务后重试');
       connection.apiKey = await secrets.decrypt(selected.keyCipher);
       secretValues.add(connection.apiKey);
+      cooldownKeys.set(configKey(selected), modelConnectionKey(connection));
     }
     return connection;
   };
@@ -145,6 +153,6 @@ export function createServiceSettings({
   };
 
   return {
-    getSettings: () => settings, configuredConnection, connectionFor, projectStyle, commands,
+    getSettings: () => settings, configuredConnection, connectionFor, cooldownKeyFor, projectStyle, commands,
   };
 }

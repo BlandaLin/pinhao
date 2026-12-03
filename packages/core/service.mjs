@@ -6,7 +6,7 @@ import { createAdaptationBudget } from './adaptation-budget.mjs';
 import { discoverAcceptedBatches } from './accepted-batches.mjs';
 import { createLogStorageBudget } from './log-storage-budget.mjs';
 import { ownsProjectWorkspace } from './project-layout.mjs';
-import { sdkProvider } from './provider.mjs';
+import { sdkProvider, sharedCooldown } from './provider.mjs';
 import { sha256 } from '../exchange/index.mjs';
 import { removeArtifact } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
@@ -175,19 +175,19 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   const reviewPlanning = createReviewPlanning({
     projectState, connections, issues, buttons, voice, textMaterial,
-    lifecycle, slots, textPausePending, errorMessage, wake, dispatchQueued,
+    lifecycle, slots, textPausePending, errorMessage, wake, dispatchReady,
   });
   const { saveReviewProgress, loadRound, currentNameChecks, openUnitIssues } = reviewPlanning;
 
   const taskPlanning = createTaskPlanning({
     projectState, connections, issues, buttons, voice, textMaterial, imageTasks, reviewPlanning, planning,
-    lifecycle, textPausePending, errorMessage, wake, dispatchQueued,
+    lifecycle, textPausePending, errorMessage, wake, dispatchReady,
   });
   const { plan } = taskPlanning;
 
   const textRequests = createTextRequests({
     projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, slots,
-    secretValues, cooldown, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
+    secretValues, cooldown, cooldownRemaining, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
   });
 
   const preparation = createProjectPreparation({
@@ -242,30 +242,58 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     timer.unref?.();
     adaptationWakes.set(projectId, timer);
   }
-  function dispatchQueued(projectId) {
-    if (lifecycle.closing || lifecycle.closed) return [];
+  // Only a completed planning pass may expose automatic build work. Project updates
+  // replace the snapshot, so a later run cannot inherit this permission.
+  const plannedProjects = new WeakSet();
+  let cooldownWake, wakeDeadline = Infinity;
+  function cooldownRemaining(key) {
+    return Math.max(cooldown.remaining(key), provider === sdkProvider ? sharedCooldown.remaining(key) : 0);
+  }
+  function coolingDown(task) {
+    const remaining = cooldownRemaining(connections.cooldownKeyFor(task.role, task.connection));
+    if (!remaining) return false;
+    const deadline = Date.now() + Math.min(remaining, 2 ** 31 - 1);
+    if (deadline < wakeDeadline) {
+      clearTimeout(cooldownWake);
+      wakeDeadline = deadline;
+      cooldownWake = setTimeout(() => { wakeDeadline = Infinity; wake(); }, deadline - Date.now());
+      cooldownWake.unref();
+    }
+    return true;
+  }
+
+  function dispatchReady() {
+    if (slots.full || lifecycle.closing || lifecycle.closed) return;
+    // Keep the cursor's catalog position even if its last project just paused or finished.
+    slots.dispatchReady(store.ids('projects'), projectId => {
+      try { return tryDispatchOne(projectId); }
+      catch (error) { pausePlanning(projectId, error); return false; }
+    });
+  }
+
+  function tryDispatchOne(projectId) {
     const project = requiredProject(projectId);
-    if (project.status !== 'running' || textPausePending(projectId)) return [];
+    if (project.status !== 'running' || textPausePending(projectId)) return false;
     const queued = store.tasks(projectId, { statuses: ['queued'] });
     const tasks = project.runConfig?.extractionOnly ? queued.filter(task => task.kind === 'adaptation') : queued;
     const lastLane = project.executionLanes?.lastServed;
     tasks.sort((left, right) => Number((left.kind === 'adaptation' ? 'technical' : 'text') === lastLane)
       - Number((right.kind === 'adaptation' ? 'technical' : 'text') === lastLane));
-    if (tasks.length) adaptationDelays.delete(projectId);
     for (const task of tasks) {
-      if (slots.full) break;
+      if (isTextTask(task) && coolingDown(task)) continue;
       const slot = slots.tryAcquire(task, task.reviewPage && { queued: tasks, project, unitById: textSnapshot(projectId).context.unitById });
       if (!slot) continue;
       try {
         updateProject(projectId, { executionLanes: { ...requiredProject(projectId).executionLanes, lastServed: task.kind === 'adaptation' ? 'technical' : 'text' } });
         if (lifecycle.closing || lifecycle.closed || slot.signal.aborted || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) {
           slot.release();
-          break;
+          return false;
         }
       } catch (error) {
         slot.release();
         throw error;
       }
+      adaptationDelays.delete(projectId);
       void executeTask(task, slot.signal).catch((error) => {
         if (!lifecycle.closed) {
           const current = store.one('tasks', task.id) ?? task;
@@ -273,56 +301,65 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
           addIssue(projectId, 'execution', errorMessage(error), undefined, 'error'); updateProject(projectId, { status: 'paused', stage: '等待继续', lastError: errorMessage(error) });
         }
       }).finally(slot.release);
+      return true;
     }
-    return tasks;
+    if (tasks.length || slots.hasProject(projectId) || building.has(projectId)
+        || planning.has(projectId) || !plannedProjects.has(project)) return false;
+    return tryDispatchBuild(project);
   }
+
+  function pausePlanning(projectId, error) {
+    if (lifecycle.closing || lifecycle.closed) return;
+    updateProject(projectId, { status: 'paused', stage: '制作进度已保存', lastError: errorMessage(error) });
+    addIssue(projectId, 'planning', errorMessage(error), undefined, 'error');
+    slots.cancelProject(projectId);
+  }
+
+  async function pumpProject(project) {
+    const pendingPause = textPausePending(project.id);
+    if (pendingPause) {
+      if (!slots.hasProject(project.id)) {
+        textRecovery.delete(project.id);
+        updateProject(project.id, { status: 'paused', ...pendingPause });
+      }
+      return;
+    }
+    try { await plan(project.id); }
+    catch (error) { pausePlanning(project.id, error); return; }
+    if (lifecycle.closing) return;
+    const current = requiredProject(project.id);
+    if (current.status !== 'running' || textPausePending(project.id)) return;
+    plannedProjects.add(current);
+    dispatchReady();
+  }
+
   async function pump() {
     if (lifecycle.closing || lifecycle.closed) return;
-    for (const project of projects().filter((p) => p.status === 'running')) {
-      const pendingPause = textPausePending(project.id);
-      if (pendingPause) {
-        if (!slots.hasProject(project.id)) {
-          textRecovery.delete(project.id);
-          updateProject(project.id, { status: 'paused', ...pendingPause });
-        }
-        continue;
-      }
-      try { await plan(project.id); }
-      catch (error) {
-        if (lifecycle.closing || lifecycle.closed) return;
-        updateProject(project.id, { status: 'paused', stage: '制作进度已保存', lastError: errorMessage(error) });
-        addIssue(project.id, 'planning', errorMessage(error), undefined, 'error');
-        slots.cancelProject(project.id);
-        continue;
-      }
-      if (lifecycle.closing || requiredProject(project.id).status !== 'running' || textPausePending(project.id)) continue;
-      const tasks = dispatchQueued(project.id);
-      if (slots.full) return;
-      if (!tasks.length && !slots.hasProject(project.id) && !building.has(project.id)) {
-        const current = requiredProject(project.id);
-        if (current.adaptationRequest && !current.adaptationDeferred) { scheduleAdaptationWake(project.id); continue; }
-        const mode = current.runConfig?.mode, inScope = createRunScope(current.runConfig?.scopeUnitIds);
-        const proofreading = current.runConfig?.proofreading ?? getSettings().proofreading;
-        const units = textSnapshot(project.id).units;
-        const names = proofreading ? new Set(currentNameChecks(current, units, current.nameGlossary).map(check => check.unitId)) : new Set();
-        const issues = proofreading ? reviewConcernIds(units, current.nameGlossary, openUnitIssues(project.id)) : new Set();
-        const coverageOptions = proofreading ? buttonOptions(current) : undefined;
-        const unfinished = units.some(unit => inScope(unit) && (automaticReview(mode) && pendingTranslation(unit)
-          || proofreading && reviewNeeded(unit, mode, names, issues, coverageOptions)));
-        if (!unfinished) {
-          const counts = store.counts(project.id);
-          if (counts.total && counts.skipped === counts.total) {
-            updateProject(project.id, { status: 'paused', stage: '文字任务待处理', lastError: '本轮文字任务均未取得有效返回。已保留基线，请检查模型后继续，或导出文字工作包。' });
-            continue;
-          }
-          const slot = slots.tryAcquire({ id: `build:${project.id}`, projectId: project.id, kind: 'build' });
-          if (!slot) continue;
-          void api.buildProject({ projectId: project.id, signal: slot.signal }).catch((error) => {
-            if (!lifecycle.closed && !/^WOLF_/.test(error.code)) { addIssue(project.id, 'build', errorMessage(error), undefined, 'error'); updateProject(project.id, { status: error.repairQueued ? 'running' : 'paused', stage: error.repairQueued ? '技术 Agent 正在修复构建' : '构建待处理', lastError: errorMessage(error) }); }
-          }).finally(slot.release);
-        }
-      }
+    await Promise.all(projects().filter(project => project.status === 'running').map(pumpProject));
+  }
+
+  function tryDispatchBuild(project) {
+    if (project.adaptationRequest && !project.adaptationDeferred) { scheduleAdaptationWake(project.id); return false; }
+    const mode = project.runConfig?.mode, inScope = createRunScope(project.runConfig?.scopeUnitIds);
+    const proofreading = project.runConfig?.proofreading ?? getSettings().proofreading;
+    const units = textSnapshot(project.id).units;
+    const names = proofreading ? new Set(currentNameChecks(project, units, project.nameGlossary).map(check => check.unitId)) : new Set();
+    const issues = proofreading ? reviewConcernIds(units, project.nameGlossary, openUnitIssues(project.id)) : new Set();
+    const coverageOptions = proofreading ? buttonOptions(project) : undefined;
+    const unfinished = units.some(unit => inScope(unit) && (automaticReview(mode) && pendingTranslation(unit)
+      || proofreading && reviewNeeded(unit, mode, names, issues, coverageOptions)));
+    if (unfinished) return false;
+    const counts = store.counts(project.id);
+    if (counts.total && counts.skipped === counts.total) {
+      updateProject(project.id, { status: 'paused', stage: '文字任务待处理', lastError: '本轮文字任务均未取得有效返回。已保留基线，请检查模型后继续，或导出文字工作包。' });
+      return false;
     }
+    const slot = slots.tryAcquire({ id: `build:${project.id}`, projectId: project.id, kind: 'build' });
+    if (!slot) return false;
+    void api.buildProject({ projectId: project.id, signal: slot.signal }).catch((error) => {
+      if (!lifecycle.closed && !/^WOLF_/.test(error.code)) { addIssue(project.id, 'build', errorMessage(error), undefined, 'error'); updateProject(project.id, { status: error.repairQueued ? 'running' : 'paused', stage: error.repairQueued ? '技术 Agent 正在修复构建' : '构建待处理', lastError: errorMessage(error) }); }
+    }).finally(slot.release);
+    return true;
   }
 
   const runControls = createRunControls({
@@ -502,6 +539,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       for (const projectId of startGenerations.keys()) revokeStarts(projectId);
       textRecovery.clear();
       clearAdaptationWakes();
+      clearTimeout(cooldownWake);
       catalogController.abort();
       await catalogReady;
       recollection.close();

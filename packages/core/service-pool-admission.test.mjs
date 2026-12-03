@@ -23,7 +23,7 @@ async function waitGate(gate, signal) {
   } finally { signal.removeEventListener('abort', cancel); }
 }
 
-async function seedProjects(projectIds, textUnits = 1) {
+async function seedProjects(projectIds, textUnits = 1, reviewUnits = 1) {
   const base = path.resolve('local/service-pool-admission-tests'); await mkdir(base, { recursive: true });
   const directory = await mkdtemp(path.join(base, 'admission-')), dataDir = path.join(directory, 'profile');
   const technicalFiles = Array.from({ length: 7 }, (_, index) => `data/extra-${index}.json`);
@@ -34,7 +34,7 @@ async function seedProjects(projectIds, textUnits = 1) {
     const gameDir = path.join(directory, id, 'game'), workspaceDir = path.join(directory, id, 'project');
     await mkdir(path.join(gameDir, 'data'), { recursive: true }); await mkdir(workspaceDir, { recursive: true });
     for (const file of id === 'technical' ? technicalFiles : ['data/native.json']) await writeFile(path.join(gameDir, file), JSON.stringify({ text: `Neutral ${file}` }));
-    const units = Array.from({ length: id === 'text' ? textUnits : 1 }, (_, index) => ({ id: `${id}:${index}`, legacyId: `${id}:${index}`, source: `Neutral line ${index}.`,
+    const units = Array.from({ length: id === 'text' ? textUnits : id === 'review' ? reviewUnits : 1 }, (_, index) => ({ id: `${id}:${index}`, legacyId: `${id}:${index}`, source: `Neutral line ${index}.`,
       sourceHash: sha256(`Neutral line ${index}.`), kind: 'message', tokens: [], notes: '', revision: 0, status: 'pending',
       ...(id === 'review' && { status: 'translated', translation: '中性台词。', revision: 1 }),
       context: { file: 'data/native.json', event: Math.floor(index / 16) + 1, page: 0 } }));
@@ -48,6 +48,91 @@ async function seedProjects(projectIds, textUnits = 1) {
   store.close();
   return { dataDir, directory, technicalCoverage, clear };
 }
+
+test('one released slot alternates between continuously queued translation and review projects', async t => {
+  // The catalog reads newest first. Give the translation project that position and the first slot.
+  const { dataDir, directory } = await seedProjects(['review', 'text'], 128, 128);
+  const requests = [];
+  const service = await createService({ dataDir, worker: async () => ({ engines: [] }), scriptTools: null, imageTools: null,
+    provider: async ({ role, wire, signal }) => {
+      const gate = Promise.withResolvers();
+      requests.push({ role, gate });
+      await waitGate(gate, signal);
+      if (role === 'proofreading') return { review: { protocol: 'pinhao-review-1', reviewedIds: wire.payload.units.map(unit => unit.id), edits: [], issues: [] } };
+      return { records: wire.payload.units.map(unit => ({ id: unit.id, translation: `译文 ${unit.id}`, notes: '' })) };
+    },
+  });
+  t.after(async () => { await service.close(); await rm(directory, { recursive: true, force: true }); });
+  const settings = defaultSettings();
+  Object.assign(settings.connection, { model: 'neutral-rotation', contextWindow: 32768, maxOutputTokens: 800 });
+  await service.saveSettings({ ...settings, concurrency: 1 });
+  await service.startProject({ projectId: 'text', mode: 'translation' });
+  await until(() => requests.length === 1, 'First translation did not start');
+  await service.startProject({ projectId: 'review', mode: 'proofreading' });
+  for (const [index, expected] of ['translation', 'proofreading', 'translation', 'proofreading'].entries()) {
+    await until(() => requests.length > index, `No admission after ${index} completions`);
+    assert.equal(requests[index].role, expected);
+    if (index < 3) requests[index].gate.resolve();
+  }
+});
+
+test('a throttled text retry releases its slot for a project on a ready connection', async t => {
+  const { dataDir, directory } = await seedProjects(['text', 'late-text']);
+  const calls = [], gate = Promise.withResolvers();
+  const service = await createService({ dataDir, worker: async () => ({ engines: [] }), scriptTools: null, imageTools: null,
+    provider: async ({ connection, signal }) => {
+      calls.push(connection.model);
+      if (connection.model === 'throttled') throw Object.assign(new Error('Busy'), { statusCode: 429, responseHeaders: { 'retry-after': '60' } });
+      await waitGate(gate, signal);
+    },
+  });
+  t.after(async () => { await service.close(); await rm(directory, { recursive: true, force: true }); });
+  const settings = defaultSettings();
+  settings.concurrency = 1;
+  settings.connection.model = 'throttled';
+  await service.saveSettings(settings);
+  await service.startProject({ projectId: 'text', mode: 'translation' });
+  await until(async () => calls.length === 1 && (await service.diagnosticSnapshot({ projectId: 'text' })).inFlight === 0,
+    'Throttled project kept the only slot');
+  assert.equal((await service.getProject({ projectId: 'text' })).status, 'running');
+  settings.connection.model = 'ready';
+  await service.saveSettings(settings);
+  await service.startProject({ projectId: 'late-text', mode: 'translation' });
+  await until(() => calls.length === 2, 'Ready project did not obtain the slot');
+  assert.deepEqual(calls, ['throttled', 'ready']);
+  assert.equal((await service.diagnosticSnapshot({ projectId: 'text' })).inFlight, 0);
+});
+
+test('a queued review dependency takes zero slots while ready projects rotate and a lone project saturates', () => {
+  let limit = 1;
+  const slots = createSlotManager({ getLimit: () => limit, isClosing: () => false, wake() {} });
+  const first = { id: 'c0', projectId: 'C', reviewRoundId: 'round', reviewPage: { sceneId: 'scene', index: 0 }, unitIds: ['first'] };
+  const second = { ...first, id: 'c1', reviewPage: { ...first.reviewPage, index: 1 }, unitIds: ['second'] };
+  const admissions = [], held = [];
+  const admit = projectId => {
+    // The earlier page is queued but waiting. Its successor must pass the real review-page gate.
+    const slot = projectId === 'C'
+      ? slots.tryAcquire(second, { queued: [first, second], project: {}, unitById: id => ({ id }) })
+      : slots.tryAcquire({ id: `${projectId}-${admissions.length}`, projectId, kind: 'translation' });
+    if (!slot) return false;
+    admissions.push(projectId); held.push(slot);
+    return true;
+  };
+  for (let turn = 0; turn < 6; turn++) {
+    slots.dispatchReady(['A', 'C', 'B'], admit);
+    assert.equal(slots.count, 1);
+    assert.equal(slots.hasProject('C'), false);
+    held.pop().release();
+  }
+  assert.deepEqual(admissions, ['A', 'B', 'A', 'B', 'A', 'B']);
+  limit = 4;
+  slots.dispatchReady(['C', 'A'], admit);
+  assert.equal(slots.count, limit);
+  assert.deepEqual(admissions.slice(6), ['A', 'A', 'A', 'A']);
+  held.forEach(slot => slot.release());
+  slots.dispatchReady(['C'], admit);
+  assert.equal(slots.count, 0);
+});
 
 for (const stop of ['pause', 'close']) test(`actual service fills released text slots and returns technical admissions on ${stop}`, { timeout: 35000 }, async t => {
   const { dataDir, directory, technicalCoverage, clear } = await seedProjects(['text', 'technical', 'late-text'], 64);

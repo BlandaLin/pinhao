@@ -5,6 +5,20 @@ export function createSlotManager({ getLimit, isClosing, wake }) {
   const surplusWaiters = new Set();
   const reviewPages = createReviewPageLanes();
   const full = () => active.size >= getLimit();
+  let lastProject;
+
+  function dispatchReady(projectIds, tryDispatchOne) {
+    let index = projectIds.indexOf(lastProject) + 1;
+    let misses = 0;
+    while (misses < projectIds.length && !full() && !isClosing()) {
+      index %= projectIds.length;
+      const projectId = projectIds[index++];
+      if (tryDispatchOne(projectId)) {
+        lastProject = projectId;
+        misses = 0;
+      } else misses++;
+    }
+  }
 
   function reserve(task, review, controller = new AbortController()) {
     if (isClosing() || full() || active.has(task.id)) return;
@@ -53,6 +67,7 @@ export function createSlotManager({ getLimit, isClosing, wake }) {
   }
 
   return {
+    dispatchReady,
     tryAcquire: (task, review) => reserve(task, review),
     acquirePoolSlot,
     admitSurplus() { for (const attempt of surplusWaiters) attempt(); },

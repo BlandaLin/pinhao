@@ -171,6 +171,7 @@ export function createTaskExecution({
           ...(task.reviewCandidate ? { reviewCandidate: { ...task.reviewCandidate,
             reviewedIds: [...reviewedUnitIds], issues: (task.reviewCandidate.issues ?? []).filter(issue => reviewedUnitIds.has(issue.unitId)) } } : {}) };
         if (signal.aborted || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused' }); return; }
+        if (error.code === 'TEXT_CONNECTION_COOLDOWN') { store.putTask(projectId, { ...task, status: 'queued' }); return; }
         if (error.code === 'MODEL_OUTPUT_TRUNCATED' && requestedUnits.length && requestedUnits.every(unit => candidates.has(unit.id))) {
           saveReviewPage(scopeUnits.every(unit => candidates.has(unit.id))); return;
         }
@@ -189,7 +190,10 @@ export function createTaskExecution({
           'review', requestedUnits, candidates, time);
         task = plan.task;
         if (plan.action === 'save-progress') { saveReviewPage(false); return; }
-        if (plan.action === 'retry') { store.putTask(projectId, task); continue; }
+        if (plan.action === 'retry') {
+          if (plan.deadline) { store.putTask(projectId, { ...task, status: 'queued' }); return; }
+          store.putTask(projectId, task); continue;
+        }
         if (plan.action === 'commit-partial') {
           store.putTask(projectId, { ...parkedReviewPage(task, scopeUnits, reviewedUnitIds, candidates), status: 'skipped', finishedAt: now(),
             candidateRecords: [...candidates.values()], reviewedUnitIds: [...reviewedUnitIds], lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
@@ -451,6 +455,7 @@ export function createTaskExecution({
         return;
       } catch (error) {
         if (signal.aborted || lifecycle.closed || textPausePending(projectId)) { store.putTask(projectId, { ...task, status: 'paused', error: '任务已暂停' }); return; }
+        if (error.code === 'TEXT_CONNECTION_COOLDOWN') { store.putTask(projectId, { ...task, status: 'queued' }); return; }
         const smaller = (error.voicePageCapacity || error.code === 'MODEL_OUTPUT_TRUNCATED') && shrinkTextPage(task, requestedUnits, candidates);
         if (smaller) { task = { ...task, ...smaller }; store.putTask(projectId, task); continue; }
         if (error.code === 'PRESEND_STALE') {
@@ -517,7 +522,10 @@ export function createTaskExecution({
         task = plan.task;
         if (plan.action === 'save-progress') continue;
         if (plan.action === 'complete') { await commitCandidates(); return; }
-        if (plan.action === 'retry') { store.putTask(projectId, task); continue; }
+        if (plan.action === 'retry') {
+          if (plan.deadline) { store.putTask(projectId, { ...task, status: 'queued' }); return; }
+          store.putTask(projectId, task); continue;
+        }
         if (refused && plan.exhausted) refusals.set(projectId, refusalCount);
         if (plan.action === 'pause' && facts.transient) {
           store.putTask(projectId, { ...task, status: 'paused', candidateRecords: [...candidates.values()] });

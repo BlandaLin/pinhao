@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
-  taskPrompt, rebindTextPrompt, applyTextRepair, sdkProvider, receiveTextResponse, PROMPT_VERSION,
+  taskPrompt, rebindTextPrompt, applyTextRepair, sdkProvider, modelConnectionKey, receiveTextResponse, PROMPT_VERSION,
   compactEvidenceHistory, normalizeFragmentTranslation, normalizeTextRequestBudget, voiceCardCapacityError,
 } from '../provider.mjs';
 import { sha256 } from '../../exchange/index.mjs';
@@ -33,7 +33,7 @@ import { promptVoiceBinding } from './voice.mjs';
 
 export function createTextRequests({
   projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, slots,
-  secretValues, cooldown, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
+  secretValues, cooldown, cooldownRemaining, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
 }) {
   const { trackReviewWrite, store, textSnapshot, requiredProject, projectStory } = projectState;
   const { getSettings } = connections;
@@ -195,6 +195,11 @@ export function createTextRequests({
     if (!replay && requiresBudgetReconfiguration(task.textStop?.reason) && task.textStop.budgetBinding === budgetBinding) {
       throw textStopError(task.textStop.code, task.textStop.message, task.textStop.reason);
     }
+    const cooldownKey = modelConnectionKey(connection);
+    const checkCooldown = () => {
+      if (cooldownRemaining(cooldownKey)) throw Object.assign(new Error('等待模型连接冷却'), { code: 'TEXT_CONNECTION_COOLDOWN' });
+    };
+    if (!replay) checkCooldown();
     const started = Date.now(), replaySettlement = replay ? textReplaySettlement(replay, awaiting.find(record => record.requestId === last.id)) : {};
     let lastProgress = started;
     const request = replay ? { ...last, replayConsumed: true } : { id: randomUUID(), startedAt: now(), requested: pending.length, recoveryBindingHash: bindingHash,
@@ -313,7 +318,6 @@ export function createTextRequests({
         const exhausted = textRecoveryExhausted(task, pending);
         if (exhausted) throw textStopError('TEXT_RECOVERY_STOP', '这批文字的局部恢复机会已用完，请检查后继续。', exhausted);
         await artifact.observe({ type: 'cooldown' });
-        await cooldown.wait(connectionKey(connection), queueSignal);
         queueSignal.throwIfAborted();
         if (voiceBinding?.cards.length) await refreshProjectVoice(task.projectId, task.targetLanguage);
         // Nothing is bought for stale material: the last gate before the transport call re-checks it
@@ -333,6 +337,7 @@ export function createTextRequests({
         request.capacity = { estimatedInputTokens: capacity.estimatedInputTokens, contextWindow: capacity.contextWindow,
           maxOutputTokens: capacity.maxOutputTokens, capacitySource: capacity.capacitySource, overLimit: false };
         save({});
+        checkCooldown();
         if (provider !== sdkProvider && budget.maxTokens == null && budget.maxCost == null) {
           simulatedReservation = store.reserveTextSend(task.projectId, { ...ledgerBinding, index: 1, budget });
           if (!simulatedReservation.ok) throw textStopError('TEXT_REQUEST_BUDGET_STOP', '文字请求预算已停止，已保存当前材料与进度。', simulatedReservation.reason);
@@ -488,7 +493,7 @@ export function createTextRequests({
         finishedAt: now(), error: errorMessage(error), ...(info.code ? { code: info.code } : {}), ...(info.status ? { httpStatus: info.status } : {}),
         ...providerFailure(error, failedAt), ...(capacityFailure ? { capacityFailure } : {}) });
       const transport = decideTextRetry(info, 'transport', pending, candidates, undefined, { used: task.transportWindowAttempts ?? 0 }, failedAt);
-      if (transport.action === 'defer') cooldown.deferUntil(connectionKey(connection), transport.deadline);
+      if (transport.action === 'defer') cooldown.deferUntil(cooldownKey, transport.deadline);
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
       save({ ...(textStructureFailure(error) && !durableTextStop(error) ? deliverStaged() : {}),
         ...settleTextRepair(task, pending, candidates, request, request.status === 'failed' && isTextRepairFailure(error) ? error : undefined),

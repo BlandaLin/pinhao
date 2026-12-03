@@ -22,7 +22,7 @@ import { issueUnitIds, reviewConcernIds } from './review-planning.mjs';
 
 export function createTaskPlanning({
   projectState, connections, issues, buttons, voice, textMaterial, imageTasks, reviewPlanning, planning,
-  lifecycle, textPausePending, errorMessage, wake, dispatchQueued,
+  lifecycle, textPausePending, errorMessage, wake, dispatchReady,
 }) {
   const { store, textSnapshot, requiredProject, updateProject, projectStory } = projectState;
   const { getSettings, projectStyle } = connections;
@@ -176,7 +176,7 @@ export function createTaskPlanning({
         && store.unitVersion(projectId) === version && requiredProject(projectId).nameGlossary?.hash === glossaryHash
         && requiredProject(projectId).semanticPreparation?.revision === preparationRevision;
       const releasePlanningTurn = async () => {
-        dispatchQueued(projectId);
+        dispatchReady();
         await new Promise(resolve => setImmediate(resolve));
         if (current()) return true;
         if (!lifecycle.closing && !lifecycle.closed && requiredProject(projectId).status === 'running' && !textPausePending(projectId)) wake();
