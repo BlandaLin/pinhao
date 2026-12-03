@@ -32,7 +32,7 @@ import { acceptedTextIds, evidenceReceipt, staleReading, combineReceipts, modelN
 import { promptVoiceBinding } from './voice.mjs';
 
 export function createTextRequests({
-  projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, reviewPageLanes,
+  projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, slots,
   secretValues, cooldown, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
 }) {
   const { trackReviewWrite, store, textSnapshot, requiredProject, projectStory } = projectState;
@@ -352,7 +352,7 @@ export function createTextRequests({
           } }); }
         finally { await finishSimulation(); }
       }
-      if (task.reviewPage) await reviewPageLanes.wait(task);
+      if (task.reviewPage) await slots.waitForEarlierReviewPages(task);
       signal.throwIfAborted();
       // A paid response keeps its accounting even when the host rejects its text afterwards.
       Object.assign(request, providerFailure(response));
@@ -461,7 +461,7 @@ export function createTextRequests({
       request.newValidIds = pending.filter(unit => candidates.has(unit.id) && !beforeIds.has(unit.id)).map(unit => unit.id);
       let staleReview;
       if (task.reviewRoundId && error.partialReview) {
-        if (task.reviewPage) await reviewPageLanes.wait(task);
+        if (task.reviewPage) await slots.waitForEarlierReviewPages(task);
         const captured = new Map(pending.map(unit => [unit.id, unit.revision]));
         const partial = materializePartialReviewResponse({ ...error.partialReview,
           edits: error.partialReview.edits.map(edit => ({ ...edit, expectedRevision: captured.get(edit.id),

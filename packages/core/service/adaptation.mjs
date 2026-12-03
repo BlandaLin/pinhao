@@ -29,7 +29,7 @@ const windowStopMessage = remaining => `技术适配测试预算已用完，剩�
 
 export function createAdaptationTasks({
   projectState, connections, nativeRuntime, issues, taskPlanning, preparation, recordRoleMapsFor,
-  adaptationWindowLimit, diagnostics, lifecycle, active, taskSlotWaiters, budgetFor, errorMessage, wake,
+  adaptationWindowLimit, diagnostics, lifecycle, slots, budgetFor, errorMessage, wake,
 }) {
   const { store, textSnapshot, requiredProject, updateProject } = projectState;
   const { getSettings, connectionFor } = connections;
@@ -72,28 +72,7 @@ export function createAdaptationTasks({
     // hide an unresolved expression. They buy one planned attempt instead of owed coverage: this widens only
     // "should a job be planned", never "is the project settled", so an unsolvable adapter cannot pin a stage.
     const adapterAttemptPending = coverage => (coverage?.summary?.adapterCandidates ?? 0) > 0;
-    const reservations = new Set();
-    const acquireSlot = ({ worker: slot, signal: admissionSignal }) => {
-      if (slot === 0) { admissionSignal.throwIfAborted(); return () => {}; }
-      return new Promise((resolve, reject) => {
-        const id = `adaptation:${task.id}:${slot}`;
-        const clean = () => { taskSlotWaiters.delete(attempt); admissionSignal.removeEventListener('abort', cancel); };
-        const cancel = () => { clean(); reject(admissionSignal.reason ?? Object.assign(new Error('技术任务已停止'), { name: 'AbortError' })); };
-        const attempt = () => {
-          if (admissionSignal.aborted || lifecycle.closing || lifecycle.closed || !active.has(task.id)) { cancel(); return; }
-          if (active.size >= getSettings().concurrency) return;
-          clean();
-          active.set(id, { projectId, controller: active.get(task.id).controller }); reservations.add(id);
-          let released = false;
-          resolve(() => {
-            if (released) return;
-            released = true; reservations.delete(id); active.delete(id); wake();
-          });
-        };
-        taskSlotWaiters.add(attempt); admissionSignal.addEventListener('abort', cancel, { once: true });
-        if (admissionSignal.aborted) cancel(); else wake();
-      });
-    };
+    const acquireSlot = admission => slots.acquirePoolSlot(task.id, admission);
     let nativeWorkDir;
     const repairRequired = project.adaptationRequest?.kind === 'build-repair';
     const incrementalRecheck = project.adaptationRequest?.kind === 'incremental-recheck';
@@ -801,8 +780,6 @@ export function createAdaptationTasks({
           updateProject(projectId, { nativeStage: { ...current.nativeStage, retainedWorkbenches: cleanup.retained, workbenchCleanup: cleanup.results } });
         } catch (error) { addIssue(projectId, 'adaptation', `临时工作副本已保留：${errorMessage(error)}`, undefined, 'warning'); }
       }
-      for (const id of reservations) active.delete(id);
-      reservations.clear(); wake();
       if (nativeWorkDir) nativeTools.release({ workDir: path.dirname(nativeWorkDir) });
     }
   }

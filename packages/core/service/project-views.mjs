@@ -17,7 +17,7 @@ export const assistanceProjection = (project, installation) => {
 };
 
 export function createProjectViews({
-  projectState, connections, nativeRuntime, compactIssueDetails, active, building,
+  projectState, connections, nativeRuntime, compactIssueDetails, slots, building,
 }) {
   const { store, requiredProject, availableProject } = projectState;
   const { getSettings } = connections;
@@ -75,7 +75,7 @@ export function createProjectViews({
   const runtimeFor = (project, tasks, { summaryOnly = false } = {}) => {
     const list = tasks ?? [];
     const { counts } = store.taskStats(project.id);
-    const runtime = { active: active.size, limit: getSettings().concurrency,
+    const runtime = { active: slots.count, limit: getSettings().concurrency,
       queued: counts.queued ?? 0, running: counts.running ?? 0, jobs: [] };
     if (summaryOnly) return runtime;
     const adaptation = (project.adaptationProgress?.jobs ?? [])

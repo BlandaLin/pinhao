@@ -27,7 +27,7 @@ const fastPatterns = [
     'adaptation-zero', 'adapter-merge', 'adaptive-worker', 'available-text', 'connection-test',
     'generated-partial', 'glossary', 'glossary-scale', 'lifecycle', 'native-handoff',
     'native-recovery', 'native-text-contract', 'native-tools', 'provider', 'request-budget-regression', 'store',
-    'store-runtime-stats', 'task-index', 'translation-review-repair',
+    'store-runtime-stats', 'task-index', 'translation-review-repair', 'service-pool-admission',
   ].map(name => `packages/core/${name}.test.mjs`),
   ...promotedCoreTests,
   ...[

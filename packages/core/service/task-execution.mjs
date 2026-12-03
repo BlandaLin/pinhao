@@ -29,7 +29,7 @@ import { validateTextTranslation, verifiedCandidates, acceptedTextIds, modelNote
 
 export function createTaskExecution({
   projectState, connections, issues, nativeRuntime, buttons, voice, textMaterial, textRequests, reviewPlanning,
-  adaptation, imageTasks, lifecycle, active, refusals, textPausePending,
+  adaptation, imageTasks, lifecycle, slots, refusals, textPausePending,
   emit, errorMessage,
 }) {
   const {
@@ -243,7 +243,7 @@ export function createTaskExecution({
       store.putTask(projectId, { ...task, status: 'paused', error: message });
       updateProject(projectId, { status: 'paused', stage: '首批原生回写待处理', lastError: message });
       addIssue(projectId, 'native-sample', message, undefined, 'error');
-      for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
+      slots.cancelProject(projectId);
     };
     const commitCandidates = async (message, retainMissing = false) => {
       const currentCandidates = () => {
@@ -401,7 +401,7 @@ export function createTaskExecution({
       for (const unit of remaining) addIssue(projectId, 'local-skip', message, unit.id);
       if (remaining.length && getSettings().pauseOnLocalFailure && !retainMissing) {
         updateProject(projectId, { status: 'paused', stage: '等待重试', lastError: message });
-        for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
+        slots.cancelProject(projectId);
       } else if (requiredProject(projectId).status === 'running') updateProject(projectId, { stage: task.role === 'translation' ? '翻译' : '校对', lastError: undefined });
     };
     for (;;) {
@@ -554,7 +554,7 @@ export function createTaskExecution({
             store.putTask(projectId, { ...task, status: 'paused', error: message, lastFailure: failureDetails(error, task.requestHistory?.at(-1)) });
           });
           updateProject(projectId, { status: 'paused', stage: '等待重试', lastError: message });
-          for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
+          slots.cancelProject(projectId);
         } else {
           store.transaction(projectId, () => {
             for (const unit of units) { const latest = store.unit(projectId, unit.id); if (latest.revision === unit.revision && !isAutomationProtected(latest)) store.putUnit(projectId, { ...latest, ...skipRecord(projectId, latest, task.role) }); }

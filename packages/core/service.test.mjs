@@ -718,6 +718,41 @@ test('pause propagates cancellation, preserves revisions and supports continue',
   block = false; await service.startProject({ projectId: p.id });
   await waitForProjectCompletion(service, p.id);
 });
+test('a late translation holds its slot through pause and preserves the human revision on resume', async t => {
+  const gate = Promise.withResolvers(), requests = [];
+  let signal;
+  const { service, gameDir } = await fixture(t, { units: sameSceneUnits(2), provider: async args => {
+    requests.push(args.wire.payload.units.map(unit => unit.id));
+    if (requests.length === 1) { signal = args.signal; await gate.promise; }
+    return provider(args);
+  } });
+  const settings = (await service.snapshot()).settings;
+  await service.saveSettings({ ...settings, concurrency: 1, proofreading: false });
+  const { id: projectId } = await service.beginProject({ gameDir });
+  await eventually(async () => (await service.getProject({ projectId })).status === 'ready');
+  const [first, second] = (await service.listText({ projectId })).units;
+  await service.startProject({ projectId });
+  try {
+    await eventually(() => signal);
+    const paused = await service.pauseProject({ projectId });
+    assert.equal(signal.aborted, true);
+    assert.equal(paused.runtime.active, 1);
+    assert.equal((await service.testConnection()).ok, false);
+    await service.saveText({ projectId, unitId: first.id, expectedRevision: first.revision, translation: '人工定稿。' });
+  } finally { gate.resolve(); }
+  await eventually(async () => (await service.getProject({ projectId })).runtime.active === 0);
+  const paused = await service.getProject({ projectId });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.tasks.find(task => task.role === 'translation').status, 'paused');
+  await service.startProject({ projectId });
+  await waitForProjectCompletion(service, projectId);
+  const [human, translated] = (await service.listText({ projectId })).units;
+  assert.deepEqual([human.translation, human.revision], ['人工定稿。', first.revision + 1]);
+  assert.equal(translated.translation, `译文 ${second.source}`);
+  assert.deepEqual(requests[0], [first.id, second.id]);
+  assert.ok(requests.slice(1).flat().every(id => id === second.id));
+});
+
 test('all projects share the configured concurrency pool', async (t) => {
   let inFlight = 0, peak = 0, release;
   const firstWave = new Promise(resolve => { release = resolve; });

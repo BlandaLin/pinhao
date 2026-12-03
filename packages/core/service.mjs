@@ -11,7 +11,7 @@ import { sha256 } from '../exchange/index.mjs';
 import { removeArtifact } from './artifacts.mjs';
 import { createRecollectionManager } from './recollection.mjs';
 import { createRequestCooldown } from './request-recovery.mjs';
-import { sceneReviewView, createReviewPageLanes } from './review-round.mjs';
+import { sceneReviewView } from './review-round.mjs';
 import { loadTextRequestLedger } from './request-artifacts.mjs';
 import { groupUnits, createRunScope } from './unit-grouping.mjs';
 import { createButtonEquivalence } from './button-equivalence.mjs';
@@ -33,6 +33,7 @@ import { createTextRequests } from './service/text-requests.mjs';
 import { createTaskExecution } from './service/task-execution.mjs';
 import { createAdaptationTasks } from './service/adaptation.mjs';
 import { createImageTasks } from './service/image-tasks.mjs';
+import { createSlotManager } from './service/slot-manager.mjs';
 import { createRunControls } from './service/run-controls.mjs';
 import { createNativeRuntime } from './service/native-runtime.mjs';
 
@@ -55,11 +56,10 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const diagnostics = await stat(path.join(dataDir, 'diagnostics.on')).then(info => info.isFile(), () => false);
 
   const planning = new Map();
-  const reviewPageLanes = createReviewPageLanes();
 
   let scheduled = false;
-  const active = new Map();
-  const taskSlotWaiters = new Set();
+  const slots = createSlotManager({ getLimit: () => getSettings().concurrency,
+    isClosing: () => lifecycle.closing || lifecycle.closed, wake });
   const building = new Map();
   const preparing = new Map();
   const buildControllers = new Map();
@@ -92,7 +92,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   };
 
   const connections = createServiceSettings({
-    projectState, secrets, provider, defaultFontPath, defaultTargetLanguage, active, secretValues, emit,
+    projectState, secrets, provider, defaultFontPath, defaultTargetLanguage, slots, secretValues, emit,
     errorMessage, wake,
   });
   const { getSettings, connectionFor } = connections;
@@ -125,7 +125,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const { addIssue, resolveIssues } = issues;
 
   const views = createProjectViews({
-    projectState, connections, nativeRuntime, compactIssueDetails, active, building,
+    projectState, connections, nativeRuntime, compactIssueDetails, slots, building,
   });
   const { summary, projectContext, detail } = views;
 
@@ -175,7 +175,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   const reviewPlanning = createReviewPlanning({
     projectState, connections, issues, buttons, voice, textMaterial,
-    lifecycle, active, textPausePending, errorMessage, wake, dispatchQueued,
+    lifecycle, slots, textPausePending, errorMessage, wake, dispatchQueued,
   });
   const { saveReviewProgress, loadRound, currentNameChecks, openUnitIssues } = reviewPlanning;
 
@@ -186,7 +186,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
   const { plan } = taskPlanning;
 
   const textRequests = createTextRequests({
-    projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, reviewPageLanes,
+    projectState, connections, issues, buttons, voice, textMaterial, provider, diagnostics, slots,
     secretValues, cooldown, recoveryFor, textPausePending, connectionKey, emit, errorMessage,
   });
 
@@ -198,13 +198,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   const adaptation = createAdaptationTasks({
     projectState, connections, nativeRuntime, issues, taskPlanning, preparation, recordRoleMapsFor,
-    adaptationWindowLimit, diagnostics, lifecycle, active, taskSlotWaiters, budgetFor, errorMessage, wake,
+    adaptationWindowLimit, diagnostics, lifecycle, slots, budgetFor, errorMessage, wake,
   });
   const { executeAdaptation } = adaptation;
 
   const { executeTask } = createTaskExecution({
     projectState, connections, issues, nativeRuntime, buttons, voice, textMaterial, textRequests,
-    reviewPlanning, adaptation, imageTasks, lifecycle, active, refusals,
+    reviewPlanning, adaptation, imageTasks, lifecycle, slots, refusals,
     textPausePending, emit, errorMessage,
   });
 
@@ -214,7 +214,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     setImmediate(() => {
       scheduled = false;
       // Normal queued tasks retain admission priority; technical children fill only the spare slots.
-      void pump().finally(() => { for (const attempt of [...taskSlotWaiters]) attempt(); });
+      void pump().finally(slots.admitSurplus);
     });
   }
 
@@ -253,22 +253,26 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       - Number((right.kind === 'adaptation' ? 'technical' : 'text') === lastLane));
     if (tasks.length) adaptationDelays.delete(projectId);
     for (const task of tasks) {
-      if (active.has(task.id)) continue;
-      if (active.size >= getSettings().concurrency) break;
-      if (task.reviewPage && !reviewPageLanes.start(task, tasks, project, textSnapshot(projectId).context.unitById)) continue;
-      const controller = new AbortController();
-      active.set(task.id, { controller, projectId });
-      updateProject(projectId, { executionLanes: { ...requiredProject(projectId).executionLanes, lastServed: task.kind === 'adaptation' ? 'technical' : 'text' } });
-      if (lifecycle.closing || lifecycle.closed || controller.signal.aborted || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) {
-        reviewPageLanes.release(task); active.delete(task.id); break;
+      if (slots.full) break;
+      const slot = slots.tryAcquire(task, task.reviewPage && { queued: tasks, project, unitById: textSnapshot(projectId).context.unitById });
+      if (!slot) continue;
+      try {
+        updateProject(projectId, { executionLanes: { ...requiredProject(projectId).executionLanes, lastServed: task.kind === 'adaptation' ? 'technical' : 'text' } });
+        if (lifecycle.closing || lifecycle.closed || slot.signal.aborted || requiredProject(projectId).status !== 'running' || textPausePending(projectId)) {
+          slot.release();
+          break;
+        }
+      } catch (error) {
+        slot.release();
+        throw error;
       }
-      void executeTask(task, controller.signal).catch((error) => {
+      void executeTask(task, slot.signal).catch((error) => {
         if (!lifecycle.closed) {
           const current = store.one('tasks', task.id) ?? task;
           store.putTask(projectId, { ...current, status: 'paused', error: errorMessage(error) });
           addIssue(projectId, 'execution', errorMessage(error), undefined, 'error'); updateProject(projectId, { status: 'paused', stage: '等待继续', lastError: errorMessage(error) });
         }
-      }).finally(() => { reviewPageLanes.release(task); active.delete(task.id); wake(); });
+      }).finally(slot.release);
     }
     return tasks;
   }
@@ -277,7 +281,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     for (const project of projects().filter((p) => p.status === 'running')) {
       const pendingPause = textPausePending(project.id);
       if (pendingPause) {
-        if (![...active.values()].some(job => job.projectId === project.id)) {
+        if (!slots.hasProject(project.id)) {
           textRecovery.delete(project.id);
           updateProject(project.id, { status: 'paused', ...pendingPause });
         }
@@ -288,16 +292,15 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
         if (lifecycle.closing || lifecycle.closed) return;
         updateProject(project.id, { status: 'paused', stage: '制作进度已保存', lastError: errorMessage(error) });
         addIssue(project.id, 'planning', errorMessage(error), undefined, 'error');
-        for (const job of active.values()) if (job.projectId === project.id) job.controller.abort();
+        slots.cancelProject(project.id);
         continue;
       }
       if (lifecycle.closing || requiredProject(project.id).status !== 'running' || textPausePending(project.id)) continue;
       const tasks = dispatchQueued(project.id);
-      if (active.size >= getSettings().concurrency) return;
-      if (!tasks.length && ![...active.values()].some((job) => job.projectId === project.id) && !building.has(project.id)) {
+      if (slots.full) return;
+      if (!tasks.length && !slots.hasProject(project.id) && !building.has(project.id)) {
         const current = requiredProject(project.id);
         if (current.adaptationRequest && !current.adaptationDeferred) { scheduleAdaptationWake(project.id); continue; }
-        if (active.size >= getSettings().concurrency) return;
         const mode = current.runConfig?.mode, inScope = createRunScope(current.runConfig?.scopeUnitIds);
         const proofreading = current.runConfig?.proofreading ?? getSettings().proofreading;
         const units = textSnapshot(project.id).units;
@@ -312,12 +315,11 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
             updateProject(project.id, { status: 'paused', stage: '文字任务待处理', lastError: '本轮文字任务均未取得有效返回。已保留基线，请检查模型后继续，或导出文字工作包。' });
             continue;
           }
-          const taskId = `build:${project.id}`;
-          const controller = new AbortController();
-          active.set(taskId, { controller, projectId: project.id });
-          void api.buildProject({ projectId: project.id, signal: controller.signal }).catch((error) => {
+          const slot = slots.tryAcquire({ id: `build:${project.id}`, projectId: project.id, kind: 'build' });
+          if (!slot) continue;
+          void api.buildProject({ projectId: project.id, signal: slot.signal }).catch((error) => {
             if (!lifecycle.closed && !/^WOLF_/.test(error.code)) { addIssue(project.id, 'build', errorMessage(error), undefined, 'error'); updateProject(project.id, { status: error.repairQueued ? 'running' : 'paused', stage: error.repairQueued ? '技术 Agent 正在修复构建' : '构建待处理', lastError: errorMessage(error) }); }
-          }).finally(() => { active.delete(taskId); wake(); });
+          }).finally(slot.release);
         }
       }
     }
@@ -325,7 +327,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
 
   const runControls = createRunControls({
     projectState, connections, nativeRuntime, issues, views, reviewPlanning, taskPlanning, adaptation,
-    preparation, planning, active, building, preparing, buildControllers, operations, cleaning, refusals,
+    preparation, planning, slots, building, preparing, buildControllers, operations, cleaning, refusals,
     textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake,
     revokeStarts,
   });
@@ -335,7 +337,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       all: store.all, one: store.one, put: store.put, transaction: store.transaction, removeBuild: store.removeBuild },
     getSettings, getNativeRevision: () => nativeRuntime.revision,
     requiredProject, availableProject, updateProject, readProjectLcfMode, building, buildControllers, cleaning,
-    isPreparing: id => preparing.has(id), hasActiveJobs: projectId => [...active.values()].some(job => job.projectId === projectId),
+    isPreparing: id => preparing.has(id), hasActiveJobs: slots.hasProject,
     retryBuild: input => api.buildProject(input),
     workerCall, getLab, loadScripts, loadImages, materializeSource: nativeTools.materializeSource, runtimeVerifier,
     validateTextTranslation, assistanceProjection, storageFailure, storageFailureMessage,
@@ -360,7 +362,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     async setWorkspaceExecution({ projectId, granted }) {
       const project = requiredProject(projectId);
       if (typeof granted !== 'boolean') throw new Error('请选择允许或撤销本地技术脚本执行');
-      if (!granted && (project.status === 'running' || [...active.values()].some(job => job.projectId === projectId))) throw new Error('请先暂停项目，等待技术脚本结束后撤销授权');
+      if (!granted && (project.status === 'running' || slots.hasProject(projectId))) throw new Error('请先暂停项目，等待技术脚本结束后撤销授权');
       updateProject(projectId, { workspaceExecution: { granted, mode: 'current-user', ...(granted ? { grantedAt: now() } : {}) } });
       return detail(projectId);
     },
@@ -405,7 +407,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       const head = project => ({ id: project.id, status: project.status, stage: project.stage,
         createdAt: project.createdAt, updatedAt: project.updatedAt, workspaceDir: project.workspaceDir,
         runId: project.runConfig?.runId, runMode: project.runConfig?.mode,
-        inFlight: [...active.values()].filter(job => job.projectId === project.id).length });
+        inFlight: slots.projectTasks(project.id).length });
       if (!projectId) return projects().map(head);
       return { ...head(requiredProject(projectId)), ...store.diagnosticStats(projectId) };
     },
@@ -443,7 +445,7 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       if (lifecycle.closing || lifecycle.closed) throw new Error('工作台正在关闭');
       const project = await store.reconnectProject({ workspaceDir });
       const id = project.id;
-      if (preparing.has(id) || building.has(id) || cleaning.has(id) || [...active.values(), ...operations.values()].some(job => job.projectId === id)) throw new Error('该工程正在处理中，请暂停后重新打开');
+      if (preparing.has(id) || building.has(id) || cleaning.has(id) || slots.hasProject(id) || [...operations.values()].some(job => job.projectId === id)) throw new Error('该工程正在处理中，请暂停后重新打开');
       projectState.invalidateSnapshots(id);
       pauseInterruptedWork(id);
       await backfillTextEvidence(requiredProject(id));
@@ -504,14 +506,14 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
       await catalogReady;
       recollection.close();
       for (const project of projects()) if (project.status === 'running') updateProject(project.id, { status: 'paused', stage: '等待继续' });
-      for (const job of active.values()) job.controller.abort();
+      slots.cancelAll();
       for (const job of preparing.values()) job.controller.abort();
       for (const controller of buildControllers.values()) controller.abort();
       if (nativeRuntime.loadedLab) await (await nativeRuntime.loadedLab)?.closeExecution?.();
       await worker.closeExecution?.();
       // Wait for transports to finish their cancellation handlers before closing SQLite.
       const deadline = Date.now() + 5000;
-      while ((active.size || building.size || preparing.size || operations.size) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+      while ((slots.count || building.size || preparing.size || operations.size) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
       await Promise.allSettled([...planning.values()]);
       lifecycle.closed = true;
       projectState.clear();
@@ -582,7 +584,13 @@ export async function createService({ dataDir, worker, secrets, provider = sdkPr
     }
     if (!records.some(record => !['integrated', 'stale'].includes(store.one('acceptance_receipts', record.id)?.status))) continue;
     const task = store.tasks(project.id).find(task => task.kind === 'adaptation');
-    if (task) await executeAdaptation({ ...task, reconciliationOnly: true }, new AbortController().signal);
+    if (task) {
+      // Startup recovery runs serially before the service accepts commands.
+      const slot = slots.tryAcquire(task);
+      if (!slot) throw new Error('无法为技术成果恢复取得任务名额');
+      try { await executeAdaptation({ ...task, reconciliationOnly: true }, slot.signal); }
+      finally { slot.release(); }
+    }
   }
   return api;
 }

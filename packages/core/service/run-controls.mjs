@@ -33,7 +33,7 @@ function normalizeMissingClues(input) {
 
 export function createRunControls({
   projectState, connections, nativeRuntime, issues, views, reviewPlanning, taskPlanning, adaptation,
-  preparation, planning, active, building, preparing, buildControllers, operations, cleaning, refusals,
+  preparation, planning, slots, building, preparing, buildControllers, operations, cleaning, refusals,
   textRecovery, assertAdaptationAllowance, recollection, wake, clearAdaptationWake, revokeStarts,
 }) {
   const { store, textSnapshot, requiredProject, availableProject, updateProject } = projectState;
@@ -54,7 +54,7 @@ export function createRunControls({
       const project = availableProject(projectId);
       if (project.lcfSelectionRequired || project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError ?? project.lastError ?? '请先确认 LCF 版本');
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再切换处理阶段');
-      while ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId)) {
+      while (slots.hasProject(projectId) || building.has(projectId)) {
         signal.throwIfAborted();
         await new Promise(resolve => setTimeout(resolve, 10));
       }
@@ -72,7 +72,7 @@ export function createRunControls({
       if (lcfEngine !== undefined) {
         checkLcfEngine(lcfEngine);
         if (project.engine !== lcfFamily) throw new Error('仅 RPG Maker 2000/2003 工程可以选择 LCF 版本');
-        if (building.has(projectId) || [...active.values()].some(job => job.projectId === projectId)) throw new Error('请等待当前操作结束后核对 LCF 版本');
+        if (building.has(projectId) || slots.hasProject(projectId)) throw new Error('请等待当前操作结束后核对 LCF 版本');
         project = await readProjectLcfMode(project, signal);
         signal.throwIfAborted();
         if (project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError);
@@ -220,7 +220,7 @@ export function createRunControls({
       await planning.get(projectId);
       signal.throwIfAborted();
       while (requiredProject(projectId).runConfig?.windowId === requestedWindow
-          && ([...active.values()].some(job => job.projectId === projectId) || building.has(projectId))) {
+          && (slots.hasProject(projectId) || building.has(projectId))) {
         await new Promise(resolve => setTimeout(resolve, 10));
         signal.throwIfAborted();
       }
@@ -340,7 +340,7 @@ export function createRunControls({
       clearAdaptationWake(projectId);
       textRecovery.delete(projectId);
       updateProject(projectId, { status: 'paused', stage: '已暂停' });
-      for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
+      slots.cancelProject(projectId);
       for (const task of store.tasks(projectId, { statuses: ['queued'] })) store.putTask(projectId, { ...task, status: 'paused' });
       return detail(projectId);
     },
@@ -354,12 +354,12 @@ export function createRunControls({
       preparation?.controller.abort();
       recollection.cancel(projectId);
       buildControllers.get(projectId)?.abort();
-      for (const job of active.values()) if (job.projectId === projectId) job.controller.abort();
+      slots.cancelProject(projectId);
       for (const task of store.tasks(projectId, { statuses: ['queued'] })) store.putTask(projectId, { ...task, status: 'paused' });
       await preparation?.done;
       await planning.get(projectId);
       await Promise.allSettled([...operations.values()].filter((operation) => operation.projectId === projectId).map((operation) => operation.promise));
-      while ([...active.values()].some((job) => job.projectId === projectId) || building.has(projectId)) await new Promise((resolve) => setTimeout(resolve, 10));
+      while (slots.hasProject(projectId) || building.has(projectId)) await new Promise((resolve) => setTimeout(resolve, 10));
       updateProject(projectId, { status: 'paused', stage: preparation ? '准备已取消' : '已暂停', lastError: undefined });
       return detail(projectId);
     },

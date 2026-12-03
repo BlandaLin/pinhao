@@ -30,7 +30,7 @@ export const publicSettings = (value) => {
 };
 
 export function createServiceSettings({
-  projectState, secrets, provider, defaultFontPath, defaultTargetLanguage, active, secretValues, emit,
+  projectState, secrets, provider, defaultFontPath, defaultTargetLanguage, slots, secretValues, emit,
   errorMessage, wake,
 }) {
   const { store } = projectState;
@@ -107,10 +107,8 @@ export function createServiceSettings({
       return listModelsForConnection(input, role === 'shared' ? settings.connection : configuredConnection(role), secrets);
     },
     async testConnection({ role = 'translation' } = {}) {
-      if (active.size >= settings.concurrency) return { ok: false, message: '任务池正在处理模型请求，请稍后测试连接。' };
-      const jobId = `connection:${randomUUID()}`;
-      const controller = new AbortController();
-      active.set(jobId, { controller });
+      const slot = slots.tryAcquire({ id: `connection:${randomUUID()}`, kind: 'connection' });
+      if (!slot) return { ok: false, message: '任务池正在处理模型请求，请稍后测试连接。' };
       try {
         const taskRole = role === 'shared' ? 'translation' : role;
         const connection = await connectionFor(taskRole, role === 'shared' ? settings.connection : undefined);
@@ -120,7 +118,7 @@ export function createServiceSettings({
         const result = await provider({ role: taskRole, connection,
           system: wire ? `这是短文字连接测试。${wire.review ? '逐条校对现译' : '翻译原文'}，目标语言：${settings.targetLanguage}。按下方分段协议交付，不附加说明。` : 'Reply only with JSON: {"records":[]}',
           prompt: wire?.prompt ?? '连接测试。请返回 {"records":[]}。', ...(wire ? { wire } : {}),
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]) });
+          signal: AbortSignal.any([slot.signal, AbortSignal.timeout(20000)]) });
         const valid = !wire ? Array.isArray(result?.records) : wire.review ? result?.review?.reviewedIds?.includes('connection-probe')
           : result?.records?.length === 1 && result.records[0].id === 'connection-probe' && typeof result.records[0].translation === 'string' && Boolean(result.records[0].translation.trim());
         if (!valid || result.responseRepair || result.evidenceRequests?.length) throw Object.assign(
@@ -142,7 +140,7 @@ export function createServiceSettings({
           ...(error?.retryAfterMs != null && Number.isFinite(retryAfterMs) && retryAfterMs >= 0 ? { retryAfterMs } : {}),
         };
       }
-      finally { active.delete(jobId); wake(); }
+      finally { slot.release(); }
     },
   };
 

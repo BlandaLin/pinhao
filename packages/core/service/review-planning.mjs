@@ -28,7 +28,7 @@ export function reviewConcernIds(units, glossary, issues) {
 
 export function createReviewPlanning({
   projectState, connections, issues, buttons, voice, textMaterial,
-  lifecycle, active, textPausePending, errorMessage, wake, dispatchQueued,
+  lifecycle, slots, textPausePending, errorMessage, wake, dispatchQueued,
 }) {
   const { reviewWrites, store, textSnapshot, requiredProject, updateProject, commitUnit } = projectState;
   const { getSettings } = connections;
@@ -184,7 +184,7 @@ export function createReviewPlanning({
       const affected = new Set(refreshed.changedIds);
       for (const task of tasks) {
         if (task.reviewReadIds?.some(id => affected.has(id))) {
-          active.get(task.id)?.controller.abort(); store.putTask(projectId, { ...task, status: 'stale' });
+          slots.cancelTask(task.id); store.putTask(projectId, { ...task, status: 'stale' });
         }
       }
       await persistRound(projectId, round);
@@ -203,7 +203,7 @@ export function createReviewPlanning({
       for (const task of tasks.filter(task => task.reviewStage === stage && task.status !== 'stale')) {
         if (valid.has(task.id)) {
           if (!planned.has(task.reviewScopeId) && ['queued', 'running'].includes(task.status)) {
-            active.get(task.id)?.controller.abort(); store.putTask(projectId, { ...task, status: 'paused' }); task.status = 'paused';
+            slots.cancelTask(task.id); store.putTask(projectId, { ...task, status: 'paused' }); task.status = 'paused';
           }
           if (changedView && task.status === 'succeeded' && task.candidateReadBindings) {
             const candidates = new Map(verifiedCandidates(task).map(record => [record.id, record]));
@@ -219,10 +219,10 @@ export function createReviewPlanning({
           }
           continue;
         }
-        active.get(task.id)?.controller.abort(); store.putTask(projectId, { ...task, status: 'stale' }); task.status = 'stale';
+        slots.cancelTask(task.id); store.putTask(projectId, { ...task, status: 'stale' }); task.status = 'stale';
       }
     }
-    if (round.stage === 'scene' && ![...active.values()].some(job => job.projectId === projectId))
+    if (round.stage === 'scene' && !slots.hasProject(projectId))
       check.version = finalizeIndependentReview(store, round, tasks, commitUnit, check.version);
     if (round.stage === 'scene' && reviewStageComplete(round, tasks, 'scene')) {
       round = await persistRound(projectId, { ...round, stage: 'consistency' });
