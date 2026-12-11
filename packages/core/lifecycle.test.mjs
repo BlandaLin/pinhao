@@ -40,7 +40,7 @@ async function fixture(t, options = {}) {
     throw new Error(`Unexpected fixture worker ${command}`);
   };
   const open = () => createService({ dataDir, worker, scriptTools: null, onChanged: options.onChanged,
-    technicalProvider: async () => ({ decision: 'native', summary: 'neutral technical fixture' }), provider: async (args) => {
+    provider: async (args) => {
     const payload = args.wire.payload; requests.push({ role: args.role, ...payload });
     if (options.provider) return options.provider(args, payload);
     if (args.role === 'proofreading') {

@@ -15,7 +15,7 @@ async function runnerFixture(t) {
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, 'work');
   await mkdir(gameDir); await mkdir(workspaceDir); await writeFile(path.join(gameDir, 'story.txt'), 'A complete sentence.');
   const launches = [], sessions = [], prompts = [];
-  const session = id => ({ run: async prompt => {
+  const session = () => ({ run: async prompt => {
     prompts.push(prompt);
     return { events: [{ type: 'turn/end', data: { reason: { kind: 'error', error: { code: 'FIXTURE_STOP', message: 'Stop this local contract fixture' } } } }] };
   } });
@@ -23,11 +23,11 @@ async function runnerFixture(t) {
     connection: { baseUrl: 'https://not-used.invalid/v1', model: 'model-a', apiKey: 'local-fixture-only' },
     gameDir, workspaceDir, statePath: path.join(workspaceDir, 'progress.jsonl'), coverage: { needsAdaptation: true },
     requestContext: { adaptationRequestId: 'request' }, lab: { listTools: async () => [], tryRecipes: async () => null },
-    dsh: { relayFactory: undefined, harnessFactory: async launch => {
+    dsh: { harnessFactory: async launch => {
       launches.push(launch);
       return { start: async () => {}, close: async () => {},
-        session: id => { sessions.push({ method: 'new', id }); return session(id); },
-        resumeSession: async id => { sessions.push({ method: 'resume', id }); return session(id); } };
+        session: id => { sessions.push({ method: 'new', id }); return session(); },
+        resumeSession: async id => { sessions.push({ method: 'resume', id }); return session(); } };
     }, relayFactory: async () => ({ baseUrl: 'http://127.0.0.1:1/v1', apiKey: 'job-token', model: 'model-a', failure: () => null, close: async () => {} }) } };
   return { options, launches, sessions, prompts };
 }

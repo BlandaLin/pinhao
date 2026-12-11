@@ -127,7 +127,6 @@ for (const { composite, repairSucceeds, repeatBinding } of repairCases) test(rep
     throw new Error(`Unexpected neutral command ${command}`);
   };
   const service = await createService({ dataDir, worker, adapterLab: lab, scriptTools: null, imageTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral verified preparation' }),
     provider: async ({ wire }) => {
       const payload = wire.payload;
       requests.push(...payload.units.map(unit => unit.id));

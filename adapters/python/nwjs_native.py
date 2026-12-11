@@ -11,6 +11,7 @@ import tempfile
 import zipfile
 
 from rgss_archive import destination, safe_relative
+import release_notes
 
 TEXT_SUFFIXES = {'.ks', '.tjs', '.js', '.json', '.html', '.htm', '.css', '.txt'}
 
@@ -225,6 +226,5 @@ def assemble(game, work, built, output, metadata, manifest, font, inventory, hel
     inventory['warnings'].append('NW.js ZIP package rebuilt; game launch and layout acceptance pending')
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
-        (output / '使用说明-拼好汉化.txt').write_text('本汉化成果由拼好汉化免费分享。切勿付费购买。\n'
-                                                        '启动原游戏程序即可游玩，汉化文字已内嵌。\n', encoding='utf-8')
+        release_notes.write_instructions(output, '本汉化成果由拼好汉化免费分享。切勿付费购买。', release_notes.EMBEDDED_LAUNCH)
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json')}

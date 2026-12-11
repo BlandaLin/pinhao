@@ -54,7 +54,7 @@ export function Heading({
   );
 }
 
-export const statuses: Record<ProjectStatus, string> = {
+const statuses: Record<ProjectStatus, string> = {
   preparing: tr("整理游戏"),
   ready: tr("准备就绪"),
   running: tr("正在制作"),

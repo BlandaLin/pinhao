@@ -92,7 +92,7 @@ def _canvas_call_sites(methods, sources, arguments):
             continue
         seen.add(method)
         ignored = None
-        file, header, body = methods[method]
+        file, _, body = methods[method]
         code = sources[file][1]
         for indent, offset, statement in body:
             if ignored is not None and indent >= ignored:

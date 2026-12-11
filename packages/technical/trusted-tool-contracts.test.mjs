@@ -212,7 +212,6 @@ test('typed native review binds its default resource and rejects diagnostic or s
 test('typed native errors retain structured recovery instructions rather than exposing CLI parameters', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-native-typed-errors-'));
   t.after(async () => { await rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 }); });
-  const groupId = `native-review-v1:${'a'.repeat(16)}:${'b'.repeat(24)}`;
   let code = 'NATIVE_REVIEW_GROUP_MISSING', count = 0;
   const session = adaptationTools({ project: { id: 'neutral', engine: 'Unity' }, inventory: {}, gameDir: root,
     workspaceDir: path.join(root, 'work'), assignment: { id: 'resource', files: ['Game_Data/level24'] },

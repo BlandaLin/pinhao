@@ -1,3 +1,4 @@
+import { proofControlSyntaxV1 } from '../exchange/native-text.mjs';
 import { fixedTranslationTokens, sha256, templateTokenPattern } from '../exchange/index.mjs';
 import { confirmedSourceFact } from '../exchange/source-context.mjs';
 import { containsTerm, glossaryConflicts, lockedNameMismatches, matchesLockedNameTranslation, relevantGlossary } from './glossary.mjs';
@@ -132,7 +133,7 @@ function semantics(project, unit, position) {
     purpose: text(context.displayPurpose) ? context.displayPurpose : undefined };
   const roleSignature = carryoverDigest(roles), branchSignature = carryoverDigest(branches);
   const reading = languageContext(context, { includeSourceContext: false });
-  const contextSignature = carryoverDigest([native, select(context, contextFields), ...Object.values(roleKeys).map(keys => select(context, keys)),
+  const contextSignature = carryoverDigest([native, select({ ...context, protectedControlSyntax: proofControlSyntaxV1(context) }, contextFields), ...Object.values(roleKeys).map(keys => select(context, keys)),
     select(context, ['branch', 'branchPath', 'branch_path', 'choice']), select(reading, ['reading', 'references', 'evidence'])]);
   return { displayPurpose, roleSignature, branchSignature, contextSignature,
     semanticSignature: carryoverDigest([displayPurpose, roleSignature, branchSignature, contextSignature]),

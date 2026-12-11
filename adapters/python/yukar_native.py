@@ -20,6 +20,7 @@ import yukar_archive as containers
 import asset_overlay
 import adapter_overlay
 import font_inspection
+import release_notes
 
 ENGINES = ('SMILE GAME BUILDER', 'RPG Developer Bakin')
 READY = 'native_yukar_catalog_roundtrip'
@@ -499,6 +500,7 @@ def assemble(args, helpers):
     inventory.update(status='assembled_structurally_checked', nativeFiles=len(metadata['recordMap']), launchers=launchers)
     helpers.json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
-        (output / '使用说明-拼好汉化.txt').write_text('本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n启动原游戏程序即可游玩，汉化文字已回写原生资源。\n感谢原作者与参与制作的同好，祝游玩愉快。\n', encoding='utf-8')
+        release_notes.write_instructions(output, release_notes.SHARING_NOTICE,
+                                         '启动原游戏程序即可游玩，汉化文字已回写原生资源。', release_notes.NATIVE_CREDITS)
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),
             'launchPath': str(output / launch) if launch else None}

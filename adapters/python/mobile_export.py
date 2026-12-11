@@ -1,7 +1,7 @@
 """Prepare an existing MV/MZ build as a JoiPlay RGA using its documented ZIP layout."""
 import hashlib
 import json
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 import re
 import zipfile
 

@@ -288,13 +288,23 @@ export async function applySupplementalText({ adapterBuilds = [], gameDir, build
   }
 }
 
+function supplementFailure(index, cause) {
+  const field = `adapters[${index}]`;
+  return { ...cause, code: cause?.code ?? (cause ? 'ADAPTER_SUPPLEMENT_FAILED' : 'ADAPTER_SUPPLEMENT_MISSING'),
+    message: `补充适配器 ${field}：${cause?.message ?? '找不到已选写入器的绑定'}`,
+    evidence: { field, ...cause?.evidence, supplement: field } };
+}
+
 /** Native containers keep their mature assembler; supplemental adapters contribute checked overlays. */
 export function createAdaptiveWorker({ nativeWorker, getLab }) {
   const worker = async (command, args, control = {}) => {
     if (!args.workspaceDir || !['validate', 'roundtrip', 'build', 'assemble'].includes(command)) return nativeWorker(command, args, control);
     let composite;
     try { composite = await readSupplementManifest(args.workspaceDir, args.compositeManifestRef); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+      if (args.compositeManifestRef) throw formatFailure('ADAPTER_MANIFEST_MISSING', '找不到已发布的补充适配快照', { field: 'compositeManifestRef.file', file: args.compositeManifestRef.file });
+    }
     const lab = await getLab();
     if (!composite) return (await lab.dispatch(command, args, control.signal)) ?? nativeWorker(command, args, control);
     if (composite.format !== 'pinhao-composite-adapter-1' || !Array.isArray(composite.adapters)) throw new Error('补充适配绑定格式有误');
@@ -305,7 +315,20 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
     if (command === 'validate' || command === 'roundtrip') {
       const native = await baseWorker();
       if (native?.ok === false) return native;
-      for (const item of composite.adapters) await lab.dispatch(command, { projectId: args.projectId, workspaceDir: item.workspaceDir, translations: translations.filter(record => item.unitIds.includes(record.id ?? record.legacyId)) }, control.signal);
+      for (const [index, item] of composite.adapters.entries()) {
+        const selected = translations.filter(record => item.unitIds.includes(record.id ?? record.legacyId));
+        let error;
+        try {
+          const check = await lab.dispatch(command, { projectId: args.projectId, workspaceDir: item.workspaceDir, translations: selected }, control.signal);
+          const passed = command === 'validate' ? check?.valid === true : check?.passed === true;
+          if (passed && check.ok !== false && check.valid !== false && check.passed !== false && check.byteIdentical !== false) continue;
+          error = supplementFailure(index, check == null ? undefined : check.error ?? new Error('写入器未通过验证'));
+        } catch (cause) {
+          control.signal?.throwIfAborted();
+          error = supplementFailure(index, cause);
+        }
+        return command === 'validate' ? { valid: false, error } : { passed: false, error };
+      }
       return native;
     }
     if (command === 'build') {
@@ -325,6 +348,7 @@ export function createAdaptiveWorker({ nativeWorker, getLab }) {
         const item = composite.adapters[index];
         const selected = translations.filter(record => item.unitIds.includes(record.id ?? record.legacyId));
         const build = await lab.dispatch('build', { projectId: args.projectId, workspaceDir: item.workspaceDir, outputDir: path.join(path.dirname(args.outputDir), 'adapted', String(index)), translations: selected }, control.signal);
+        if (!build) throw Object.assign(new Error(), supplementFailure(index));
         adapterBuilds.push({ ...item, buildDir: build.buildDir, buildHashes: build.resourceHashes, buildReceiptId: build.buildReceiptId, representationContracts: build.representationContracts, verificationPlan: build.verificationPlan ?? item.verificationPlan, groupReceipts: build.groupReceipts, translations: selected });
       }
       return wrapped ? { ...native, result: { ...result, adapterBuilds } } : { ...result, adapterBuilds };

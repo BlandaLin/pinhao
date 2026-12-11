@@ -69,7 +69,7 @@ const jobPriority = coverage => {
 const prefilteredOf = coverage => [...(coverage?.informationalItems ?? []), ...(coverage?.nonTextReviewItems ?? [])]
   .filter(item => typeof item?.prefiltered === 'string');
 
-export function prefilteredSummary(coverage) {
+function prefilteredSummary(coverage) {
   const items = prefilteredOf(coverage);
   const reasons = {};
   for (const item of items) reasons[item.prefiltered] = (reasons[item.prefiltered] ?? 0) + 1;

@@ -163,6 +163,19 @@ async function expectBlocked(f, service, reason, item) {
   assert.deepEqual(targetState(f.target), before);
 }
 
+test('a pre-projection human confirmation remains eligible after the native syntax is recovered', async t => {
+  const f = await fixture(t);
+  const source = await f.game(f.service, 'Previous edition', [position()]);
+  const target = await f.game(f.service, 'New edition', [position()]);
+  const original = await readUnit(f.service, source);
+  patchRecord(source, 'units', original.id, { context: { ...original.context, protectedControlSyntax: 'rpgmaker-v1' } });
+  const saved = await edit(f.service, source, oldTranslation);
+  patchRecord(source, 'units', saved.id, { context: { ...saved.context, syntax: 'godot_plain', syntaxVersion: 1,
+    protectedControlSyntax: 'godot_plain-v1' } });
+  await bind(f.service, source, target);
+  assert.equal((await preview(f.service, target)).sourceTranslation, oldTranslation);
+});
+
 test('explicitly bound editions with different names and resource hashes carry one current human final, exactly once', async t => {
   const f = await pair(t, { establish: false });
   assert.notEqual(f.source.name, f.target.name);

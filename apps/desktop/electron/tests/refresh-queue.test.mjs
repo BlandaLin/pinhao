@@ -1,13 +1,36 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
-import { createRefreshQueue } from '../../src/refresh-queue.ts';
+import { createChangeTracker, createRefreshQueue } from '../../src/refresh-queue.ts';
 
 function deferred() {
   let resolve;
   const promise = new Promise(done => { resolve = done; });
   return { promise, resolve };
 }
+
+test('batched project changes keep every affected ID and a legacy push promotes the whole batch', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });
+  const changes = createChangeTracker(), reads = [];
+  const queue = createRefreshQueue(async (force, ids) => reads.push([force, [...ids]]));
+  t.after(() => queue.dispose());
+  await queue.request();
+  changes.snapshot({ streamId: 'worker', revision: 0 });
+  const push = (id, revision) => queue.notify(changes.notification({ scope: 'project', projectId: id, revision }));
+  push('a', 1); push('b', 2); push('a', 3);
+  t.mock.timers.tick(500); await setImmediate();
+  assert.deepEqual(reads.at(-1), [false, ['a', 'b']]);
+  push('b', 4); queue.notify(changes.notification());
+  t.mock.timers.tick(500); await setImmediate();
+  assert.deepEqual(reads.at(-1), [true, ['b']]);
+  assert.equal(changes.snapshot({ streamId: 'worker', revision: 5 }), true);
+  assert.equal(changes.notification({ scope: 'unknown', revision: 6 }), true);
+  assert.equal(changes.notification({ scope: 'project', revision: 7 }), true);
+  assert.equal(changes.notification({ scope: 'project', projectId: 'b' }), true);
+  assert.equal(changes.snapshot({ streamId: 'worker' }), true);
+  assert.equal(changes.snapshot({ streamId: 'worker', revision: 8 }), true);
+  assert.equal(changes.snapshot({ streamId: 'worker', revision: 9 }), true, 'poll detects a dropped final push');
+});
 
 test('progress notifications coalesce and retain the final change in a burst', async t => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: 1000 });

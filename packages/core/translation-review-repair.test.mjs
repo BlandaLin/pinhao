@@ -32,7 +32,6 @@ async function fixture(t, { units = rows(16), concurrency = 1, provider, seed } 
   const gameDir = path.join(root, 'neutral-original'), dataDir = path.join(root, 'data'), releases = [];
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'Immutable neutral fixture.');
   const service = await createService({ dataDir, scriptTools: null, provider,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native route', selectedCandidateIds: [] }),
     worker: async (command, input) => {
       if (command === 'probe') return { engine: 'MZ' };
       if (command === 'extract') { await mkdir(input.workspaceDir, { recursive: true }); return { units, workspaceDir: input.workspaceDir, sourceFingerprint: sha256(units) }; }

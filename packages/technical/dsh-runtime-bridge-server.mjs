@@ -13,7 +13,7 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
   gameDir, workspaceDir, getLessons = () => [], onFatal = () => {}, initialWaitMs = 1000, heartbeatMs = 15000 }) {
   const token = randomBytes(32).toString('hex'), sockets = new Set(), active = new Set();
   const pendingRuns = state.backend.pendingRuns ??= {};
-  let closed = false;
+  let closed = false, pause, restored;
   const rememberPage = async (row, result, input = {}) => {
     if ((input.cursor ?? 0) === (row.cursor ?? 0) && Number.isSafeInteger(result.nextCursor)) row.cursor = result.nextCursor;
     row.captureGeneration = result.captureGeneration ?? row.captureGeneration;
@@ -56,23 +56,28 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
       let value;
       if (input.url === '/definitions' && input.method === 'GET') value = bridge.definitions();
       else if (input.url === '/status' && input.method === 'GET') value = { done: bridge.session.done(), lessons: renderLessons(getLessons()) };
+      else if (input.url === '/step' && input.method === 'POST' && pause) value = { decision: pause };
       else if (input.url === '/step' && input.method === 'POST') {
         await bridge.session.control.step();
         const decision = bridge.session.control.decision({ complete: bridge.session.done() });
         state.noProgressSteps = state.control.watch.stepsSinceMaterial;
-        if (['replan', 'pause'].includes(decision.action) && !bridge.session.done()) {
+        if (decision.action === 'pause') {
+          pause = decision;
+          state.continuation = decision;
+          state.stopReason = decision.reasonCode;
+          await persist(state);
+        } else if (decision.action === 'replan') {
           state.strategyDirective = decision.reasonCode === 'REPEATED_EXPLORATION'
             ? `Host review: ${decision.reasonCode}. Stop writing or running probe scripts for this structure. Use saved evidence to call write_text_adapter, write_literal_adapter or write_python_adapter, then validate_adapter. Use manage_native_review for a native resource, or save a concrete blocker with its evidence and finish.`
             : `Host review: ${decision.reasonCode}. Inspect saved evidence and ready work items ${JSON.stringify(decision.itemIds)}; validate or submit an existing candidate, change the failed approach, or save a concrete evidenced blocker. Do not repeat the same investigation.`;
-          await bridge.session.control.review({ ...decision, action: 'replan',
-            recoveryAllowanceId: decision.recoveryAllowanceId ?? `dsh-review-${state.control.logicalSteps}` });
+          await bridge.session.control.review(decision);
         }
         value = { done: bridge.session.done(), strategy: state.strategyDirective ?? '',
           lessons: renderLessons(getLessons()), decision, workItems: bridge.session.control.workingSet() };
       }
       else if (input.url === '/restored' && input.method === 'POST') {
         if (body.sessionId !== bridge.binding.sessionId || !['startup', 'resume'].includes(body.source)) throw fault('DSH_BRIDGE_IDENTITY', 'Unexpected restored session');
-        state.backend.restoredSession = { ...body, observedAt: new Date().toISOString() };
+        restored = state.backend.restoredSession = { ...body, observedAt: new Date().toISOString() };
         await persist(state); value = { recorded: true };
       }
       else if (input.url === '/runtime-manifest' && input.method === 'POST') {
@@ -113,6 +118,8 @@ export async function createDshRuntimeBridgeServer({ bridge, state, signal, pers
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => { server.removeListener('error', reject); resolve(); }); });
   return {
     url: `http://127.0.0.1:${server.address().port}`, token,
+    paused: () => pause,
+    restored: () => restored,
     async completedRuns({ wait = false } = {}) {
       const results = [];
       for (const row of Object.values(pendingRuns)) {

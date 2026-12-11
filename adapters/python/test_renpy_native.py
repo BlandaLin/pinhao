@@ -14,6 +14,7 @@ import renpy_native
 import source_native
 import text_formats
 from test_source_worker import rpa
+from test_support import assert_release_notes
 
 
 def compiled_fixture(legacy=False, unknown=False, *, dialogue='Welcome [player_name].', label_name='start'):
@@ -392,6 +393,10 @@ class RenPyNativeTests(unittest.TestCase):
         unchanged = self.root / 'unchanged'
         worker.assemble({'gameDir': str(game), 'workspaceDir': str(work), 'buildDir': str(built),
                          'outputDir': str(unchanged)})
+        assert_release_notes(self, unchanged,
+                             '本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n'
+                             '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。\n'
+                             '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。')
         self.assertEqual({p.relative_to(unchanged): p.read_bytes() for p in (unchanged / 'game').rglob('*')
                           if p.is_file()}, {p: raw for p, raw in originals.items() if p.parts[0] == 'game'})
 

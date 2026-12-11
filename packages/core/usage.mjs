@@ -4,7 +4,6 @@
 
 import { modelPreWriteFailureStage } from './model-network.mjs';
 
-export const USAGE_ROLES = ['glossary', 'translation', 'proofreading', 'technical', 'recollection'];
 const MAX_ENTRIES = 5000;
 const TOKEN_KEYS = ['promptTokens', 'completionTokens', 'reasoningTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens'];
 
@@ -247,6 +246,7 @@ export function textRequestDispatchedReceipts(entry) {
 }
 
 export function awaitingTextSendIndexes(entry) {
+  if (entry?.userAcknowledged) return [];
   const last = lastObservedDispatch(entry);
   return occupiedSends(entry).filter(([index, send]) => {
     if (!dispatchObserved(send) || !hasTextSendReceipt(entry, index, send, last)) return true;

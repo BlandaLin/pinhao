@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createStore } from './store.mjs';
 import { estimateProgress } from './progress.mjs';
+import { createProjectViews } from './service/project-views.mjs';
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-task-stats-'));
@@ -26,6 +27,53 @@ test('runtime counts cover the full queue while taskSummaries keeps its small pa
   store.putTask('project', task(0, 'running', { startedAt: '2026-10-23T00:00:00.000Z' }));
   assert.equal(store.taskStats('project').counts.running, 1);
   assert.equal(store.taskStats('project').counts.queued, 24);
+});
+
+test('two unchanged 50,000-unit project summaries share one estimate and retain live progress inputs', async t => {
+  const { store, task } = await fixture(t);
+  const project = { id: 'project', status: 'running' }, settings = { proofreading: true };
+  const total = 50_000;
+  store.transaction(() => {
+    for (let i = 0; i < total; i++) store.putUnit(project.id, { id: String(i), status: i ? 'translated' : 'pending' }, i);
+  });
+  let traversals = 0, visited = 0;
+  const readUnits = store.unitProgress;
+  t.mock.method(store, 'unitProgress', (id, key) => {
+    const units = readUnits(id, key);
+    if (key === undefined) units[Symbol.iterator] = function* () {
+      traversals++;
+      for (const unit of Array.prototype.values.call(this)) { visited++; yield unit; }
+    };
+    return units;
+  });
+  const views = createProjectViews({ projectState: { store, requiredProject: () => project },
+    connections: { getSettings: () => settings }, nativeRuntime: {}, slots: { count: 0 }, building: new Map() });
+  const read = () => views.detail(project.id, { summaryOnly: true }).progress;
+  const first = read();
+  assert.equal(first.remaining, 1);
+  assert.deepEqual(read(), first);
+  assert.deepEqual({ traversals, visited }, { traversals: 1, visited: total });
+
+  t.mock.timers.enable({ apis: ['Date'], now: 60_000 });
+  const ids = Array.from({ length: 20 }, (_, i) => String(i + 1));
+  store.putTask(project.id, task(0, 'running', { startedAt: 60_000, unitIds: ids,
+    commitSummary: { committed: 20, remaining: 0, unitIds: ids }, requestHistory: [{ artifact: { sentAt: 0 }, finishedAt: 60_000 }] }));
+  assert.equal(read().etaMs, 3000);
+  t.mock.timers.tick(600_000);
+  assert.equal(read().etaAt, new Date(Date.now() + 3000).toISOString());
+  assert.equal(traversals, 2, 'wall-clock ETA moves without rescanning the units');
+  t.mock.timers.tick(1);
+  assert.match(read().line, /10 分钟/);
+  project.status = 'paused';
+  assert.equal(read().etaAt, null);
+  project.textRound = { phase: 'scene' };
+  assert.equal(read().phaseLabel, '场景校对中');
+  delete project.textRound;
+  store.putUnit(project.id, { id: '0', status: 'translated' }, 0);
+  assert.equal(read().done, total);
+  assert.match(read().phaseLabel, /继续校对/);
+  settings.proofreading = false;
+  assert.match(read().phaseLabel, /可生成成品/);
 });
 
 test('timing projection retains actual send intervals but no source or credential material', async t => {

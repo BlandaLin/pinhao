@@ -18,7 +18,6 @@ async function fixture(t, options = {}) {
   const raw = options.units ?? [0, 1].map(id => ({ id: `line-${id}`, source: `A quiet room ${id}.`, kind: 'message', tokens: [], context: { file: 'scene.json' } }));
   const calls = [];
   const service = await createService({ dataDir, scriptTools: null, imageTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral verification' }),
     provider: async args => { const payload = args.wire.payload; calls.push({ role: args.role, payload }); return options.provider?.(args, payload) ?? { records: payload.units.map(unit => ({ id: unit.id, translation: unit.currentTranslation ?? `中文 ${unit.source}` })) }; },
     worker: async (command, args) => {
       if (command === 'catalog') return {};

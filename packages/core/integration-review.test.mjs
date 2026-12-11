@@ -18,7 +18,6 @@ async function fixture(t, options = {}) {
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'preserved original');
   const units = options.units ?? [{ id: 'line', source: 'A quiet room.', kind: 'message', tokens: [], context: { file: 'scene.json' } }];
   const service = await createService({ dataDir: path.join(root, 'profile'), scriptTools: null, imageTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral adapter' }),
     provider: async args => {
       const { role, wire } = args;
       const payload = wire.payload;

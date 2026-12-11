@@ -41,7 +41,6 @@ test('Unicode-ranked skill names reach accepted records and the standalone build
   };
   const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
     secrets: { encrypt: (value) => value, decrypt: (value) => value },
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture', selectedCandidateIds: [] }),
     provider: async ({ wire }) => {
       const payload = wire.payload; requests.push(payload);
       return { records: payload.units.map((unit) => ({ id: unit.id, translation: translate(unit.source), notes: '' })) };

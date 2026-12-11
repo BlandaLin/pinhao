@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createService, defaultSettings } from './service.mjs';
+import { createStore } from './store.mjs';
 import { sha256 } from '../exchange/index.mjs';
 
 const parent = path.resolve('local', 'available-text-tests');
@@ -23,7 +24,7 @@ async function settle(service, projectId, status = 'completed') {
   assert.fail(`Available text did not reach ${status}`);
 }
 
-async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = false, rejectRoundtrip = false } = {}) {
+async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = false, rejectRoundtrip = false, preflight } = {}) {
   const directory = await mkdtemp(path.join(parent, 'case-'));
   const gameDir = path.join(directory, 'game'), dataDir = path.join(directory, 'profile');
   await mkdir(path.join(gameDir, 'data'), { recursive: true });
@@ -44,6 +45,7 @@ async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = fal
     triggers: coveragePending ? ['suspected-omission'] : [],
   });
   const worker = async (command, input) => {
+    if (preflight) await preflight(command);
     if (command === 'catalog') return { engines: [], nativeRevision: 'available-text-fixture-1' };
     if (command === 'assistInfo') return { supported: false, modes: [] };
     if (command === 'probe') return { engine, root: '.', capabilities: { extract: true, nativeBuild: true, assist: false, assistModes: [] } };
@@ -75,9 +77,13 @@ async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = fal
     }
     throw new Error(`Unexpected fixture worker command ${command}`);
   };
-  const create = () => createService({ dataDir, worker, secrets, scriptTools: null, imageTools: null,
+  const create = (deferCatalog = false) => createService({ dataDir, worker, deferCatalog, scriptTools: null, imageTools: null,
+    secrets: preflight ? { ...secrets, decrypt: async value => {
+      const key = secrets.decrypt(value);
+      await preflight(key);
+      return key;
+    } } : secrets,
     adapterLab: { dispatch: async () => null }, coverageScanner: async () => coverage(),
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native resources verified', selectedCandidateIds: [] }),
     provider: async ({ role, wire }) => {
       calls[role]++;
       return { records: wire.payload.units.map(unit => ({ id: unit.id,
@@ -92,6 +98,7 @@ async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = fal
   });
   let service = await create();
   const settings = defaultSettings(); settings.pauseOnLocalFailure = strict; settings.connection.model = 'available-text-fixture'; settings.connection.apiKey = 'fixture-credential';
+  if (preflight) settings.roles.technical = { useShared: false, connection: { ...settings.connection, apiKey: 'fixture-technical' } };
   await service.saveSettings(settings);
   t.after(async () => {
     await service.close();
@@ -99,7 +106,7 @@ async function fixture(t, { engine = 'RPG Maker MZ', strict = false, empty = fal
     await rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
   });
   return { gameDir, calls, originals, get service() { return service; },
-    reopen: async () => { await service.close(); service = await create(); },
+    reopen: async (deferCatalog = false) => { await service.close(); service = await create(deferCatalog); },
     resolveRemaining: () => { resolveAdaptation = true; },
     failRoundtrip: () => { roundtripFails = true; },
   };
@@ -189,4 +196,172 @@ test('a failed recheck of previously extracted text keeps available-text continu
   assert.equal(current.adaptationDeferred, false); assert.equal(current.adaptationPending, true);
   await assert.rejects(f.service.buildProject({ projectId: created.id }), /回写|验证|检查|roundtrip/);
   assert.equal(f.calls.translation, 0); assert.equal(f.calls.build, 0);
+});
+
+function holdPreflight() {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let checkpoint;
+  return { arm: name => { checkpoint = name; }, release: release.resolve,
+    untilHeld: pending => Promise.race([entered.promise, pending.then(() => assert.fail('start bypassed held preflight'))]),
+    async wait(name) {
+      if (name !== checkpoint) return;
+      checkpoint = undefined;
+      entered.resolve();
+      await release.promise;
+    } };
+}
+
+function savedRun(project) {
+  const store = createStore(project.workspaceDir);
+  try {
+    const current = store.one('projects', project.id);
+    return { runConfig: current.runConfig, accounting: current.adaptationAccounting, tasks: store.tasks(project.id) };
+  } finally { store.close(); }
+}
+
+function assertNoDispatch(f, current, previousRun) {
+  assert.equal(current.status, 'paused');
+  assert.deepEqual(current.tasks, []);
+  assert.deepEqual(savedRun(current), previousRun);
+  assert.equal(f.calls.translation + f.calls.proofreading + f.calls.adaptations.length, 0);
+}
+
+for (const [label, method, checkpoint, mode] of [
+  ['available text', 'continueAvailableText', 'roundtrip', 'translation'],
+  ['text connection', 'continueAvailableText', 'fixture-credential', 'translation'],
+  ['review connection', 'startProject', 'fixture-credential', 'proofreading'],
+  ['normal technical connection', 'startProject', 'fixture-technical', 'translation'],
+  ['extraction-only technical connection', 'retryAdaptation', 'fixture-technical'],
+]) test(`a second pause revokes ${label} preflight`, async t => {
+  const gate = holdPreflight();
+  const f = await fixture(t, { empty: method === 'retryAdaptation', preflight: gate.wait });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id, mode };
+  await f.service.pauseProject(input);
+  gate.arm(checkpoint);
+  const pending = f.service[method](input);
+  let previousRun;
+  try {
+    await gate.untilHeld(pending);
+    previousRun = savedRun(project);
+    assert.equal(previousRun.runConfig?.windowId, undefined);
+    for (const ledger of Object.values(previousRun.accounting ?? {})) {
+      assert.deepEqual(ledger.windows, []);
+      assert.deepEqual(ledger.attempts, {});
+    }
+    assert.equal((await f.service.pauseProject(input)).status, 'paused');
+  } finally { gate.release(); }
+  assert.equal((await pending).status, 'paused');
+  await new Promise(resolve => setImmediate(resolve));
+  const current = await f.service.getProject(input);
+  assertNoDispatch(f, current, previousRun);
+  if (checkpoint === 'roundtrip') {
+    assert.equal(current.adaptationDeferred, false);
+    await f.service.continueAvailableText(input);
+    assert.equal((await settle(f.service, project.id)).translated, lines.length);
+  }
+});
+
+test('a completed post-pause text run keeps its one window when a concurrent duplicate start finishes preflight', async t => {
+  const gate = holdPreflight();
+  const f = await fixture(t, { preflight: gate.wait });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id, mode: 'translation' };
+  await f.service.pauseProject(input);
+  gate.arm('fixture-credential');
+  const delayed = f.service.startProject(input);
+  let windowId, calls;
+  try {
+    await gate.untilHeld(delayed);
+    await f.service.startProject(input);
+    const completed = await settle(f.service, project.id);
+    assert.equal(completed.translated, lines.length);
+    windowId = savedRun(project).runConfig.windowId;
+    assert.ok(windowId);
+    calls = structuredClone(f.calls);
+  } finally { gate.release(); }
+  assert.equal((await delayed).status, 'completed');
+  assert.equal(savedRun(project).runConfig.windowId, windowId);
+  assert.deepEqual(f.calls, calls);
+});
+
+for (const control of ['pauseProject', 'cancelProject', 'close']) test(`${control} revokes starts, continuations and retries waiting for the desktop catalog`, async t => {
+  const gate = holdPreflight();
+  const f = await fixture(t, { preflight: gate.wait });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id };
+  const previousRun = savedRun(project);
+  gate.arm('catalog');
+  await f.reopen(true);
+  const pending = Promise.all(['startProject', 'continueAvailableText', 'retryAdaptation'].map(method => f.service[method](input)));
+  try {
+    await gate.untilHeld(pending);
+    if (control === 'close') {
+      const revoked = assert.rejects(pending, { name: 'AbortError' });
+      const closing = f.service.close();
+      gate.release();
+      await Promise.all([closing, revoked]);
+      assert.deepEqual(savedRun(project), previousRun);
+      assert.equal(f.calls.translation + f.calls.proofreading + f.calls.adaptations.length, 0);
+      return;
+    }
+    assert.equal((await f.service[control](input)).status, 'paused');
+  }
+  finally { gate.release(); }
+  assert.ok((await pending).every(result => result.status === 'paused'));
+  const current = await f.service.getProject(input);
+  assert.equal(current.adaptationDeferred, false);
+  assertNoDispatch(f, current, previousRun);
+});
+
+for (const action of ['cancelProject', 'deleteProject', 'close']) test(`${action} revokes held technical preflight`, async t => {
+  const gate = holdPreflight();
+  const f = await fixture(t, { preflight: gate.wait });
+  const project = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: project.id, mode: 'translation' };
+  const previousRun = savedRun(project);
+  gate.arm('fixture-technical');
+  const pending = f.service.startProject(input);
+  try {
+    await gate.untilHeld(pending);
+    await f.service[action](input);
+  } finally { gate.release(); }
+  if (action === 'cancelProject') assertNoDispatch(f, await pending, previousRun);
+  else {
+    await assert.rejects(pending, { name: 'AbortError' });
+    await f.reopen();
+    const projects = (await f.service.snapshot()).projects;
+    if (action === 'deleteProject') assert.deepEqual(projects, []);
+    else assert.equal(projects[0].status, project.status);
+    assert.deepEqual(savedRun(project), previousRun);
+    assert.equal(f.calls.translation + f.calls.proofreading + f.calls.adaptations.length, 0);
+  }
+});
+
+test('revoking one project preserves another pending start and a later explicit continuation', async t => {
+  const first = holdPreflight(), second = holdPreflight();
+  const f = await fixture(t, { preflight: async name => { await first.wait(name); await second.wait(name); } });
+  const a = await f.service.createProject({ gameDir: f.gameDir });
+  const b = await f.service.createProject({ gameDir: f.gameDir });
+  const input = { projectId: a.id, mode: 'translation' };
+  first.arm('fixture-technical');
+  const stale = f.service.startProject(input);
+  let resumedWindow;
+  try {
+    await first.untilHeld(stale);
+    second.arm('fixture-technical');
+    const independent = f.service.startProject({ ...input, projectId: b.id });
+    try {
+      await second.untilHeld(independent);
+      assert.equal((await f.service.pauseProject(input)).status, 'paused');
+    } finally { second.release(); }
+    await independent;
+    assert.equal((await settle(f.service, b.id)).translated, lines.length);
+    await f.service.continueAvailableText(input);
+    assert.equal((await settle(f.service, a.id)).translated, lines.length);
+    resumedWindow = savedRun(a).runConfig.windowId;
+    assert.ok(resumedWindow);
+  } finally { first.release(); }
+  assert.equal((await stale).status, 'completed');
+  assert.equal(savedRun(a).runConfig.windowId, resumedWindow);
 });

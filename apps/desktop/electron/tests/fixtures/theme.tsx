@@ -112,7 +112,7 @@ function assertDarkSurface(selector: string) {
   assert(channels && channels.length >= 3 && channels.slice(0, 3).every(channel => channel < 100), `${selector} has a light surface: ${value}`);
 }
 
-export async function runThemeChecks() {
+async function runThemeChecks() {
   const cases = [
     ["first launch follows the system theme and synchronizes native appearance", async () => {
       localStorage.removeItem(themeStorageKey);

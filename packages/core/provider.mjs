@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
+import { parseRetryAfter } from './text-retry-policy.mjs';
 import { createRequestCooldown, providerCapacityFailure } from './request-recovery.mjs';
 import { recordUsage, TEXT_SEND_BUDGET_VERSION } from './usage.mjs';
 import { applyModelReasoning, rejectsReasoningParam } from './model-reasoning.mjs';
@@ -10,7 +11,8 @@ import { parseTextBlocks } from './text-blocks.mjs';
 import { textRequestLimits, assertTextRequestCapacity } from './text-capacity.mjs';
 import { languageContext, legacyPromptContext } from './text-context.mjs';
 import { fetchModel, validateModelTarget } from './model-network.mjs';
-import { fixedTranslationTokens, templateTokenPattern } from '../exchange/index.mjs';
+import { fixedTranslationTokens, isFormatTemplate } from '../exchange/native-text.mjs';
+export { normalizeFragmentTranslation, assertFormatSlotsPreserved } from '../exchange/native-text.mjs';
 
 // This versions translation meaning/dependencies, not the replaceable reply framing.
 export const PROMPT_VERSION = 'pinhao-text-1';
@@ -20,7 +22,7 @@ export const REQUEST_BATCH_LIMITS = Object.freeze({ maxCharacters: 14000, maxUni
 
 // Reasoning stays at the model default unless the user explicitly selects a supported override.
 const rejectedFields = { ceiling: new Set(), reasoningMode: new Map() };
-export const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
+const hostOfUrl = url => { try { return new URL(String(url)).host; } catch { return String(url ?? ''); } };
 export function modelCompatibilityKey({ baseUrl, url, model, protocol } = {}) {
   let endpoint = String(baseUrl ?? url ?? '');
   const native = resolveConnectionProtocol({ baseUrl: endpoint, protocol }) === 'anthropic';
@@ -68,19 +70,23 @@ export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
   return limits.maxActualSends === undefined && (autoVersion || auto) ? { autoVersion: TEXT_SEND_BUDGET_VERSION, ...limits } : limits;
 }
 
-export function runTextRequestBudget(configured, saved, { allowIncrease = [] } = {}) {
+export function runTextRequestBudget(configured, saved, { allowIncrease = [], allowClear = [] } = {}) {
   const current = checkedTextRequestBudget(configured), previous = checkedTextRequestBudget(saved);
   if (current.currency && previous.currency && current.currency !== previous.currency) {
     throw textBudgetStop('text-cost-currency-conflict');
   }
+  const canIncrease = Array.isArray(allowIncrease) ? allowIncrease : [];
+  const canClear = Array.isArray(allowClear) ? allowClear : [];
   for (const key of textCapFields) {
     const limit = previous[key];
     if (limit === undefined) continue;
-    if (current[key] === undefined || !Array.isArray(allowIncrease) || !allowIncrease.includes(key)) {
-      current[key] = Math.min(current[key] ?? limit, limit);
+    if (current[key] === undefined) {
+      if (!canClear.includes(key)) current[key] = limit;
+    } else if (!canIncrease.includes(key)) {
+      current[key] = Math.min(current[key], limit);
     }
   }
-  if (previous.currency) current.currency = previous.currency;
+  if (current.maxCost !== undefined && !current.currency && previous.currency) current.currency = previous.currency;
   if (previous.autoVersion) current.autoVersion = previous.autoVersion;
   else if (current.maxActualSends !== undefined) delete current.autoVersion;
   return current;
@@ -134,7 +140,7 @@ export function normalizeVerifiedBilling(connection) {
     ...(outputPerMillion !== undefined ? { outputPerMillion } : {}) };
 }
 
-export function textBudgetStop(stopReason) {
+function textBudgetStop(stopReason) {
   const message = {
     'text-send-limit': '已达到单任务请求次数上限，进度已保存。前往「设置 → 翻译与校对预算」调高上限后，再点「继续制作」。',
     'text-evidence-limit': '本批查证上下文次数已达上限，进度已保存。可前往「设置 → 翻译与校对预算」调高上限后再点「继续制作」。',
@@ -248,67 +254,6 @@ export async function acquireModelRequestSlot({ key, signal, onWait } = {}) {
   }
 }
 
-const fragmentSource = unit => typeof unit?.source === 'string' && unit.source
-  ? unit.source : typeof unit?.rawSource === 'string' ? unit.rawSource : '';
-
-const normalizeFormatNumber = digits => digits.replace(/^(-?)0+(?=[0-9])/, '$1').replace(/^-0$/, '0');
-
-function formatSlots(text, unitId) {
-  const syntax = /[^{}]+|\{\{|\}\}|\{([0-9]+) *(?:, *(-?[0-9]+) *)?(?::([^{}]*))?\}/gy;
-  const slots = new Map();
-  while (syntax.lastIndex < text.length) {
-    const match = syntax.exec(text);
-    if (!match) throw new Error(`格式模板语法无效：${unitId}`);
-    const [slot, index, width, specifier] = match;
-    if (index === undefined) continue;
-    const normalizedIndex = normalizeFormatNumber(index), alignment = width === undefined ? null : normalizeFormatNumber(width);
-    if (normalizedIndex.length > 7 || (alignment?.replace(/^-/, '').length ?? 0) > 7) throw new Error(`格式模板语法无效：${unitId}`);
-    // Framework consumes adjacent escaped closing braces into the format specifier.
-    let end = syntax.lastIndex;
-    if (specifier !== undefined) while (text[end] === '}') end++;
-    const key = JSON.stringify([normalizedIndex, alignment, specifier ?? null, end - syntax.lastIndex]);
-    const entry = slots.get(key) ?? { slot, count: 0 };
-    entry.count++;
-    slots.set(key, entry);
-  }
-  return slots;
-}
-
-/**
- * Managed display fragments are concatenated or formatted by the game, so the invisible
- * separators around the controlled literal are part of the contract. A model naturally trims
- * them; restore the exact source boundaries before the candidate is validated or built.
- * Only bare outer whitespace is touched, so surrounding {{CTRL...}} tokens stay intact.
- */
-export function normalizeFragmentTranslation(unit, translation) {
-  if (unit?.context?.fragment !== true || typeof translation !== 'string' || !translation.trim()) return translation;
-  const source = fragmentSource(unit);
-  if (!source.trim()) return translation;
-  const raw = typeof unit?.rawSource === 'string' ? unit.rawSource : '';
-  let leading = /^\s+/.exec(source)?.[0] ?? '', trailing = /\s+$/.exec(source)?.[0] ?? '';
-  // A kept raw literal can still carry the bare edge that a tokenized source view lost. Never
-  // take an edge that belongs to a {{CTRL...}} token, because that separator is the token itself.
-  if (!leading && !source.startsWith('{{') && raw) leading = /^\s+/.exec(raw)?.[0] ?? '';
-  if (!trailing && !source.endsWith('}}') && raw) trailing = /\s+$/.exec(raw)?.[0] ?? '';
-  const currentLeading = /^\s+/.exec(translation)?.[0] ?? '', currentTrailing = /\s+$/.exec(translation)?.[0] ?? '';
-  if (currentLeading === leading && currentTrailing === trailing) return translation;
-  return `${leading}${translation.trim()}${trailing}`;
-}
-
-/** The proven call site binds the source indices and their formatting. */
-export function assertFormatSlotsPreserved(unit, translation) {
-  if (unit?.context?.siteKind !== 'format-template' || typeof unit.source !== 'string' || typeof translation !== 'string') return;
-  if (translation === unit.source) return;
-  const controls = unit.context.controlBindings ?? {};
-  const restore = text => text.replace(templateTokenPattern, token => controls[token] ?? token);
-  const expected = formatSlots(restore(unit.source), unit.id);
-  const actual = formatSlots(restore(translation), unit.id);
-  const extra = [...actual].filter(([key]) => !expected.has(key)).map(([, { slot }]) => slot);
-  if (extra.length) throw new Error(`格式占位符新增或格式改变：${extra.join('、')}：${unit.id}`);
-  const missing = [...expected].filter(([key, { count }]) => (actual.get(key)?.count ?? 0) < count).map(([, { slot }]) => slot);
-  if (missing.length) throw new Error(`格式占位符缺失：${missing.join('、')}：${unit.id}`);
-}
-
 const contextFields = new Set(['file', 'field', 'record', 'recordId', 'map', 'mapId', 'mapName', 'event', 'eventId', 'eventName', 'page', 'scene', 'sceneId', 'blockId', 'storyBlockRef', 'storyLinksHash', 'characterId', 'characterIds',
   'speaker', 'speakerId', 'actorId', 'speakerBasis', 'speakerState', 'semanticScope', 'branch', 'branch_path', 'branchPath', 'choice', 'choices', 'condition',
   'command', 'code', 'indent', 'line_count', 'face', 'name', 'label', 'title', 'summary', 'description', 'meaning', 'constraints', 'syncGroup', 'scope',
@@ -351,21 +296,6 @@ function glossaryPromptRow(entry) {
 }
 export const glossaryPromptRows = entries => entries.map(glossaryPromptRow);
 
-// Serialised size of one prompt row, cached per object: packing asks the same question thousands of
-// times, and re-projecting a unit's context is the expensive half of measuring it.
-const rowSizes = new WeakMap(), glossarySizes = new WeakMap(), promptRows = new WeakMap();
-export function promptRowCharacters(role, unit) {
-  let per = rowSizes.get(unit);
-  if (!per) rowSizes.set(unit, per = new Map());
-  let size = per.get(role);
-  if (size === undefined) { size = JSON.stringify(promptRow(role, unit)).length; per.set(role, size); }
-  return size;
-}
-export function promptGlossaryCharacters(entry) {
-  let size = glossarySizes.get(entry);
-  if (size === undefined) { size = JSON.stringify(glossaryPromptRow(entry)).length; glossarySizes.set(entry, size); }
-  return size;
-}
 /**
  * Spend one request budget by priority: rules and units are fixed, then the glossary, then whatever
  * reference preview still fits. Shedding is incremental — every row is serialised once and the running
@@ -453,11 +383,12 @@ export function voiceCardCapacityError(unitIds) {
   });
 }
 
+const promptRows = new WeakMap();
 const promptRow = (role, u) => {
   let roles = promptRows.get(u);
   if (!roles) promptRows.set(u, roles = new Map());
   if (roles.has(role)) return roles.get(role);
-  const template = u.context?.siteKind === 'format-template';
+  const template = isFormatTemplate(u);
   const context = promptContext(u.context, { unitId: u.id });
   const row = { id: u.id, kind: u.kind, source: u.source,
   ...(!(role === 'translation' && u.translation === u.source) ? { currentTranslation: u.translation } : {}),
@@ -466,7 +397,7 @@ const promptRow = (role, u) => {
   context: template ? { ...context, format: '.NET 复合格式。格式项保留原参数编号、对齐和格式说明，可调序或复用。对应标记可直接写成其原义。其他保护标记仍须按原顺序保留。' } : context };
   roles.set(role, row); return row;
 };
-export const TRANSLATION_STYLE_MAX_CHARS = 300;
+const TRANSLATION_STYLE_MAX_CHARS = 300;
 export function normalizeTranslationStyle(value) {
   if (value === undefined || value === null) return undefined;
   const text = String(value).replace(/\r\n?/g, '\n').replace(/\n{2,}/g, '\n').trim();
@@ -613,11 +544,7 @@ export function applyTextRepair(prompt, task, pending) {
 }
 
 export function retryAfterMilliseconds(value, now = Date.now()) {
-  if (typeof value !== 'string' || !value.trim()) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(value.trim())) { const milliseconds = Number(value) * 1000; return Number.isFinite(milliseconds) ? milliseconds : undefined; }
-  if (/^[+-]?\d+(?:\.\d+)?$/.test(value.trim())) return undefined;
-  const date = Date.parse(value);
-  return Number.isFinite(date) ? Math.max(0, date - now) : undefined;
+  return parseRetryAfter(value, now);
 }
 
 export async function sdkProvider({ connection, role = 'unknown', system, prompt, wire, responseProtocol, signal, queueSignal = signal, onProgress, onTransport,
@@ -1036,7 +963,7 @@ function rejectionText(raw) {
 }
 
 /** True only when the endpoint refused the output fuse itself, so the field can be dropped and retried. */
-export function rejectsCeiling(raw) {
+function rejectsCeiling(raw) {
   const text = rejectionText(raw);
   return /\bmax_(?:completion_)?tokens\b/i.test(text)
     && /\b(?:too\s+large|exceeds?|maximum|max\s+size|context\s+length|out\s+of\s+range|unsupported|not\s+supported|not\s+allowed|unknown|unrecognized|unexpected|invalid|not\s+permitted)\b/i.test(text);

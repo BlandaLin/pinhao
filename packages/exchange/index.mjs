@@ -2,6 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { buildStoryContext, compactStoryUnits, STORY_SCHEMA, storyReadingMarkdown } from './story.mjs';
+export { fixedTranslationTokens, templateTokenPattern } from './native-text.mjs';
+import { syntaxVersionFor, validateNativeText } from './native-text.mjs';
 import { contentFault } from './quality.mjs';
 
 export const FORMAT = 'pinhao-text-package';
@@ -20,16 +22,6 @@ const readUtf8 = async (file, label) => {
 };
 const permitted = new Set(['id', 'translation', 'notes', 'intent']);
 const intents = new Set(['submit', 'keep', 'pending', 'clear']);
-const tokenPattern = /\{\{[^{}]+\}\}/g;
-export const templateTokenPattern = /\{\{(?:CTRL|LINE)[0-9]{4}\}\}/g;
-
-export function fixedTranslationTokens(unit, tokens = unit.tokens ?? []) {
-  if (unit.context?.siteKind !== 'format-template') return tokens;
-  const controls = unit.context.controlBindings ?? {};
-  const movable = new Set((unit.tokens ?? []).filter(token => /^(?:\{\{|\}\}|\{[0-9][^{}]*\})$/.test(controls[token] ?? '')));
-  return tokens.filter(token => !movable.has(token));
-}
-
 export function validateTranslation(unit, translation, { submitted = false, targetLanguage, allowUnchanged = false, truncated = false } = {}) {
   if (typeof translation !== 'string') throw new Error(`译文必须是文字：${unit.id}`);
   if (translation.length > 200000) throw new Error(`译文过长：${unit.id}`);
@@ -37,15 +29,12 @@ export function validateTranslation(unit, translation, { submitted = false, targ
   // 回读单元自身译文（种子化、完整性扫描）不算一次提交，只判空。
   const fault = contentFault(unit, translation, { submitted, targetLanguage, allowUnchanged, truncated });
   if (fault) throw new Error(`${fault.detail}：${unit.id}`);
-  const composite = unit.context?.siteKind === 'format-template';
-  const pattern = composite ? templateTokenPattern : tokenPattern;
-  const tokens = fixedTranslationTokens(unit, translation.match(pattern) ?? []);
-  if (JSON.stringify(tokens) !== JSON.stringify(fixedTranslationTokens(unit))) throw new Error(`保护标记数量或顺序改变：${unit.id}`);
-  if (!composite && /\{\{|\}\}/.test(translation.replace(pattern, ''))) throw new Error(`保护标记格式错误：${unit.id}`);
-  if (unit.context?.protectedControlSyntax === 'rpgmaker-v1') {
-    const plain = translation.replace(pattern, '');
-    if (/\\(?:[A-Za-z]+(?:\[(?:[^\[\]\r\n]|\[[^\]\r\n]*\])*\]|<[^>\r\n]*>)?|[^\r\n])|%[-+0-9.]*[dsf]|%[1-9]\d*|[\x00-\x1f]/.test(plain)) throw new Error(`请使用已有保护标记表示换行或引擎控制符：${unit.id}`);
-  }
+  const context = unit.context ?? {};
+  const result = validateNativeText(syntaxVersionFor(context), context.siteKind, unit.source ?? '',
+    context.controlBindings ?? unit.controls ?? {}, translation,
+    { tokens: unit.tokens, fragment: context.fragment, rawSource: unit.rawSource });
+  if (Array.isArray(result)) throw new Error(result.join('、') + '：' + unit.id);
+  return result;
 }
 
 export function threeWay(baseline, current, returned) {
@@ -229,9 +218,9 @@ export async function readPackage(directory, { project, units }) {
     const returned = r.intent === 'keep' || r.intent === 'pending' ? b.translation : r.intent === 'clear' ? '' : r.translation;
     // 与导出基线相同的译文不是一次新提交：三方合并不会改动任何文字，按"回读自身译文"处理，只判空。
     // 这样未改动的种子译文不会被漏译/截断误杀；baseline 由服务端修订库逐条校验，不能伪造。
-    validateTranslation(unit, returned, { submitted: r.intent === 'submit' && returned !== b.translation,
+    const normalized = validateTranslation(unit, returned, { submitted: r.intent === 'submit' && returned !== b.translation,
       targetLanguage: manifest.targetLanguage });
-    prepared.push({ unit, baseline: b, returned, notes: r.notes, intent: r.intent });
+    prepared.push({ unit, baseline: b, returned: returned === b.translation ? returned : normalized, notes: r.notes, intent: r.intent });
   }
   const coreFiles = new Set(['START_HERE.md', 'source/units.json', 'baseline/units.json', 'context/scenes.json', 'context/story.json', 'context/reference-units.json', 'editable/units.json', 'editable/units.txt', 'issues.json', 'glossary.json', 'style-guide.md', 'reading/scenes.md', 'reading/characters.md']);
   const supplementalFiles = Object.keys(manifest.files).filter((name) => !coreFiles.has(name));

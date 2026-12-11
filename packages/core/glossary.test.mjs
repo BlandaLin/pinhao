@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, lockedNameMismatches } from './glossary.mjs';
+import { scanTerminology, trackTerminology, terminologyUpdates, terminologyHints, incrementalTerminologyCandidates, terminologyReviewStamp, containsTerm, relevantGlossary, glossaryConflicts, glossaryHash, GLOSSARY_VERSION, createNameContext, stampedNameChecks, lockedNameMismatches } from './glossary.mjs';
 import { taskPrompt } from './provider.mjs';
 
 const unit = (id, source, translation, patch = {}) => ({ id, source, sourceHash: `hash-${id}`, translation, status: 'translated', kind: 'dialogue', tokens: [], context: {}, ...patch });
@@ -413,4 +413,19 @@ test('Unicode normalization and protected-marker boundaries preserve exact term 
   assert.equal(containsTerm('Anna walks.', 'Ann'), false); assert.equal(containsTerm("Ann's book", 'Ann'), true);
   assert.equal(containsTerm('サンタを呼ぶ', 'サン'), false); assert.equal(containsTerm('サンを呼ぶ', 'サン'), true);
   assert.equal(containsTerm('{{Ann}}', 'Ann'), false); assert.equal(containsTerm('ﾎﾞﾌﾞと会う', 'ボブ'), true);
+});
+
+test('one frozen name context checks changed target subsets against the full lock and homonym evidence', () => {
+  const anchor = lockedName('Rin');
+  const first = unit('first', 'Ask Rin.', '问那个人。'), second = unit('second', 'Rin called.', '有人来电。');
+  const rows = [anchor, first, second], glossary = scan(rows), context = createNameContext(rows, glossary);
+  const [a, b] = lockedNameMismatches(rows, glossary);
+  assert.deepEqual(stampedNameChecks([second, first], context), [b, a]);
+  assert.deepEqual(stampedNameChecks([{ ...first, revision: 9, notes: 'Editorial note' }], context), [a]);
+  assert.deepEqual(stampedNameChecks([{ ...first, lockedNameReviews: [{ stamp: a.stamp }] }], context), []);
+  assert.deepEqual(stampedNameChecks([{ ...first, translation: '「凛」。' }], context), []);
+  const other = lockedName('Rin', '另一人', { id: 'other', context: { actorId: 2 } });
+  assert.deepEqual(stampedNameChecks([first], createNameContext([...rows, other], glossary)), []);
+  const alias = { ...glossary, entries: glossary.entries.map(entry => ({ ...entry, approvedAliases: ['另名'] })) };
+  assert.deepEqual(stampedNameChecks([{ ...first, translation: '「另名」。' }], createNameContext(rows, alias)), []);
 });

@@ -1,12 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
 import { createDshModelRelay } from './dsh-model-relay.mjs';
 import { createAdaptationBudget } from '../core/adaptation-budget.mjs';
 
 const model = 'pinhao-independent-relay-check';
-const clock = () => new Date().toISOString();
 async function upstream(t, handler) {
   const server = createServer(handler);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));

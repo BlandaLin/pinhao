@@ -65,19 +65,23 @@ function syntaxFor(file, text) {
   }
 }
 
-/** Known UI argument roles require a real local prototype chain, not a matching string value. */
-export function scriptFieldIdentities({ file, before, units }) {
-  const extension = path.extname(file).toLowerCase();
-  if ((!javascript.has(extension) && extension !== '.gd') || !units.length) return [];
-  before = Buffer.isBuffer(before) ? before : Buffer.from(before);
-  const text = before.toString('utf8');
+function selectedScriptOffsets(before, units) {
   const points = [...new Set(units.flatMap(unit => [unit.locator?.byteStart, unit.locator?.byteEnd]))]
     .filter(value => Number.isSafeInteger(value) && value >= 0 && value <= before.length).sort((a, b) => a - b);
   const offsets = new Map(); let cursor = 0, character = 0;
   for (const point of points) { character += before.subarray(cursor, point).toString('utf8').length; offsets.set(point, character); cursor = point; }
-  const selected = new Map(units.map(unit => [`${offsets.get(unit.locator?.byteStart)}:${offsets.get(unit.locator?.byteEnd)}`, unit]));
+  return new Map(units.map(unit => [`${offsets.get(unit.locator?.byteStart)}:${offsets.get(unit.locator?.byteEnd)}`, unit]));
+}
+
+/** Known UI argument roles require a real local prototype chain, not a matching string value. */
+export function scriptFieldIdentities({ file, before, units }, parsed) {
+  const extension = path.extname(file).toLowerCase();
+  if ((!javascript.has(extension) && extension !== '.gd') || !units.length) return [];
+  before = Buffer.isBuffer(before) ? before : Buffer.from(before);
+  const text = parsed?.text ?? before.toString('utf8');
+  const selected = parsed?.selected ?? selectedScriptOffsets(before, units);
   if (extension === '.gd') return gdscriptIdentities(file, text, selected);
-  const tree = syntaxFor(file, text);
+  const tree = parsed?.tree ?? syntaxFor(file, text);
   if (!tree) return [];
   const parents = new Map(), methods = new Map(), owners = new WeakMap();
   const collect = node => {
@@ -139,8 +143,8 @@ export function scriptFieldIdentities({ file, before, units }) {
   return result;
 }
 
-export function assertScriptFieldsWritable(input) {
-  const identity = scriptFieldIdentities(input)[0];
+export function assertScriptFieldsWritable(input, parsed) {
+  const identity = scriptFieldIdentities(input, parsed)[0];
   if (identity) throw Object.assign(new Error(`该字符串是代码身份或界面调用的非文字参数，不能作为译文回写：${input.file}:${identity.line}；${identity.consumer} (${identity.role})`), {
     code: 'PROTECTED_SCRIPT_ARGUMENT', evidence: { file: input.file, ...identity },
   });

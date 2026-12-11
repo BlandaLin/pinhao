@@ -31,7 +31,7 @@ for (const ambiguityKind of ['needs_evidence', 'source_ambiguity']) test(`cross-
   let sceneEvidence = 0;
   const unchangedReviewedSources = new Set();
   const followupTargets = [];
-  const provider = async ({ prompt, role, wire }) => {
+  const provider = async ({ role, wire }) => {
     const payload = wire.payload;
     assert.equal(role, 'proofreading', 'This test starts from accepted translations, without a translation/model preparation pass');
     const crossScene = payload.reviewScope.stage === 'scene' && payload.units.some(unit => unit.source === later);
@@ -75,7 +75,6 @@ for (const ambiguityKind of ['needs_evidence', 'source_ambiguity']) test(`cross-
     return { review: { protocol: 'pinhao-review-1', reviewedIds: payload.units.map(unit => unit.id), edits, issues } };
   };
   const service = await createService({ dataDir, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture route' }),
     worker: async (command, input) => {
       if (command === 'probe') return { engine: 'MZ' };
       if (command === 'extract') { await mkdir(input.workspaceDir, { recursive: true }); return { units, workspaceDir: input.workspaceDir, sourceFingerprint: sha256(units) }; }

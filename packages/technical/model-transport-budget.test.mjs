@@ -67,6 +67,38 @@ test('unsupported streaming cannot sneak a second HTTP attempt past the cumulati
   await transport.flush(); assert.equal(calls, 1); assert.equal(owner.snapshot().unknownCostAttempts, 1);
 });
 
+for (const protocol of ['openai-compatible', 'anthropic']) {
+  for (const stream of [false, true]) test(`${protocol} ${stream ? 'SSE' : 'JSON'} stops at the upstream byte cap and settles its sent ticket`, async t => {
+    configureRequestSlots(1); t.after(() => configureRequestSlots(Infinity));
+    const { context, owner } = budget(t, 1);
+    const connection = { baseUrl: 'https://size-fixture.invalid/v1', protocol, model: 'fixture' };
+    const prefix = Buffer.from(stream ? ': 等待\n\n' : '{"text":"等待');
+    let cancelled, upstreamSignal, pulls = 0;
+    const transport = createTechnicalTransport({ connection, requestContext: context, maxResponseBytes: prefix.length,
+      fetchImpl: async (_url, options) => {
+        upstreamSignal = options.signal;
+        return new Response(new ReadableStream({
+          pull(output) { output.enqueue(++pulls === 1 ? prefix : Buffer.from('!')); },
+          cancel(reason) { cancelled = reason; },
+        }, { highWaterMark: 0 }), { headers: { 'content-type': stream ? 'text/event-stream' : 'application/json' } });
+      } });
+    const reply = await transport.fetch(connection.baseUrl, { body: JSON.stringify({ ...JSON.parse(body.body), stream }) });
+    await assert.rejects(reply.text(), { code: 'RESPONSE_SIZE_LIMIT' });
+    await transport.flush();
+    assert.equal(upstreamSignal.reason.code, 'RESPONSE_SIZE_LIMIT');
+    assert.equal(cancelled.code, 'RESPONSE_SIZE_LIMIT');
+    assert.equal(pulls, 2, 'exactly the first over-limit byte triggers cancellation');
+    assert.equal(transport.failure().code, 'RESPONSE_SIZE_LIMIT');
+    const [ticket] = owner.recoveryAttempts();
+    assert.equal(ticket.state, 'settled');
+    assert.equal(ticket.outcome, 'failed');
+    assert.equal(ticket.errorCode, 'RESPONSE_SIZE_LIMIT');
+    assert.equal(owner.snapshot().httpSentKnown, 1);
+    const release = await acquireModelRequestSlot({ key: 'after-size-limit', signal: AbortSignal.timeout(1000) });
+    release();
+  });
+}
+
 test('failed Anthropic streams record observed cache counts and keep missing receipts unknown', async t => {
   const { owner, context } = budget(t, 2);
   const connection = { baseUrl: 'https://native-partial-usage.invalid/v1', protocol: 'anthropic' };

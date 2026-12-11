@@ -49,10 +49,22 @@ export async function apply(ctx) {
   ctx.on('agent/created', async ({ agent, source }) => {
     if (agent.id !== sessionId) throw new Error('Unexpected agent in a single-job runtime');
     const expected = process.env.PINHAO_DSH_PENDING_PROMPT_HASH;
-    const messages = agent.session.snapshotEvents().flatMap(event => [event.data?.message, ...(event.data?.inserted ?? [])]).filter(Boolean);
-    const present = Boolean(expected && messages.some(message => createHash('sha256')
-      .update((message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('')).digest('hex') === expected));
-    await request('/restored', { sessionId, source, pendingPromptDigest: expected || null, pendingPromptPresent: present });
+    const afterSeq = Number(process.env.PINHAO_DSH_PENDING_AFTER_SEQ ?? -1);
+    const receipts = [];
+    if (expected) {
+      const events = agent.session.snapshotEvents().filter(event => event.seq > afterSeq);
+      const delivered = new Set(events.filter(event => event.type === 'user/message').map(event => event.data.id));
+      const queued = new Set(agent.inbox.nextTurn.map(message => message.id));
+      for (const event of events) {
+        if (event.type !== 'agent/inbox/spliced') continue;
+        for (const message of event.data.inserted) {
+          if (message.role === 'user' && createHash('sha256').update(message.content.filter(block => block.type === 'text')
+            .map(block => block.text).join('')).digest('hex') === expected) receipts.push({ messageId: message.id, seq: event.seq,
+              delivered: delivered.has(message.id), queued: queued.has(message.id) });
+        }
+      }
+    }
+    await request('/restored', { sessionId, source, pendingPromptDigest: expected || null, receipts, seq: agent.session.seq });
     const cache = ctx.loader.internal?.loadCache;
     const modules = [];
     for (const entry of ctx.loader.entries()) {
@@ -92,7 +104,7 @@ export async function apply(ctx) {
     const status = await request('/step', {}, signal);
     sharedFacts = status.lessons ?? '';
     strategy = status.strategy ?? '';
-    if (status.done) return { kind: 'reject' };
+    if (status.done || status.decision?.action === 'pause') return { kind: 'reject' };
     if (recoverTruncation) {
       recoverTruncation = false;
       await ctx.compaction.compactIfNeeded(agent, 'context-overflow', signal);

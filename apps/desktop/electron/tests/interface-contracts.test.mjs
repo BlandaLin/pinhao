@@ -7,7 +7,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { commandErrorRecord, restoreCommandError } from '../../../../packages/contracts/command-errors.js';
 import { serviceMethods } from '../host.mjs';
-import { primaryProjectAction, requestProjectWork, technicalNeeds } from '../../src/technical-action.ts';
+import { primaryProjectAction, requestProjectWork, technicalNeeds, textBudgetOverrides } from '../../src/technical-action.ts';
 
 const project = adaptation => ({ id: 'interface-project', status: 'paused', adaptationPending: true, adaptation });
 
@@ -20,6 +20,26 @@ test('the UI extraction action invokes retryAdaptation rather than ordinary prod
   assert.deepEqual(calls, [['retryAdaptation', { projectId: pending.id }]]);
   await requestProjectWork(api, { ...pending, adaptationPending: false });
   assert.equal(calls[1][0], 'startProject');
+});
+
+test('requestProjectWork forwards explicit text budget increases and clears from saved settings', async () => {
+  const calls = [];
+  const api = { retryAdaptation: async input => calls.push(['retryAdaptation', input]), startProject: async input => calls.push(['startProject', input]) };
+  const locked = {
+    id: 'budget-project',
+    status: 'paused',
+    adaptationPending: false,
+    textRequestBudget: { maxActualSends: 10, maxTokens: 5000, maxCost: 2, currency: 'USD' },
+    awaitingTextRequests: ['req-awaiting-1'],
+  };
+  assert.deepEqual(textBudgetOverrides({ maxActualSends: 10, maxTokens: 3000, maxCost: 2, currency: 'USD' }, locked.textRequestBudget), {});
+  await requestProjectWork(api, locked, { maxActualSends: 30, maxTokens: 5000 });
+  assert.deepEqual(calls, [['startProject', {
+    projectId: 'budget-project',
+    allowTextBudgetIncrease: ['maxActualSends'],
+    allowTextBudgetClear: ['maxCost'],
+    acknowledgeAwaitingRequestIds: ['req-awaiting-1'],
+  }]]);
 });
 
 test('a host format blocker is not a prompt to switch models or to rerun paid investigation', () => {

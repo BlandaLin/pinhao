@@ -62,7 +62,6 @@ async function fixture(t, respond, { proofreading = false, pauseFailure = true, 
   const local = await endpoint(t, (response, index, input) => respond(response, index,
     materials.find(wire => wire.prompt === input.messages.at(-1).content)));
   service = await createService({ dataDir, worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native fixture' }),
     provider: async args => {
       materials.push(args.wire);
       try { return await sdkProvider({ ...args,

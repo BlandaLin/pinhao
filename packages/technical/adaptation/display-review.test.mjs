@@ -11,8 +11,8 @@ import { createDisplayVerifier, createRequestRecordReader, DISPLAY_REVIEW_PROTOC
 import { createEvidenceStore } from './evidence.mjs';
 
 const connection = { baseUrl: 'http://local-fixture.invalid/v1', model: 'test-model', apiKey: 'private-fixture-key' };
-async function fixture(t, count = 2) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-display-review-'));
+async function fixture(t, count = 2, prefix = 'pinhao-display-review-') {
+  const root = await mkdtemp(path.join(os.tmpdir(), prefix));
   t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 20 }));
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, 'review');
   await mkdir(gameDir); await mkdir(workspaceDir);
@@ -577,7 +577,10 @@ test('complete finish checkpoint restores verdict without another call and incom
 test('production SDK independently reads consumers and returns host-bound decisions through real local HTTP', async t => {
   let server;
   t.after(() => server && new Promise(resolve => server.close(resolve)));
-  const input = await fixture(t, 1), requests = [];
+  const sentinel = 'PINHAO_SECRET_HOST_ROOT_SENTINEL';
+  const input = await fixture(t, 1, `测试 路径 ${sentinel}-`), requests = [], rawBodies = [];
+  input.units[0].source = `Welcome from ${input.gameDir}`;
+  await writeFile(path.join(input.gameDir, 'lines.json'), JSON.stringify({ lines: [input.units[0].source] }));
   const db = new DatabaseSync(':memory:'); t.after(() => db.close());
   db.exec('CREATE TABLE project(body TEXT)'); db.prepare('INSERT INTO project VALUES (?)').run(JSON.stringify({ id: input.projectId }));
   const budget = createAdaptationBudget({ readProject: () => JSON.parse(db.prepare('SELECT body FROM project').get().body),
@@ -588,7 +591,8 @@ test('production SDK independently reads consumers and returns host-bound decisi
   input.requestContext = { owner, jobId: 'author-job', windowId: 'service-window', purpose: 'adaptation' };
   server = http.createServer(async (req, res) => {
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
-    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')); requests.push(body);
+    const raw = Buffer.concat(chunks).toString('utf8'); rawBodies.push(raw);
+    const body = JSON.parse(raw); requests.push(body);
     const ordinal = requests.length;
     const observed = body.messages.filter(row => row.role === 'tool').map(row => JSON.parse(row.content));
     const calls = ordinal === 1 ? [{ name: 'read_resource', arguments: { file: 'lines.json' } }]
@@ -602,6 +606,10 @@ test('production SDK independently reads consumers and returns host-bound decisi
   const verify = createDisplayVerifier({ connectionFor: () => ({ ...connection, baseUrl: `http://127.0.0.1:${server.address().port}/v1` }) });
   const result = await verify(input);
   assert.equal(result.status, 'passed'); assert.equal(requests.length, 3); assert.equal(result.requests.length, 3);
+  assert.equal(rawBodies.some(body => body.includes(sentinel)), false);
+  assert.match(requests[0].messages.find(row => row.role === 'user').content, /Welcome from <source>/);
+  assert.match(requests[1].messages.find(row => row.role === 'tool').content, /Welcome from <source>/);
+  assert.equal(result.context.gameDir, input.gameDir);
   assert.equal(result.decisions[0].id, 'unit-0'); assert.equal(result.requests.every(row => row.usage?.totalTokens === 25), true);
   assert.equal(owner.snapshot().httpUsed, requests.length); assert.equal(owner.snapshot().httpSentKnown, 3);
   assert.equal(owner.snapshot().unknownCostAttempts, 3, 'unreported price is not free');

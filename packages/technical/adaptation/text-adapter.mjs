@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { checkedPath, relativeFile } from './paths.mjs';
 import { decodeQuotedLiteral } from '../coverage.mjs';
-import { verifyTextStructure, ordinaryScriptLiterals } from './literal-structure.mjs';
+import { verifyTextStructure, ordinaryScriptLiterals, parseScriptLiterals } from './literal-structure.mjs';
 import { assertJsonFieldWritable } from '../json-field-policy.mjs';
 import { assertScriptFieldsWritable } from '../script-field-policy.mjs';
 import { selectEmbeddedText, embeddedText } from '../embedded-text.mjs';
@@ -56,7 +56,7 @@ function textAdapter(specifications, segmentText, utf16Files) {
             locator: { file, pointer: item.pointer, ...(item.segment ? { segment: item.segment } : {}) } });
         }
       } else {
-        let delta = 0;
+        let delta = 0, previousEnd = 0, previousByte = 0;
         for (const item of selected) {
           const start = item.literalStart + delta;
           if (text.slice(start, start + item.quote.length) !== item.quote) throw new Error('Quoted source boundary changed');
@@ -66,9 +66,12 @@ function textAdapter(specifications, segmentText, utf16Files) {
             if (text[end] === '\\') end += 2; else end++;
           }
           if (end >= text.length) throw new Error('Quoted source terminator missing');
+          const byteStart = previousByte + utf8Size(text.slice(previousEnd, bodyStart));
+          const byteEnd = byteStart + utf8Size(text.slice(bodyStart, end));
+          previousEnd = end; previousByte = byteEnd;
           units.push({ id: item.id, source: text.slice(bodyStart, end), kind: 'script_display',
             context: { file, evidence: 'technical-agent-selected', ...(item.reason ? { selectionReason: item.reason } : {}), textAdapter: { charStart: bodyStart, charEnd: end } },
-            locator: { file, byteStart: utf8Size(text.slice(0, bodyStart)), byteEnd: utf8Size(text.slice(0, end)) } });
+            locator: { file, byteStart, byteEnd } });
           delta += end + item.quote.length - (item.literalEnd + delta);
         }
       }
@@ -115,8 +118,90 @@ function textAdapter(specifications, segmentText, utf16Files) {
   };
 }
 
+async function readSource(gameDir, file) {
+  const source = await checkedPath(gameDir, file);
+  if ((await lstat(source)).size > 16 * 1024 * 1024) throw new Error('文字脚手架使用不超过 16 MiB 的单个文本资源');
+  return readFile(source);
+}
+
+const pointerOf = candidate => candidate.locator?.pointer ?? (Array.isArray(candidate.path) ? pointerFor(candidate.path) : undefined);
+const jsonPointerOf = (file, candidate) => path.extname(file).toLowerCase() === '.json' && pointerOf(candidate);
+
+function matchLiteralTargets(file, text, candidates, tree) {
+  const matchesByText = new Map(candidates.map(({ selection }) => [selection.text, []]));
+  for (const literal of ordinaryScriptLiterals({ file, text }, tree)) {
+    const decoded = decodeQuotedLiteral(text.slice(literal.start, literal.end));
+    if (!decoded?.value.trim()) continue;
+    for (const key of new Set([literal.value ?? decoded.value, decoded.body])) {
+      matchesByText.get(key)?.push({ ...literal, decoded });
+    }
+  }
+  return candidates.map(({ selection, selectionIndex }) => {
+    const selectionLabel = `selections[${selectionIndex}] (0-based index) file=${JSON.stringify(file)} text=${JSON.stringify(selection.text.slice(0, 100))}`;
+    const matches = matchesByText.get(selection.text);
+    if (!matches.length) throw new Error(`${selectionLabel}：当前资源没有精确匹配的普通脚本文字 text；注释、正则、复杂插值及 JSON 字段不能当作普通显示字句`);
+    if (selection.occurrence === undefined && matches.length !== 1) throw new Error(`${selectionLabel}：text 精确匹配 ${matches.length} 处普通字符串；请按真实源码字符串顺序明确 occurrence（从 0 开始，不计注释）`);
+    const occurrence = selection.occurrence ?? 0;
+    if (!Number.isSafeInteger(occurrence) || occurrence < 0 || occurrence >= matches.length) throw new Error(`${selectionLabel}：text 精确匹配 ${matches.length} 处，occurrence 合法范围为 0..${matches.length - 1}；每个不同 text 分别从 0 计数，不是 selections 数组序号；唯一匹配时可省略 occurrence`);
+    return matches[occurrence];
+  });
+}
+
+/** Resolve only the requested boundaries, walking the decoded file once. */
+export function indexQuotedSelections(file, bytes, candidates, byText = false) {
+  const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  const tree = byText ? parseScriptLiterals(file, text) : undefined;
+  const targets = byText ? matchLiteralTargets(file, text, candidates, tree) : candidates.map(candidate => candidate.target);
+
+  const points = new Set();
+  for (const target of targets) {
+    const { start, end, render } = target ?? {};
+    if ((!byText && render !== 'quoted') || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start)
+      throw new Error('文字脚手架需要精确的引号字符串或 JSON 字段定位');
+    points.add(start); points.add(end);
+  }
+  const offsets = new Map();
+  let char = 0, scalar = 0, byte = 0;
+  for (const point of [...points].sort((a, b) => a - b)) {
+    while ((byText ? char : scalar) < point && char < text.length) {
+      const code = text.codePointAt(char);
+      char += code > 0xffff ? 2 : 1;
+      byte += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+      scalar++;
+    }
+    if ((byText ? char : scalar) !== point) throw new Error('候选字符串超出资源范围');
+    offsets.set(point, { char, scalar, byte });
+  }
+  const selected = new Map();
+  const orderedLocators = candidates.map((candidate, index) => {
+    const target = targets[index], start = offsets.get(target.start), end = offsets.get(target.end);
+    const literal = text.slice(start.char, end.char), decoded = byText ? target.decoded : decodeQuotedLiteral(literal);
+    if (!decoded || !byText && decoded.value !== candidate.source) throw new Error('候选字符串原文与当前资源不一致');
+    const width = decoded.quoteBytes;
+    const locator = { file, byteStart: start.byte + width, byteEnd: end.byte - width };
+    const binding = { locator, rawSource: decoded.body, id: `selected:${index}` };
+    selected.set(`${start.char + width}:${end.char - width}`, binding);
+    return { candidate, locator, binding, source: decoded.value, scalarStart: start.scalar, scalarEnd: end.scalar,
+      specification: { file, literalStart: start.char, literalEnd: end.char, quote: literal.slice(0, width) } };
+  }).sort((a, b) => a.locator.byteStart - b.locator.byteStart);
+  for (let i = 1; i < orderedLocators.length; i++) {
+    const previous = orderedLocators[i - 1].specification, current = orderedLocators[i].specification;
+    if (current.literalStart < previous.literalEnd) throw new Error('显示候选包含重复定位或重叠的字符串');
+  }
+  const writePermissions = orderedLocators.map(row => row.binding);
+  assertScriptFieldsWritable({ file, before: bytes, units: writePermissions }, { text, selected, tree });
+  // For JavaScript the literal lookup already proved these exact ordinary AST nodes.
+  // Other grammars also verify escapes and embedded substitutions on unchanged bytes.
+  if (byText && !tree) verifyTextStructure({ file, before: bytes, after: bytes, units: writePermissions });
+  return { sourceDigest: createHash('sha256').update(bytes).digest('hex'), orderedLocators, writePermissions };
+}
+
 /** Select exact host candidates; the ordinary lab still validates and promotes the result. */
-export async function createTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, container, id, onSelection }) {
+export function createTextAdapter(options) {
+  return buildTextAdapter(options);
+}
+
+async function buildTextAdapter({ candidates, gameDir, engine, existingUnits = [], assignment, container, id, onSelection }, byText = false) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > 2000) throw new Error('请选择本任务的显示文字候选');
   const documents = new Map(), specifications = [], locations = new Set(), producerHints = [];
   const sameCarrier = existingUnits.filter(unit => unit.context?.carrier === container?.file);
@@ -126,18 +211,18 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     const locator = unit.locator ?? unit.context?.adaptationLocator;
     return typeof locator?.pointer === 'string' ? [JSON.stringify([fileOf(unit), locator.pointer])] : [];
   }));
+  const candidateFile = candidate => relativeFile(container ? candidate.locator?.file : fileOf(candidate));
+  const byFile = Map.groupBy(candidates, candidateFile);
   for (const candidate of candidates) {
     if (candidate.classification && candidate.classification !== 'display_unresolved') throw new Error('已分类为逻辑或调试输出的候选继续保留原值');
-    const file = relativeFile(container ? candidate.locator?.file : fileOf(candidate));
+    const file = candidateFile(candidate);
     if (assignment && !assignment.files.includes(container?.file ?? file)) throw new Error('文字候选超出本次资源分工');
     let document = documents.get(file);
     if (!document) {
-      const source = await checkedPath(gameDir, file);
-      if ((await lstat(source)).size > 16 * 1024 * 1024) throw new Error('文字脚手架使用不超过 16 MiB 的单个文本资源');
-      document = { bytes: await readFile(source) }; documents.set(file, document);
+      document = { bytes: await readSource(gameDir, file) }; documents.set(file, document);
     }
-    const pointer = candidate.locator?.pointer ?? (Array.isArray(candidate.path) ? pointerFor(candidate.path) : undefined);
-    let specification, locator;
+    const pointer = pointerOf(candidate);
+    let specification, locator, source = candidate.source;
     if (path.extname(file).toLowerCase() === '.json' && pointer) {
       document.json ??= decodeGameJson(document.bytes);
       const parsed = document.json.value;
@@ -153,18 +238,12 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
         specification = { file, pointer }; locator = { file, pointer };
       }
     } else {
-      const { start, end, render } = candidate.target ?? {};
-      if (render !== 'quoted' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start) throw new Error('文字脚手架需要精确的引号字符串或 JSON 字段定位');
-      document.text ??= new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(document.bytes);
-      const characters = Array.from(document.text);
-      if (end > characters.length) throw new Error('候选字符串超出资源范围');
-      const literal = characters.slice(start, end).join(''), decoded = decodeQuotedLiteral(literal);
-      if (!decoded || decoded.value !== candidate.source) throw new Error('候选字符串原文与当前资源不一致');
-      const literalStart = characters.slice(0, start).join('').length, literalEnd = characters.slice(0, end).join('').length;
-      const quote = literal.slice(0, decoded.quoteBytes);
-      specification = { file, literalStart, literalEnd, quote };
-      locator = { file, byteStart: Buffer.byteLength(document.text.slice(0, literalStart + quote.length)), byteEnd: Buffer.byteLength(document.text.slice(0, literalEnd - quote.length)) };
-      assertScriptFieldsWritable({ file, before: document.bytes, units: [{ locator }] });
+      if (!document.quoted) {
+        const quoted = byFile.get(file).filter(item => !jsonPointerOf(file, item));
+        const index = indexQuotedSelections(file, document.bytes, quoted, byText);
+        document.quoted = new Map(index.orderedLocators.map(row => [row.candidate, row]));
+      }
+      ({ specification, locator, source } = document.quoted.get(candidate));
     }
     const identity = locationKey(file, locator);
     if (locations.has(identity)) throw new Error('显示候选包含重复定位');
@@ -173,7 +252,7 @@ export async function createTextAdapter({ candidates, gameDir, engine, existingU
     const unitId = `text:${hash(container ? [container.file, locator] : locator)}`;
     onSelection?.(candidate.selection, locator, unitId);
     locations.add(identity); specifications.push({ ...specification, ...(candidate.reason ? { reason: candidate.reason } : {}), id: unitId });
-    if (candidate.consumerHints) producerHints.push({unitId,selector:{file,...(pointer?{pointer}:{text:candidate.source})},hints:candidate.consumerHints});
+    if (candidate.consumerHints) producerHints.push({ unitId, selector: { file, ...(pointer ? { pointer } : { text: source }) }, hints: candidate.consumerHints });
   }
   specifications.sort((left, right) => left.file.localeCompare(right.file) || (left.literalStart ?? 0) - (right.literalStart ?? 0));
   const files = [...documents.keys()].sort();
@@ -207,51 +286,15 @@ export async function createEmbeddedSelections({ selections, gameDir, engine, ex
 /** Agent selects literal meaning; the host supplies exact existing adapter bindings, not new permissions. */
 export async function createLiteralSelections({ selections, gameDir, engine, existingUnits = [], assignment, id, onSelection }) {
   if (!Array.isArray(selections) || !selections.length || selections.length > 2000) throw new Error('请选择 1..2000 处有用途依据的原文字句 text');
-  const documents = new Map(), candidates = [];
+  const candidates = [];
   for (const [selectionIndex, selection] of selections.entries()) {
     const file = relativeFile(fileOf(selection));
-    const selectionLabel = `selections[${selectionIndex}] (0-based index) file=${JSON.stringify(file)} text=${JSON.stringify(String(selection.text ?? '').slice(0, 100))}`;
     if (assignment && !assignment.files.includes(file)) throw new Error('文字选择超出本次资源分工');
     if (Object.hasOwn(selection, 'literal') || typeof selection.text !== 'string' || !selection.text.trim()) throw new Error('文字选择只接受 text 原文字句，例如 {"text":"Buy","reason":"商店购买按钮"}；不要传 literal、源码外层引号或空字符串');
     if (typeof selection.reason !== 'string' || !selection.reason.trim()) throw new Error('文字选择需要实际显示用途依据 reason');
-    let document = documents.get(file);
-    if (!document) {
-      const source = await checkedPath(gameDir, file);
-      if ((await lstat(source)).size > 16 * 1024 * 1024) throw new Error('文字脚手架使用不超过 16 MiB 的单个文本资源');
-      const bytes = await readFile(source), text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-      const literals = ordinaryScriptLiterals({ file, text }).flatMap(literal => {
-        const decoded = decodeQuotedLiteral(text.slice(literal.start, literal.end));
-        return decoded && decoded.value.trim() ? [{ ...literal, decoded }] : [];
-      });
-      document = { bytes, text, literals, matches: new Map(), selections: [] }; documents.set(file, document);
-    }
-    let matches = document.matches.get(selection.text);
-    if (!matches) {
-      matches = document.literals.filter(literal => selection.text === (literal.value ?? literal.decoded.value) || selection.text === literal.decoded.body);
-      document.matches.set(selection.text, matches);
-    }
-    if (!matches.length) throw new Error(`${selectionLabel}：当前资源没有精确匹配的普通脚本文字 text；注释、正则、复杂插值及 JSON 字段不能当作普通显示字句`);
-    if (selection.occurrence === undefined && matches.length !== 1) throw new Error(`${selectionLabel}：text 精确匹配 ${matches.length} 处普通字符串；请按真实源码字符串顺序明确 occurrence（从 0 开始，不计注释）`);
-    const occurrence = selection.occurrence ?? 0;
-    if (!Number.isSafeInteger(occurrence) || occurrence < 0 || occurrence >= matches.length) throw new Error(`${selectionLabel}：text 精确匹配 ${matches.length} 处，occurrence 合法范围为 0..${matches.length - 1}；每个不同 text 分别从 0 计数，不是 selections 数组序号；唯一匹配时可省略 occurrence`);
-    document.selections.push({ selection, ...matches[occurrence] });
+    candidates.push({ file, selection, selectionIndex, reason: selection.reason.trim(), consumerHints: selection.consumerHints });
   }
-  for (const [file, document] of documents) {
-    const positions = [...new Set(document.selections.flatMap(item => [item.start, item.end, item.start + item.decoded.quoteBytes, item.end - item.decoded.quoteBytes]))].sort((a, b) => a - b);
-    const offsets = new Map(); let cursor = 0, scalar = 0, byte = 0;
-    for (const position of positions) {
-      const segment = document.text.slice(cursor, position);
-      scalar += Array.from(segment).length; byte += Buffer.byteLength(segment); cursor = position;
-      offsets.set(position, { scalar, byte });
-    }
-    const bindings = document.selections.map(({ selection, decoded, start, end }, index) => {
-      candidates.push({ selection, file, source: decoded.value, reason: selection.reason.trim(), ...(selection.consumerHints ? { consumerHints: selection.consumerHints } : {}), classification: 'display_unresolved',
-        target: { start: offsets.get(start).scalar, end: offsets.get(end).scalar, render: 'quoted' } });
-      return { id: `selected:${index}`, rawSource: decoded.body, locator: { file,
-        byteStart: offsets.get(start + decoded.quoteBytes).byte, byteEnd: offsets.get(end - decoded.quoteBytes).byte } };
-    });
-    // No-change verification rejects comments, embedded expressions and unsupported quote boundaries.
-    verifyTextStructure({ file, before: document.bytes, after: document.bytes, units: bindings });
-  }
-  return createTextAdapter({ candidates, gameDir, engine, existingUnits, assignment, id, onSelection });
+  // Preserve selection callback and producer-hint order for interleaved files.
+  const grouped = [...Map.groupBy(candidates, candidate => candidate.file).values()].flat();
+  return buildTextAdapter({ candidates: grouped, gameDir, engine, existingUnits, assignment, id, onSelection }, true);
 }

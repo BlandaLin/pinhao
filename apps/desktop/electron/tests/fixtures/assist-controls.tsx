@@ -61,7 +61,7 @@ async function mount(mode: 'live' | 'save', options: { enabled?: boolean; detail
   await until(() => options.enabled === false ? document.body.textContent?.includes('实时辅助已关闭，仍可正常游玩') : document.querySelector('[aria-label="搜索游戏数据"]'));
 }
 
-export async function runAssistControlsChecks() {
+async function runAssistControlsChecks() {
   const cases: [string, () => Promise<void>][] = [
     ['disabled live assistance does not promise an automatic connection or repeat stale connection instructions', async () => {
       await mount('live', { enabled: false, detail: '点击启动后自动连接旧状态' });

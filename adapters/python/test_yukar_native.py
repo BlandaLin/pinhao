@@ -17,7 +17,7 @@ import zipfile
 import worker
 import yukar_archive as archive
 import yukar_native as adapter
-from test_support import cleanup_temporary
+from test_support import assert_release_notes, cleanup_temporary
 
 
 def string(value):
@@ -229,6 +229,9 @@ class CatalogTests(unittest.TestCase):
                 'assetOverlayFiles': [{'file': 'res/icon.png', 'sha256': worker.digest_file(overlay_file),
                                        'sourceHash': hashlib.sha256(original_entries[-1][1]).hexdigest()}]}
         report = adapter.assemble(args, worker)
+        assert_release_notes(self, self.root / 'output',
+                             '本汉化成果由拼好汉化免费分享。\n切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n'
+                             '启动原游戏程序即可游玩，汉化文字已回写原生资源。\n感谢原作者与参与制作的同好，祝游玩愉快。')
         self.assertEqual(report['imageFiles'], 1)
         self.assertEqual(report['adapterFiles'], 1)
         self.assertFalse((self.root / 'output/save01.sav').exists())

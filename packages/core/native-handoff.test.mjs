@@ -77,7 +77,6 @@ async function fixture(t, { extractFailures = 0, roundtripFailures = 0, roundtri
       dynamicCandidates: units.length ? [] : lines.map((source, index) => ({ id: `candidate-${index}`, file: resource, source })),
       triggers: units.length ? [] : ['suspected-omission'],
     }),
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral native writer verified', selectedCandidateIds: [] }),
     provider: async ({ role, wire }) => {
       calls[role]++;
       return { records: wire.payload.units.map(unit => ({ id: unit.id,

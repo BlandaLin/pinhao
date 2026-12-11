@@ -28,6 +28,7 @@ export interface ConnectionTestResult {
 export interface ModelListInput { baseUrl?: string; apiKey?: string; protocol?: ModelConnectionProtocol; role?: Role | 'shared'; }
 export type ModelListResult = { ok: true; models: string[]; normalizedBaseUrl: string }
   | { ok: false; message: string; code?: string; statusCode?: number; category?: string };
+export type TextBudgetCapField = 'maxActualSends' | 'maxEvidenceContinuations' | 'maxTokens' | 'maxCost';
 export interface TextRequestBudget {
   maxActualSends?: number;
   maxEvidenceContinuations?: number;
@@ -184,6 +185,8 @@ export interface TaskRecord {
 }
 export interface ProjectDetail extends ProjectSummary {
   sourceFingerprint?: string;
+  textRequestBudget?: TextRequestBudget;
+  awaitingTextRequests?: string[];
   lcfSelectionRequired?: boolean;
   lcfNeedsNewProject?: boolean;
   issueCount: number; issueVersion: number;
@@ -237,7 +240,13 @@ export interface FontPreset {
   description: string; path: string; license: string;
   previewUrl: string; family: string;
 }
-export interface Snapshot { projects: ProjectSummary[]; settings: Settings; engines: EngineCapability[]; fonts?: FontPreset[]; }
+export interface ServiceChange {
+  scope: 'project' | 'slots' | 'settings' | 'catalog' | 'full';
+  projectId?: string;
+  revision: number;
+}
+export interface ChangeCursor { streamId: string; revision: number; }
+export interface Snapshot { changeCursor?: ChangeCursor; projects: ProjectSummary[]; settings: Settings; engines: EngineCapability[]; fonts?: FontPreset[]; }
 export interface ImportResult { accepted: number; unchanged: number; conflicts: { id: string; baseline: string; current: string; returned: string }[]; }
 export type VoiceScope = 'record' | 'block' | 'project';
 export type VoiceKind = 'role' | 'relationship' | 'voice';
@@ -387,8 +396,8 @@ export interface DesktopApi {
   saveSettings(input: Settings): Promise<Settings>;
   testConnection(input: { role?: Role | 'shared' }): Promise<ConnectionTestResult>;
   listModels(input?: ModelListInput): Promise<ModelListResult>;
-  startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
-  continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
+  startProject(input: { projectId: string; mode?: RunMode; allowTextBudgetIncrease?: TextBudgetCapField[]; allowTextBudgetClear?: TextBudgetCapField[]; acknowledgeAwaitingRequestIds?: string[] }): Promise<ProjectDetail>;
+  continueAvailableText(input: { projectId: string; mode?: RunMode; allowTextBudgetIncrease?: TextBudgetCapField[]; allowTextBudgetClear?: TextBudgetCapField[]; acknowledgeAwaitingRequestIds?: string[] }): Promise<ProjectDetail>;
   retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean; lcfEngine?: LcfEngine }): Promise<ProjectDetail>;
   setWorkspaceExecution(input: { projectId: string; granted: boolean }): Promise<ProjectDetail>;
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;
@@ -424,5 +433,5 @@ export interface DesktopApi {
   getRecollection(input: { projectId: string }): Promise<{ scan: RecollectionScan | null; backups: RecollectionBackup[] }>;
   applyRecollection(input: { projectId: string; recipeIds: string[]; gameSessionId?: string }): Promise<{ state: AssistState; backup: RecollectionBackup }>;
   restoreRecollection(input: { projectId: string; backupId: string }): Promise<{ state: AssistState; backup: RecollectionBackup }>;
-  onChanged?(callback: () => void): () => void;
+  onChanged?(callback: (change?: ServiceChange) => void): () => void;
 }

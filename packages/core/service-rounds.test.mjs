@@ -45,7 +45,7 @@ async function fixture(t, { units = rows(1), provider, concurrency = 3, configur
   const root = await mkdtemp(path.join(rootPath, 'rounds-')), gameDir = path.join(root, 'original');
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'neutral immutable source');
   const service = await createService({ dataDir: path.join(root, 'data'), worker: worker ?? fixtureWorker(units), secrets,
-    provider, technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native route', selectedCandidateIds: [] }), scriptTools: null });
+    provider, scriptTools: null });
   const beforeCleanup = [];
   t.after(async () => { await service.close(); for (const cleanup of beforeCleanup) await cleanup(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 30 }); });
   if (configure) { const settings = defaultSettings(); settings.concurrency = concurrency; settings.pauseOnLocalFailure = strict;
@@ -403,8 +403,7 @@ test('a paused D2 target retains its previous review and does not stamp provisio
     for (const [index, unit] of prepared.units(project.id).entries()) prepared.putUnit(project.id,
       { ...unit, translation: `已有译文 ${index}`, status: 'translated', ...(index === 0 ? { review: previous } : {}) }, index);
   } finally { prepared.close(); }
-  const service = await createService({ dataDir: path.join(f.root, 'data'), worker: fixtureWorker(rows(2, 2)), secrets, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native route', selectedCandidateIds: [] }) });
+  const service = await createService({ dataDir: path.join(f.root, 'data'), worker: fixtureWorker(rows(2, 2)), secrets, provider, scriptTools: null });
   f.beforeCleanup.push(() => service.close());
   await service.startProject({ projectId: project.id, mode: 'proofreading' });
   await until(async () => {
@@ -1115,7 +1114,7 @@ test('resuming an older scene round persists transport once without buying its s
       input: [current[0]], status: 'succeeded', candidateRecords: [candidate], reviewChangedIds: [savedId], reviewCandidate: { issues: [] } });
   } finally { store.close(); }
   const service = await createService({ dataDir, worker: fixtureWorker(units), secrets, provider,
-    technicalProvider: async () => ({ decision: 'native', selectedCandidateIds: [] }), scriptTools: null });
+    scriptTools: null });
   f.beforeCleanup.push(() => service.close());
   await service.startProject({ projectId: project.id, mode: 'proofreading' });
   await until(async () => { const current = await service.getProject({ projectId: project.id });
@@ -1174,7 +1173,7 @@ test('continuation preserves paid partial consistency results without dispatchin
   let calls = 0;
   const service = await createService({ dataDir, worker: fixtureWorker(units), secrets,
     provider: async () => { calls++; throw new Error('No additional review is needed'); },
-    technicalProvider: async () => ({ decision: 'native', selectedCandidateIds: [] }), scriptTools: null });
+    scriptTools: null });
   f.beforeCleanup.push(() => service.close());
   await service.startProject({ projectId: project.id, mode: 'proofreading' });
   await until(async () => { const detail = await service.getProject({ projectId: project.id });
@@ -1223,7 +1222,7 @@ test('137-target review resumes its scene after process restart and commits both
   await f.service.pauseProject({ projectId: project.id }); await f.service.close();
   resumed = true;
   const service = await createService({ dataDir: path.join(f.root, 'data'), worker: fixtureWorker(units), secrets, provider,
-    technicalProvider: async () => ({ decision: 'native', selectedCandidateIds: [] }), scriptTools: null });
+    scriptTools: null });
   f.beforeCleanup.push(() => service.close());
   await service.startProject({ projectId: project.id });
   await until(async () => { const current = await service.getProject({ projectId: project.id });

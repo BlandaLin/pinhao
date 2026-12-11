@@ -553,6 +553,20 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       ...(textEvidenceQuality.get(projectId) ?? emptyTextEvidenceQuality()) }),
     textRequestEntries: projectId => textRequestRows(projectId),
     textRequestAwaiting: (projectId, logicalStepId) => textRequestRows(projectId, logicalStepId, true),
+    acknowledgeTextRequests(projectId, requestIds = []) {
+      const ids = new Set(Array.isArray(requestIds) ? requestIds.filter(id => typeof id === 'string' && id) : []);
+      if (!ids.size) return 0;
+      let count = 0;
+      projectWrite(() => {
+        const acknowledgedAt = new Date().toISOString();
+        for (const entry of textRequestRows(projectId, undefined, true)) {
+          if (!ids.has(entry.requestId)) continue;
+          writeTextRequest(projectId, { ...entry, userAcknowledged: true, userAcknowledgedAt: acknowledgedAt });
+          count++;
+        }
+      });
+      return count;
+    },
     rowVersion: (table, id) => { syncExternal(); return versions.get(versionKey(table, id)) ?? externalEpoch; },
     unitVersion: id => { syncExternal(); return versions.get(versionKey('units', id)) ?? externalEpoch; },
     unitChangesSince: (id, version) => {
@@ -718,6 +732,22 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
         journal.changed.delete(oldestId); journal.floor = oldestVersion;
       }
       return result;
+    },
+    unchangedRevisionSpans(projectId, units) {
+      // Follow only consecutive equal revisions. A missing revision or a change
+      // followed by a revert must break the evidence chain.
+      const rows = prepare(`WITH RECURSIVE span(id, revision, material) AS (
+        SELECT value->>'id', value->>'revision', value FROM json_each(?)
+        UNION ALL
+        SELECT span.id, r.revision, span.material FROM span
+        JOIN revisions r ON r.project_id=? AND r.unit_id=span.id AND r.revision=span.revision-1
+        WHERE r.revision>=0 AND r.body->>'sourceHash' IS span.material->>'sourceHash'
+          AND r.body->>'translation' IS span.material->>'translation'
+          AND json_type(r.body,'$.sourceHash') IS json_type(span.material,'$.sourceHash')
+          AND json_type(r.body,'$.translation') IS json_type(span.material,'$.translation')
+      ) SELECT id, min(revision) AS first, max(revision) AS last FROM span GROUP BY id`)
+        .all(JSON.stringify(units.map(({ id, revision, sourceHash, translation }) => ({ id, revision, sourceHash, translation }))), projectId);
+      return new Map(rows.map(({ id, first, last }) => [id, { first, last }]));
     },
     revision: (projectId, id, revision) => { const row = prepare('SELECT body FROM revisions WHERE project_id=? AND unit_id=? AND revision=?').get(projectId, id, revision); return row ? JSON.parse(row.body) : undefined; },
     addRevision: (projectId, unit) => prepare('INSERT INTO revisions(project_id,unit_id,revision,body) VALUES(?,?,?,?)').run(projectId, unit.id, unit.revision,

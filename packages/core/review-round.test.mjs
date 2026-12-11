@@ -4,7 +4,7 @@ import { sha256 } from '../exchange/index.mjs';
 import { buildStoryContext } from '../exchange/story.mjs';
 import { createReviewRound, prepareReviewTransport, refreshReviewRound, reviewScopes, reviewView, reviewScopeVersion, currentReviewTasks,
   reviewStageComplete, reviewRoundProgress, savedSceneReviewUnits, reviewConflicts, reviewResolutionScopes, reviewOutcome, paidConsistencyTasks, reviewGlossary,
-  currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion, textRecoveryFailure, textRecoveryExhausted, clearTextRecovery,
+  currentReviewCoverage, isReviewCovered, reviewVoiceScopeVersion, planTaskRecovery, textRecoveryFailure, textRecoveryExhausted, clearTextRecovery,
   inheritTextRecovery, bindReviewPage, mergeReviewPage, parkedReviewPage, inheritTextRepair, settleTextRepair } from './review-round.mjs';
 import { createVoiceBinding, voiceBindingFresh } from './semantic-state.mjs';
 import { REQUEST_BATCH_LIMITS } from './provider.mjs';
@@ -51,6 +51,19 @@ test('rotating page IDs and alternating recovery categories cannot revive a fail
     { targets: [beta, gamma], attempts: { network: 2 } }] };
   const bridged = textRecoveryFailure(overlapping, [alpha, beta], 'compatibility:stream', 1).task;
   assert.equal(textRecoveryExhausted(bridged, [alpha]), 'format');
+});
+
+test('retry accounting follows only the outstanding frozen revisions after a partial transport response', () => {
+  const input = [unit('a', 1), unit('b', 2)], task = { input, transportWindowAttempts: 1 };
+  const facts = { code: 'ECONNRESET', transient: true, global: true };
+  const plan = planTaskRecovery(task, facts, 'translation', input, new Set(['a']), 1000);
+  assert.deepEqual(plan.remainingIds, ['b']);
+  assert.deepEqual(plan.task.textRecovery[0].targets, [{ id: 'b', revision: input[1].revision, sourceHash: input[1].sourceHash }]);
+  assert.equal(plan.task.transportWindowAttempts, 2);
+  assert.equal(plan.deadline, 2000);
+  const accepted = planTaskRecovery(task, facts, 'translation', input, new Set(['a', 'b']), 1000);
+  assert.deepEqual(accepted.remainingIds, []);
+  assert.equal(accepted.task, task);
 });
 
 test('a replanned page inherits only unresolved repair for frozen inputs still owned by its predecessor', () => {

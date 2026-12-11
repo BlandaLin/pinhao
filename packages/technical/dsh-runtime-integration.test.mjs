@@ -12,7 +12,9 @@ import { createAdaptationBudget } from '../core/adaptation-budget.mjs';
 import { createStore } from '../core/store.mjs';
 import { createAcceptanceLedger, readAcceptedBatch } from '../core/accepted-batches.mjs';
 import { readAdaptationState } from './adaptation.mjs';
-import { runDshAdaptation } from './dsh-runner.mjs';
+import { createFixedDshHarness, runDshAdaptation } from './dsh-runner.mjs';
+import { runAdaptationPool } from './adaptation-pool.mjs';
+import { createDshModelRelay } from './dsh-model-relay.mjs';
 
 const pythonPath = path.resolve(process.env.PINHAO_TEST_PYTHON ?? 'local/runtime/python/python.exe');
 const model = 'pinhao-runtime-local-fixture';
@@ -39,6 +41,17 @@ test('runtime integration runs with a packaged runtime, SDK checkout or explicit
     await unlink(entry);
   }
 });
+const sentinel = 'PINHAO_SECRET_HOST_ROOT_SENTINEL';
+const privateRootPrefix = `测试 路径 ${sentinel}-`;
+function assertPrivateRequests(rawBodies, root) {
+  assert.ok(rawBodies.length && root.includes(sentinel));
+  const forward = root.replaceAll('\\', '/');
+  const privateForms = [sentinel, root, forward, JSON.stringify(root).slice(1, -1), encodeURI(forward), encodeURIComponent(root)];
+  for (const [index, body] of rawBodies.entries()) {
+    for (const form of privateForms) assert.equal(body.includes(form), false, `private host path in HTTP request ${index + 1}`);
+  }
+}
+
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 function completion(message, index, body) {
   const { _finishReason, ...content } = message;
@@ -61,11 +74,13 @@ function receiptFrom(messages) {
   return found;
 }
 async function provider(t, action) {
-  const requests = [];
+  const requests = [], rawBodies = [];
   const server = createServer(async (input, output) => {
     try {
       const chunks = []; for await (const part of input) chunks.push(part);
-      const body = JSON.parse(Buffer.concat(chunks)); requests.push(body);
+      const raw = Buffer.concat(chunks).toString('utf8');
+      rawBodies.push(raw);
+      const body = JSON.parse(raw); requests.push(body);
       const message = await action(body, requests.length, input.headers);
       if (message._httpError) {
         output.writeHead(message._httpError.status, { 'content-type': 'application/json' });
@@ -87,10 +102,10 @@ async function provider(t, action) {
   });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }));
-  return { requests, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
+  return { requests, rawBodies, baseUrl: `http://127.0.0.1:${server.address().port}/v1` };
 }
-async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSegments = [] } = {}) {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pinhao-dsh-runtime-'));
+async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSegments = [], rootPrefix = 'pinhao-dsh-runtime-' } = {}) {
+  const root = await mkdtemp(path.join(os.tmpdir(), rootPrefix));
   const gameDir = path.join(root, 'game'), workspaceDir = path.join(root, ...workspaceSegments, 'work');
   await mkdir(gameDir); await mkdir(workspaceDir, { recursive: true });
   await writeFile(path.join(gameDir, 'story.json'), '{"text":"A complete neutral story."}');
@@ -117,6 +132,61 @@ async function fixture(t, baseUrl, { maxHttp = 2, name = 'neutral', workspaceSeg
   } };
 }
 
+test('technical HTTP requests expose logical roots while accepted evidence still resolves locally', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const resultFor = (body, id) => JSON.parse(body.messages.find(row => row.tool_call_id === id).content);
+  const local = await provider(t, (body, index) => {
+    switch (index) {
+      case 1:
+        assert.match(JSON.stringify(body.messages), /<source>/);
+        return tool('inspect_context', {}, 'context');
+      case 2: {
+        const { executionContext } = resultFor(body, 'context');
+        assert.equal(executionContext.sourceDir, '<source>');
+        assert.equal(executionContext.workDir, '<work>');
+        return tool('read_resource', { root: 'source', file: '<source>/missing.json' }, 'missing');
+      }
+      case 3: {
+        const missing = resultFor(body, 'missing');
+        assert.equal(missing.error.code, 'ENOENT');
+        assert.match(missing.error.message, /<source>.*missing.json/);
+        return tool('read_evidence', { evidenceId: missing.evidenceId, pointer: '/error/message' }, 'saved-error');
+      }
+      case 4:
+        assert.match(resultFor(body, 'saved-error').content, /<source>.*missing.json/);
+        return tool('read_failure', {}, 'failure');
+      case 5:
+        assert.match(resultFor(body, 'failure').failure.message, /<work>/);
+        return tool('inspect_coverage', {}, 'coverage');
+      case 6:
+        return tool('write_text_adapter', { id: 'logical-root-story', candidateIds: [resultFor(body, 'coverage').dynamicCandidates[0].id] }, 'write');
+      case 7:
+        return tool('validate_adapter', { candidateId: resultFor(body, 'write').candidateId }, 'validate');
+      case 8: {
+        const validation = resultFor(body, 'validate');
+        assert.equal(validation.passed, true);
+        return tool(validation.nextCall.tool, validation.nextCall.input, 'submit');
+      }
+      default: return { content: 'The host has accepted the recipe.' };
+    }
+  });
+  const f = await fixture(t, local.baseUrl, { rootPrefix: privateRootPrefix, maxHttp: 9 });
+  const raw = await readFile(path.join(f.gameDir, 'story.json'));
+  const failure = { code: 'SYNTHETIC', message: [f.workspaceDir, f.gameDir.replaceAll('\\', '/'),
+    JSON.stringify(f.gameDir), encodeURIComponent(f.workspaceDir)].join(' | ') };
+  const result = await runDshAdaptation({ ...f.options, failure, coverage: { needsAdaptation: true,
+    dynamicCandidates: [{ file: 'story.json', source: JSON.parse(raw).text, classification: 'display_unresolved', locator: { file: 'story.json', pointer: '/text' } }] } });
+  assertPrivateRequests(local.rawBodies, f.root);
+  assert.ok(local.requests.length >= 8);
+  assert.equal(result.status, 'verified', JSON.stringify(result.error));
+  const saved = await readAdaptationState(f.options.statePath);
+  assert.equal(saved.backend.workspace, f.workspaceDir);
+  const [receipt] = saved.acceptedReceiptRefs;
+  assert.ok(receipt.receiptFile.startsWith(f.project.workspaceDir + path.sep));
+  const extraction = await readAcceptedBatch({ directory: path.dirname(receipt.receiptFile), record: receipt });
+  assert.equal(extraction.units[0].source, JSON.parse(raw).text);
+  assert.deepEqual(await readFile(path.join(f.gameDir, 'story.json')), raw);
+});
+
 test('T01/T07: actual pinned runtime and tool bridge return quick script output without fake verification', { ...runtimeCheck, timeout: 120000 }, async t => {
   const local = await provider(t, async (_body, index) => index === 1
     ? tool('run_workspace', { program: 'python', args: ['-c', "print('quick-committed-output')"] }, 'quick-script')
@@ -141,6 +211,42 @@ test('T01/T07: actual pinned runtime and tool bridge return quick script output 
   await assert.rejects(runDshAdaptation({ ...f.options, project: { ...f.project, id: 'foreign-project' },
     requestContext: { ...f.options.requestContext, projectId: 'foreign-project' } }), { code: 'DSH_SESSION_IDENTITY' });
   assert.deepEqual(await readFile(f.options.statePath), frozen, 'foreign caller cannot rewrite the owner checkpoint');
+});
+
+test('DSH uses four upstream sends for three JSON-only turns and stops only on structured refusal', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const local = await provider(t, (body, index) => {
+    if (body.stream) return { _httpError: { status: 422, body: { error: { message: 'Streaming is not supported' } } } };
+    if (index === 4) return { content: null, refusal: 'Declined', _finishReason: 'stop' };
+    return { content: 'I cannot complete this task.' };
+  });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 5 });
+  const result = await runDshAdaptation(f.options);
+  assert.deepEqual(local.requests.map(body => body.stream), [true, false, false, false]);
+  assert.equal(f.owner.snapshot().httpSentKnown, 4);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.stopReason, 'MODEL_REFUSAL');
+  assert.equal((await readAdaptationState(f.options.statePath)).error.category, 'model_refusal');
+});
+
+test('DSH persists a native Anthropic SSE refusal in its checkpoint and request diagnostics', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const f = await fixture(t, 'https://native-refusal-fixture.invalid/v1');
+  f.options.connection.protocol = 'anthropic';
+  const events = [{ type: 'message_start', message: { id: 'refused', model, usage: { input_tokens: 3 } } },
+    { type: 'message_delta', delta: { stop_reason: 'refusal' }, usage: { output_tokens: 1 } }, { type: 'message_stop' }];
+  f.options.dsh.relayFactory = options => createDshModelRelay({ ...options, fetchImpl: async () =>
+    new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } }) });
+  const result = await runDshAdaptation(f.options);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.stopReason, 'MODEL_REFUSAL');
+  assert.equal(f.owner.snapshot().httpSentKnown, 1);
+  const state = await readAdaptationState(f.options.statePath);
+  assert.equal(state.stopReasonCode, 'MODEL_REFUSAL');
+  assert.equal(state.continuation.reasonCode, 'MODEL_REFUSAL');
+  assert.equal(state.error.category, 'model_refusal');
+  const receipt = JSON.parse(await readFile(path.join(f.workspaceDir, 'requests', state.backend.pendingPrompt.httpAttemptId, 'result.json'), 'utf8'));
+  assert.equal(receipt.error.code, 'MODEL_REFUSAL');
+  assert.equal(receipt.summary.finishReason, 'content_filter');
+  assert.equal(receipt.summary.usage.totalTokens, 4);
 });
 
 test('T01: keyless loopback SDK completes SSE tool calls before EOF and replays their exact reasoning', { ...runtimeCheck, timeout: 120000 }, async t => {
@@ -175,9 +281,10 @@ function malformedCall(name, index) {
   return { content: null, tool_calls: [{ id: `bad-${index}`, type: 'function', function: { name, arguments: '{"unfinished":"value' } }] };
 }
 
-for (const scenario of ['JavaScript', 'truncated JavaScript', 'malformed JavaScript', 'Python v2', 'Python v2 UTF-16BE']) {
+for (const scenario of ['JavaScript', 'truncated JavaScript', 'malformed JavaScript', 'interrupted JavaScript', 'Python v2', 'Python v2 UTF-16BE']) {
 const malformedFirst = scenario === 'malformed JavaScript';
-test(malformedFirst ? 'L2: actual SDK recovers from malformed tool JSON and publishes the corrected adapter once'
+test(scenario === 'interrupted JavaScript' ? 'WO-22: first-turn acceptance survives lost SDK notifications and publishes once'
+  : malformedFirst ? 'L2: actual SDK recovers from malformed tool JSON and publishes the corrected adapter once'
   : `L2: actual SDK validates and submits a ${scenario} adapter into an accepted SQLite publication`, { ...runtimeCheck, timeout: 120000 }, async t => {
   const truncateFirst = scenario === 'truncated JavaScript';
   const python = scenario.startsWith('Python v2');
@@ -260,7 +367,7 @@ def assemble(host,input): return {}
   const ledger = createAcceptanceLedger({ store: { ...store, transaction: (_id, action) => store.transaction(action) },
     projectId: f.project.id, adaptationRequestId: 'request' });
   try {
-    const result = await runDshAdaptation({ ...f.options, onAcceptedBatch: async record => {
+    const options = { ...f.options, onAcceptedBatch: async record => {
       assert.equal(record.payload.candidateId, written.candidateId);
       assert.equal(record.payload.validationId, validated.validationId);
       const extraction = await readAcceptedBatch({ directory: path.dirname(record.receiptFile), record });
@@ -273,7 +380,28 @@ def assemble(host,input): return {}
         return { addedUnits: extraction.units.length, generation: publications };
       });
       accepted = { record, extraction };
-    } });
+    } };
+    let result;
+    if (scenario === 'interrupted JavaScript') {
+      const sdk = await createFixedDshHarness({}, f.options.dsh);
+      const proto = Object.getPrototypeOf(sdk.session()), run = proto.run;
+      const interrupted = t.mock.method(proto, 'run', async function(prompt) {
+        await run.call(this, prompt);
+        throw Object.assign(new Error('Host lost the first SDK interval after acceptance'), { code: 'FIXTURE_INTERRUPT' });
+      });
+      const first = await runDshAdaptation(options);
+      assert.equal(first.stopReason, 'FIXTURE_INTERRUPT');
+      assert.equal(first.state.backend.sessionStarted, undefined);
+      assert.equal(first.state.backend.pendingPrompt.settled, false);
+      const count = local.requests.length;
+      interrupted.mock.restore();
+      result = await runDshAdaptation({ ...options, verifyCoverage: async ({ units }) => ({ needsAdaptation: !units.length }) });
+      assert.equal(local.requests.length, count);
+      assert.equal(result.state.backend.sessionId, first.state.backend.sessionId);
+      assert.equal(result.state.backend.pendingPrompt.settled, true);
+      assert.equal(result.state.backend.lastPromptReconciliation.outcome, 'host-verified');
+      assert.deepEqual(result.state.acceptedReceiptRefs.map(row => row.id), [accepted.record.id]);
+    } else result = await runDshAdaptation(options);
     assert.ok(validated && accepted, JSON.stringify({ status: result.status, error: result.error }));
     assert.ok(local.requests.length >= 3 && local.requests.length <= (truncateFirst ? 7 : maxHttp), 'allow recovery and a legitimate final SDK request, not repeated acceptance');
     assert.equal(f.owner.snapshot().httpSentKnown, local.requests.length);
@@ -283,7 +411,7 @@ def assemble(host,input): return {}
     assert.equal(store.units(f.project.id)[0].source, accepted.extraction.units[0].source);
     assert.deepEqual(ledger.summary(), { accepted: 1, integrated: 1, pendingIntegration: 0, stale: 0 });
     assert.equal(result.status, 'verified', JSON.stringify(result.error));
-    assert.equal(result.recipe.recipeId, accepted.record.payload.recipeId);
+    assert.equal(result.recipe?.recipeId ?? result.extractions[0].binding.recipeId, accepted.record.payload.recipeId);
     assert.equal(result.units.length, 1);
     assert.deepEqual(await readFile(path.join(f.gameDir, 'story.json')), before);
   } finally { store.close(); }
@@ -429,12 +557,12 @@ for (const scenario of [{ name: 'before-idle', sleep: 0.6, responseDelay: 950 },
 }
 
 test('T04: budget-blocked completion stays not-sent, resumes same session without rerunning script', { ...runtimeCheck, timeout: 180000 }, async t => {
-  const code = "from pathlib import Path\nimport time\np=Path('run-count.txt')\np.write_text(str(int(p.read_text())+1) if p.exists() else '1')\ntime.sleep(1.4)\nprint('budget-boundary-result',flush=True)";
+  const code = "from pathlib import Path\nimport time\np=Path('run-count.txt')\np.write_text(str(int(p.read_text())+1) if p.exists() else '1')\ntime.sleep(1.4)\nprint('budget-boundary-result',Path.cwd(),flush=True)";
   const reasoning = ' Start the script once and keep its result.\n';
   const local = await provider(t, async (_body, index) => index === 1
     ? { ...tool('run_workspace', { program: 'python', args: ['-c', code] }, 'one-original-run'), reasoning_content: reasoning }
     : { content: 'The original process should be used, not run again.' });
-  const f = await fixture(t, local.baseUrl, { maxHttp: 2, name: 'completion-resume' });
+  const f = await fixture(t, local.baseUrl, { maxHttp: 2, name: 'completion-resume', rootPrefix: privateRootPrefix });
   delete f.options.connection.apiKey;
   const options = { ...f.options, dsh: { ...f.options.dsh, initialWaitMs: 10 } };
   const first = await runDshAdaptation(options);
@@ -449,6 +577,8 @@ test('T04: budget-blocked completion stays not-sent, resumes same session withou
   const resumed = await runDshAdaptation(options);
   assert.equal(resumed.state.backend.sessionId, prior.backend.sessionId);
   assert.equal(local.requests.length, 3, JSON.stringify(resumed.error));
+  assertPrivateRequests(local.rawBodies, f.root);
+  assert.match(JSON.stringify(local.requests[2].messages), /<work>/);
   assert.match(JSON.stringify(local.requests[2].messages), /budget-boundary-result/);
   const originalCall = local.requests[2].messages.find(message => message.tool_calls?.some(call => call.id === 'one-original-run'));
   assert.equal(originalCall?.reasoning_content, reasoning);
@@ -590,12 +720,13 @@ async function verifyAdapterCapacity(t, smallWindow) {
     if (!validationId) return tool('validate_adapter', { candidateId }, 'capacity-validate');
     return tool('submit_recipe', { candidateId, validationId, metadata: {} }, 'capacity-submit');
   });
-  const f = await fixture(t, local.baseUrl, { maxHttp: 12, name: 'default-capacity' });
-  await writeFile(path.join(f.gameDir, 'capacity.txt'), 'SOURCE_FACT\n' + 'large neutral evidence row\n'.repeat(10000));
+  const f = await fixture(t, local.baseUrl, { maxHttp: 12, name: 'default-capacity', rootPrefix: privateRootPrefix });
+  await writeFile(path.join(f.gameDir, 'capacity.txt'), `SOURCE_FACT ${f.gameDir}\n` + 'large neutral evidence row\n'.repeat(10000));
   const { contextWindow, maxOutputTokens, ...connection } = f.options.connection;
   if (smallWindow) Object.assign(connection, { contextWindow: 32768, maxOutputTokens: 4096 });
   const result = await runDshAdaptation({ ...f.options, connection });
   const state = await readAdaptationState(f.options.statePath);
+  assertPrivateRequests(local.rawBodies, f.root);
   assert.equal(state.backend.capacity.contextWindow, smallWindow ? 32768 : 131072);
   assert.ok(state.control.logicalSteps > 0);
   assert.equal(summaries > 0, smallWindow, JSON.stringify({ stopReason: result.stopReason, reads, requests: local.requests.length }));
@@ -652,6 +783,172 @@ test('actual SDK delivers no-material review and retains it after explicit cance
   assert.equal(result.stopReason, 'cancelled');
   assert.equal((state.acceptedBatches ?? []).length, 0);
 });
+
+for (const reason of ['STALLED', 'REPEATED_FAILURE_STALLED']) {
+  test(`WO-22: ${reason} freezes SDK dispatch and follow-up prompts`, { ...runtimeCheck, timeout: 120000 }, async t => {
+    const local = await provider(t, (_body, i) => reason === 'STALLED' ? { content: 'No new evidence.' }
+      : tool('read_resource', { root: 'source', file: 'missing.txt' }, `failed-${i}`));
+    const f = await fixture(t, local.baseUrl, { maxHttp: 10 });
+    const result = await runDshAdaptation({ ...f.options, controlLimits: { materialReviewSteps: reason === 'STALLED' ? 2 : 9,
+      sameFailureThreshold: 1, recoverySteps: 2 } });
+    assert.equal(result.stopReason, reason, JSON.stringify(result.error));
+    assert.equal(result.continuation.action, 'pause');
+    assert.equal(result.continuationNeeded, false);
+    const state = await readAdaptationState(f.options.statePath);
+    assert.equal(state.stopReasonCode, reason);
+    assert.equal(state.control.watch.recovery.startedAtStep, 2);
+    assert.equal(state.control.logicalSteps, 4);
+    assert.equal(local.requests.length, 3);
+    assert.equal(f.progress.filter(row => row.phase === 'session-idle').length, reason === 'STALLED' ? 3 : 0);
+    await delay(150);
+    assert.equal(local.requests.length, 3);
+    const reopen = await runDshAdaptation({ ...f.options, controlLimits: { materialReviewSteps: reason === 'STALLED' ? 2 : 9,
+      sameFailureThreshold: 1, recoverySteps: 2 } });
+    assert.equal(reopen.stopReason, reason);
+    assert.deepEqual(reopen.state.backend.pendingPrompt, state.backend.pendingPrompt);
+    assert.equal(f.owner.snapshot().httpSentKnown, 3);
+  });
+}
+
+for (const edge of ['before intent', 'after intent', 'before inbox receipt', 'after inbox receipt', 'after observed receipt', 'after tool commit']) {
+  test(`WO-22: first turn interrupted ${edge} resumes its original session`, { ...runtimeCheck, timeout: 120000 }, async t => {
+    const script = "from pathlib import Path\np=Path('commits.txt')\nwith p.open('ab') as f: f.write(b'committed\\n')";
+    const local = await provider(t, (_body, index) => index === 1
+      ? tool('run_workspace', { program: 'python', args: ['-c', script] }, 'one-commit') : { content: 'No further changes.' });
+    const f = await fixture(t, local.baseUrl, { maxHttp: 4 });
+    const sdk = await createFixedDshHarness({}, f.options.dsh);
+    const proto = Object.getPrototypeOf(sdk.session());
+    const run = proto.run;
+    const interrupt = () => { throw Object.assign(new Error(edge), { code: 'FIXTURE_INTERRUPT' }); };
+    const injected = t.mock.method(proto, 'run', async function(prompt, options) {
+      if (edge === 'after intent') interrupt();
+      if (edge === 'before inbox receipt') { await this.getWorkingDirectory(); interrupt(); }
+      return run.call(this, prompt, { onNotification: notice => {
+        if (notice.params.event?.type === 'agent/inbox/spliced') {
+          if (edge === 'after inbox receipt') interrupt();
+          options.onNotification(notice);
+          if (edge === 'after observed receipt') interrupt();
+        } else options.onNotification(notice);
+        if (edge === 'after tool commit' && notice.params.event?.type === 'tool/result') interrupt();
+      } });
+    });
+    const first = await runDshAdaptation({ ...f.options, onProgress: row => {
+      if (edge === 'before intent' && row.phase === 'runtime-ready') interrupt();
+    } });
+    injected.mock.restore();
+    assert.equal(first.stopReason, 'FIXTURE_INTERRUPT', JSON.stringify(first.error));
+    const backend = (await readAdaptationState(f.options.statePath)).backend;
+    assert.equal(Boolean(backend.pendingPrompt), edge !== 'before intent');
+    assert.equal(Boolean(backend.pendingPrompt?.inboxReceipt), ['after observed receipt', 'after tool commit'].includes(edge));
+    assert.equal(Boolean(backend.sessionStarted), Boolean(backend.pendingPrompt?.inboxReceipt));
+    if (edge === 'after tool commit') assert.equal(await readFile(path.join(f.workspaceDir, 'commits.txt'), 'utf8'), 'committed\n');
+    else assert.equal(local.requests.length, 0);
+    const resumed = await runDshAdaptation(f.options);
+    assert.equal(resumed.stopReason, 'ADAPTATION_BUDGET_EXHAUSTED', JSON.stringify(resumed.error));
+    assert.equal(resumed.state.backend.sessionId, backend.sessionId);
+    assert.equal(local.requests.length, 4);
+    assert.equal(await readFile(path.join(f.workspaceDir, 'commits.txt'), 'utf8'), 'committed\n');
+    const reconciliation = resumed.state.backend.lastPromptReconciliation;
+    if (edge !== 'before intent') {
+      assert.equal(reconciliation.digest, backend.pendingPrompt.digest);
+      assert.equal(reconciliation.outcome, edge.startsWith('after ') && edge !== 'after intent' ? 'accepted' : 'not-enqueued');
+    }
+    const objective = local.requests.at(-1).messages.filter(row => row.role === 'user' && JSON.stringify(row.content).includes('自主修复游戏提取'));
+    assert.equal(objective.length, 1, 'original task reached the model exactly once in the retained history');
+  });
+}
+
+test('WO-22: unknown paid first-turn dispatch requires reconciliation on every reopen', { ...runtimeCheck, timeout: 120000 }, async t => {
+  const stop = new AbortController();
+  const local = await provider(t, async () => {
+    stop.abort();
+    await delay(200);
+    return { content: 'Response after cancellation.' };
+  });
+  const f = await fixture(t, local.baseUrl);
+  const first = await runDshAdaptation({ ...f.options, signal: stop.signal });
+  assert.equal(first.status, 'cancelled');
+  assert.ok(first.state.backend.pendingPrompt.httpAttemptId);
+  for (let i = 0; i < 2; i++) {
+    if (i === 1) {
+      // A WO-21 checkpoint carries the digest and timestamp but no HTTP pointer.
+      const legacy = await readAdaptationState(f.options.statePath);
+      delete legacy.backend.pendingPrompt.httpAttemptId;
+      delete legacy.backend.pendingPrompt.afterSeq;
+      await writeFile(f.options.statePath, JSON.stringify(legacy));
+    }
+    const next = await runDshAdaptation(f.options);
+    assert.equal(next.stopReason, 'DSH_PROMPT_RECONCILIATION');
+    assert.equal(next.state.backend.pendingPrompt.settled, false);
+    assert.equal(local.requests.length, 1);
+  }
+});
+
+test('WO-22: failed SDK close drains the job and retains ownership until child exit while its pool sibling runs',
+  { ...runtimeCheck, timeout: 120000 }, async t => {
+    const local = await provider(t, (_body, index) => index === 1
+      ? tool('run_workspace', { program: 'python', args: ['-c', 'import time; time.sleep(60)'] }, 'running-child')
+      : { content: 'No new evidence.' });
+    const f = await fixture(t, local.baseUrl, { maxHttp: 12 });
+    const sdk = await createFixedDshHarness({}, f.options.dsh);
+    const proto = Object.getPrototypeOf(sdk.session()), run = proto.run;
+    let cleanup, ownerOptions, lockFile, endpoints, relayClosed = false;
+    const settle = t.mock.method(f.lab, 'settleWorkspaceRuns');
+    const injected = t.mock.method(proto, 'run', function(...args) {
+      injected.mock.restore();
+      const harness = this.harness;
+      const env = harness.client.runtime.environment();
+      endpoints = [env.PINHAO_DSH_MODEL_URL, env.PINHAO_DSH_TOOL_URL];
+      cleanup = harness.close.bind(harness);
+      t.after(cleanup);
+      t.mock.method(harness, 'close', async () => { throw new Error('injected unconfirmed exit'); });
+      return run.apply(this, args);
+    });
+    const outcomes = new Map();
+    await runAdaptationPool({ ...f.options, concurrency: 1, jobs: [{ id: 'first' }, { id: 'sibling' }],
+      run: options => {
+        const work = path.join(f.workspaceDir, options.requestContext.jobId);
+        const bound = { ...options, workspaceDir: work, statePath: path.join(work, 'state.jsonl'),
+          controlLimits: { materialReviewSteps: 1, recoverySteps: 1 }, dsh: { ...options.dsh, initialWaitMs: 10 } };
+        if (!ownerOptions) {
+          ownerOptions = bound;
+          bound.dsh.relayFactory = async options => {
+            const relay = await createDshModelRelay(options);
+            return { ...relay, async close() { await relay.close(); relayClosed = true; } };
+          };
+        }
+        return runDshAdaptation(bound);
+      },
+      onResult: async (job, result) => {
+        outcomes.set(job.id, result);
+        if (job.id !== 'first') return;
+        assert.match(result.error.message, /cleanup failed/);
+        const state = await readAdaptationState(ownerOptions.statePath);
+        lockFile = path.join(state.backend.runtimeHome, 'runner.lock');
+        const owner = JSON.parse(await readFile(lockFile, 'utf8'));
+        assert.equal(owner.exitUnconfirmed, true);
+        process.kill(owner.childPid, 0);
+        const [row] = Object.values(state.backend.pendingRuns);
+        const view = await f.lab.readRun({ projectId: f.project.id, gameDir: f.gameDir, workDir: ownerOptions.workspaceDir, runId: row.runId });
+        assert.notEqual(view.status, 'running');
+        assert.equal(view.outputFinalized, true);
+        assert.equal(settle.mock.calls.some(call => call.arguments[0].workDir === ownerOptions.workspaceDir), true);
+        assert.equal(relayClosed, true);
+        for (const endpoint of endpoints) await assert.rejects(fetch(endpoint), /fetch failed/);
+        await assert.rejects(runDshAdaptation(ownerOptions), { code: 'DSH_RUNTIME_OCCUPIED' });
+        const independent = await import('./dsh-runner.mjs?isolated-owner');
+        await assert.rejects(independent.runDshAdaptation(ownerOptions), { code: 'DSH_RUNTIME_OCCUPIED' });
+        const log = await readFile(path.join(state.backend.runtimeHome, 'events.jsonl'), 'utf8');
+        assert.equal(JSON.parse(log.trim().split('\n').at(-1)).status, 'idle');
+      } });
+    assert.equal(outcomes.get('sibling').stopReason, 'STALLED');
+    assert.equal(local.requests.length, 2);
+    await cleanup();
+    // The asynchronous exit listener releases this same lock before the job is reusable.
+    for (let i = 0; i < 100 && existsSync(lockFile); i++) await delay(10);
+    assert.equal(existsSync(lockFile), false);
+    assert.equal((await runDshAdaptation(ownerOptions)).stopReason, 'STALLED');
+  });
 
 test('actual SDK sends the escalated host review on the first model request after the threshold tool call', { ...runtimeCheck, timeout: 120000 }, async t => {
   const local = await provider(t, async (_body, index) => index <= 2

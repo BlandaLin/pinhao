@@ -82,16 +82,15 @@ class CompiledSpreadsheetTests(unittest.TestCase):
             (root / 'saves').mkdir()
             (root / 'saves/memory.csv').write_text('key,en\nPRIVATE,A private note.\n', encoding='utf-8')
             (root / 'saves/memory.csv.import').write_text(MARKER, encoding='utf-8')
-            collector = godot_native.formats.Collector(root, 'Godot', 'spans', 100)
             skipped, known = godot_spreadsheet.spreadsheet_sources(root, worker)
             self.assertEqual((skipped, known), (set(), set()))
             messages = {}
-            self.assertEqual(godot_native.translation_tables(root, messages, collector, (), skipped,
+            self.assertEqual(godot_native.translation_tables(root, messages, (), skipped,
                                                              excluded=worker.excluded), {'MOOR_TONIGHT': TIDE})
             (root / 'ui.en.translation').write_bytes(ENGLISH)
             skipped, known = godot_spreadsheet.spreadsheet_sources(root, worker)
             self.assertEqual(known, {'MOOR_TONIGHT'})
-            self.assertEqual(godot_native.translation_tables(root, {}, collector, (), skipped,
+            self.assertEqual(godot_native.translation_tables(root, {}, (), skipped,
                                                              excluded=worker.excluded), {})
 
     def test_aliases_share_one_slot_but_coincident_phrasing_keeps_two_slots(self):

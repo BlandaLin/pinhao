@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { decideTextRetry, textFailureFacts, parseRetryAfter } from './text-retry-policy.mjs';
+import { retryAfterMilliseconds } from './provider.mjs';
 import { reconcileCandidates } from './result-acceptance.mjs';
 import { providerFailure, createRequestCooldown, isTransientRequestFailure } from './request-recovery.mjs';
 import { outputManifest, verifyOutput } from './output-manifest.mjs';
@@ -71,4 +73,46 @@ test('output proof detects changed managed resources and ignores player saves an
   assert.equal((await verifyOutput(root, proof)).valid, true);
   await writeFile(path.join(root, 'Map001.json'), 'English');
   assert.equal((await verifyOutput(root, proof)).valid, false);
+});
+
+const policyNow = Date.UTC(2026, 0, 1);
+for (const [value, expected] of [
+  [' 2 ', 2000], ['0.25', 250], [new Date(policyNow + 7000).toUTCString(), 7000],
+  [new Date(policyNow - 1000).toUTCString(), 0], ['-1', undefined], ['+0.5', undefined],
+  ['not a date', undefined], ['', undefined], ['9'.repeat(400), undefined],
+]) test(`Retry-After agrees across transport and recovery for ${value.slice(0, 32)}`, () => {
+  assert.equal(parseRetryAfter(value, policyNow), expected);
+  assert.equal(retryAfterMilliseconds(value, policyNow), expected);
+  assert.equal(providerFailure({ cause: { headers: { 'Retry-After': value } } }, policyNow).retryAfterMs, expected);
+});
+
+for (const [label, error, phase, used, accepted, extra, action, reason, wait] of [
+  ['timeout on first transport', { code: 'ETIMEDOUT' }, 'translation', 0, [], {}, 'retry', 'ETIMEDOUT', 500],
+  ['last review transport', { code: 'ECONNRESET' }, 'review', 2, [], {}, 'pause', 'ECONNRESET'],
+  ['rate limit after partial acceptance', { statusCode: 429 }, 'translation', 1, ['a'], { retryAfterMs: 2500 }, 'retry', 'network', 2500],
+  ['review format progress', { code: 'INVALID_REVIEW' }, 'review', 2, ['a'], {}, 'save-progress', 'INVALID_REVIEW'],
+  ['translation format progress', { code: 'INVALID_RESPONSE' }, 'translation', 2, ['a'], {}, 'save-progress', 'INVALID_RESPONSE'],
+  ['accepted all targets', { code: 'INVALID_RESPONSE' }, 'translation', 2, ['a', 'b'], { hasUnfinished: false }, 'complete', 'INVALID_RESPONSE'],
+  ['unknown billing before retry', { code: 'ECONNRESET' }, 'translation', 0, ['a'], { awaiting: true }, 'reconcile', 'unconfirmed-send'],
+  ['exhausted refusal', { code: 'MODEL_REFUSAL' }, 'translation', 2, [], { lastEligibleTask: true }, 'pause', 'MODEL_REFUSAL'],
+  ['review refusal within allowance', { code: 'MODEL_REFUSAL' }, 'review', 1, [], {}, 'retry', 'MODEL_REFUSAL'],
+  ['third refused task', { code: 'MODEL_REFUSAL' }, 'translation', 2, [], { refusalCount: 3 }, 'pause', 'MODEL_REFUSAL'],
+  ['connection cooldown after exhaustion', { statusCode: 503 }, 'transport', 2, [], {}, 'defer', 'network', 2000],
+  ['missing local progress', { code: 'READ_NO_PROGRESS' }, 'review', 1, [], {}, 'pause', 'READ_NO_PROGRESS'],
+]) test(`retry policy handles ${label}`, () => {
+  const targets = [{ id: 'a', revision: 1 }, { id: 'b', revision: 2 }];
+  const facts = { ...textFailureFacts(error), hasUnfinished: true, ...extra };
+  assert.deepEqual(decideTextRetry(facts, phase, targets, new Set(accepted), { awaiting: extra.awaiting ? [{ requestId: 'sent', targetUnitIds: ['b'] }] : [] }, { used }, policyNow),
+    { action, reason, deadline: wait === undefined ? undefined : policyNow + wait, remainingIds: ['a', 'b'].filter(id => !accepted.includes(id)) });
+});
+
+test('admission reconciles only overlapping sends and permits local replay of the matching receipt', () => {
+  const awaiting = [{ requestId: 'previous', targetUnitIds: ['a'] }];
+  const decide = (id, replayId) => decideTextRetry({}, 'admission', [{ id }], new Set(), { awaiting, replayId }, {}, policyNow).action;
+  assert.equal(decide('a'), 'reconcile');
+  assert.equal(decide('a', 'previous'), 'admit');
+  assert.equal(decide('a', 'another'), 'reconcile');
+  assert.equal(decide('b'), 'admit');
+  awaiting.push({ requestId: 'legacy' });
+  assert.equal(decide('a', 'previous'), 'reconcile');
 });

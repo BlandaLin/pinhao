@@ -146,7 +146,8 @@ class Collector:
             for offset in range(0, len(rows), self.batch_size):
                 name = 'file%03d_batch%03d.json' % (index, offset // self.batch_size + 1)
                 sheets[name] = {'schema': 'rpgmaker-ai-units-v1', 'units': rows[offset:offset + self.batch_size]}
-        manifest = {'schema': 'rpgmaker-ai-work-v1', 'tool_version': core.VERSION, 'engine': self.engine,
+        manifest = {'schema': 'rpgmaker-ai-work-v1', 'syntaxVersion': core.TEXT_SYNTAX_VERSION,
+                    'tool_version': core.VERSION, 'engine': self.engine,
                     'backend': self.backend, 'version': 'unknown', 'game_root_hint': '.', 'units': self.units,
                     'files': {f: {'sha256': core.sha(raw), 'bytes': len(raw), **self.meta.get(f, {})} for f, raw in self.files.items()},
                     'sheets': {n: core.sha(core.serialized(s)) for n, s in sheets.items()}}

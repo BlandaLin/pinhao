@@ -37,7 +37,7 @@ function workerFor(units = [{ id: 'map:1', source: 'Hello {{P1}}', translation: 
     throw new Error(`Unknown command ${command}`);
   };
 }
-const provider = async ({ prompt, role, wire }) => {
+const provider = async ({ role, wire }) => {
   const payload = wire.payload;
   return { records: payload.units.map((u) => {
     let translation = role === 'translation' ? `译文 ${u.source}` : `${u.currentTranslation}。`;
@@ -46,13 +46,12 @@ const provider = async ({ prompt, role, wire }) => {
     return { id: u.id, translation, notes: '' };
   }) };
 };
-const technicalProvider = async () => ({ decision: 'native', summary: '中性配方检查通过', selectedCandidateIds: [] });
 async function fixture(t, opts = {}) {
   const root = await mkdtemp(path.join(testRoot, 'pinhao-core-'));
   const gameDir = path.join(root, 'original');
   await mkdir(gameDir);
   await writeFile(path.join(gameDir, 'original.txt'), 'original');
-  const service = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(opts.units), secrets, provider, technicalProvider, scriptTools: null, ...opts });
+  const service = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(opts.units), secrets, provider, scriptTools: null, ...opts });
   t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
   const settings = defaultSettings(); settings.connection.model = 'neutral-test'; settings.connection.apiKey = 'private-unit-test-key';
   await service.saveSettings(settings);
@@ -402,7 +401,7 @@ test('accepted partial candidates persist through process close and resume witho
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id }); await eventually(() => entered);
   await service.close();
   const resumedRequests = [];
-  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(sameSceneUnits(3)), secrets, technicalProvider, scriptTools: null, provider: async (args) => { resumedRequests.push(args.wire.payload.units.length); return provider(args); } });
+  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(sameSceneUnits(3)), secrets, scriptTools: null, provider: async (args) => { resumedRequests.push(args.wire.payload.units.length); return provider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
     await waitForProjectCompletion(resumed, p.id);
@@ -617,7 +616,7 @@ test('name-bearing text candidates persist through process close and resume only
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id }); await eventually(() => blocked);
   await service.close();
   const resumedRequests = [];
-  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(units), secrets, technicalProvider, scriptTools: null, provider: async args => {
+  const resumed = await createService({ dataDir: path.join(root, 'data'), worker: workerFor(units), secrets, scriptTools: null, provider: async args => {
     const payload = args.wire.payload; assert.equal(payload.task, 'translation'); resumedRequests.push(payload.units.length); return namedProvider(args); } });
   try {
     await resumed.startProject({ projectId: p.id });
@@ -718,6 +717,41 @@ test('pause propagates cancellation, preserves revisions and supports continue',
   block = false; await service.startProject({ projectId: p.id });
   await waitForProjectCompletion(service, p.id);
 });
+test('a late translation holds its slot through pause and preserves the human revision on resume', async t => {
+  const gate = Promise.withResolvers(), requests = [];
+  let signal;
+  const { service, gameDir } = await fixture(t, { units: sameSceneUnits(2), provider: async args => {
+    requests.push(args.wire.payload.units.map(unit => unit.id));
+    if (requests.length === 1) { signal = args.signal; await gate.promise; }
+    return provider(args);
+  } });
+  const settings = (await service.snapshot()).settings;
+  await service.saveSettings({ ...settings, concurrency: 1, proofreading: false });
+  const { id: projectId } = await service.beginProject({ gameDir });
+  await eventually(async () => (await service.getProject({ projectId })).status === 'ready');
+  const [first, second] = (await service.listText({ projectId })).units;
+  await service.startProject({ projectId });
+  try {
+    await eventually(() => signal);
+    const paused = await service.pauseProject({ projectId });
+    assert.equal(signal.aborted, true);
+    assert.equal(paused.runtime.active, 1);
+    assert.equal((await service.testConnection()).ok, false);
+    await service.saveText({ projectId, unitId: first.id, expectedRevision: first.revision, translation: '人工定稿。' });
+  } finally { gate.resolve(); }
+  await eventually(async () => (await service.getProject({ projectId })).runtime.active === 0);
+  const paused = await service.getProject({ projectId });
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.tasks.find(task => task.role === 'translation').status, 'paused');
+  await service.startProject({ projectId });
+  await waitForProjectCompletion(service, projectId);
+  const [human, translated] = (await service.listText({ projectId })).units;
+  assert.deepEqual([human.translation, human.revision], ['人工定稿。', first.revision + 1]);
+  assert.equal(translated.translation, `译文 ${second.source}`);
+  assert.deepEqual(requests[0], [first.id, second.id]);
+  assert.ok(requests.slice(1).flat().every(id => id === second.id));
+});
+
 test('all projects share the configured concurrency pool', async (t) => {
   let inFlight = 0, peak = 0, release;
   const firstWave = new Promise(resolve => { release = resolve; });
@@ -826,7 +860,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   const root = await mkdtemp(path.join(testRoot, 'pinhao-recovery-'));
   const gameDir = path.join(root, 'game'); await mkdir(gameDir);
   const dataDir = path.join(root, 'data');
-  const first = await createService({ dataDir, worker: workerFor(), provider, secrets, technicalProvider, scriptTools: null });
+  const first = await createService({ dataDir, worker: workerFor(), provider, secrets, scriptTools: null });
   let second;
   t.after(async () => { await first.close(); await second?.close(); await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 }); });
   const settings = defaultSettings(); settings.connection.model = 'test'; await first.saveSettings(settings);
@@ -837,7 +871,7 @@ test('restart recovers uncertain tasks as paused and reuses already accepted bui
   store.put('projects', { ...store.one('projects', p.id), status: 'running' });
   const task = store.all('tasks', p.id).at(-1); store.putTask(p.id, { ...task, status: 'running' }); store.close();
   let newRequests = 0;
-  second = await createService({ dataDir, worker: workerFor(), provider: async () => { newRequests++; throw new Error('Should reuse accepted revisions'); }, secrets, technicalProvider, scriptTools: null });
+  second = await createService({ dataDir, worker: workerFor(), provider: async () => { newRequests++; throw new Error('Should reuse accepted revisions'); }, secrets, scriptTools: null });
   const recovered = await second.getProject({ projectId: p.id }); assert.equal(recovered.status, 'paused'); assert(recovered.tasks.some((task) => task.status === 'paused'));
   await second.startProject({ projectId: p.id });
   const done = await waitForProjectCompletion(second, p.id);
@@ -868,16 +902,48 @@ test('factory catalog reflects installed adapters before a game is imported', as
   assert.deepEqual((await service.snapshot()).engines, expected);
 });
 
+for (const first of [true, false]) test(`WOLF project capabilities stay isolated across import and reopen (first probe ${first})`, async t => {
+  const engines = [{ id: 'wolf', name: 'WOLF RPG Editor', extract: true, build: true, detail: 'Host codec' }];
+  const base = workerFor(), capabilities = enabled => ({ extract: enabled, nativeBuild: enabled, assist: false });
+  const worker = (command, args) => {
+    if (command === 'catalog') return { engines };
+    const enabled = path.basename(args.gameDir ?? '') === 'enabled';
+    if (command === 'probe') return { engine: 'WOLF', capabilities: capabilities(enabled),
+      ...(enabled ? { engines: [{ id: 'project-only', name: 'Probe result' }] } : {}) };
+    if (command === 'extract' && !enabled) throw new Error('Unsupported fixture');
+    return base(command, args);
+  };
+  const { service, root } = await fixture(t, { worker });
+  const dataDir = path.join(root, 'data'), ids = [];
+  for (const enabled of [first, !first]) {
+    const gameDir = path.join(root, enabled ? 'enabled' : 'disabled');
+    await mkdir(gameDir);
+    const project = await service.beginProject({ gameDir });
+    await eventually(async () => (await service.getProject({ projectId: project.id })).status !== 'preparing');
+    ids.push(project.id);
+    assert.deepEqual((await service.snapshot()).engines, engines);
+  }
+  await service.close();
+  const reopened = await createService({ dataDir, worker, secrets });
+  try {
+    assert.deepEqual((await reopened.snapshot()).engines, engines);
+    const store = createStore(dataDir);
+    try {
+      assert.deepEqual(ids.map(id => store.one('projects', id).inventory.capabilities), [first, !first].map(capabilities));
+    } finally { store.close(); }
+  } finally { await reopened.close(); }
+});
+
 for (const failingRole of ['translation', 'proofreading']) test(`${failingRole} resumes a paused fingerprint with the newly saved API key`, async (t) => {
   const seen = [];
-  const respond = async (role, args) => {
-    if (role === failingRole) {
+  const respond = async args => {
+    if (args.role === failingRole) {
       seen.push(args.connection.apiKey);
       if (args.connection.apiKey === 'old-key') { const error = new Error('Invalid API key'); error.statusCode = 401; throw error; }
     }
-    return role === 'technical' ? technicalProvider(args) : provider(args);
+    return provider(args);
   };
-  const { service, gameDir } = await fixture(t, { provider: (args) => respond(args.role, args), technicalProvider: (args) => respond('technical', args) });
+  const { service, gameDir } = await fixture(t, { provider: respond });
   const initial = (await service.snapshot()).settings; initial.connection.apiKey = 'old-key'; await service.saveSettings(initial);
   const p = await service.createProject({ gameDir }); await service.startProject({ projectId: p.id });
   await eventually(async () => (await service.getProject({ projectId: p.id })).status === 'paused');

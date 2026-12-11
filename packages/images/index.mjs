@@ -7,7 +7,7 @@ import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { parseModelResponse } from '../core/provider.mjs';
 import { createTechnicalTransport } from '../technical/model-transport.mjs';
 
-export const IMAGE_PROMPT_VERSION = 'pinhao-image-ocr-0.1';
+const IMAGE_PROMPT_VERSION = 'pinhao-image-ocr-0.1';
 const FORMAT = 'pinhao-images-1';
 const MAX_PIXELS = 8_000_000;
 const MAX_BYTES = 12 * 1024 * 1024;
@@ -38,7 +38,6 @@ const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0
 const GREY_SIDE = 16;
 const GREY_MEAN_DIFF = 1.5;
 const GREY_MAX_DIFF = 16;
-const DHASH_HAMMING = 2;
 const hash = value => createHash('sha256').update(value).digest('hex');
 const decoderOptions = { limitInputPixels: MAX_PIXELS, failOn: 'warning' };
 const issue = (file, code, message, extra = {}) => ({ file, code, message, ...extra });
@@ -113,12 +112,6 @@ function projectCache(gameDir) {
   if (projectCaches.size >= CACHE_PROJECTS) projectCaches.delete(projectCaches.keys().next().value);
   projectCaches.set(key, cache);
   return cache;
-}
-
-/** Drop memoised OCR results for one project, e.g. after its assets changed on disk. */
-export function forgetImageCaches(gameDir) {
-  const key = path.resolve(gameDir).toLowerCase();
-  return gameDir === undefined ? projectCaches.clear() : projectCaches.delete(key);
 }
 
 /** True when the file header is a PNG or JPEG regardless of what the name claims. */

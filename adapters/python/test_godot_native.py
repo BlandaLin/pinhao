@@ -13,7 +13,7 @@ import zlib
 import worker
 import godot_native as godot
 from godot_dialogue_context import RAW_CONTEXT
-from test_support import cleanup_temporary
+from test_support import assert_release_notes, cleanup_temporary
 from test_worker import snapshot
 
 
@@ -1322,6 +1322,9 @@ class GodotRuntimeAcceptance(GodotRuntimeFixture, unittest.TestCase):
             (overlay / 'picture.png').write_bytes(png(0, 255, 0))
             args.update(assetOverlayDir=str(overlay), assetOverlayFiles=[{'file': 'picture.png', 'sha256': worker.digest_file(overlay / 'picture.png'), 'sourceHash': worker.digest_file(self.resources / 'picture.png')}])
         result = godot.assemble(args, worker)
+        launcher = 'Embedded.exe' if embedded else 'Neutral.exe'
+        assert_release_notes(self, output, '本汉化成果由拼好汉化免费分享。\n切勿付费购买；如已付款，请联系交易平台申请退款。\n'
+                             f'启动 {launcher} 即可游玩。')
         self.assertFalse(result['sourceOnly'])
         self.assertFalse((output / 'save').exists())
         members = {entry['file'] for entry in godot.pack_index(output / result['pack'])['entries']}

@@ -18,6 +18,7 @@ from rgss_archive import destination, unpack
 from ruby_marshal import Reader, RObject, RString
 
 VERSION = '0.2.0'
+TEXT_SYNTAX_VERSION = 1
 TOKEN = re.compile(r'\{\{(?:CTRL|LINE)\d{4}\}\}')
 # The final alternatives preserve source controls and a backslash at a physical line boundary.
 CONTROL = re.compile(r'\\(?:[A-Za-z]+(?:\[(?:[^\[\]\r\n]|\[[^\]\r\n]*\])*\]|<[^>\r\n]*>)?|[^\r\n])|%[-+0-9.]*[dsf]|%[1-9]\d*|\r\n|[\x00-\x1f]|\\')
@@ -464,7 +465,7 @@ def extract(game, output, batch_size=120, embedded_text=None, rgss_startup=None)
         for offset in range(0, len(file_rows), batch_size):
             name = Path(file).stem + '_%03d.json' % (offset // batch_size + 1)
             sheets[name] = {'schema': 'rpgmaker-ai-units-v1', 'units': file_rows[offset:offset + batch_size]}
-    manifest = {'schema': 'rpgmaker-ai-work-v1', 'tool_version': VERSION, 'engine': info['engine'],
+    manifest = {'schema': 'rpgmaker-ai-work-v1', 'syntaxVersion': TEXT_SYNTAX_VERSION, 'tool_version': VERSION, 'engine': info['engine'],
                 'version': info['version'], 'game_root_hint': info['root'], 'backend': 'marshal' if ruby else 'json',
                 'files': {f: {'sha256': sha(raw), 'bytes': len(raw)} for f, raw in raw_files.items()},
                 'sheets': {name: sha(serialized(sheet)) for name, sheet in sheets.items()}, 'units': units}

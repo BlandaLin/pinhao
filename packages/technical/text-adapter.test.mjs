@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createTextAdapter } from './adaptation/text-adapter.mjs';
+import { createHash } from 'node:crypto';
+import { Parser } from 'acorn';
+import { createTextAdapter, createLiteralSelections, indexQuotedSelections } from './adaptation/text-adapter.mjs';
 import { createAdapterLab } from './adaptation/adapter-lab.mjs';
 import { scanCoverage } from './coverage.mjs';
 
@@ -41,6 +43,11 @@ test('host scaffold validates JSON pointers and multiple changing Unicode quoted
   assert.equal(JSON.parse(await readFile(path.join(built.buildDir, 'story.json'), 'utf8')).logic.id, 7);
   assert.equal(await readFile(path.join(gameDir, 'dialogue.gd'), 'utf8'), script);
   assert.equal(await readFile(path.join(gameDir, 'story.json'), 'utf8'), data);
+  const edited = script.replace('keep.png', 'kept.png');
+  await writeFile(path.join(gameDir, 'dialogue.gd'), edited);
+  await assert.rejects(lab.dispatch('build', { workspaceDir: extraction.workspaceDir, outputDir: path.join(root, 'stale'), translations }),
+    /原版资源已经变化|来源.*变化/);
+  assert.equal(await readFile(path.join(gameDir, 'dialogue.gd'), 'utf8'), edited);
 });
 
 test('coverage and the host scaffold preserve each JSON encoding and write only selected display fields', async t => {
@@ -114,4 +121,64 @@ test('host-generated quoted adapter still rejects quote-closing code injection',
   const extraction = await lab.extractRecipe({ ...recipe, gameDir, workspaceDir: path.join(root, 'work') });
   await assert.rejects(lab.dispatch('build', { workspaceDir: extraction.workspaceDir, outputDir: path.join(root, 'built'), translations: [{ id: extraction.units[0].id, translation: 'close"; quit(); #' }] }), /结构|边界/);
   assert.equal(await readFile(path.join(gameDir, 'view.gd'), 'utf8'), text);
+});
+
+test('literal and scalar selections share one AST per file and produce identical Unicode locators and IDs', async t => {
+  const { gameDir } = await fixture(t);
+  const script = '\uFEFF// 😀\nconst ui = ["買う", "😀 menu", "買う"];\n';
+  const files = ['one.js', 'two.mjs'];
+  const selections = [], candidates = [], expected = [];
+  for (const file of files) {
+    await writeFile(path.join(gameDir, file), script);
+    const matches = [...script.matchAll(/"([^"]+)"/g)];
+    for (const [index, match] of matches.entries()) {
+      const source = match[1], start = Array.from(script.slice(0, match.index)).length;
+      selections.push({ file, text: source, reason: 'menu label', ...(source === '買う' ? { occurrence: index / 2 } : {}) });
+      candidates.push({ file, source, reason: 'menu label', target: { start, end: start + Array.from(match[0]).length, render: 'quoted' } });
+      const byteStart = Buffer.byteLength(script.slice(0, match.index + 1));
+      const locator = { file, byteStart, byteEnd: byteStart + Buffer.byteLength(source) };
+      expected.push([locator, 'text:' + createHash('sha256').update(JSON.stringify(locator)).digest('hex').slice(0, 24)]);
+    }
+  }
+  const parse = t.mock.method(Parser, 'parse');
+  const make = async (fn, options) => {
+    const actual = [], before = parse.mock.callCount();
+    const definition = await fn({ gameDir, ...options, onSelection: (_selection, locator, id) => actual.push([locator, id]) });
+    assert.equal(parse.mock.callCount() - before, files.length);
+    assert.deepEqual(actual, expected);
+    return definition;
+  };
+  assert.deepEqual(await make(createLiteralSelections, { selections }), await make(createTextAdapter, { candidates }));
+  const index = indexQuotedSelections(files[0], Buffer.from(script), candidates.slice(0, 3).reverse());
+  assert.equal(index.sourceDigest, createHash('sha256').update(script).digest('hex'));
+  assert.deepEqual(index.writePermissions.map(unit => unit.locator), expected.slice(0, 3).map(([locator]) => locator));
+  await assert.rejects(createLiteralSelections({ gameDir, selections: [{ ...selections[0], occurrence: undefined }] }), /精确匹配 2 处/);
+});
+
+test('one protected field rejects a mixed batch before any same-file binding is published', async t => {
+  const { gameDir } = await fixture(t), file = 'labels.js';
+  const script = 'const ui = { "lookup": "Caption" };';
+  await writeFile(path.join(gameDir, file), script);
+  await assert.rejects(createTextAdapter({ gameDir, candidates: [
+    quoted(file, script, '"Caption"', 'Caption'), quoted(file, script, '"lookup"', 'lookup'),
+  ], onSelection: () => assert.fail('protected batch produced a binding') }), { code: 'PROTECTED_SCRIPT_ARGUMENT' });
+});
+
+test('coordinate index handles 2,000 reversed targets at the 16 MiB limit in one JS parse', t => {
+  const file = 'large.js', count = 2000, limit = 16 * 1024 * 1024;
+  const line = '"😀字";\n', prefixBytes = limit - count * Buffer.byteLength(line);
+  const prefix = '//' + 'x'.repeat(prefixBytes - 3) + '\n';
+  const bytes = Buffer.from(prefix + line.repeat(count));
+  const targets = Array.from({ length: count }, (_, i) => {
+    const start = prefixBytes + i * 6;
+    return { source: '😀字', target: { start, end: start + 4, render: 'quoted' } };
+  }).reverse();
+  const parse = t.mock.method(Parser, 'parse');
+  const index = indexQuotedSelections(file, bytes, targets);
+  assert.equal(parse.mock.callCount(), 1);
+  assert.equal(index.writePermissions.length, count);
+  const last = index.orderedLocators.at(-1);
+  assert.deepEqual(last.locator, { file, byteStart: limit - 10, byteEnd: limit - 3 });
+  assert.equal(last.scalarStart, targets[0].target.start);
+  assert.equal(last.specification.literalStart, prefix.length + (count - 1) * line.length);
 });

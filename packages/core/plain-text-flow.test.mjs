@@ -79,7 +79,6 @@ async function nativeFixture(t, { respond, raw = rows().map(({ translation, revi
     finish(response);
   }));
   const open = () => createService({ dataDir, worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral plaintext native fixture' }),
     provider: async args => {
       materials.push(args.wire);
       try { return await sdkProvider(args); }
@@ -542,6 +541,36 @@ test('a compatibility-rejected page stays staged when its replacement cannot res
     { ranges: [[0, 2]], records: ['First material', 'Second material'] },
     { ranges: [[2, 4]], records: ['Third material', 'Fourth material'] },
   ]);
+});
+
+test('clearing a saved text send cap in settings resumes the paused project when explicitly cleared', async t => {
+  const raw = rows().map(({ translation, revision, ...unit }) => ({ ...unit, context: { ...unit.context,
+    references: ['First material', 'Second material', 'Third material', 'Fourth material'] } }));
+  const read = offset => `[附加信息]\n${JSON.stringify({ read: [{ evidence: { unitId: 'u1', section: 'references' }, offset, limit: 2 }] })}`;
+  const f = await nativeFixture(t, { raw, unavailable: false, respond: (response, _input, index) => {
+    start(response);
+    chunk(response, index === 1 ? read(0) : index === 2 ? read(2) : '[u1]\n完成一 {{CTRL_0}}\n[u2]\n完成二 {{CTRL_0}}\n[完成]');
+    finish(response);
+  } });
+  const settings = (await f.service.snapshot()).settings;
+  await f.service.saveSettings({ ...settings, textRequestBudget: { ...settings.textRequestBudget, maxActualSends: 2 } });
+  await f.service.startProject({ projectId: f.project.id });
+  const paused = await settled(f);
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.textRequestBudget?.maxActualSends, 2);
+  assert.equal(f.requests.length, 2);
+
+  await f.service.saveSettings({ ...settings, textRequestBudget: {} });
+  // Without explicit clear authorization, the saved cap still holds.
+  await f.service.startProject({ projectId: f.project.id });
+  assert.equal((await settled(f)).status, 'paused');
+  assert.equal(f.requests.length, 2);
+
+  await f.service.startProject({ projectId: f.project.id, allowTextBudgetClear: ['maxActualSends'] });
+  const completed = await settled(f);
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.textRequestBudget?.maxActualSends, undefined);
+  assert.equal(f.requests.length, 3);
 });
 
 test('a late duplicate revokes only its ambiguous saved candidate before pause and local recovery', async t => {

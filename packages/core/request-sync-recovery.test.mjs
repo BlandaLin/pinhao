@@ -42,8 +42,7 @@ test('a notes-only edit invalidates every queued member of its original sync gro
     throw new Error(`Unsupported neutral fixture command: ${command}`);
   };
   const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture' }),
-    provider: async ({ prompt, signal, wire }) => {
+    provider: async ({ signal, wire }) => {
       const payload = wire.payload;
       requests.push(payload.units);
       if (payload.units.some(unit => unit.source === 'Block 0')) {
@@ -97,8 +96,7 @@ for (const modelNote of ['', 'Model explanation']) test(`a first-sample retry re
     throw new Error(`Unsupported neutral fixture command: ${command}`);
   };
   const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture' }),
-    provider: async ({ prompt, wire }) => {
+    provider: async ({ wire }) => {
       const payload = wire.payload;
       requests.push(payload.units);
       return { records: payload.units.map(unit => ({ id: unit.id, translation: `Translated ${unit.source}`, notes: modelNote })) };
@@ -150,8 +148,7 @@ test('manual name confirmation preserves in-flight text candidates without regro
     throw new Error(`Unsupported neutral fixture command: ${command}`);
   };
   const service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture' }),
-    provider: async ({ prompt, signal, wire }) => {
+    provider: async ({ signal, wire }) => {
       const payload = wire.payload;
       if (payload.task === 'translation') {
         textRequests.push(payload.units.map(unit => unit.source));

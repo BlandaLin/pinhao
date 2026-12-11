@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, open, readFile, rename } from 'node:fs/promises';
+import { copyFile, open, readFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { checkedPath, ensureRoot, relativeFile, listFiles } from './paths.mjs';
 import { launchManagedProcess, processEnvironment } from '../../core/managed-process.mjs';

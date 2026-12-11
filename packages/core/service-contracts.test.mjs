@@ -19,7 +19,6 @@ async function fixture(t, provider, rawUnits) {
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'Neutral immutable fixture.');
   const units = rawUnits ?? [{ id: 'neutral:line', kind: 'dialogue', source: 'A neutral greeting.', tokens: [], context: { file: 'scene.json', event: 1, page: 0 } }];
   const open = () => createService({ dataDir: path.join(root, 'data'), scriptTools: null, provider,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral fixture route' }),
     worker: async (command, input) => {
       if (command === 'probe') return { engine: 'MV' };
       if (command === 'extract') { await mkdir(input.workspaceDir, { recursive: true }); return { workspaceDir: input.workspaceDir, sourceFingerprint: sha256(units), units }; }
@@ -199,7 +198,7 @@ test('a committed translation-only round does not claim a completed D2 review', 
 
 test('D2 final commit preserves needs-evidence state for build and text summaries', async t => {
   const stages = [];
-  const f = await fixture(t, async ({ role, prompt, wire }) => {
+  const f = await fixture(t, async ({ role, wire }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: '中性问候。', notes: '' })) };
     stages.push(payload.reviewScope.stage);
@@ -219,7 +218,7 @@ test('D2 final commit preserves needs-evidence state for build and text summarie
 
 test('repeated review pauses reset the execution window and resume the same frozen round', async t => {
   let failed = true, proofRequests = 0;
-  const f = await fixture(t, async ({ role, prompt, wire }) => {
+  const f = await fixture(t, async ({ role, wire }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id, translation: '中性问候。', notes: '' })) };
     proofRequests++;
@@ -321,7 +320,7 @@ test('a manual canonical name update refreshes only its frozen glossary scopes b
   let release, entered = false;
   const gate = new Promise(resolve => { release = resolve; });
   t.after(() => release());
-  const f = await fixture(t, async ({ role, prompt, signal, wire }) => {
+  const f = await fixture(t, async ({ role, signal, wire }) => {
     const payload = wire.payload;
     if (role === 'translation') return { records: payload.units.map(unit => ({ id: unit.id,
       translation: payload.task === 'glossary' || unit.source === 'Rose' ? '萝丝' : '中性问候。', notes: '' })) };

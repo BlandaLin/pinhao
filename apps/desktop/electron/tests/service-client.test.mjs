@@ -71,7 +71,8 @@ test('real service worker opens an isolated store and persists settings through 
   const parent = path.resolve('local/service-client-tests');
   await mkdir(parent, { recursive: true });
   const dataDir = await mkdtemp(path.join(parent, 'neutral-'));
-  let service, changed = 0;
+  let service;
+  const changes = [];
   t.after(async () => {
     await service?.close();
     await rm(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -79,7 +80,7 @@ test('real service worker opens an isolated store and persists settings through 
   const calls = [];
   service = await createServiceClient({ dataDir, workerOptions: { pythonPath: path.join(dataDir, 'missing-codec'), workerPath: path.join(dataDir, 'missing-worker.py') },
     secrets: { encrypt: async text => { calls.push(text); return 'neutral-sealed-value'; }, decrypt: async () => 'neutral-fixture-key' },
-    onChanged: () => { changed++; },
+    onChanged: change => changes.push(change),
   });
   assert.deepEqual((await service.snapshot()).projects, []);
   const settings = defaultSettings();
@@ -88,7 +89,9 @@ test('real service worker opens an isolated store and persists settings through 
   assert.equal(saved.connection.hasKey, true);
   assert.equal(saved.connection.apiKey, undefined);
   assert.deepEqual(calls, ['neutral-fixture-key']);
-  assert.ok(changed > 0);
+  assert.ok(changes.some(change => change.scope === 'settings'));
+  assert.deepEqual(changes.map(change => change.revision), changes.map((_, i) => i + 1));
+  assert.equal((await service.snapshot()).changeCursor.revision, changes.at(-1).revision);
   await assert.rejects(service.getProject({ projectId: 'missing' }), /重新选择项目/);
   await assert.rejects(service.constructor(), /后台操作/);
   await service.close();

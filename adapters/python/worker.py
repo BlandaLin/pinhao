@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import contextlib
-import copy
 import errno
 import hashlib
 import json
@@ -27,6 +26,7 @@ import lcf_native
 import source_native
 import rgss_scripts
 import rgss_product
+import release_notes
 import godot_native
 import kirikiri_native
 import yukar_native
@@ -47,7 +47,7 @@ import private_paths
 import native_environment
 from native_attempt import filesystem_path
 from rgss_archive import archive_entries, destination, safe_relative, unpack
-from ruby_marshal import Reader, RString, long_bytes, structure
+from ruby_marshal import Reader, RString
 
 NATIVE_ENGINES = ('MV', 'MZ', 'VX Ace', 'VX', 'XP')
 DEVICE_NAME = re.compile(r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)', re.I)
@@ -157,7 +157,7 @@ def assistance_info(game, engine):
     if engine in assist_managed.ENGINES:
         return assist_managed.capabilities(game)
     import assist_script
-    return assist_script.capabilities(game, sys.modules[__name__])
+    return assist_script.capabilities(game)
 
 
 def probe(args):
@@ -166,20 +166,19 @@ def probe(args):
     if info['archives'] and info['engine'] in ('packed_RGSS', 'VX Ace', 'VX', 'XP'):
         if len(info['archives']) != 1:
             raise WorkerError('AMBIGUOUS_ARCHIVE', 'Choose a game directory containing one RGSS resource archive')
-        if len(info['archives']) == 1:
-            archive = game / info['archives'][0]
-            version, entries = archive_entries(filesystem_path(archive))
-            if archive.suffix.casefold() == '.rgss3a' and version != 3:
-                raise WorkerError('RGSS_ARCHIVE_VERSION', 'RGSS3A 扩展名与归档头版本不一致，请核对原包。')
-            for engine, ext in (('VX Ace', '.rvdata2'), ('VX', '.rvdata'), ('XP', '.rxdata')):
-                if any(name.casefold() == 'data/system' + ext for name, *_ in entries):
-                    if info['engine'] not in ('packed_RGSS', engine):
-                        raise WorkerError('AMBIGUOUS_ENGINE', 'Loose and packed resources target different engines')
-                    info.update(engine=engine, support='packed_native_text_roundtrip', extension=ext,
-                                data_dir='Data', packed=True)
-                    if version == 3 and engine == 'VX Ace' and archive.suffix.casefold() == '.rgss3a':
-                        info['rgssArchiveVersion'] = 3
-                    break
+        archive = game / info['archives'][0]
+        version, entries = archive_entries(filesystem_path(archive))
+        if archive.suffix.casefold() == '.rgss3a' and version != 3:
+            raise WorkerError('RGSS_ARCHIVE_VERSION', 'RGSS3A 扩展名与归档头版本不一致，请核对原包。')
+        for engine, ext in (('VX Ace', '.rvdata2'), ('VX', '.rvdata'), ('XP', '.rxdata')):
+            if any(name.casefold() == 'data/system' + ext for name, *_ in entries):
+                if info['engine'] not in ('packed_RGSS', engine):
+                    raise WorkerError('AMBIGUOUS_ENGINE', 'Loose and packed resources target different engines')
+                info.update(engine=engine, support='packed_native_text_roundtrip', extension=ext,
+                            data_dir='Data', packed=True)
+                if version == 3 and engine == 'VX Ace' and archive.suffix.casefold() == '.rgss3a':
+                    info['rgssArchiveVersion'] = 3
+                break
     if info['engine'] == 'unknown':
         if (game / 'RPG_RT.ldb').is_file():
             info.update(engine='RPG Maker 2000/2003', support='external_native_tool_required',
@@ -652,7 +651,7 @@ def name_mappings(work, build_dir, manifest=None, documents=None):
         manifest, _ = native.load_work(work)
     mappings = {}
     documents = {} if documents is None else documents
-    for ident, unit in manifest['units'].items():
+    for unit in manifest['units'].values():
         if unit['kind'] not in ('database_name', 'database_nickname', 'database_profile', 'database_description'):
             continue
         if Path(unit['file']).stem != 'Actors' or len(unit['targets']) != 1:
@@ -787,7 +786,6 @@ def patch_raw_strings(reader, replacements):
 
 
 def install_rgss_runtime(game_root, work, build_dir, font, inventory):
-    manifest, _ = native.load_work(work)
     config = {'font': None, 'names': name_mappings(work, build_dir)}
     if inventory.get('rgssFinalizePending') and (font or config['names']):
         generated = ['PinHaoLocalization.rb']
@@ -1042,14 +1040,12 @@ def assemble(args):
     json_write(output / 'PinHao-build-report.json', inventory)
     if args.get('share', True):
         usage = ('本目录包含回写后的 Godot 源码工程。\n'
-                 '请使用匹配版本的 Godot 打开 project.godot，验证汉化场景并导出游戏。\n'
-                 if manifest['engine'] == 'Godot' else '启动原游戏程序即可游玩，汉化文字已内嵌。\n')
+                 '请使用匹配版本的 Godot 打开 project.godot，验证汉化场景并导出游戏。'
+                 if manifest['engine'] == 'Godot' else release_notes.EMBEDDED_LAUNCH)
         if mixed_renpy:
-            usage = '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。\n'
-        (output / '使用说明-拼好汉化.txt').write_text(
-            '本汉化成果由拼好汉化免费分享。\n'
-            '切勿付费购买此资源；如已付款，请联系交易平台申请退款。\n' + usage +
-            '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。\n', encoding='utf-8')
+            usage = '请从本目录启动游戏。部分已编译脚本保留了原始字节，相应章节的加载情况仍需在游戏中核对。'
+        release_notes.write_instructions(output, release_notes.SHARING_NOTICE, usage,
+                                         '感谢原作者与参与翻译、校对及技术整理的同好，祝游玩愉快。')
     if original_mode and not args.get('deferRgssFinalize'):
         inventory.update(rgss_product.finalize(args, sys.modules[__name__]))
     return {**inventory, 'outputDir': str(output), 'reportPath': str(output / 'PinHao-build-report.json'),

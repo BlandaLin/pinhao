@@ -10,7 +10,7 @@ import { prepareUnitySchemaTools } from './prepare-unity-schema.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const run = promisify(execFile);
 const digest = data => createHash('sha256').update(data).digest('hex');
-export const unityPackages = [
+const unityPackages = [
   ['UnityPy', '1.23.0', 'unitypy-1.23.0-cp312-cp312-win_amd64.whl', 'f4bf06fe72d7220a8bb26fe5a7ad6e206c5cfbe51ed2915c141bb98fa35197bd'],
   ['lz4', '4.4.5', 'lz4-4.4.5-cp312-cp312-win_amd64.whl', '713a777de88a73425cf08eb11f742cd2c98628e79a8673d6a52e3c5f0c116f33'],
   ['brotli', '1.2.0', 'brotli-1.2.0-cp312-cp312-win_amd64.whl', 'b35c13ce241abdd44cb8ca70683f20c0c079728a36a996297adb5334adfc1c44'],

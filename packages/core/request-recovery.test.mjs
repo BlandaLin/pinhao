@@ -92,7 +92,6 @@ async function fixture(t, units, provider, concurrency = 2) {
   };
   const service = await createService({
     dataDir, worker, secrets, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'fixture native plan', selectedCandidateIds: [] }),
   });
   t.after(async () => {
     for (const release of releases) release();

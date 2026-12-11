@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from "react";
 
-export type Theme = "light" | "dark";
+type Theme = "light" | "dark";
 export const themeStorageKey = "pinhao.appearance.v1";
 const systemQuery = "(prefers-color-scheme: dark)";
 

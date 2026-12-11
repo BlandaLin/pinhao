@@ -10,7 +10,7 @@ import zipfile
 
 import worker
 import nwjs_native
-from test_support import cleanup_temporary
+from test_support import assert_release_notes, cleanup_temporary
 from test_worker import font_fixture
 
 
@@ -116,8 +116,12 @@ class NwjsNativeTests(unittest.TestCase):
                                         sheet['units'][0]['source'].replace('Welcome to the observatory.', '欢迎来到天文台。')}]})
         font = self.root / 'font.ttf'
         font_fixture(font)
-        assembly = worker.assemble({'gameDir': str(self.game), 'workspaceDir': str(work), 'buildDir': str(built),
-                                    'outputDir': str(product), 'fontPath': str(font), 'share': False})
+        args = {'gameDir': str(self.game), 'workspaceDir': str(work), 'buildDir': str(built), 'fontPath': str(font)}
+        assembly = worker.assemble({**args, 'outputDir': str(product)})
+        assert_release_notes(self, product, '本汉化成果由拼好汉化免费分享。切勿付费购买。\n启动原游戏程序即可游玩，汉化文字已内嵌。')
+        private = self.root / 'private-product'
+        worker.assemble({**args, 'outputDir': str(private), 'share': False})
+        self.assertFalse((private / '使用说明-拼好汉化.txt').exists())
         self.assertTrue(assembly['nwjsPackage']['prefixPreserved'])
         with zipfile.ZipFile(product / self.executable.name) as archive:
             self.assertIn('欢迎来到天文台。', archive.read('data/scenario/first.ks').decode('utf-8'))

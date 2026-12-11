@@ -905,3 +905,21 @@ test('unsearched page counts reuse cached exact states through writes, rollback 
     assert.equal(aggregates, 4);
   } finally { store.close(); external.close(); }
 });
+
+test('batched unchanged revision spans stop at gaps, source changes and reverted wording', async t => {
+  const store = createStore(await fixture(t));
+  try {
+    const units = ['notes', 'gap', 'reverted', 'source'].map(id => ({ ...unit(id), revision: 4 }));
+    for (const current of units) for (let revision = 0; revision < 4; revision++) {
+      if (current.id === 'gap' && revision === 2) continue;
+      store.addRevision('project', { ...current, revision, notes: String(revision),
+        ...(current.id === 'source' && revision === 1 ? { sourceHash: 'older' } : {}),
+        ...(current.id === 'reverted' && revision === 2 ? { translation: 'different' } : {}) });
+    }
+    assert.deepEqual(store.unchangedRevisionSpans('project', units), new Map([
+      ['notes', { first: 0, last: 4 }], ['gap', { first: 3, last: 4 }],
+      ['reverted', { first: 3, last: 4 }], ['source', { first: 2, last: 4 }],
+    ]));
+    assert.deepEqual(store.unchangedRevisionSpans('other', [units[0]]).get('notes'), { first: 4, last: 4 });
+  } finally { store.close(); }
+});

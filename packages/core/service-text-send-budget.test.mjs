@@ -106,7 +106,7 @@ async function fixture(t, { count, concurrency = 1, failSceneSend = () => false,
   }));
   return { dataDir, projectId, originalPath, sceneSends, sceneTasks, inspect, inspectWorkspace, settings, planFor,
     readProject: () => inspect(store => store.one('projects', projectId)),
-    start: () => service.startProject({ projectId, mode: 'proofreading' }),
+    start: (extra = {}) => service.startProject({ projectId, mode: 'proofreading', ...extra }),
     pause: () => service.pauseProject({ projectId }),
     cancel: () => service.cancelProject({ projectId }),
     run: () => wait('completed', 'paused', 'failed'),
@@ -572,6 +572,37 @@ for (const action of ['pause', 'cancel']) test(`manual ${action} retains a POST 
   assert.deepEqual(awaiting().map(request => request.requestId), [originalSend.requestId]);
   assert.deepEqual(http.requests.map(request => request.method), ['POST']);
   assert.equal(f.usage(), 1);
+});
+
+test('explicit user acknowledgement unblocks TEXT_REQUEST_AWAITING while preserving spend ledger history', async t => {
+  const received = Promise.withResolvers();
+  let calls = 0;
+  const http = await serveText(t, (response, input) => {
+    calls++;
+    if (calls === 1) { received.resolve(true); return; }
+    completeReview(response, input);
+  });
+  const f = await fixture(t, { count: 1, baseUrl: http.baseUrl, sceneTransport: sdkProvider });
+  await f.start();
+  assert.equal(await Promise.race([received.promise, delay(5000, false, { ref: false })]), true);
+  await f.pause();
+  const paused = await f.run();
+  assert.equal(paused.status, 'paused');
+  assert.equal(paused.awaitingTextRequests?.length, 1);
+  const [awaitingId] = paused.awaitingTextRequests;
+
+  // Ordinary start without explicit acknowledgement stays paused.
+  await f.start();
+  assert.equal((await f.run()).status, 'paused');
+  assert.equal(http.requests.length, 1);
+
+  // Explicit user acknowledgement unblocks and finishes while preserving the original attempt in usage.
+  await f.start({ acknowledgeAwaitingRequestIds: [awaitingId] });
+  const completed = await f.run();
+  assert.equal(completed.status, 'completed');
+  assert.equal(completed.awaitingTextRequests, undefined);
+  assert.equal(http.requests.length, 2);
+  assert.equal(f.usage(), 2);
 });
 
 test('reopening paused and interrupted review pages replays their original responses after the notes change', async t => {

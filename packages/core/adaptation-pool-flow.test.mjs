@@ -16,7 +16,6 @@ await mkdir(root, { recursive: true });
 const files = ['data/extra-a.json', 'data/extra-b.json', 'data/extra-c.json'];
 const secrets = { encrypt: value => `fixture:${Buffer.from(value).toString('base64')}`, decrypt: value => Buffer.from(value.slice(8), 'base64').toString() };
 const provider = async ({ wire, role }) => ({ records: wire.payload.units.map(unit => ({ id: unit.id, translation: role === 'proofreading' ? unit.currentTranslation : `译文：${unit.source}`, notes: '' })) });
-const technicalProvider = async () => ({ decision: 'native-standard', summary: '中性资源检查完成', selectedCandidateIds: [] });
 const deferred = () => {
   let resolve;
   const promise = new Promise(value => { resolve = value; });
@@ -104,7 +103,7 @@ async function fixture(t, { concurrency, generate, resourceCount = 3, strict = f
     }
     throw new Error(`Unexpected neutral worker command: ${command}`);
   };
-  const create = async () => createService({ dataDir, worker, secrets, provider: textProvider, technicalProvider, coverageScanner, scriptTools: null, imageTools: null,
+  const create = async () => createService({ dataDir, worker, secrets, provider: textProvider, coverageScanner, scriptTools: null, imageTools: null,
     adapterLab: await createAdapterLab({ dataDir: path.join(directory, 'recipes') }),
     adaptationProvider: async args => {
       const fault = await adaptationFault?.(args);

@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
  * 确定性、可复用、可直接执行，而不是 200K 的对话历史。
  *
  * 分工（不要混）：
- * - 对话记忆：adaptation.mjs 的 rememberStep / state.conversation，作用域是单个作业，负责「刚才做过什么」。
+ * - 对话记忆：adaptation/conversation.mjs 的 rememberStep / state.conversation，作用域是单个作业，负责「刚才做过什么」。
  * - 结论记忆：本模块的 Lesson，作用域是整个项目，负责「这个项目里什么是真的」。
  * 本模块不读写任何文件、不 import 适配流程的任何模块，读写与注入 prompt 都由调用方决定。
  *
@@ -31,14 +31,14 @@ import { createHash } from 'node:crypto';
  * 覆盖时旧 fact 追加进 evidence，留下「曾经这么认为」的痕迹，不做静默改写。
  */
 
-export const LESSON_KINDS = Object.freeze(['tool-arg', 'tool-name', 'class-no-text', 'resource-shape', 'prefilter', 'other']);
+const LESSON_KINDS = Object.freeze(['tool-arg', 'tool-name', 'class-no-text', 'resource-shape', 'prefilter', 'other']);
 
 // 证据级别只用于「新说法能不能推翻旧说法」和同分时的排序，不进入 prompt。
-export const FACT_LEVELS = Object.freeze(['inferred', 'direct']);
+const FACT_LEVELS = Object.freeze(['inferred', 'direct']);
 const LEVEL_RANK = new Map(FACT_LEVELS.map((level, index) => [level, index]));
 const levelOf = value => (LEVEL_RANK.has(value) ? value : 'inferred');
 
-export const LESSON_DEFAULTS = Object.freeze({
+const LESSON_DEFAULTS = Object.freeze({
   max: 40,
   maxCharacters: 1200,
   confidence: 0.5,
@@ -51,9 +51,6 @@ export const LESSON_DEFAULTS = Object.freeze({
   evidenceCharacters: 200,
   subjectCharacters: 80,
   factCharacters: 200,
-  // 30 天没被复用、且只出现过 1 次的结论算陈旧：它可能描述的是一个已经修掉的坑。
-  staleAfterMs: 30 * 24 * 60 * 60 * 1000,
-  staleHits: 2,
 });
 
 const HEADER = '已核对事实（按当前资源版本复用）：';
@@ -78,7 +75,7 @@ const numberOr = value => {
 const flagNames = flags => flags.map(flag => flag.replace(/^--/, '')).join('/');
 
 /** id 只由 kind + subject 决定：同一句事实无论从哪个作业、哪一次运行提炼出来，都必须落到同一个 id 上。 */
-export function lessonId(kind, subject) {
+function lessonId(kind, subject) {
   const family = LESSON_KINDS.includes(kind) ? kind : 'other';
   return createHash('sha256').update(`${family}:${asText(String(subject ?? ''))}`).digest('hex').slice(0, 16);
 }
@@ -472,13 +469,6 @@ export function distillLessons(input) {
   return [...byId.values()];
 }
 
-/** 提炼单条教训：按规则优先级取最高价值的一条，不值得记就返回 null。 */
-export function distillLesson(input) {
-  const lessons = distillLessons(input);
-  if (!lessons.length) return null;
-  return rankLessons(lessons)[0];
-}
-
 /**
  * 合并进已有教训集。
  * - 同 id：hits++、lastSeen 更新、evidence 追加（最新 3 条）；
@@ -538,37 +528,6 @@ function trim(list, limit) {
     trimmed.splice(trimmed.findIndex(item => item.id === evictable[0].id), 1);
   }
   return trimmed;
-}
-
-/** 记录「这条教训被用过并且成功了」：复用一次就提升一档置信度，未知 id 原样返回。 */
-export function creditLesson(lessons, id, { at = Date.now() } = {}) {
-  const list = normalizeLessons(lessons);
-  const key = asText(String(id ?? ''));
-  const index = list.findIndex(item => item.id === key);
-  if (index < 0) return { lessons: list, changed: false };
-  const timestamp = Number.isFinite(at) ? at : Date.now();
-  list[index] = {
-    ...list[index],
-    confidence: Math.min(LESSON_DEFAULTS.ceiling, list[index].confidence + LESSON_DEFAULTS.gain),
-    hits: list[index].hits + 1,
-    lastSeen: timestamp,
-  };
-  return { lessons: list, changed: true };
-}
-
-/**
- * 教训集健康度：上层据此判断「这些结论还新鲜吗」。
- * stale = 超过 30 天没被复用、且只出现过 1 次——它描述的很可能是已经修掉的坑。
- */
-export function lessonStats(lessons, { now = Date.now(), staleAfterMs = LESSON_DEFAULTS.staleAfterMs } = {}) {
-  const list = normalizeLessons(lessons);
-  const reference = Number.isFinite(now) ? now : Date.now();
-  const window = Number.isFinite(staleAfterMs) && staleAfterMs >= 0 ? staleAfterMs : LESSON_DEFAULTS.staleAfterMs;
-  return {
-    direct: list.filter(item => item.factLevel === 'direct').length,
-    inferred: list.filter(item => item.factLevel === 'inferred').length,
-    stale: list.filter(item => reference - item.lastSeen > window && item.hits < LESSON_DEFAULTS.staleHits).length,
-  };
 }
 
 /** Resource facts are tied to the inspected source; registered-tool facts survive a new import. */

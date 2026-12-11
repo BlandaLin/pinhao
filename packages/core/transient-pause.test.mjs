@@ -51,7 +51,6 @@ async function fixture(t, { phase, provider, count = 3, sampleReady = true, fail
   const units = scenes(count);
   await mkdir(gameDir); await writeFile(path.join(gameDir, 'original.txt'), 'Immutable neutral original.');
   const open = () => createService({ dataDir, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral verified native route', selectedCandidateIds: [] }),
     worker: async (command, input) => {
       if (command === 'probe') return { engine: 'MV' };
       if (command === 'extract') { await mkdir(input.workspaceDir, { recursive: true }); return { units, workspaceDir: input.workspaceDir, sourceFingerprint: sha256(units) }; }

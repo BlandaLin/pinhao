@@ -204,4 +204,4 @@ export function createRunSummaryMonitor({ enabled, getHeads, getSnapshot, write,
   };
 }
 
-export const __testing = { stamp, pruneCrashes, resetEnabled() { enabled = undefined; logDir = undefined; } };
+export const __testing = { resetEnabled() { enabled = undefined; logDir = undefined; } };

@@ -8,7 +8,7 @@ import type {
 
 type Action = Parameters<DesktopApi["assistCommand"]>[0]["action"];
 export type AssistTab = "items" | "switches" | "variables";
-export type AssistRow = {
+type AssistRow = {
   id?: number;
   name: string;
   value: string | number | boolean;

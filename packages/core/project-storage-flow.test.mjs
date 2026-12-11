@@ -7,6 +7,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { makeWorker } from '../../apps/desktop/electron/host.mjs';
 import { createService, defaultSettings } from './service.mjs';
+import { createStore } from './workspace-store.mjs';
 
 const testRoot = path.resolve(process.env.PINHAO_SERVICE_TEST_TEMP ?? 'local', 'project-storage-flow-tests');
 await mkdir(testRoot, { recursive: true });
@@ -60,7 +61,6 @@ async function fixture(t, { provider, beforeAssemble } = {}) {
   };
   const open = async (catalogDir = dataDir) => {
     const service = await createService({ dataDir: catalogDir, worker, scriptTools: null, provider,
-      technicalProvider: async () => ({ decision: 'native', summary: 'Isolated storage fixture uses the native adapter', selectedCandidateIds: [] }),
       secrets: { encrypt: text => `fixture:${text}`, decrypt: value => value.slice(8) } });
     services.push(service);
     return service;
@@ -109,6 +109,44 @@ function databaseRows(file, tables) {
   try { return Object.fromEntries(tables.map(table => [table, database.prepare(`SELECT count(*) AS count FROM ${table}`).get().count])); }
   finally { database.close(); }
 }
+
+test('reopening a completed run preserves every accepted row, human final and request receipt', async t => {
+  let calls = 0;
+  const f = await fixture(t, { provider: async ({ wire }) => {
+    calls++;
+    return { records: wire.payload.units.map(unit => ({ id: unit.id, translation: `旅店译文 ${unit.id}`, notes: '' })) };
+  } });
+  const settings = defaultSettings();
+  settings.connection.model = 'neutral-storage';
+  await f.service.saveSettings({ ...settings, proofreading: false });
+  const { id: projectId } = await f.service.createProject({ gameDir: f.gameDir });
+  const [first] = (await f.service.listText({ projectId })).units;
+  const final = await f.service.saveText({ projectId, unitId: first.id, expectedRevision: first.revision,
+    translation: '欢迎光临旅店。', action: 'confirm' });
+  await f.service.startProject({ projectId, mode: 'translation' });
+  await eventually(async () => (await f.service.getProject({ projectId })).status === 'completed');
+  const readReceipts = () => {
+    const store = createStore(f.dataDir);
+    try {
+      // Journal backfill makes the implicit false flag explicit on an already dispatched send.
+      return store.textRequestEntries(projectId).map(entry => ({ ...entry, sends: Object.fromEntries(
+        Object.entries(entry.sends).map(([index, send]) => [index, { journalOnly: false, ...send }])) }));
+    } finally { store.close(); }
+  };
+  const rows = (await f.service.listText({ projectId })).units, receipts = readReceipts();
+  assert.deepEqual(rows.find(unit => unit.id === first.id).confirmation, final.confirmation);
+  assert.equal(final.confirmation.source, 'human');
+  assert.equal(rows.find(unit => unit.id === first.id).translation, final.translation);
+  assert.equal(rows.filter(unit => unit.status === 'translated' && unit.translation === `旅店译文 ${unit.id}`).length, 2);
+  assert.ok(calls > 0);
+  assert.equal(receipts.length, calls);
+  const sends = calls;
+  await f.service.close();
+  const reopened = await f.open();
+  assert.deepEqual((await reopened.listText({ projectId })).units, rows);
+  assert.deepEqual(readReceipts(), receipts);
+  assert.equal(calls, sends);
+});
 
 test('new imports keep readable adjacent projects and all growing text state out of the portable catalog', async t => {
   let requested = 0;

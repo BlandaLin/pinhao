@@ -40,7 +40,7 @@ async function fixture(t, files, dependencyDir = path.resolve('local/dependencie
     if (command === 'extract') extractions.push(args);
     return native(command, args, options);
   };
-  const open = () => createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native recipe fixture' }), provider: async ({ role, wire }) => {
+  const open = () => createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null, provider: async ({ role, wire }) => {
     const payload = wire.payload; requests.push({ role, payload });
     const records = payload.units.map((unit) => {
       let translation;

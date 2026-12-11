@@ -6,8 +6,8 @@ import { ToolLoopAgent, jsonSchema, stepCountIs, tool } from 'ai';
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible';
 import { acquireRequestSlot, modelConnectionKey } from '../core/provider.mjs';
 
-export const RECOLLECTION_PROMPT_VERSION = 'pinhao-recollection-0.1';
-export const RECOLLECTION_RULES_VERSION = 'pinhao-recollection-flow-1';
+const RECOLLECTION_PROMPT_VERSION = 'pinhao-recollection-0.1';
+const RECOLLECTION_RULES_VERSION = 'pinhao-recollection-flow-1';
 const digest = value => createHash('sha256').update(value).digest('hex');
 const marker = /回想|回忆|回憶|ギャラリー|recollection|gallery|reminiscence|(?:^|[\s_-])(?:cg|replay|memory)[\s_-]*(?:room|mode|gallery)?(?:$|[\s_-])/i;
 const commandCodes = new Set([102, 108, 111, 112, 113, 115, 117, 118, 119, 121, 122, 123, 201, 231, 232, 235, 301, 355, 356, 357, 402, 403, 404, 408, 411, 412, 413, 655]);

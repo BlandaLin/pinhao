@@ -65,7 +65,6 @@ async function fixture(t, { engine = 'MZ', extractionFails = false, needsAdaptat
   const service = await createService({
     dataDir, worker, secrets, scriptTools: null, imageTools: null, adapterLab: { dispatch: async () => null },
     coverageScanner: async () => coverage(needsAdaptation || extractionFails),
-    technicalProvider: async () => ({ decision: 'native-standard', summary: 'Neutral parser verified', selectedCandidateIds: [] }),
     provider: async () => assert.fail('Native recovery should not call a translation model'),
     adaptationProvider: async args => {
       calls.adaptations.push(args.assignment?.files ?? null);

@@ -63,8 +63,7 @@ async function fixture(t, { raw = rows(), sample, translate, include } = {}) {
     await args.onTransport?.({ type: 'body-end' });
     return response;
   };
-  const open = () => createService({ dataDir, worker, provider, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral native fixture' }) });
+  const open = () => createService({ dataDir, worker, provider, scriptTools: null });
   let service = await open();
   t.after(async () => {
     await service.close();
@@ -255,12 +254,13 @@ test('a rejected candidate is attributed to its original reply rather than a lat
   assert.match(await readFile(path.join(first.artifact.directory, 'final.txt'), 'utf8'), /\[bad\]Translated Neutral line 0/);
 });
 
-test('real Python worker rejection crosses the host and service and repairs only the rejected RenPy line', { timeout: 60000 }, async t => {
+test('RenPy intake repairs only the invalid line and a manual final survives legacy reopen and native export', { timeout: 60000 }, async t => {
   const root = await mkdtemp(path.join(testRoot, 'real-native-'));
   const gameDir = path.join(root, 'game'), script = path.join(gameDir, 'game', 'script.rpy');
   await mkdir(path.dirname(script), { recursive: true });
   await writeFile(path.join(gameDir, 'Game.exe'), 'neutral executable fixture');
-  await writeFile(script, 'label start:\n    "First neutral sentence."\n    "Second neutral sentence."\n    "Third neutral sentence."\n    return\n');
+  const sourceScript = 'label start:\n    $ points = 17\n    "First neutral sentence."\n    "Second neutral sentence."\n    "Third [points] sentence."\n    return\n';
+  await writeFile(script, sourceScript);
   const hashes = async (directory, relative = '') => {
     const result = {};
     for (const entry of await readdir(path.join(directory, relative), { withFileTypes: true })) {
@@ -293,33 +293,39 @@ test('real Python worker rejection crosses the host and service and repairs only
       throw error;
     }
   };
-  service = await createService({ dataDir: path.join(root, 'data'), worker, scriptTools: null,
-    technicalProvider: async () => ({ decision: 'native', summary: 'Neutral real native fixture' }),
+  const dataDir = path.join(root, 'data');
+  const open = () => createService({ dataDir, worker, scriptTools: null,
     provider: async args => {
       const units = args.wire.payload.units;
       requests.push(structuredClone(units));
       return { records: units.map(unit => ({ id: unit.id,
         translation: `${requests.length === 1 && unit.source === 'First neutral sentence.' ? '[bad]' : ''}Translated ${unit.source}`, notes: '' })) };
     } });
+  service = await open();
   await service.saveSettings({ ...defaultSettings(), connection: { baseUrl: 'http://127.0.0.1:1/v1', model: 'neutral' },
     concurrency: 1, proofreading: false });
-  const project = await service.createProject({ gameDir });
+  const { id } = await service.beginProject({ gameDir });
+  const project = await eventually(async () => {
+    const detail = await service.getProject({ projectId: id });
+    return detail.status !== 'preparing' && detail;
+  });
   assert.equal(project.engine, "Ren'Py");
   assert.equal(project.status, 'ready', project.lastError);
   const baseline = (await service.listText({ projectId: project.id })).units;
   assert.equal(baseline.length, 3);
   const first = baseline.find(unit => unit.source === 'First neutral sentence.');
-  assert.ok(first);
+  assert.equal(first.context.syntax, 'renpy');
+  assert.equal(first.context.syntaxVersion, 1);
+  const edit = { projectId: id, unitId: first.id, action: 'confirm' };
+  await assert.rejects(service.saveText({ ...edit, expectedRevision: 0, translation: '错误 [hero]' }), /Ren’Py/);
+  assert.deepEqual((await service.listText({ projectId: id })).units, baseline);
   await service.startProject({ projectId: project.id });
   const complete = await eventually(async () => {
     const detail = await service.getProject({ projectId: project.id });
     return ['completed', 'paused', 'failed'].includes(detail.status) && detail;
   }, 60000);
   assert.equal(complete.status, 'completed', `${complete.stage}: ${complete.lastError}`);
-  assert.equal(buildErrors.length, 1);
-  assert.equal(buildErrors[0].code, 'NATIVE_TEXT_REJECTED');
-  assert.deepEqual(buildErrors[0].rejectedTranslations,
-    [{ legacyId: first.legacyId, reason: 'New engine syntax is not permitted' }]);
+  assert.deepEqual(buildErrors, [], 'Invalid text must be rejected before the first native sample');
   assert.equal(requests.length, 2);
   assert.equal(requests[0].length, 3);
   assert.deepEqual(requests[1].map(unit => unit.source), ['First neutral sentence.']);
@@ -330,6 +336,41 @@ test('real Python worker rejection crosses the host and service and repairs only
   assert.equal(complete.builds.length, 1);
   const output = await readFile(path.join(complete.builds[0].path, 'game', 'script.rpy'), 'utf8');
   assert.ok(!output.includes('[bad]'));
-  for (const unit of baseline) assert.ok(output.includes(`Translated ${unit.source}`));
+  const third = baseline.find(unit => unit.source.startsWith('Third '));
+  assert.deepEqual(third.context.controlBindings, { '{{CTRL0001}}': '[points]' });
+  const translatedScript = sourceScript.replace(/"(First|Second|Third) /g, '"Translated $1 ');
+  assert.equal(output, translatedScript);
+  const translated = units.find(unit => unit.id === first.id);
+  const final = '第一句已人工校对。';
+  const saved = await service.saveText({ ...edit, expectedRevision: translated.revision, translation: final });
+  assert.equal(saved.status, 'proofread');
+  await service.close();
+
+  // Recreate the pre-projection SQLite shape without changing the revision or its receipt.
+  const oldStore = createStore(dataDir);
+  try {
+    const oldProject = oldStore.one('projects', id);
+    const manifest = JSON.parse(await readFile(oldProject.inventory.nativeManifestPath, 'utf8'));
+    assert.equal(manifest.syntaxVersion, first.context.syntaxVersion);
+    delete oldProject.inventory.textSyntaxProjection;
+    oldStore.put('projects', oldProject);
+    const old = oldStore.unit(id, first.id);
+    delete old.context.syntax;
+    delete old.context.syntaxVersion;
+    delete old.context.controlBindings;
+    old.context.protectedControlSyntax = 'rpgmaker-v1';
+    oldStore.putUnit(id, old);
+  } finally { oldStore.close(); }
+  service = await open();
+  await service.reconnectProject({ workspaceDir: project.workspaceDir });
+  const reopened = (await service.listText({ projectId: id })).units;
+  assert.deepEqual(reopened.map(unit => unit.id), baseline.map(unit => unit.id));
+  assert.deepEqual(reopened.find(unit => unit.id === first.id), saved);
+  await assert.rejects(service.saveText({ ...edit, expectedRevision: saved.revision, translation: '多余的 ]' }), /Ren’Py/);
+  const product = await service.buildProject({ projectId: id, outputDir: path.join(root, 'manual-final') });
+  assert.notEqual(path.resolve(product.path), path.resolve(gameDir));
+  const expected = translatedScript.replace('Translated ' + first.source, final);
+  assert.equal(await readFile(path.join(product.path, 'game', 'script.rpy'), 'utf8'), expected);
+  assert.equal(sha256(await readFile(path.join(product.path, 'Game.exe'))), original['Game.exe']);
   assert.deepEqual(await hashes(gameDir), original);
 });

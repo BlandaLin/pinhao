@@ -15,7 +15,6 @@ const provider = async ({ wire, role }) => {
   const input = wire.payload;
   return { records: input.units.map(unit => ({ id: unit.id, translation: role === 'proofreading' ? unit.currentTranslation : `译文：${unit.source}`, notes: '' })) };
 };
-const technicalProvider = async () => ({ decision: 'native-standard', summary: '中性配方检查完成', selectedCandidateIds: [] });
 
 async function until(service, projectId, predicate = project => project.status === 'completed', timeout = 20000) {
   const end = Date.now() + timeout;
@@ -91,7 +90,7 @@ async function fixture(t, { unknown = false, strict = false, adaptationProvider,
     finally { store.close(); }
   };
   const workspaceFor = input => projectFor(input).workspaceDir;
-  const create = async () => createService({ dataDir, worker, secrets, provider, technicalProvider, scriptTools: null, imageTools: null, adapterLab: await createAdapterLab({ dataDir: labDir, workspaceFor }), adaptationProvider });
+  const create = async () => createService({ dataDir, worker, secrets, provider, scriptTools: null, imageTools: null, adapterLab: await createAdapterLab({ dataDir: labDir, workspaceFor }), adaptationProvider });
   let service = await create();
   const settings = defaultSettings(); settings.pauseOnLocalFailure = strict; settings.connection.model = 'neutral-fixture'; settings.connection.apiKey = 'host-fixture-key';
   await service.saveSettings(settings);

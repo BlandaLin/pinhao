@@ -255,7 +255,7 @@ export function createVersionCarryover({ dataDir, store, getSettings, availableP
       });
     } catch (error) { return blocked(error.carryoverReason ?? 'source-unavailable'); }
     finally { reader?.close(); }
-    emit();
+    emit('project', projectId);
     if (status === 'adopted') wake();
     return result;
   };
@@ -294,7 +294,7 @@ export function createVersionCarryover({ dataDir, store, getSettings, availableP
           store.patchProject(projectId, { versionCarryoverBinding: binding, versionCarryoverBindingRevision: revision });
         });
         index.removeProject();
-        emit();
+        emit('project', projectId);
         return { binding: publicBinding(binding) };
       },
       previewVersionCarryover: scan,

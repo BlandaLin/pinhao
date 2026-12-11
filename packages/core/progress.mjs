@@ -13,6 +13,11 @@ const PHASES = ['pending', 'translated', 'proofread', 'skipped'];
 const STALL_MS = 10 * 60 * 1000;
 const MINUTE = 60 * 1000;
 
+export function hasStalledTask(taskStats, now, counts = taskStats.counts) {
+  return (counts.running ?? 0) > 0 && Number.isFinite(taskStats.latestRunningAt)
+    && now - taskStats.latestRunningAt > STALL_MS;
+}
+
 /** Timestamps arrive as epoch milliseconds from the store, but tolerate ISO strings. */
 function time(value) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -106,7 +111,7 @@ export function estimateProgress(units, tasks, { now = Date.now(), taskStats, ph
   if (remaining > 0) {
     if (pausedAll) blockers.push('已暂停');
     else if (!active) blockers.push('当前无运行任务');
-    const stalled = taskStats ? (counts.running ?? 0) > 0 && Number.isFinite(taskStats.latestRunningAt) && now - taskStats.latestRunningAt > STALL_MS
+    const stalled = taskStats ? hasStalledTask(taskStats, now, counts)
       : taskList.some(task => task?.status === 'running' && time(task.finishedAt) === null
         && now - (time(task.startedAt) ?? now) > STALL_MS);
     if (stalled) blockers.push('任务运行超过 10 分钟');

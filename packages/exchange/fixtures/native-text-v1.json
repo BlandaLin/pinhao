@@ -1,0 +1,105 @@
+[
+  {
+    "syntax": "renpy",
+    "source": "Meet {{CTRL0001}} {{CTRL0002}}soon{{CTRL0003}}",
+    "bindings": {
+      "{{CTRL0001}}": "[hero]",
+      "{{CTRL0002}}": "{i}",
+      "{{CTRL0003}}": "{/i}"
+    },
+    "valid": [
+      "见{{CTRL0001}}，{{CTRL0002}}快来{{CTRL0003}}"
+    ],
+    "invalid": [
+      "见{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} [new]",
+      "见{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} ]",
+      "见{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {b}",
+      "见{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {",
+      "见{{CTRL0002}}{{CTRL0001}}{{CTRL0003}}"
+    ]
+  },
+  {
+    "syntax": "rpgmaker",
+    "source": "Look {{CTRL0001}}{{LINE0001}}here {{CTRL0002}}",
+    "bindings": {
+      "{{CTRL0001}}": "\\C[2]",
+      "{{CTRL0002}}": "\\N[1]"
+    },
+    "valid": [
+      "看{{CTRL0001}}{{LINE0001}}这里{{CTRL0002}} [文字]"
+    ],
+    "invalid": [
+      "看{{CTRL0002}}{{LINE0001}}这里{{CTRL0001}}",
+      "看{{CTRL0001}}{{LINE0001}}这里",
+      "看{{CTRL0001}}{{LINE0001}}{{CTRL0002}}{{CTRL0002}}",
+      "看{{CTRL0001}}{{LINE0001}}{{CTRL0002}}\\",
+      "看{{CTRL0001}}{{LINE0001}}{{CTRL0002}}%2"
+    ]
+  },
+  {
+    "syntax": "unity_display",
+    "siteKind": "format-template",
+    "source": "{{CTRL0001}}Level {{CTRL0002}}{{CTRL0003}} / {{CTRL0004}}",
+    "bindings": {
+      "{{CTRL0001}}": "<b>",
+      "{{CTRL0002}}": "{0,4:D2}",
+      "{{CTRL0003}}": "</b>",
+      "{{CTRL0004}}": "{1}"
+    },
+    "valid": [
+      "{{CTRL0004}}{{CTRL0001}}等级{{CTRL0002}}{{CTRL0003}} {1}",
+      "{{CTRL0001}}{01} {0, 04:D2}{{CTRL0003}} {{0}}"
+    ],
+    "invalid": [
+      "{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {2}",
+      "{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {1",
+      "{{CTRL0001}}{0,4:D3}{{CTRL0003}} {1}",
+      "{{CTRL0003}}{{CTRL0002}}{{CTRL0001}} {1}",
+      "{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {1} {{CTRL9999}}",
+      "{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {1} <i>",
+      "{{CTRL0001}}{{CTRL0002}}{{CTRL0003}} {1} {{CTRL１２３４}}"
+    ]
+  },
+  {
+    "syntax": "unity_display",
+    "siteKind": "format-template",
+    "source": "Count {{CTRL0001}} + {{CTRL0002}}",
+    "bindings": {
+      "{{CTRL0001}}": "{0}",
+      "{{CTRL0002}}": "{0}"
+    },
+    "valid": [
+      "数值 {0} {00} {0}"
+    ],
+    "invalid": [
+      "数值 {0}"
+    ]
+  },
+  {
+    "syntax": "unity_display",
+    "siteKind": "format-template",
+    "source": "{{CTRL0001}}Value {{CTRL0002}}",
+    "bindings": {
+      "{{CTRL0001}}": "\t",
+      "{{CTRL0002}}": "{0}"
+    },
+    "valid": [
+      "{{CTRL0001}}数值 {0}"
+    ],
+    "invalid": [
+      "数值 {{CTRL0001}}{0}"
+    ]
+  },
+  {
+    "syntax": "plain",
+    "source": "Plain sentence",
+    "bindings": {},
+    "valid": [
+      "文字 [普通] {字面}"
+    ],
+    "invalid": [
+      "文字\n换行",
+      "未知 {{CTRL9999}}"
+    ]
+  }
+]
