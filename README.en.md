@@ -12,8 +12,8 @@
 
 <p align="center">
   <a href="https://blandalin.github.io/pinhao/"><strong>Website</strong></a> ·
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">Download English</a> ·
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">中文版</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.1">Download English</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.1">中文版</a> ·
   <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/BlandaLin/pinhao/discussions">Discussions</a> ·
   <a href="https://github.com/BlandaLin/pinhao/issues">Report an issue</a>
@@ -57,8 +57,8 @@ While localizing games, I ran into text that existing tools could not extract. T
 
 | Interface | Windows download | Default target for new settings |
 | --- | --- | --- |
-| English | [pinhao-0.7.0-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-en-Windows-x64.zip) | English |
-| 中文 | [pinhao-0.7.0-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-Windows-x64.zip) | Simplified Chinese |
+| English | [pinhao-0.7.1-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.1/pinhao-0.7.1-en-Windows-x64.zip) | English |
+| 中文 | [pinhao-0.7.1-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.1/pinhao-0.7.1-Windows-x64.zip) | Simplified Chinese |
 
 1. **Extract the whole archive and run `PinhaoWorkbench.exe`.** Use any writable folder. Keep the other files beside the executable.
 2. **Connect a model in Settings.** Pick from **20 built-in provider presets** across China, Global, and Local endpoints (supporting both OpenAI-compatible APIs and native **Anthropic Claude `/v1/messages`**), enter your key, and click **Fetch models**; local servers (Ollama / LM Studio / vLLM) connect without an API key. Optionally choose a production preset (**Fast & budget / Balanced / Full review**) and **Translation style preference**, then save and test the connection. Text and technical tasks can use different models.
@@ -142,7 +142,7 @@ This version is in public beta. Complex plugins, encrypted resources, dynamic te
 
 Report issues in [GitHub Issues](https://github.com/BlandaLin/pinhao/issues) with the version, steps, error message, and relevant screenshots. For missing text, identify the dialogue or menu; for terminology, include a few lines of context. **Redact keys and personal information. Keep complete games, private projects, and saves out of public reports.**
 
-[0.7.0 changes and known issues](docs/release-notes/v0.7.0.md#known-issues) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](docs/CONTRIBUTING.md)
+[0.7.1 release notes](docs/release-notes/v0.7.1.md) · [0.7.0 known issues](docs/release-notes/v0.7.0.md#known-issues) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contributing](docs/CONTRIBUTING.md)
 
 ## Development
 

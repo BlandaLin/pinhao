@@ -6,6 +6,28 @@ This changelog tracks notable public releases of Pinhao. Full bilingual release 
 
 ---
 
+## [0.7.1] - 2026-12-11
+
+完整说明 / Full notes: [`docs/release-notes/v0.7.1.md`](docs/release-notes/v0.7.1.md)
+
+### 中文亮点
+- **热修：彻底解决两处「点击继续制作仍然卡住」的死锁**：
+  - 修复设置页调高或清空「单任务请求次数上限 / 查证续询上限 / Token 上限 / 费用上限」后，点击「继续制作」仍被旧上限锁死的问题。
+  - 修复网络中断/超时触发「上一条请求未能确认是否扣费」后，核对账单再点「继续制作」无法解除挂起状态的问题（保留完整账单审计记录，无需手动删 SQLite）。
+- **隐私与技术适配可靠性加固**：远端技术模型可见材料全面隔离宿主机绝对路径；修复 DSH 判定停滞后未真正停机、首轮中断对账及关闭失败时的作业所有权保护；技术通道新增非流式端点作业内缓存、32 MiB 上游响应体硬上限与结构化拒绝 `MODEL_REFUSAL` 终态保留。
+- **原生文本契约前移与多工程调度升级**：Ren'Py、RPG Maker 控制码与 Unity `format-template` 校验前移至模型收稿与人工定稿（28 项 JS/Python 跨语言契约一致）；修复异步启动/暂停竞态与多工程调度饿死，实行就绪工程轮换公平调度；隔离全局引擎目录与单工程探测、复合工作台缺失回写器显式报错。
+- **桌面性能与成品开源出处**：前端按需分包消除 500 kB 构建告警（最大分块 287 kB）；IPC 通知按工程范围精准刷新并缓存大工程进度估算；5 条成品装配路径统一在 `使用说明-拼好汉化.txt` 末尾附上免费开源出处链接。
+
+### English Highlights
+- **Hotfix: Unblock both "stuck on Resume" deadlocks**:
+  - Fixed raising or clearing per-task send, evidence continuation, token, or cost limits in Settings and clicking **Resume** staying clamped to the project's prior saved cap.
+  - Fixed **The previous request could not be confirmed for billing** staying permanently stuck on **Resume**; clicking **Resume** now acknowledges the displayed awaiting request IDs while preserving the full spend audit trail in SQLite.
+- **Privacy & DSH runtime reliability**: Isolated host absolute paths from all remote technical model payloads; enforced terminal DSH pause on stall, first-turn prompt reconciliation, and child ownership isolation on close failure; added per-job non-streaming capability caching, a 32 MiB upstream response cap, and preserved `MODEL_REFUSAL` terminal state.
+- **Upfront native text validation & fair multi-project scheduling**: Unified JS/Python validation for Ren'Py, RPG Maker control codes, and Unity `format-template` at model intake and manual confirmation; made async starts revocable on pause/cancel and added fair round-robin dispatch across ready projects; isolated global engine catalog from per-project probes and required explicit failure when a selected composite supplement is missing.
+- **Desktop performance & release attribution**: Code-split heavy renderer panels (largest chunk 287 kB, zero Vite warnings); added project-scoped IPC refreshes and memoized progress estimation; unified free open-source attribution in `使用说明-拼好汉化.txt` across all 5 export paths.
+
+---
+
 ## [0.7.0] - 2026-12-01
 
 完整说明 / Full notes: [`docs/release-notes/v0.7.0.md`](docs/release-notes/v0.7.0.md)
@@ -41,6 +63,7 @@ This changelog tracks notable public releases of Pinhao. Full bilingual release 
 
 - 首个公开双语测试版（中文版与 English 版），提供提取、翻译校对、字体配置、独立成品导出与开源文字工作包库。
 
+[0.7.1]: https://github.com/BlandaLin/pinhao/releases/tag/v0.7.1
 [0.7.0]: https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0
 [0.6.1]: https://github.com/BlandaLin/pinhao/releases/tag/v0.6.1
 [0.6.0]: https://github.com/BlandaLin/pinhao/releases/tag/v0.6.0

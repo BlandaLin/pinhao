@@ -12,8 +12,8 @@
 
 <p align="center">
   <a href="https://blandalin.github.io/pinhao/"><strong>官网下载</strong></a> ·
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">下载中文版</a> ·
-  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.0">Download English</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.1">下载中文版</a> ·
+  <a href="https://github.com/BlandaLin/pinhao/releases/tag/v0.7.1">Download English</a> ·
   <a href="CHANGELOG.md">更新日志</a> ·
   <a href="https://github.com/BlandaLin/pinhao/discussions">讨论区</a> ·
   <a href="https://github.com/BlandaLin/pinhao/issues">反馈问题</a>
@@ -57,8 +57,8 @@
 
 | 界面版本 | Windows 下载 | 新配置的默认翻译目标 |
 | --- | --- | --- |
-| 中文 | [pinhao-0.7.0-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-Windows-x64.zip) | 简体中文 |
-| English | [pinhao-0.7.0-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.0/pinhao-0.7.0-en-Windows-x64.zip) | 英语 |
+| 中文 | [pinhao-0.7.1-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.1/pinhao-0.7.1-Windows-x64.zip) | 简体中文 |
+| English | [pinhao-0.7.1-en-Windows-x64.zip](https://github.com/BlandaLin/pinhao/releases/download/v0.7.1/pinhao-0.7.1-en-Windows-x64.zip) | 英语 |
 
 1. **完整解压，运行 `PinhaoWorkbench.exe`。** 软件可以放在任意可写目录，不要只取出 EXE。
 2. **在“设置”连接模型。** 内置国内、国际与本地共 **20 家服务商预设**（支持 OpenAI 兼容与 **Anthropic Claude 原生协议**），填入密钥即可一键**获取模型**；本地服务（Ollama / LM Studio / vLLM）支持免密钥直连。按需选择**省钱尝鲜 / 均衡推荐 / 全量精翻**与可选**译文风格偏好**，保存后测试连接。文字任务与技术任务可分别指定模型。
@@ -142,7 +142,7 @@
 
 遇到问题，请在 [Issues](https://github.com/BlandaLin/pinhao/issues) 提供版本、操作步骤、错误提示和相关截图。漏字时指出具体对白或菜单；译名问题附几句上下文即可。**遮盖密钥和个人信息，不要公开上传整款游戏、私人工程或存档。**
 
-[0.7.0 更新与已知问题](docs/release-notes/v0.7.0.md#known-issues) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [反馈与贡献](docs/CONTRIBUTING.md)
+[0.7.1 更新说明](docs/release-notes/v0.7.1.md) · [0.7.0 已知问题](docs/release-notes/v0.7.0.md#known-issues) · [更新日志](CHANGELOG.md) · [安全说明](SECURITY.md) · [反馈与贡献](docs/CONTRIBUTING.md)
 
 ## 开发
 
