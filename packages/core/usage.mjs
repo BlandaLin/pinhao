@@ -246,6 +246,7 @@ export function textRequestDispatchedReceipts(entry) {
 }
 
 export function awaitingTextSendIndexes(entry) {
+  if (entry?.userAcknowledged) return [];
   const last = lastObservedDispatch(entry);
   return occupiedSends(entry).filter(([index, send]) => {
     if (!dispatchObserved(send) || !hasTextSendReceipt(entry, index, send, last)) return true;

@@ -734,6 +734,10 @@ test('continuing a saved run carries every zero and legacy hard cap across globa
   assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: true }), zero);
   assert.deepEqual(runTextRequestBudget(raised, zero, { allowIncrease: ['maxActualSends'] }), { ...zero, maxActualSends: 64 });
   assert.deepEqual(runTextRequestBudget(automatic, legacy, { allowIncrease: ['maxActualSends', 'maxCost'] }), legacy);
+  assert.deepEqual(runTextRequestBudget(automatic, legacy, { allowClear: ['maxActualSends', 'maxCost'] }), {
+    autoVersion: automatic.autoVersion, maxTokens: 5000, maxEvidenceContinuations: 12,
+  });
+  assert.deepEqual(runTextRequestBudget(automatic, legacy, { allowClear: ['maxActualSends', 'maxEvidenceContinuations', 'maxTokens', 'maxCost'] }), automatic);
   assert.deepEqual(runTextRequestBudget(raised, { ...automatic, maxTokens: 500, maxEvidenceContinuations: 24 }), {
     ...raised, autoVersion: automatic.autoVersion, maxTokens: 500, maxEvidenceContinuations: 24,
   });

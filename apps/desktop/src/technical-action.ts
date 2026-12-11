@@ -1,4 +1,26 @@
-import type { DesktopApi, ProjectDetail, TechnicalBlockedNeed } from '../../../packages/contracts/index';
+import type { DesktopApi, ProjectDetail, TechnicalBlockedNeed, TextBudgetCapField, TextRequestBudget } from '../../../packages/contracts/index';
+
+const textBudgetCapFields: TextBudgetCapField[] = ['maxActualSends', 'maxEvidenceContinuations', 'maxTokens', 'maxCost'];
+
+export function textBudgetOverrides(configured?: TextRequestBudget, saved?: TextRequestBudget): {
+  allowTextBudgetIncrease?: TextBudgetCapField[];
+  allowTextBudgetClear?: TextBudgetCapField[];
+} {
+  if (!saved) return {};
+  const allowTextBudgetIncrease: TextBudgetCapField[] = [];
+  const allowTextBudgetClear: TextBudgetCapField[] = [];
+  for (const key of textBudgetCapFields) {
+    const previous = saved[key];
+    if (previous === undefined) continue;
+    const next = configured?.[key];
+    if (next === undefined) allowTextBudgetClear.push(key);
+    else if (next > previous) allowTextBudgetIncrease.push(key);
+  }
+  return {
+    ...(allowTextBudgetIncrease.length ? { allowTextBudgetIncrease } : {}),
+    ...(allowTextBudgetClear.length ? { allowTextBudgetClear } : {}),
+  };
+}
 
 export function canCheckOmissions(project: ProjectDetail) {
   return Boolean(project.engine === "Unity" && project.canContinueAvailableText &&
@@ -29,7 +51,24 @@ export function primaryProjectAction(project: ProjectDetail): 'start' | 'retry-a
   return /^(?:MODEL_CAPACITY_REQUIRED|MODEL_CONFIG_INVALID|AUTHENTICATION_FAILED|MODEL_NOT_FOUND|HTTP_40[1345])$/.test(code) ? 'settings' : 'blocked';
 }
 
+export function textResumeOptions(project: Pick<ProjectDetail, 'textRequestBudget' | 'awaitingTextRequests'>, configured?: TextRequestBudget): {
+  allowTextBudgetIncrease?: TextBudgetCapField[];
+  allowTextBudgetClear?: TextBudgetCapField[];
+  acknowledgeAwaitingRequestIds?: string[];
+} {
+  return {
+    ...textBudgetOverrides(configured, project.textRequestBudget),
+    ...(project.awaitingTextRequests?.length ? { acknowledgeAwaitingRequestIds: project.awaitingTextRequests } : {}),
+  };
+}
+
 /** Explicit extraction never takes the separate "continue existing text" route. */
-export function requestProjectWork(api: Pick<DesktopApi, 'retryAdaptation' | 'startProject'>, project: ProjectDetail) {
-  return project.adaptationPending ? api.retryAdaptation({ projectId: project.id }) : api.startProject({ projectId: project.id });
+export function requestProjectWork(
+  api: Pick<DesktopApi, 'retryAdaptation' | 'startProject'>,
+  project: ProjectDetail,
+  textRequestBudget?: TextRequestBudget,
+) {
+  return project.adaptationPending
+    ? api.retryAdaptation({ projectId: project.id })
+    : api.startProject({ projectId: project.id, ...textResumeOptions(project, textRequestBudget) });
 }

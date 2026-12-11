@@ -118,6 +118,11 @@ export function createProjectViews({
     return { ...summary(project), assistEnabled: project.assistEnabled !== false, runtime: runtimeFor(project, taskView?.tasks ?? taskRecords, { summaryOnly }),
       reviewCoverage: store.counts(id, { reviewCoverage: true }).reviewCoverage,
       ...(project.wolfNative ? { sourceFingerprint: project.sourceFingerprint } : {}),
+      ...(project.runConfig?.textRequestBudget ? { textRequestBudget: project.runConfig.textRequestBudget } : {}),
+      ...(() => {
+        const awaiting = store.textRequestAwaiting(id).map(entry => entry.requestId);
+        return awaiting.length ? { awaitingTextRequests: awaiting } : {};
+      })(),
       ...(project.engine === lcfFamily ? { lcfSelectionRequired: Boolean(project.lcfSelectionRequired || project.lcfWorkbenchError),
         lcfNeedsNewProject: Boolean(project.lcfWorkbenchError) || hasLcfSupplements(project) } : {}),
       publication: { generation: project.publication?.generation ?? 0, ...(project.acceptance ?? {}),

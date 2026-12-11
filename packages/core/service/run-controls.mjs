@@ -50,7 +50,7 @@ export function createRunControls({
   const { readProjectLcfMode, prepareProject } = preparation;
 
   const commands = {
-    async continueAvailableText({ projectId, mode }, signal) {
+    async continueAvailableText({ projectId, mode, allowTextBudgetIncrease = [], allowTextBudgetClear = [], acknowledgeAwaitingRequestIds = [] }, signal) {
       const project = availableProject(projectId);
       if (project.lcfSelectionRequired || project.lcfWorkbenchError) throw new Error(project.lcfWorkbenchError ?? project.lastError ?? '请先确认 LCF 版本');
       if (project.status === 'running' || preparing.has(projectId)) throw new Error('请先暂停当前制作，再切换处理阶段');
@@ -61,7 +61,7 @@ export function createRunControls({
       signal.throwIfAborted();
       await deferRemainingAdaptation(projectId, signal);
       signal.throwIfAborted();
-      return commands.startProject({ projectId, mode }, signal);
+      return commands.startProject({ projectId, mode, allowTextBudgetIncrease, allowTextBudgetClear, acknowledgeAwaitingRequestIds }, signal);
     },
     async retryAdaptation({ projectId, missingClues, recheck = false, lcfEngine }, signal) {
       const clues = normalizeMissingClues(missingClues);
@@ -163,7 +163,7 @@ export function createRunControls({
       updateProject(projectId, { adaptationDeferred: false });
       return commands.startProject({ projectId, retryAdaptation: true }, signal);
     },
-    async startProject({ projectId, mode, retryAdaptation = false, allowTextBudgetIncrease = [] }, signal) {
+    async startProject({ projectId, mode, retryAdaptation = false, allowTextBudgetIncrease = [], allowTextBudgetClear = [], acknowledgeAwaitingRequestIds = [] }, signal) {
       signal.throwIfAborted();
       if (cleaning.has(projectId)) throw new Error('项目正在清理，请稍后开始');
       let project = availableProject(projectId);
@@ -286,6 +286,9 @@ export function createRunControls({
       const skippedExhausted = [], parked = [];
       const started = commitStart(previous => {
         assertReviewRoundIdentity(previous, () => store.tasks(projectId));
+        if (Array.isArray(acknowledgeAwaitingRequestIds) && acknowledgeAwaitingRequestIds.length) {
+          store.acknowledgeTextRequests(projectId, acknowledgeAwaitingRequestIds);
+        }
         const windowId = randomUUID();
         if (languageChanged) for (const unit of allText) if (isAutomationProtected(unit) && unit.translationLanguage) store.putUnit(projectId, unit);
         const failedTasks = store.tasks(projectId, { statuses: ['skipped', 'paused'] });
@@ -328,7 +331,7 @@ export function createRunControls({
           nameGlossary: glossary, runConfig: { windowId, runId: resuming ? project.runConfig?.runId ?? randomUUID() : randomUUID(),
             reviewRoundId: resuming ? previous.textRound?.id ?? null : null, mode, ...(scopeUnitIds ? { scopeUnitIds } : {}), targetLanguage: getSettings().targetLanguage, translationStyle: getSettings().translationStyle || '', proofreading, processImages: getSettings().processImages,
             lowRiskMenuReviewPercent: mode === 'all' ? menuReviewPercent(resuming ? project.runConfig?.lowRiskMenuReviewPercent : getSettings().lowRiskMenuReviewPercent) : 0,
-            textRequestBudget: runTextRequestBudget(getSettings().textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
+            textRequestBudget: runTextRequestBudget(getSettings().textRequestBudget, requiredProject(projectId).runConfig?.textRequestBudget, { allowIncrease: allowTextBudgetIncrease, allowClear: allowTextBudgetClear }), connections: Object.fromEntries(roles.map(role => [role, clone(configuredConnection(role))])) } });
       });
       if (!started) return detail(projectId);
       signal.throwIfAborted();

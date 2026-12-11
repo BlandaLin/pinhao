@@ -28,6 +28,7 @@ export interface ConnectionTestResult {
 export interface ModelListInput { baseUrl?: string; apiKey?: string; protocol?: ModelConnectionProtocol; role?: Role | 'shared'; }
 export type ModelListResult = { ok: true; models: string[]; normalizedBaseUrl: string }
   | { ok: false; message: string; code?: string; statusCode?: number; category?: string };
+export type TextBudgetCapField = 'maxActualSends' | 'maxEvidenceContinuations' | 'maxTokens' | 'maxCost';
 export interface TextRequestBudget {
   maxActualSends?: number;
   maxEvidenceContinuations?: number;
@@ -184,6 +185,8 @@ export interface TaskRecord {
 }
 export interface ProjectDetail extends ProjectSummary {
   sourceFingerprint?: string;
+  textRequestBudget?: TextRequestBudget;
+  awaitingTextRequests?: string[];
   lcfSelectionRequired?: boolean;
   lcfNeedsNewProject?: boolean;
   issueCount: number; issueVersion: number;
@@ -393,8 +396,8 @@ export interface DesktopApi {
   saveSettings(input: Settings): Promise<Settings>;
   testConnection(input: { role?: Role | 'shared' }): Promise<ConnectionTestResult>;
   listModels(input?: ModelListInput): Promise<ModelListResult>;
-  startProject(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
-  continueAvailableText(input: { projectId: string; mode?: RunMode }): Promise<ProjectDetail>;
+  startProject(input: { projectId: string; mode?: RunMode; allowTextBudgetIncrease?: TextBudgetCapField[]; allowTextBudgetClear?: TextBudgetCapField[]; acknowledgeAwaitingRequestIds?: string[] }): Promise<ProjectDetail>;
+  continueAvailableText(input: { projectId: string; mode?: RunMode; allowTextBudgetIncrease?: TextBudgetCapField[]; allowTextBudgetClear?: TextBudgetCapField[]; acknowledgeAwaitingRequestIds?: string[] }): Promise<ProjectDetail>;
   retryAdaptation(input: { projectId: string; missingClues?: string | string[]; recheck?: boolean; lcfEngine?: LcfEngine }): Promise<ProjectDetail>;
   setWorkspaceExecution(input: { projectId: string; granted: boolean }): Promise<ProjectDetail>;
   pauseProject(input: { projectId: string }): Promise<ProjectDetail>;

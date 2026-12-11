@@ -70,19 +70,23 @@ export function normalizeTextRequestBudget(value = {}, { auto = false } = {}) {
   return limits.maxActualSends === undefined && (autoVersion || auto) ? { autoVersion: TEXT_SEND_BUDGET_VERSION, ...limits } : limits;
 }
 
-export function runTextRequestBudget(configured, saved, { allowIncrease = [] } = {}) {
+export function runTextRequestBudget(configured, saved, { allowIncrease = [], allowClear = [] } = {}) {
   const current = checkedTextRequestBudget(configured), previous = checkedTextRequestBudget(saved);
   if (current.currency && previous.currency && current.currency !== previous.currency) {
     throw textBudgetStop('text-cost-currency-conflict');
   }
+  const canIncrease = Array.isArray(allowIncrease) ? allowIncrease : [];
+  const canClear = Array.isArray(allowClear) ? allowClear : [];
   for (const key of textCapFields) {
     const limit = previous[key];
     if (limit === undefined) continue;
-    if (current[key] === undefined || !Array.isArray(allowIncrease) || !allowIncrease.includes(key)) {
-      current[key] = Math.min(current[key] ?? limit, limit);
+    if (current[key] === undefined) {
+      if (!canClear.includes(key)) current[key] = limit;
+    } else if (!canIncrease.includes(key)) {
+      current[key] = Math.min(current[key], limit);
     }
   }
-  if (previous.currency) current.currency = previous.currency;
+  if (current.maxCost !== undefined && !current.currency && previous.currency) current.currency = previous.currency;
   if (previous.autoVersion) current.autoVersion = previous.autoVersion;
   else if (current.maxActualSends !== undefined) delete current.autoVersion;
   return current;

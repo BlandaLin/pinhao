@@ -444,6 +444,7 @@ export default function App() {
               <ProjectOverview
                 project={project}
                 registeredProjects={snapshot.projects}
+                textRequestBudget={snapshot.settings.textRequestBudget}
                 engine={engine}
                 active={active}
                 busy={busy}

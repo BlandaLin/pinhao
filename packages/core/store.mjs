@@ -553,6 +553,20 @@ export function createStore(dataDir, { fileName = 'pinhao.sqlite', expectedProje
       ...(textEvidenceQuality.get(projectId) ?? emptyTextEvidenceQuality()) }),
     textRequestEntries: projectId => textRequestRows(projectId),
     textRequestAwaiting: (projectId, logicalStepId) => textRequestRows(projectId, logicalStepId, true),
+    acknowledgeTextRequests(projectId, requestIds = []) {
+      const ids = new Set(Array.isArray(requestIds) ? requestIds.filter(id => typeof id === 'string' && id) : []);
+      if (!ids.size) return 0;
+      let count = 0;
+      projectWrite(() => {
+        const acknowledgedAt = new Date().toISOString();
+        for (const entry of textRequestRows(projectId, undefined, true)) {
+          if (!ids.has(entry.requestId)) continue;
+          writeTextRequest(projectId, { ...entry, userAcknowledged: true, userAcknowledgedAt: acknowledgedAt });
+          count++;
+        }
+      });
+      return count;
+    },
     rowVersion: (table, id) => { syncExternal(); return versions.get(versionKey(table, id)) ?? externalEpoch; },
     unitVersion: id => { syncExternal(); return versions.get(versionKey('units', id)) ?? externalEpoch; },
     unitChangesSince: (id, version) => {

@@ -11,7 +11,7 @@ import {
   Settings2,
   Trash2,
 } from "lucide-react";
-import type { EngineCapability, ProjectDetail, ProjectImport, ProjectSummary } from "../../../../packages/contracts/index";
+import type { EngineCapability, ProjectDetail, ProjectImport, ProjectSummary, TextRequestBudget } from "../../../../packages/contracts/index";
 import { api, errorMessage } from "../api";
 import { Button, Heading, Status } from "../components";
 import type { WolfLocation } from "../WolfEncodingIssues";
@@ -24,7 +24,7 @@ import {
   sceneReviewProgressLabel,
 } from "../status";
 import EngineLabel from "../EngineLabel";
-import { canCheckOmissions, primaryProjectAction, requestProjectWork, technicalNeeds } from "../technical-action";
+import { canCheckOmissions, primaryProjectAction, requestProjectWork, technicalNeeds, textResumeOptions } from "../technical-action";
 import type { Action } from "./action";
 import { stageLabels, type Page } from "./navigation";
 import { LcfVersion } from "./LcfVersion";
@@ -59,10 +59,11 @@ const adaptationStops: Record<string, string> = {
 };
 
 export default function ProjectOverview({
-  project, registeredProjects, engine, active, busy, action, setPage, importProject, onDelete, onRequestExecution,
+  project, registeredProjects, textRequestBudget, engine, active, busy, action, setPage, importProject, onDelete, onRequestExecution,
 }: {
   project: ProjectDetail;
   registeredProjects: ProjectSummary[];
+  textRequestBudget?: TextRequestBudget;
   engine?: EngineCapability;
   active: boolean;
   busy: string;
@@ -73,6 +74,7 @@ export default function ProjectOverview({
   onRequestExecution: () => void;
 }) {
   const progress = readProgress(project);
+  const resumeOptions = textResumeOptions(project, textRequestBudget);
   const reviewing = Boolean(progress?.review && !progress.finished);
   const adaptation = project.adaptation;
   const primaryAction = primaryProjectAction(project);
@@ -190,7 +192,7 @@ export default function ProjectOverview({
                 disabled={Boolean(busy) || primaryAction === "blocked"}
                 onClick={() => primaryAction === "settings"
                   ? setPage("settings")
-                  : void action("start", () => requestProjectWork(api, project))}
+                  : void action("start", () => requestProjectWork(api, project, textRequestBudget))}
               >
                 <Play size={17} />
                 {project.adaptationPending
@@ -208,7 +210,7 @@ export default function ProjectOverview({
                 variant="primary"
                 busy={busy === "continue-available"}
                 disabled={Boolean(busy)}
-                onClick={() => void action("continue-available", () => api.continueAvailableText({ projectId: project.id }))}
+                onClick={() => void action("continue-available", () => api.continueAvailableText({ projectId: project.id, ...resumeOptions }))}
               >
                 <Play size={17} />{tr("先处理已提取文字")}
               </Button>
@@ -338,7 +340,7 @@ export default function ProjectOverview({
             <Button key={mode} title={project.adaptationPending ? tr("请继续提取，或先处理已提取文字") : title}
               disabled={Boolean(busy) || active || project.total === 0 || project.adaptationPending}
               busy={busy === mode}
-              onClick={() => void action(mode, () => api.startProject({ projectId: project.id, mode }))}
+              onClick={() => void action(mode, () => api.startProject({ projectId: project.id, mode, ...resumeOptions }))}
             >
               {mode === "repair" ? <RefreshCw size={16} /> : <Play size={16} />}
               {label}
