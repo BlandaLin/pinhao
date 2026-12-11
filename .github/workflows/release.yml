@@ -83,7 +83,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
           Remove-Item Env:PINHAO_UI_LANGUAGE -ErrorAction SilentlyContinue
-          $zhLines = npm run package 2>&1
+          $zhLines = npm run package -- --dsh-runtime=local/upstream/deepseek-harness 2>&1
           if ($LASTEXITCODE -ne 0) { $zhLines; exit $LASTEXITCODE }
           $zhInfo = ($zhLines | ForEach-Object { "$_" } | Where-Object { $_ -match '^\{"version":' } | Select-Object -Last 1) | ConvertFrom-Json
           Copy-Item -LiteralPath $zhInfo.archives[0].path -Destination (Join-Path $outDir "pinhao-$version-Windows-x64.zip")
@@ -91,7 +91,7 @@ jobs:
           Remove-Item -LiteralPath (Split-Path -Parent $zhInfo.archives[0].path) -Recurse -Force
 
           $env:PINHAO_UI_LANGUAGE = 'en'
-          $enLines = npm run package 2>&1
+          $enLines = npm run package -- --dsh-runtime=local/upstream/deepseek-harness 2>&1
           if ($LASTEXITCODE -ne 0) { $enLines; exit $LASTEXITCODE }
           $enInfo = ($enLines | ForEach-Object { "$_" } | Where-Object { $_ -match '^\{"version":' } | Select-Object -Last 1) | ConvertFrom-Json
           Copy-Item -LiteralPath $enInfo.archives[0].path -Destination (Join-Path $outDir "pinhao-$version-en-Windows-x64.zip")
